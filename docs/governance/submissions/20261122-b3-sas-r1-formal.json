@@ -1,0 +1,29 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261122-b3-sas-r1-formal",
+  "summary": "B3 formal first cell (shared_api/serial/repeat1): two genuinely mutually-calling modules (wordfreq.top_words upstream, report.build_report downstream) plus an independent cross-module contract test, developed from scratch by a single real glm-5.3-flash dev Agent under the frozen v1.9 task contract; measured trial for the 3x3x2 B3 matrix.",
+  "components": [
+    {
+      "component_id": "b3-sas-r1-formal",
+      "paths": [
+        "b3_trials/b3_sas_r1_formal/wordfreq.py",
+        "b3_trials/b3_sas_r1_formal/report.py",
+        "b3_trials/b3_sas_r1_formal/test_contract.py",
+        "docs/governance/submissions/20261122-b3-sas-r1-formal.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "B3 benchmark trial artifacts only (isolated b3_trials/ directory, no production code path)",
+      "disposition": "Evidence-only benchmark trial; no new authority, no production config, no design-doc change; push target is an isolated trial branch, never main.",
+      "evidence": [
+        "Frozen task contract per design v1.9 (3 families x 3 modes x 2 repeats); this cell = shared_api/serial/repeat1.",
+        "Dev Agent subagent_34ede5c87c92 (glm/glm-5.3-flash, single-agent serial, fs-constrained to this worktree, no network, no git): rounds=6, tools=10, tokens_in=251130, tokens_out=17397; t0=UTC 2026-11-22T15:00:02Z (epoch 1795359602.7667, Mac17,7/18-core, macOS 26.5.1).",
+        "File sha256 at handoff: wordfreq.py=8a01b5738c5ddc257d0f7d78ee64071e9d3fca90b37813a91e2a48d86b04c119, report.py=6c3337710fd8defede099f0801535846ffe4b071c1662cb7a3f59b2d9f38648d, test_contract.py=bbca24419a6afc9d61aab30e9cc43e5d4e807a6d6200cd2145d65b8699b5a7f9; py_compile PASS x3 (dev-side).",
+        "Gates pending on this exact candidate SHA: independent Reviewer full_test PASS P0/P1=0, original full R9 exit0, git_push review, trial-branch remote CI success."
+      ],
+      "verification_level": "Developer py_compile only so far; parent-side targeted pytest/Ruff and the full gate chain pending on the frozen SHA.",
+      "model_evidence_veto_recovery_exit": "Any gate failure, token/wall overrun beyond declared budget, or unknown side effect => HOLD and keep 0/18; no auto-retry, no fabricated counts.",
+      "rollback_route": "Delete branch trial/b3-sas-r1-formal-20261122 and its worktree; no shared state touched."
+    }
+  ],
+  "declarations": []
+}
