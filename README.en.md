@@ -1,8 +1,8 @@
 # LLM-First Core Loop
 
-> **License**: [Apache-2.0](LICENSE) ｜ **Version**: 0.6.58 ｜ **Python**: >= 3.13 ｜ **Status**: Open-source framework-ization (Track B) in progress ｜ **中文版**: [README.md](README.md)
+> **License**: [Apache-2.0](LICENSE) ｜ **Version**: 0.6.59 ｜ **Python**: >= 3.13 ｜ **Status**: Open-source framework-ization (Track B) in progress ｜ **中文版**: [README.md](README.md)
 
-> **Source vs. published release (2026-11-23):** `0.6.58` is a Deepin Web model-settings source/managed-install candidate, **not a published stable release**. The previously installed Deepin `0.6.57` is retained for rollback. For public installs, consult the live [latest published Release](https://github.com/deyi2026/llm-first-loop/releases/latest), not a Draft.
+> **Source vs. published release (2026-11-25):** `0.6.59` is a version-identity candidate for the managed Deepin upgrade (baseline: accepted main `4f1157055`; business content identical to the `0.6.58` candidate — identity bump only), **not a published stable release**. The previously installed Deepin `0.6.58` is retained for rollback. For public installs, consult the live [latest published Release](https://github.com/deyi2026/llm-first-loop/releases/latest), not a Draft.
 
 **Mobile Web V2:** Tap the `◂` arrow at the right screen edge to open the right panel; tap `▸` to close it. Use `☰` at the top left for session navigation. See the [mobile sidebar guide](docs/web-mobile-navigation.md).
 
