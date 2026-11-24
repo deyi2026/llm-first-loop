@@ -1,8 +1,8 @@
 # LLM-First Core Loop
 
-> **License**: [Apache-2.0](LICENSE) ｜ **Version**: 0.6.58 ｜ **Python**: ≥ 3.13 ｜ **状态**: 开源框架化（B 路线）进行中 ｜ **English**: [README.en.md](README.en.md)
+> **License**: [Apache-2.0](LICENSE) ｜ **Version**: 0.6.59 ｜ **Python**: ≥ 3.13 ｜ **状态**: 开源框架化（B 路线）进行中 ｜ **English**: [README.en.md](README.en.md)
 
-> **版本与发行状态（2026-11-23）**：`0.6.58` 是 Deepin Web 模型设置修复的源码/本地受管安装候选，**不代表已正式发布**。Deepin 已安装的 `0.6.57` 保留用于回滚。GitHub 正式公开版本以实时的 [releases/latest](https://github.com/deyi2026/llm-first-loop/releases/latest) 为准，不从 Draft 安装。
+> **版本与发行状态（2026-11-25）**：`0.6.59` 是 Deepin 受管升级的版本身份候选（基线为已验收 main `4f1157055`，业务内容与 `0.6.58` 候选一致，仅版本身份提升），**不代表已正式发布**。Deepin 已安装的 `0.6.58` 保留用于回滚。GitHub 正式公开版本以实时的 [releases/latest](https://github.com/deyi2026/llm-first-loop/releases/latest) 为准，不从 Draft 安装。
 
 **手机 Web V2 操作**：屏幕右边缘的 `◂` 可展开右侧面板，再点 `▸` 收起；左上角 `☰` 打开会话导航。详见[移动端左右侧栏说明](docs/web-mobile-navigation.md)。
 

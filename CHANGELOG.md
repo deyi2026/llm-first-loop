@@ -13,6 +13,12 @@
 - 覆盖：`tests/embodied_m2/`（goal binding 单测、scripted runner 12 个场景、MuJoCo 集成）；M1 物理基线以 `M1-baseline-v1.8.json`（首个 M2 通过）与 `M1-baseline-v1.9.json`（第二轮审查修复后的代码）重跑（10/10、确定性、负例 fail-closed），v1.7 保留冻结供追溯。
 - 未发版：本条不递增 `pyproject.toml` 版本、不打 tag；按本文件纪律视为未发布，正式发行由发布流程统一 bump 版本并打 tag。
 
+## v0.6.59 — Deepin 受管升级版本身份候选（2026-11-25，待受管部署）
+
+- 纯版本身份提升：内容基线为已验收 main `4f1157055`（gen455，含 PR #112/#118），业务内容与本地候选 `0.6.58`（wheel SHA `4ff63393…`）一致，无业务代码变更。
+- 目的：Deepin 当前 active 为 `0.6.58`（wheel SHA `5da95fca…`），安装器拒绝同版本号不同字节的候选；以 `0.6.59` 提供独立版本身份使受管安装可执行。
+- 同步公开版本身份面：`pyproject.toml`、`src/llm_loop/web/routes.py` 的 `SERVICE_VERSION`、双语 README 版本标记与发行状态段、本条目；由版本一致性测试约束。
+
 ## v0.6.58 — Deepin Web 模型设置交互优化候选（2026-11-23，待受管部署）
 
 - 对齐 DSH 的常用操作路径：GLM 等 Provider 卡片直接配置或更换 API Key；不必进入整包编辑，模型/运行时高级选项按需展开，窄屏操作按钮可换行。
