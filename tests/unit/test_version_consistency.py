@@ -39,6 +39,22 @@ def test_public_version_surfaces_match_project_version():
         assert match is not None, f"public version marker missing: {path.name}"
         assert match.group(1) == version
 
+    lock = (ROOT / "uv.lock").read_text(encoding="utf-8")
+    lock_match = re.search(
+        r'name = "llm-first-loop"\nversion = "([0-9]+\.[0-9]+\.[0-9]+)"', lock
+    )
+    assert lock_match is not None, "root package entry missing in uv.lock"
+    assert lock_match.group(1) == version
+
+    for path, pattern in (
+        (ROOT / "README.md", r"当前语义化版本\s*v([0-9]+\.[0-9]+\.[0-9]+)"),
+        (ROOT / "README.en.md", r"current semantic version\s*v([0-9]+\.[0-9]+\.[0-9]+)"),
+    ):
+        text = path.read_text(encoding="utf-8")
+        roadmap = re.search(pattern, text)
+        assert roadmap is not None, f"roadmap version line missing: {path.name}"
+        assert roadmap.group(1) == version
+
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     assert f"## v{version} " in changelog
 
