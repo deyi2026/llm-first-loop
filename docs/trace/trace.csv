@@ -28,20 +28,20 @@ C-2a,unit,test_bit_matrix_structure_matches_convention,ctp/tests/test_generator.
 C-2a,unit,test_code_at_rejects_out_of_range,ctp/tests/test_generator.py:82,covered,码空间边界拒收（3个参数化例）
 C-2a,unit,test_layout_validation_rejects_bad_payloads,ctp/tests/test_generator.py:87,covered,family=42h7拒收——v0仅支持36h11
 C-2a,unit,test_rendered_tag_round_trips_through_the_generator_layout,ctp/tests/test_conformance_v7.py:80,covered,合成样本位图与生成器布局一致
-C-2a,unit,test_corrections_capability_matches_the_family,ctp/tests/test_reader_decode.py:28,covered,36h11 纠错能力 = 5、未知位上限 = 10（码族事实）
-C-2a,unit,test_decodes_without_error,ctp/tests/test_reader_decode.py:67,covered,B3 解码：合法码零误码解出
-C-2a,unit,test_rotated_image_decodes_to_the_same_index,ctp/tests/test_reader_decode.py:77,covered,B3 解码：90° 整数倍旋转解出同一索引
-C-2b,unit,test_erasure_budget_tightens_with_unknown_bits,ctp/tests/test_reader_decode.py:45,covered,B3 解码：纠错预算内（2t+e≤10）才输出、否则拒读
-C-2b,unit,test_corrects_up_to_five_bit_errors,ctp/tests/test_reader_decode.py:85,covered,B3 解码：纠错预算内（2t+e≤10）才输出、否则拒读
-C-2b,unit,test_too_few_known_bits_refuses_to_decode,ctp/tests/test_reader_decode.py:104,covered,B3 解码：纠错预算内（2t+e≤10）才输出、否则拒读
-C-2b,unit,test_partial_data_still_decodes_when_enough_bits_are_known,ctp/tests/test_reader_decode.py:122,covered,B3 解码：纠错预算内（2t+e≤10）才输出、否则拒读
-C-2b,unit,test_translation_noise_and_blur_keep_it_decodable,ctp/tests/test_reader_decode.py:134,covered,B3 解码：纠错预算内（2t+e≤10）才输出、否则拒读
+C-2a,unit,test_corrections_capability_matches_the_family,ctp/tests/test_reader_decode.py:29,covered,36h11 纠错能力 = 5、未知位上限 = 10（码族事实）
+C-2a,unit,test_decodes_without_error,ctp/tests/test_reader_decode.py:68,covered,B3 解码：合法码零误码解出
+C-2a,unit,test_rotated_image_decodes_to_the_same_index,ctp/tests/test_reader_decode.py:78,covered,B3 解码：90° 整数倍旋转解出同一索引
+C-2b,unit,test_erasure_budget_tightens_with_unknown_bits,ctp/tests/test_reader_decode.py:46,covered,B3 解码：纠错预算内（2t+e≤10）才输出、否则拒读
+C-2b,unit,test_corrects_up_to_five_bit_errors,ctp/tests/test_reader_decode.py:86,covered,B3 解码：纠错预算内（2t+e≤10）才输出、否则拒读
+C-2b,unit,test_too_few_known_bits_refuses_to_decode,ctp/tests/test_reader_decode.py:105,covered,B3 解码：纠错预算内（2t+e≤10）才输出、否则拒读
+C-2b,unit,test_partial_data_still_decodes_when_enough_bits_are_known,ctp/tests/test_reader_decode.py:123,covered,B3 解码：纠错预算内（2t+e≤10）才输出、否则拒读
+C-2b,unit,test_translation_noise_and_blur_keep_it_decodable,ctp/tests/test_reader_decode.py:135,covered,B3 解码：纠错预算内（2t+e≤10）才输出、否则拒读
 C-3a,pending,-,-,pending,36h11位图不含版本位；图案版本字段待码族裁决后设计
 C-3b,unit,test_error_code_protocol,ctp/tests/test_conformance_receipt.py:74,partial,B7 回执：读码器失败须带稳定错误码
 C-3b,unit,test_error_codes_are_stable_strings,ctp/tests/test_gate.py:254,covered,B3/B4 错误码稳定（unknown_version / below_min_readable 等）
-C-3b,unit,test_patterns_beyond_correction_are_unknown_version,ctp/tests/test_reader_decode.py:92,covered,B3 解码：超出纠错预算一律 unknown_version，异常不带索引
-C-3b,unit,test_blank_and_non_square_regions_are_no_tag_found,ctp/tests/test_reader_decode.py:140,covered,B3 定位：空白 / 非正方形 / 全黑拒读（no_tag_found）
-C-3b,unit,test_border_check_rejects_misaligned_grid,ctp/tests/test_reader_decode.py:190,covered,B3 定位：格阵错位由边框校验拦下
+C-3b,unit,test_patterns_beyond_correction_are_unknown_version,ctp/tests/test_reader_decode.py:93,covered,B3 解码：超出纠错预算一律 unknown_version，异常不带索引
+C-3b,unit,test_blank_and_non_square_regions_are_no_tag_found,ctp/tests/test_reader_decode.py:141,covered,B3 定位：空白 / 非正方形 / 全黑拒读（no_tag_found）
+C-3b,unit,test_border_check_rejects_misaligned_grid,ctp/tests/test_reader_decode.py:191,covered,B3 定位：格阵错位由边框校验拦下
 C-3b,unit,test_unknown_version_is_refused_without_an_index,ctp/tests/test_reader_observe.py:102,covered,B3 读取流程：外来图案 unknown_version 且无索引
 C-3c,conformance,V7,docs/conformance/V7-version-compat.md,pending,新族版本发布须过混合版本墙（旧版读码器误读=0）
 C-4a,unit,test_threshold_fields_have_no_numeric_defaults,ctp/tests/test_gate.py:45,covered,B4 闸门：阈值必填无默认、边界与类型校验、无硬编码门槛
@@ -54,7 +54,7 @@ C-4a,unit,test_corners_take_precedence_over_ratio,ctp/tests/test_gate.py:148,cov
 C-4a,unit,test_gate_rejects_invalid_inputs,ctp/tests/test_gate.py:215,covered,B4 闸门：阈值必填无默认、边界与类型校验、无硬编码门槛
 C-4a,unit,test_no_module_level_numeric_constants_in_gate_modules,ctp/tests/test_gate.py:234,covered,B4 闸门：阈值必填无默认、边界与类型校验、无硬编码门槛
 C-4a,unit,test_synthetic_geometry_truth_matches_the_reader_evidence,ctp/tests/test_integration_reader_conformance.py:110,covered,集成：合成几何真值与读码器证据逐样本一致
-C-4a,unit,test_crop_evidence_counts_only_corners_with_both_border_edges,ctp/tests/test_reader_decode.py:167,covered,B3 证据口径：完整角点与数据位比例
+C-4a,unit,test_crop_evidence_counts_only_corners_with_both_border_edges,ctp/tests/test_reader_decode.py:168,covered,B3 证据口径：完整角点与数据位比例
 C-4a,conformance,V4,docs/conformance/V4-degradation.md,pending,双向判据①：低于阈值样本误读率=0
 C-4b,unit,test_below_threshold_is_suppressed_and_counted,ctp/tests/test_gate.py:138,covered,B4 闸门：低于阈值不输出并计数
 C-4b,unit,test_cropped_sample_decodes_to_its_recorded_index_under_lenient_thresholds,ctp/tests/test_integration_reader_conformance.py:122,covered,集成：裁边样本严格阈值抑制、宽松阈值解出真值索引
@@ -124,7 +124,7 @@ C-5,unit,test_error_crosses_a_contextlib_context_manager_intact,ctp/tests/test_e
 C-5,unit,test_error_crosses_an_exit_stack_and_raise_from,ctp/tests/test_error_propagation.py:44,covered,异常传播回归钉：ExitStack + raise from 不丢码
 C-5,unit,test_fields_stay_read_only_after_construction,ctp/tests/test_error_propagation.py:57,covered,异常字段构造后只读
 C-5,unit,test_errors_remain_hashable_and_compare_by_fields,ctp/tests/test_error_propagation.py:65,covered,异常按字段可哈希 / 可比较
-C-5,unit,test_invalid_inputs_are_rejected_without_coercion,ctp/tests/test_reader_decode.py:154,covered,B3 输入校验：非 uint8 灰度图显式拒绝
+C-5,unit,test_invalid_inputs_are_rejected_without_coercion,ctp/tests/test_reader_decode.py:155,covered,B3 输入校验：非 uint8 灰度图显式拒绝
 C-5,unit,test_read_returns_a_conforming_c5_observation,ctp/tests/test_reader_observe.py:31,covered,B3 读码器端到端：C-5 全字段与 fail-closed
 C-5,unit,test_invalid_timestamp_and_degradation_are_rejected,ctp/tests/test_reader_observe.py:119,covered,B3 读码器端到端：C-5 全字段与 fail-closed
 C-5,unit,test_constructor_requires_valid_configuration,ctp/tests/test_reader_observe.py:132,covered,B3 读码器端到端：C-5 全字段与 fail-closed
@@ -232,11 +232,11 @@ C-4b,unit,test_foreshortened_photo_decodes_and_v0_would_reject,ctp/tests/test_re
 C-4b,unit,test_rotated_and_foreshortened_photo_decodes,ctp/tests/test_reader_rectify.py:82,covered,B8 v1 矫正：旋转 8°/20° + 前缩组合（真实斜拍形态）解出同码
 C-4b,unit,test_low_ink_stripes_still_decode,ctp/tests/test_reader_rectify.py:100,covered,B8 v1 缺墨补偿：低墨竖条 median 采样吸收、正常解码
 C-4b,unit,test_severe_missing_ink_fails_closed,ctp/tests/test_reader_rectify.py:107,covered,B8 v1 应拦输入仍拦（RULE-AI-35）：重度缺墨 fail-closed 拒读、绝无错误 ID
-C-4b,unit,test_photo_scale_ink_stripes_decode_after_bridging,ctp/tests/test_reader_rectify.py:130,covered,B8 v1.1 极性回归锁：照片比例缺墨竖条（10px/cell≈36px）经开运算桥接后解码；锁 min→max 极性与 w≈cell/3 宽度
-C-4b,unit,test_photo_scale_extreme_stripes_fail_closed,ctp/tests/test_reader_rectify.py:144,covered,B8 v1.1 应拦输入仍拦：条纹超桥接能力（12px>w−1）仍 fail-closed 拒读
-C-3b,unit,test_elongated_dark_region_rejected_by_quad_gate,ctp/tests/test_reader_rectify.py:154,covered,B8 v1 四边形合理性门槛：长条暗区（3:1）按 no_tag_found 拒读
-C-3b,unit,test_tilted_foreign_pattern_still_rejected,ctp/tests/test_reader_rectify.py:164,covered,B8 v1 应拦输入仍拦：外来斜置图案在矫正支路仍被拒、错误码不漂移
-C-2b,unit,test_ambiguous_cells_become_erasures,ctp/tests/test_reader_rectify.py:173,covered,B8 v1 反假 ID：临界灰格按未知位擦除，预算收紧后要么唯一解码要么拒读
-C-2a,unit,test_family_has_no_solid_codeword_nearby,ctp/tests/test_reader_rectify.py:185,covered,B8 v1 码族性质：36h11 无实心码字近邻（擦除安全前提）
+C-4b,unit,test_photo_scale_ink_stripes_decode_after_bridging,ctp/tests/test_reader_rectify.py:132,covered,B8 v1.1 极性回归锁：照片比例缺墨竖条（10px/cell≈36px）经开运算桥接后解码；锁 min→max 极性与 w≈cell/3 宽度
+C-4b,unit,test_photo_scale_extreme_stripes_fail_closed,ctp/tests/test_reader_rectify.py:147,covered,B8 v1.1 应拦输入仍拦：条纹超桥接能力（12px>w−1）仍 fail-closed 拒读
+C-3b,unit,test_elongated_dark_region_rejected_by_quad_gate,ctp/tests/test_reader_rectify.py:157,covered,B8 v1 四边形合理性门槛：长条暗区（3:1）按 no_tag_found 拒读
+C-3b,unit,test_tilted_foreign_pattern_still_rejected,ctp/tests/test_reader_rectify.py:167,covered,B8 v1 应拦输入仍拦：外来斜置图案在矫正支路仍被拒、错误码不漂移
+C-2b,unit,test_ambiguous_cells_become_erasures,ctp/tests/test_reader_rectify.py:176,covered,B8 v1 反假 ID：临界灰格按未知位擦除，预算收紧后要么唯一解码要么拒读
+C-2a,unit,test_family_has_no_solid_codeword_nearby,ctp/tests/test_reader_rectify.py:188,covered,B8 v1 码族性质：36h11 无实心码字近邻（擦除安全前提）
 C-2b,unit,test_decode_diagnostic_clean_word_ties_across_orientations,ctp/tests/test_reader_decode.py:217,covered,B8 v1.1 诊断接口：干净码字逐取向 wall 语义（唯一解码 None、旋转取向 budget=d_min）与 best/second 平局感知排序
 C-2b,unit,test_decode_diagnostic_labels_budget_and_known_bits_floor,ctp/tests/test_reader_decode.py:230,covered,B8 v1.1 诊断接口：budget 墙（6 翻转/预算 5）与 known_bits_floor 墙（11 擦除）标注；生产 decode() 对超限输入仍拒解
