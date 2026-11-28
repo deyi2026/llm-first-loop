@@ -1,0 +1,32 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261128-deepin-0659-version-identity-0-6-59",
+  "summary": "DEEPIN-0659 release identity bump to 0.6.59 for the Deepin managed upgrade: 7-file version identity surface on rebased candidate c4b1e6d8249342b199e2bf21b098068fb1db8d00 (base 1bea6c3771cc, terminal tree 36d114837e8a matches the independent precheck). Version-surface consistency tests re-verified 2 passed from the final tree; git_push R9 independent review PASS (subagent_9a9d176860b9, tree scope, candidate SHA bound). No control machinery changes; diff is exactly the 7 declared identity paths plus this manifest.",
+  "components": [
+    {
+      "component_id": "deepin-0659-version-identity-bump",
+      "paths": [
+        "CHANGELOG.md",
+        "README.en.md",
+        "README.md",
+        "pyproject.toml",
+        "src/llm_loop/web/routes.py",
+        "tests/unit/test_version_consistency.py",
+        "uv.lock",
+        "docs/governance/submissions/20261128-deepin-0659-version-identity-0-6-59.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "Release identity surface: pyproject project version, web routes version endpoint, bilingual README/CHANGELOG identity lines, uv.lock root package entry, and the consistency-test blind-spot closure.",
+      "disposition": "Bump version identity to 0.6.59 across all public surfaces for the Deepin managed upgrade, add bilingual roadmap/CHANGELOG lines, and close the consistency-test blind spot so a future tag/package-version mismatch is rejected by test.",
+      "evidence": [
+        "Version-surface tests re-verified from the final tree: test_public_version_surfaces_match_project_version and test_release_workflow_rejects_tag_package_version_mismatch both passed (2 passed, 0.09s).",
+        "Terminal tree 36d114837e8a3ad9e1c9fac8ab3cda3ff6cfc1da equals the read-only merge-tree precheck value; diff vs base is exactly the 7 declared paths.",
+        "Lane freeze lane-69b5b8ce v9 (verifying) binds head c4b1e6d8249342b199e2bf21b098068fb1db8d00 on base 1bea6c3771cc; git_push R9 independent review PASS subagent_9a9d176860b9, candidate SHA bound, artifact_reviewed=true."
+      ],
+      "verification_level": "Independent R9 review PASS plus version-surface test verification on the integrated final tree; production acceptance pending post-deploy validation.",
+      "model_evidence_veto_recovery_exit": "Identity checks are enforced by the closed consistency test: any future tag/package-version mismatch fails the suite instead of silently shipping; no new authority is introduced.",
+      "rollback_route": "Protected revert of the two identity commits restores 0.6.58 identity surfaces; no data or state migration is involved."
+    }
+  ],
+  "declarations": []
+}
