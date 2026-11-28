@@ -79,6 +79,10 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - name: 安装依赖（uv.lock 冻结环境，与本地 ci_gate 同一面）
         run: uv sync --locked --extra dev
+      - name: 安装 embodied 物理仿真依赖（与 ci.yml 门禁同一面，缺则 embodied_m1/m2 收集失败）
+        run: |
+          uv pip install --python .venv/bin/python 'mujoco==4.0.1'
+          .venv/bin/python -c "from importlib.metadata import version; assert version('mujoco') == '4.0.1'"
       - name: tag 与包版本一致性
         run: |
           PACKAGE_VERSION="$(uv run --no-sync python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
