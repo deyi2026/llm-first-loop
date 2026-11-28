@@ -2,10 +2,11 @@
 
 读取顺序（计划 §4.1 K6 fail-closed）：
 校验输入与时间戳 → 定位靶标并估计格阵（v1：被正对性门拒绝的未截断输入先做极值角点单应
-矫正，见 rectify.py；v0 可定位输入的行为字节级不变）→ 几何证据过闸门（不允许即
-below_min_readable，不解码、不输出）→ 解码（纠错能力外即 unknown_version，不输出 ID）→
-位姿与不确定度（矫正路径用原图真实四角 PnP）→ 组装观测 → 用 ctp_contract.parse_observation
-自检后才返回。
+矫正，见 rectify.py；v0 可定位输入的定位/几何判定路径与 v0 相同）→ 几何证据过闸门（不允许
+即 below_min_readable，不解码、不输出）→ 解码（全部路径用歧义带擦除 AMBIGUITY_MARGIN_GRAY：
+临界灰格从强行黑白改为未知位，典型输入结论不变、临界输入判读可能变化——反假 ID 取向，宁拒读
+不错读；纠错能力外即 unknown_version，不输出 ID）→ 位姿与不确定度（矫正路径用原图真实四角
+PnP）→ 组装观测 → 用 ctp_contract.parse_observation 自检后才返回。
 """
 
 from __future__ import annotations

@@ -83,12 +83,13 @@ def decode_diagnostic(dark: np.ndarray, known: np.ndarray) -> dict:
     """诊断专用（不参与生产判读）：四取向逐项统计距离，不抛错、不裁决。
 
     只回答"离可解码有多远"：每个取向的已知位数/擦除数/预算、最小距离与次小距离、
-    撞的是预算墙（minimum > budget）还是唯一性墙（minimum ≤ budget 但候选 ≥ 2）。
-    供真实照片逐层归因用；绝不能把它返回的候选当读数。
+    将撞哪堵墙——wall 仅在该取向会拒读时标注："budget"（minimum > budget）或
+    "uniqueness"（minimum ≤ budget 但次小 ≤ budget，候选 ≥ 2）；会唯一解码的取向
+    wall=None。供真实照片逐层归因用；绝不能把它的统计当读数。
     """
     per_orientation = []
-    best = None  # (distance, candidate, turns)
-    second = None
+    best = None  # (min_distance, second_distance, turns)：全体取向中的最小者
+    second = None  # 次优取向的 (min_distance, second_distance, turns)
     for turns in range(4):
         turned_dark = np.rot90(dark, turns)
         turned_known = np.rot90(known, turns)
@@ -97,9 +98,24 @@ def decode_diagnostic(dark: np.ndarray, known: np.ndarray) -> dict:
         erasures = table.NBITS - known_bits
         budget = (MAX_ERASURES - erasures) // 2
         if known_bits < MIN_KNOWN_BITS or budget < 0:
-            per_orientation.append({"turns": turns, "known_bits": known_bits, "budget": budget, "usable": False})
+            per_orientation.append(
+                {
+                    "turns": turns,
+                    "known_bits": known_bits,
+                    "erasures": erasures,
+                    "budget": budget,
+                    "usable": False,
+                    "wall": "budget",
+                }
+            )
             continue
         distances = sorted(bin((word ^ code) & mask).count("1") for code in table.CODES)
+        if distances[0] > budget:
+            wall = "budget"
+        elif distances[1] <= budget:
+            wall = "uniqueness"
+        else:
+            wall = None  # 会唯一解码的取向，无墙
         per_orientation.append(
             {
                 "turns": turns,
@@ -109,7 +125,7 @@ def decode_diagnostic(dark: np.ndarray, known: np.ndarray) -> dict:
                 "usable": True,
                 "min_distance": distances[0],
                 "second_distance": distances[1],
-                "wall": "uniqueness" if distances[0] <= budget else "budget",
+                "wall": wall,
             }
         )
         if best is None or distances[0] < best[0]:

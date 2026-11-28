@@ -13,7 +13,7 @@ from ctp_reader.decode36h11 import CORRECTION_CAPABILITY, sample_cells_with_ambi
 from ctp_reader.errors import NO_TAG_FOUND, UNKNOWN_VERSION, ReaderError
 from ctp_reader.image import locate_tag
 from ctp_reader.rectify import locate_tag_auto
-from reader_testkit import TIMESTAMP, cell_block, expected_depth, make_reader
+from reader_testkit import TIMESTAMP, expected_depth, make_reader
 
 
 def _stretch(image: np.ndarray, factor: float) -> np.ndarray:

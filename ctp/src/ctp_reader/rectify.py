@@ -317,8 +317,9 @@ def _suppress_ink_stripes(image: np.ndarray) -> np.ndarray:
     3–10px），把黑格撕碎、使逐格中位数翻白。要"暗"桥接亮缝必须 min 先行（暗区吞掉
     ≤ w−1px 的亮段）再 max（直边边界原样推回）——开运算不扩张任何一侧，无净增长。
     v1.0 曾用单 max（亮区膨胀）：白缝变宽、黑区被吃，与意图相反，L3 实测 24/24 全灭
-    （环单元中位灰被抬到 210–255）；修复后同批照片 9/24 解码、0 假 ID 信号（见
-    ctp/probe/runs/l3_consensus）。
+    （环单元中位灰被抬到 210–255）；修复后同批照片 9/24 解码、0 假 ID 信号——生产链路
+    默认歧义裕度 30 直接复现（工作区探针回执 ctp/probe/runs/l3_consensus 归因矩阵 +
+    b8_l3_v1 生产重跑；矩阵内裕度 0/12/30 结果一致，读数对该裕度不敏感）。
     宽度 w：桥接 ≤ w−1px 亮段，按图幅估计 cell ≈ min 边/12，w ≈ cell/3（L3 实测条纹
     最宽 10px ≈ cell 的 29%，白数据模块整格 ≈ cell 不会误吞），夹取 [3,11] 取奇。
     只用于矫正支路，v0 轴对齐路径字节级不变。
@@ -355,9 +356,11 @@ def _locate_rectified(image: np.ndarray, dark: np.ndarray, bbox):
         raise ReaderError(NO_TAG_FOUND, "image", "no dark region: tag not found")
     extent = (int(cols[0]), int(rows[0]), int(cols[-1]), int(rows[-1]))
     last_error = None
-    for corners in (_corners_from_curves(dark, extent), _corners_from_lines(dark, extent)):
+    # 两组角点估计惰性逐个尝试：估计器自身抛错（如边缘过稀无法拟合）也必须落到兜底组，
+    # 不能因急切求值让曲线组的异常直接传播、跳过文档承诺的直线组兜底。
+    for estimator in (_corners_from_curves, _corners_from_lines):
         try:
-            quad = corners
+            quad = estimator(dark, extent)
             _check_quad(quad)
             edges = np.roll(quad, -1, axis=0) - quad
             canvas_side = int(round(float(np.hypot(edges[:, 0], edges[:, 1]).max())))
