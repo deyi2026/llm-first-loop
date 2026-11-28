@@ -253,19 +253,21 @@ class JobRegistry:
         snapshots: list[dict[str, object]] = []
         seen: set[str] = set()
         for job_id in local_ids:
-            item = self.snapshot(job_id, session_id=session_id)
+            item = self.snapshot(job_id, session_id=session_id, for_display=True)
             if item is not None:
                 snapshots.append(item)
                 seen.add(job_id)
-        for state in self._journal.nonterminal(session_id):
+        for state in self._journal.nonterminal(session_id, for_display=True):
             if state.job_id in seen:
                 continue
-            item = self.snapshot(state.job_id, session_id=session_id)
+            item = self.snapshot(state.job_id, session_id=session_id, for_display=True)
             if item is not None:
                 snapshots.append(item)
         return tuple(snapshots)
 
-    def snapshot(self, job_id: str, *, session_id: str = "") -> dict[str, object] | None:
+    def snapshot(
+        self, job_id: str, *, session_id: str = "", for_display: bool = False,
+    ) -> dict[str, object] | None:
         """Return local facts or owner-scoped durable facts without fabricating liveness."""
         entry = self.get(job_id)
         if entry is not None:
@@ -284,7 +286,7 @@ class JobRegistry:
                 cancel_durable = entry.cancel_durable
                 terminal_durable = entry.terminal_durable
             durable_state = (
-                entry.journal.state(entry.session_id, job_id)
+                entry.journal.state(entry.session_id, job_id, for_display=for_display)
                 if entry.durable and entry.session_id and entry.journal is not None
                 else None
             )
@@ -313,7 +315,7 @@ class JobRegistry:
 
         if not session_id:
             return None
-        durable = self._journal.state(session_id, job_id)
+        durable = self._journal.state(session_id, job_id, for_display=for_display)
         if durable is None:
             return None
         # A launched record without a terminal fact is epistemically orphaned after
