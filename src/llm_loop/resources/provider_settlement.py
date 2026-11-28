@@ -19,7 +19,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import StrEnum
-from typing import Any
+from typing import Any, cast
 
 from llm_loop.core.run_context import current_run_generation
 from llm_loop.resources.contracts import ExecutionClass, ServicePriority
@@ -235,7 +235,18 @@ class ProviderCallSettlementJournal:
             return
         self._drop_call_cache_locked(call_id)
         found = False
-        events = self._event_store.read(session_id) if self.enabled else []
+        events: list[Any] = []
+        if self.enabled:
+            read_matching = getattr(self._event_store, "read_matching", None)
+            if callable(read_matching):
+                events = cast(list[Any], read_matching(
+                    session_id,
+                    lambda event: isinstance(event.payload, dict)
+                    and str(event.payload.get("call_id") or "") == call_id,
+                ))
+            else:
+                # Preserve compatibility with older or injected event stores.
+                events = self._event_store.read(session_id)
         for event in events:
             payload = event.payload if isinstance(event.payload, dict) else {}
             event_type = str(event.type or "")
