@@ -1,9 +1,11 @@
-"""读码器封装 v0（B3）：单帧灰度图（含一枚 36h11）→ ctp_contract.Observation（C-5 全字段）。
+"""读码器封装（B3 v0 + B8 v1 矫正支路）：单帧灰度图（含一枚 36h11）→ ctp_contract.Observation（C-5 全字段）。
 
 读取顺序（计划 §4.1 K6 fail-closed）：
-校验输入与时间戳 → 定位靶标并估计格阵 → 几何证据过闸门（不允许即 below_min_readable，
-不解码、不输出）→ 解码（纠错能力外即 unknown_version，不输出 ID）→ 位姿与不确定度 →
-组装观测 → 用 ctp_contract.parse_observation 自检后才返回。
+校验输入与时间戳 → 定位靶标并估计格阵（v1：被正对性门拒绝的未截断输入先做极值角点单应
+矫正，见 rectify.py；v0 可定位输入的行为字节级不变）→ 几何证据过闸门（不允许即
+below_min_readable，不解码、不输出）→ 解码（纠错能力外即 unknown_version，不输出 ID）→
+位姿与不确定度（矫正路径用原图真实四角 PnP）→ 组装观测 → 用 ctp_contract.parse_observation
+自检后才返回。
 """
 
 from __future__ import annotations
@@ -27,7 +29,7 @@ from ctp_calib import pixel as pixel_model
 
 from . import pose as pose_module
 from .config import ThresholdConfig
-from .decode36h11 import decode, sample_cells
+from .decode36h11 import decode, sample_cells_with_ambiguity
 from .errors import (
     BELOW_MIN_READABLE,
     CONFIG_INVALID,
@@ -35,7 +37,8 @@ from .errors import (
     ReaderError,
 )
 from .gate import ReadEvidence, ReadGate
-from .image import locate_tag, validate, visible_corners, visible_data_ratio
+from .image import validate, visible_corners, visible_data_ratio
+from .rectify import locate_tag_auto
 
 
 def _positive(value: Any, name: str) -> float:
@@ -111,9 +114,11 @@ class Reader:
         except ValueError as exc:
             raise ReaderError(INVALID_INPUT, "degradation", f"unknown degradation flag {degradation!r}") from exc
 
-        grid = locate_tag(frame)
+        located = locate_tag_auto(frame)
+        grid = located.grid
+        sample_image = located.image  # 矫正路径 = 矫正图（格阵坐标所在）；v0 路径 = 原图
         evidence = ReadEvidence(
-            visible_corners=visible_corners(frame, grid),
+            visible_corners=visible_corners(sample_image, grid),
             visible_data_ratio=visible_data_ratio(grid),
         )
         decision = self._gate.evaluate(evidence)
@@ -126,7 +131,7 @@ class Reader:
                 f"visible_data_ratio={evidence.visible_data_ratio:.3f})",
             )
 
-        dark, known = sample_cells(frame, grid)
+        dark, known = sample_cells_with_ambiguity(sample_image, grid)
         result = decode(dark, known)
         pose_matrix, covariance = pose_module.solve_pose(
             self._camera,
@@ -134,6 +139,7 @@ class Reader:
             tag_size_m=self._tag_size_m,
             quarter_turns=result.quarter_turns,
             sigma_px=self._sigma_px,
+            corners_image=located.corners_image,
         )
         qx, qy, qz, qw = pose_module.rotation_to_quaternion(pose_matrix[:3, :3])
         logical_id = self._resolve(result.target_index, resolver)

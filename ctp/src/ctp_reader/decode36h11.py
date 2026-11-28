@@ -44,6 +44,37 @@ def sample_cells(image: np.ndarray, grid: CellGrid) -> tuple[np.ndarray, np.ndar
     return dark, known
 
 
+AMBIGUITY_MARGIN_GRAY = 30  # v1：单元中位灰与二值化阈值差小于此裕度 → 未知位（erasure）。
+# 工程常量。条纹缺损/模糊退化格的强行黑白判定是假 ID 主通道（L3 同一槽位两次分别
+# 解出 8/20 为实证）；擦除把裁决权交还 2t+e ≤ 10 预算：要么唯一解码，要么诚实拒读。
+
+
+def sample_cells_with_ambiguity(image: np.ndarray, grid: CellGrid) -> tuple[np.ndarray, np.ndarray]:
+    """同 sample_cells，但中位灰落在阈值歧义带内的单元按未知位处理（known=False）。
+
+    v1 反假 ID：贴阈值格的"非黑即白"是错误码字的主要来源；擦除后预算自动收紧（2t+e ≤ 10），
+    损坏越重预算越紧，宁可拒读不输出赌出来的 ID。
+    """
+    dark_values = image[image <= grid.threshold]
+    light_values = image[image > grid.threshold]
+    if dark_values.size == 0 or light_values.size == 0:
+        return sample_cells(image, grid)  # 全黑/全白退化图：无歧义带可言，按原口径
+    # 歧义带以黑白两类代表灰度的中点为基准（阈值在双峰图上是平台 argmax，不能作距离基准）
+    midpoint = (float(np.median(dark_values)) + float(np.median(light_values))) / 2.0
+    dark = np.zeros((table.TOTAL_WIDTH, table.TOTAL_WIDTH), dtype=bool)
+    known = np.zeros((table.TOTAL_WIDTH, table.TOTAL_WIDTH), dtype=bool)
+    for cy in range(table.TOTAL_WIDTH):
+        for cx in range(table.TOTAL_WIDTH):
+            value = grid.median(image, cx, cy)
+            if value is None:
+                continue
+            if abs(value - midpoint) <= AMBIGUITY_MARGIN_GRAY:
+                continue  # 歧义：按擦除处理，不参与黑白判定
+            known[cy, cx] = True
+            dark[cy, cx] = value <= grid.threshold
+    return dark, known
+
+
 def _word_and_mask(dark: np.ndarray, known: np.ndarray) -> tuple[int, int]:
     word = 0
     mask = 0
