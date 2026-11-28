@@ -227,3 +227,14 @@ VC-3,unit,test_fail_when_foreign_sample_outputs_any_id,ctp/tests/test_conformanc
 VC-3,unit,test_silent_refusal_is_not_a_misread_but_is_counted,ctp/tests/test_conformance_v7.py:70,partial,B7 V7 runner（合成样本，未实测）
 VC-3,unit,test_v7_passes_with_the_real_reader,ctp/tests/test_integration_reader_conformance.py:48,partial,集成：真读码器对外来码字零误读（合成）
 VC-3,conformance,V7,docs/conformance/V7-version-compat.md,pending,发布门禁：混合版本墙误读=0无豁免通道
+C-4b,unit,test_axis_aligned_input_takes_the_v0_path_unchanged,ctp/tests/test_reader_rectify.py:33,covered,B8 v1 零回归（先保真）：轴对齐合格输入走 v0 原路径，定位与直接 locate_tag 一致、读出同码
+C-4b,unit,test_foreshortened_photo_decodes_and_v0_would_reject,ctp/tests/test_reader_rectify.py:50,covered,B8 v1 矫正：×1.12 前缩 v0 拒读、极值角点单应矫正后解出同码，位姿为真实四角 PnP 合法解
+C-4b,unit,test_rotated_and_foreshortened_photo_decodes,ctp/tests/test_reader_rectify.py:82,covered,B8 v1 矫正：旋转 8°/20° + 前缩组合（真实斜拍形态）解出同码
+C-4b,unit,test_low_ink_stripes_still_decode,ctp/tests/test_reader_rectify.py:100,covered,B8 v1 缺墨补偿：低墨竖条 median 采样吸收、正常解码
+C-4b,unit,test_severe_missing_ink_fails_closed,ctp/tests/test_reader_rectify.py:107,covered,B8 v1 应拦输入仍拦（RULE-AI-35）：重度缺墨 fail-closed 拒读、绝无错误 ID
+C-4b,unit,test_photo_scale_ink_stripes_decode_after_bridging,ctp/tests/test_reader_rectify.py:130,covered,B8 v1.1 极性回归锁：照片比例缺墨竖条（10px/cell≈36px）经开运算桥接后解码；锁 min→max 极性与 w≈cell/3 宽度
+C-4b,unit,test_photo_scale_extreme_stripes_fail_closed,ctp/tests/test_reader_rectify.py:144,covered,B8 v1.1 应拦输入仍拦：条纹超桥接能力（12px>w−1）仍 fail-closed 拒读
+C-3b,unit,test_elongated_dark_region_rejected_by_quad_gate,ctp/tests/test_reader_rectify.py:154,covered,B8 v1 四边形合理性门槛：长条暗区（3:1）按 no_tag_found 拒读
+C-3b,unit,test_tilted_foreign_pattern_still_rejected,ctp/tests/test_reader_rectify.py:164,covered,B8 v1 应拦输入仍拦：外来斜置图案在矫正支路仍被拒、错误码不漂移
+C-2b,unit,test_ambiguous_cells_become_erasures,ctp/tests/test_reader_rectify.py:173,covered,B8 v1 反假 ID：临界灰格按未知位擦除，预算收紧后要么唯一解码要么拒读
+C-2a,unit,test_family_has_no_solid_codeword_nearby,ctp/tests/test_reader_rectify.py:185,covered,B8 v1 码族性质：36h11 无实心码字近邻（擦除安全前提）

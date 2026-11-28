@@ -1,7 +1,7 @@
 # CTP 规范条目—测试用例追溯矩阵（人读版）
 
 - 规范：docs/SPEC-20261123-cooperative-target-protocol-v0.9.md（v0.9.2）第 4–10 章
-- 测试资产：ctp/tests/ 16 个测试文件、170 个测试函数（AST 静态计数，明细见孤儿检查节；其中 test_trace_matrix.py 是矩阵自身的元测试，其 3 个用例不属规范覆盖、不入矩阵也不计数；conftest.py 为路径配置非用例；conformance_stubs.py 与 reader_testkit.py 为测试辅助模块非用例；fixtures：合法 10 + 非法 24）；参数化展开后的用例总数不在此手抄——单一真值为 ctp/receipts/ 最新回执
+- 测试资产：ctp/tests/ 17 个测试文件、181 个测试函数（AST 静态计数，明细见孤儿检查节；其中 test_trace_matrix.py 是矩阵自身的元测试，其 3 个用例不属规范覆盖、不入矩阵也不计数；conftest.py 为路径配置非用例；conformance_stubs.py 与 reader_testkit.py 为测试辅助模块非用例；fixtures：合法 10 + 非法 24）；参数化展开后的用例总数不在此手抄——单一真值为 ctp/receipts/ 最新回执
 - 一致性规程：docs/conformance/ 已建 9 份（README + V1–V8），实测回执未产生，仍以 test_kind=conformance 的 pending 行预留（共 12 行）
 - 机器可读版：trace.csv（列：spec_entry,test_kind,test_id,evidence_path,status,notes）
 - 状态口径：covered=已有测试足以支撑条目的可测内容；partial=已有测试仅覆盖条目的一部分（或仅契约/机制侧）；pending=无测试（依赖计量/裁决/实现，或明示无测试义务）
@@ -288,4 +288,4 @@
 
 ## 孤儿检查
 
-170 个测试函数全部归属，**每个函数在矩阵中有独立行**（多归属函数按条目拆多行；AST 静态计数 + 脚本逐名孤儿检查 0 孤儿）：conformance_receipt 7、conformance_v4 13、conformance_v7 6、conformance_v8 9、contract_invalid 6、contract_valid 6、error_propagation 4、gate 16、generator 13、integration_reader_conformance 7、pixel_uncertainty 7、reader_decode 13、reader_observe 12、registry 33、schema_parity 5、uncertainty 13。此前 R-1–R-6 行以「某测试 等」概括同族成员，导致 31 个函数未具名（隐藏孤儿），2026-11-24 复核时补全；Wave-3 新增的函数（闸门 / 读码器 / 一致性 runner / 集成 / 异常传播回归钉）于 2026-11-25 逐名入表；同日测试准入审查 r1 修订新增 3 个回归钉（V4 不可用配置 2 个、V8 非布尔 include_forgery 1 个）亦逐名入表。第 4–10 章 59 个条目每条至少 1 行，无未归属条目。
+181 个测试函数全部归属，**每个函数在矩阵中有独立行**（多归属函数按条目拆多行；AST 静态计数 + 脚本逐名孤儿检查 0 孤儿）：conformance_receipt 7、conformance_v4 13、conformance_v7 6、conformance_v8 9、contract_invalid 6、contract_valid 6、error_propagation 4、gate 16、generator 13、integration_reader_conformance 7、pixel_uncertainty 7、reader_decode 13、reader_observe 12、reader_rectify 11、registry 33、schema_parity 5、uncertainty 13。此前 R-1–R-6 行以「某测试 等」概括同族成员，导致 31 个函数未具名（隐藏孤儿），2026-11-24 复核时补全；Wave-3 新增的函数（闸门 / 读码器 / 一致性 runner / 集成 / 异常传播回归钉）于 2026-11-25 逐名入表；同日测试准入审查 r1 修订新增 3 个回归钉（V4 不可用配置 2 个、V8 非布尔 include_forgery 1 个）亦逐名入表；B8 v1/v1.1 矫正层 11 个函数于 2026-11-28 逐名入表。第 4–10 章 59 个条目每条至少 1 行，无未归属条目。
