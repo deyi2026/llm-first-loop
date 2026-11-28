@@ -16,8 +16,8 @@
   中段直线外推到角部会内收——L3 实测角部边框格因此落空）为首选，直线拟合为兜底；先试曲线
   组，v0 链路拒读再试直线组。两组都是同一暗区的几何估计，每次尝试都完整走过 v0 fail-closed
   链路（正对门/边框环/解码预算），重试不引入任何放水通道；
-- 缺墨补偿：矫正前对图像做水平灰度膨胀（max 滤波，宽度按图幅自适应），桥接 ≤ w−1px 的竖向
-  白缝；黑色区域向白区的增长量被设计为落在各格中央采样窗之外；
+- 缺墨补偿：矫正前对图像做水平灰度开运算（min 后 max，宽度按图幅自适应 ≈ cell/3），桥接
+  ≤ w−1px 的竖向白缝；开运算对直边边界无净增长（v1.0 误用单 max 与意图相反，已修正）；
 - fail-closed 分层：四边形门槛（凸性/内角/边长比/最小边）只拦"荒谬"几何；真正的错读拦截
   仍由 v0 下游承担——边框环全暗、2t + e ≤ 10 唯一解码（含歧义擦除）、读出闸门证据；
 - 已知限制（如实）：边缘拟合要求每条边有足够完整的可见段（大面积缺角/遮挡仍会拒读）；角点
@@ -311,20 +311,29 @@ def _warp_bilinear(image: np.ndarray, canvas_to_source: np.ndarray, out_size: in
 
 
 def _suppress_ink_stripes(image: np.ndarray) -> np.ndarray:
-    """水平灰度膨胀（max 滤波）：桥接缺墨造成的竖向白缝。
+    """水平灰度开运算（min 后 max）：桥接缺墨造成的竖向白缝，直边边界不动。
 
-    打印机缺墨会在黑模块内部留下亮竖条（L3 真实照片实测条宽约 4–8px），把黑格撕成碎片、
-    使逐格中位数翻白。水平 max 滤波宽度 w 桥接 ≤ w−1px 的亮段；黑色区域向两侧白区各长
-    w−1px，必须落在各格中央采样窗之外——w−1 < cell/4（中央窗边距，CENTRAL_FRACTION=0.5），
-    故 w ≈ cell/4，按图幅估计 cell ≈ min 边/12，夹取 [3,11] 取奇。只用于矫正支路，
-    v0 轴对齐路径字节级不变。
+    本代码亮度约定黑=低值白=高值。缺墨在黑模块内部留下亮竖条（L3 真实照片实测条宽
+    3–10px），把黑格撕碎、使逐格中位数翻白。要"暗"桥接亮缝必须 min 先行（暗区吞掉
+    ≤ w−1px 的亮段）再 max（直边边界原样推回）——开运算不扩张任何一侧，无净增长。
+    v1.0 曾用单 max（亮区膨胀）：白缝变宽、黑区被吃，与意图相反，L3 实测 24/24 全灭
+    （环单元中位灰被抬到 210–255）；修复后同批照片 9/24 解码、0 假 ID 信号（见
+    ctp/probe/runs/l3_consensus）。
+    宽度 w：桥接 ≤ w−1px 亮段，按图幅估计 cell ≈ min 边/12，w ≈ cell/3（L3 实测条纹
+    最宽 10px ≈ cell 的 29%，白数据模块整格 ≈ cell 不会误吞），夹取 [3,11] 取奇。
+    只用于矫正支路，v0 轴对齐路径字节级不变。
     """
     size = min(image.shape)
-    width = max(3, min(11, ((size // 12 // 4) - 1) | 1))  # 增长 w−1 < cell/4（中央窗边距）
+    width = max(3, min(11, ((size // 12 // 3) - 1) | 1))  # w ≈ cell/3：条纹统计 + 白模块安全边界
     pad = width // 2
-    padded = np.pad(image, ((0, 0), (pad, pad)), mode="edge")
-    shifted = [padded[:, offset : offset + image.shape[1]] for offset in range(width)]
-    return np.max(np.stack(shifted), axis=0).astype(np.uint8)
+
+    def _shift(stack_fn, array):
+        padded = np.pad(array, ((0, 0), (pad, pad)), mode="edge")
+        windows = [padded[:, offset : offset + array.shape[1]] for offset in range(width)]
+        return stack_fn(np.stack(windows), axis=0).astype(np.uint8)
+
+    eroded = _shift(np.min, image)
+    return _shift(np.max, eroded)
 
 
 def _locate_rectified(image: np.ndarray, dark: np.ndarray, bbox):
