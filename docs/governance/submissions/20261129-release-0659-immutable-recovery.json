@@ -1,0 +1,53 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261129-release-0659-immutable-recovery",
+  "summary": "Recover frozen v0.6.59 through the existing release single writer; align simulator dependency with CI without retargeting the tag or weakening the full gate.",
+  "components": [
+    {
+      "component_id": "immutable-release-recovery",
+      "paths": [
+        ".github/workflows/release.yml",
+        "tests/unit/test_release_workflow_recovery.py",
+        "docs/governance/submissions/20261129-release-0659-immutable-recovery.json"
+      ],
+      "control_machinery": true,
+      "declaration_id": "existing-release-authority",
+      "owning_subsystem": "Existing tag release workflow and finalize-release authority",
+      "disposition": "Reuse exact tag recovery mechanism for the lightweight v0.6.59 tag and commit b9cb8668. Both jobs check tag ref, peeled commit and checkout HEAD. Gate installs pinned test-only MuJoCo matching CI. Artifact manifest records frozen source; all required assets and draft-first checks remain.",
+      "evidence": [
+        "Release run 46164163794 job 141037876998 failed collection of 16 embodied test files because mujoco was absent; PR160 already adds the CI-equivalent dependency.",
+        "Remote tag v0.6.59 resolves directly to b9cb866883029fa11528fd84a1e799546f5ca310; no retargeting requested.",
+        "Focused workflow contracts and mechanical A.5 verification required before handoff; independent review, full R9, CI and actual recovery dispatch remain required."
+      ],
+      "verification_level": "Workflow contract and A.5 mechanical tests; actual release gate and asset finalization pending.",
+      "model_evidence_veto_recovery_exit": "Unknown tag or mismatched ref/commit/HEAD fails closed. Existing gate, draft-first single writer and finalizer remain authoritative. No release asset may be claimed ready before verification.",
+      "rollback_route": "Protected revert of recovery workflow and tests; frozen tag and existing artifacts unchanged."
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "existing-release-authority",
+      "g1": {
+        "necessity": "The original tag workflow cannot be repaired by rerunning its old definition. Recover the already frozen tag without changing package source."
+      },
+      "g2": {
+        "authority_owner": "Existing release.yml and finalize-release.yml",
+        "relationship": "reuse",
+        "non_duplication": "Same writer, same per-tag concurrency group, same complete gate, no additional workflow or signing authority."
+      },
+      "g3": {
+        "model_evidence": [
+          "Original GitHub release failure and exact tag identity; CI simulator dependency parity."
+        ],
+        "recovery_or_reason": "Manual dispatch only from main; pin both jobs to exact immutable tag and preserve all finalization checks."
+      },
+      "g4": {
+        "rollback": "Revert only workflow/test/manifest changes; never move tag.",
+        "verification": [
+          "Exact tag and checkout pin in both jobs; unknown tag denied.",
+          "Pinned simulator before full release gate; manifest SHA and draft-first assets remain bound."
+        ]
+      }
+    }
+  ]
+}

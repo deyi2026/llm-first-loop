@@ -140,3 +140,35 @@ def test_v0648_recovery_pins_annotated_tag_and_keeps_draft_first() -> None:
     assert source_sha in manifest["env"]["RELEASE_COMMIT_SHA"]
     draft = next(s for s in steps if s.get("uses") == "softprops/action-gh-release@v2")
     assert draft["with"]["draft"] is True
+
+
+def test_v0659_recovery_preserves_frozen_source_and_full_gate() -> None:
+    cfg = _workflow()
+    source_sha = "b9cb866883029fa11528fd84a1e799546f5ca310"
+    assert cfg["jobs"]["release"]["needs"] == "gate"
+    assert "inputs.recovery_tag == 'v0.6.59'" in cfg["jobs"]["release"]["if"]
+    for job in cfg["jobs"].values():
+        checkout = next(s for s in job["steps"] if s.get("uses") == "actions/checkout@v4")
+        assert "inputs.recovery_tag" in checkout["with"]["ref"]
+        identity = next(s for s in job["steps"] if s.get("name", "").startswith("不可变 v0.6.37"))
+        block = identity["run"].split("v0.6.59)", 1)[1].split(";;", 1)[0]
+        assert block.count(source_sha) == 3
+        assert "git rev-parse HEAD" in block
+        assert "git rev-parse refs/tags/v0.6.59" in block
+        assert "refs/tags/v0.6.59^{commit}" in block
+        assert "unsupported immutable tag" in identity["run"]
+    gate = cfg["jobs"]["gate"]["steps"]
+    runs = [s.get("run", "") for s in gate]
+    sync = next(i for i, run in enumerate(runs) if "uv sync --locked --extra dev" in run)
+    simulator = next(i for i, run in enumerate(runs) if "mujoco==4.0.1" in run)
+    full = next(i for i, run in enumerate(runs) if "ci_gate.sh --release" in run)
+    assert sync < simulator < full
+    assert "version('mujoco') == '4.0.1'" in runs[simulator]
+    steps = cfg["jobs"]["release"]["steps"]
+    for prefix in ("将受管发布收敛工具", "新标签及"):
+        step = next(s for s in steps if s.get("name", "").startswith(prefix))
+        assert "inputs.recovery_tag == 'v0.6.59'" in step["if"]
+    manifest = next(s for s in steps if s.get("name", "").startswith("生成平台工件 manifest"))
+    assert f"inputs.recovery_tag == 'v0.6.59' && '{source_sha}'" in manifest["env"]["RELEASE_COMMIT_SHA"]
+    draft = next(s for s in steps if s.get("uses") == "softprops/action-gh-release@v2")
+    assert draft["with"]["draft"] is True
