@@ -106,25 +106,30 @@ class FakeOutcomeBackend:
         self.act_calls.append({"do": "type", "ax_ref": ax_ref, "text": text})
         return self.set_value_outcome
 
+    # M3 保真（EVO-20261128-d3ffc7fa）：fake outcome 必须如实声明 dispatch_state
+    # 与通道 basis（对齐真实 backend 行为）；否则成功回执会如实暴露 unknown。
     def act_press(self, window, ax_ref):
         self.act_calls.append({"do": "click", "ax_ref": ax_ref})
-        return ActOutcome(ok=True)
+        return ActOutcome(ok=True, dispatch_state="dispatched", dispatch_basis="ax_accepted")
 
     def act_scroll(self, window, signed_lines):
         self.act_calls.append({"do": "scroll", "signed_lines": signed_lines})
-        return ActOutcome(ok=True)
+        return ActOutcome(ok=True, dispatch_state="dispatched",
+                          dispatch_basis="event_posted_unverified")
 
     def act_key(self, keycode, flags):
         self.act_calls.append({"do": "press_key", "keycode": keycode, "flags": flags})
-        return ActOutcome(ok=True)
+        return ActOutcome(ok=True, dispatch_state="dispatched",
+                          dispatch_basis="event_posted_unverified")
 
     def act_click_point(self, x_pt, y_pt):
         self.act_calls.append({"do": "click_point", "x": x_pt, "y": y_pt})
-        return ActOutcome(ok=True)
+        return ActOutcome(ok=True, dispatch_state="dispatched",
+                          dispatch_basis="event_posted_unverified")
 
     def act_scroll_into_view(self, window, ax_ref):
         self.act_calls.append({"do": "scroll_into_view", "ax_ref": ax_ref})
-        return ActOutcome(ok=True)
+        return ActOutcome(ok=True, dispatch_state="dispatched", dispatch_basis="ax_accepted")
 
 
 _IDS = itertools.count()

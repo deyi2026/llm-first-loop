@@ -33,6 +33,7 @@ K_CG_WINDOW_LAYER = "kCGWindowLayer"
 K_CG_WINDOW_BOUNDS = "kCGWindowBounds"
 K_CG_WINDOW_OWNER_PID = "kCGWindowOwnerPID"
 K_CG_WINDOW_IS_ONSCREEN = "kCGWindowIsOnscreen"
+K_CG_WINDOW_ALPHA = "kCGWindowAlpha"  # EVO-20261128 M6.7：窗口整体不透明度（遮挡门粗筛用）
 
 # kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements
 OPTION_ONSCREEN_ONLY = 1 | 16
@@ -130,6 +131,8 @@ def list_raw_windows(include_offscreen: bool = False) -> list[dict]:
             onscreen = cf_dict_get(d, K_CG_WINDOW_IS_ONSCREEN)
             onscreen_flag: bool | None = cf_to_bool(onscreen)
             bounds = _bounds_from_cf(cf_dict_get(d, K_CG_WINDOW_BOUNDS))
+            # EVO-20261128 M6.7：alpha 缺键 → None（未知 → 遮挡门不参与判定）
+            alpha = cf_to_float(cf_dict_get(d, K_CG_WINDOW_ALPHA))
             rows.append(
                 {
                     "id": cf_to_int(cf_dict_get(d, K_CG_WINDOW_NUMBER)),
@@ -146,6 +149,7 @@ def list_raw_windows(include_offscreen: bool = False) -> list[dict]:
                     else None,
                     "pid": cf_to_int(cf_dict_get(d, K_CG_WINDOW_OWNER_PID)),
                     "on_screen": onscreen_flag,
+                    "alpha": alpha,
                 }
             )
         return rows
@@ -165,7 +169,8 @@ def window_infos_from_raw(
     """
     infos: list[WindowInfo] = []
     foreground_seen = False
-    for row in rows:
+    # EVO-20261128 M6.2：物化 z 序下标（enumerate 序 = CGWindowList front→back 序）。
+    for z_index, row in enumerate(rows):
         layer = int(row.get("layer") or 0)
         on_screen = row.get("on_screen")
         on_screen_bool = on_screen_default if on_screen is None else bool(on_screen)
@@ -177,6 +182,7 @@ def window_infos_from_raw(
             foreground_seen = True
         pid = int(row.get("pid") or 0)
         bounds = row.get("bounds") or {}
+        alpha_raw = row.get("alpha")
         infos.append(
             WindowInfo(
                 window_id=int(row.get("id") or 0),
@@ -196,6 +202,9 @@ def window_infos_from_raw(
                 layer=layer,
                 on_screen=on_screen_bool,
                 is_foreground=is_fg,
+                # EVO-20261128 M6.7：遮挡门数据源（整体不透明度 + 枚举序下标）
+                alpha=None if alpha_raw is None else float(alpha_raw),
+                z_index=z_index,
             )
         )
     return infos
