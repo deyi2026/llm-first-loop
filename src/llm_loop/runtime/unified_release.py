@@ -17,6 +17,7 @@ import stat
 import subprocess
 import sys
 import time
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -148,6 +149,86 @@ def _start_or_recover_action(
     return action
 
 
+def _reconcile_dead_phase1(store: sc.ManagedServiceDeploymentStore, candidate: Any, action: Any) -> bool:
+    """Recover only a dead all-worker with a matching successful physical receipt.
+
+    No restart, no adoption of a model verdict, and no inference from live PIDs
+    alone. Missing/overwritten receipts and changed action ownership stay closed.
+    """
+    if action.target != "all" or action.status != "running" or action.worker_pid <= 0:
+        return False
+    if not sc._pid_dead(action.worker_pid):
+        return False
+    with store.lifecycle_lease():
+        _assert_desired(store, candidate)
+        if store.read_action(action.action_id) != action or not sc._pid_dead(action.worker_pid):
+            return False
+        if any(
+            (barrier := store.barriers.blocked(name)) is None
+            or barrier.operation_id != action.action_id
+            for name in _SERVICES
+        ):
+            return False
+        receipt_path = Path(candidate.runtime_root) / "data" / "restart-receipt.json"
+        try:
+            if receipt_path.is_symlink() or receipt_path.stat().st_size > 65536:
+                return False
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(receipt, dict) or not (
+            receipt.get("action_id") == action.action_id
+            and receipt.get("action") == "all"
+            and receipt.get("authority") == "service_control"
+            and receipt.get("authoritative") is True
+            and type(receipt.get("rc")) is int and receipt["rc"] == 0
+            and receipt.get("stage_fact") == "started"
+            and receipt.get("git_head_full") == candidate.git_head
+        ):
+            return False
+        receipt_ts = sc._parse_iso(receipt.get("ts"))
+        started = sc._parse_iso(action.updated_at)
+        if receipt_ts is None or started is None or receipt_ts < started:
+            return False
+        if sc._binding_problems_structured(
+            candidate, code_root=candidate.code_root,
+            runtime_root=candidate.runtime_root, verify_webui=True,
+        ):
+            return False
+        targets: list[str] = list(_SERVICES[:3])
+        for name in targets:
+            manifest = sc._read_runtime_manifest(store, name)
+            if not manifest or type(receipt.get(name + "_pid")) is not int:
+                return False
+            if manifest.get("pid") != receipt[name + "_pid"]:
+                return False
+            manifest_started = sc._parse_iso(manifest.get("started_at"))
+            if manifest_started is None or manifest_started < started - timedelta(seconds=sc._STARTED_AT_GRACE_S):
+                return False
+        verdict, summary, healthy = sc._verify_restart_targets(
+            store, candidate, targets, action.updated_at, action.action_id
+        )
+        if verdict != "confirmed_ok" or set(healthy) != set(targets):
+            return False
+        _assert_desired(store, candidate)
+        if any(
+            (barrier := store.barriers.blocked(name)) is None
+            or barrier.operation_id != action.action_id
+            for name in _SERVICES
+        ):
+            return False
+        try:
+            store.update_action(
+                action.action_id, status="succeeded",
+                detail=f"dead worker recovered from authoritative rc=0 receipt; {summary}",
+                verify_evidence=summary, verify_verdict="confirmed_ok",
+                expected_action=action,
+            )
+        except sc.DeploymentGenerationConflictError:
+            return False
+        return True
+
+
 def _await_action(
     store: sc.ManagedServiceDeploymentStore,
     candidate: Any,
@@ -178,6 +259,8 @@ def _await_action(
             current = store.read_action(action_id)
             if current is not None and current.status == "failed":
                 raise RuntimeError(f"action {action_id} failed; no automatic retry")
+        if _reconcile_dead_phase1(store, candidate, action):
+            continue
         # verify_evidence_ready is nonterminal: a separate reviewer may still
         # acknowledge the evidence. Never treat it as succeeded or retry it.
         if time.monotonic() >= deadline:

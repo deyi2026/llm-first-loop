@@ -1533,11 +1533,14 @@ class ManagedServiceDeploymentStore:
         origin: str | None = None,
         next_step: str | None = None,
         acknowledged_at: str | None = None,
+        expected_action: ServiceControlAction | None = None,
     ) -> ServiceControlAction:
         with self.lease():
             action = self.read_action(action_id)
             if action is None:
                 raise FileNotFoundError(action_id)
+            if expected_action is not None and action != expected_action:
+                raise DeploymentGenerationConflictError("action changed during reconciliation")
             detail_text, reason_ref = _transition_detail(self, action, status, detail)
             updated = dataclasses.replace(
                 action,
