@@ -107,7 +107,8 @@ def test_low_ink_stripes_still_decode():
 def test_severe_missing_ink_fails_closed():
     """重度缺墨（每 17px 挖 9px 竖条，超采样窗一半）：fail-closed 拒读，绝无错误 ID。
 
-    注：100px 级合成图滤波宽度公式给 w=7（桥接 ≤6px），9px 条纹不桥接 → 拒读不变。
+    宽度算术（实测）：render_tag(100)=216px，新公式 w=5（旧公式 w=3），9px 条纹均不
+    桥接 → 拒读结论与极性修复无关、保持不变。
     """
     image = _missing_ink_columns(render_tag(100), period=SCALE + 5, width=9)
     with pytest.raises(ReaderError) as excinfo:
@@ -116,7 +117,8 @@ def test_severe_missing_ink_fails_closed():
 
 
 def _photo_scale_stripes(width_px: int) -> np.ndarray:
-    """L3 真实照片比例的缺墨复现：×3 放大（cell≈36px）+ 指定宽度竖条（约 cell 的 28%）。"""
+    """L3 真实照片比例的缺墨复现：×3 放大（render_tag(100)=216px → 648px，cell≈36px）
+    + 指定宽度竖条（约 cell 的 28%）。"""
     base = render_tag(100)
     factor = 3
     image = np.asarray(
@@ -130,9 +132,10 @@ def _photo_scale_stripes(width_px: int) -> np.ndarray:
 def test_photo_scale_ink_stripes_decode_after_bridging():
     """照片级缺墨竖条（cell≈36px 内 10px 白条，L3 实测比例）：开运算桥接后解码。
 
-    锁两点（极性回归锁）：(1) 极性——v1.0 的单 max 是亮区膨胀（白缝变宽、黑区被吃），
-    与桥接意图相反，必须 min→max 开运算；(2) 宽度——公式 w ≈ cell/3 给 w=11，
-    覆盖 L3 实测最宽 10px 条纹；此宽下白条纹在黑区内被暗桥接、直边无净增长。
+    极性回归锁（实证 2026-11-28，同一构造三对照）：旧单 max（亮区膨胀）→ no_tag_found@border
+    拒读；无滤波 → 同样拒读（median 采样吸收不了 10/36 条纹，不存在绕过滤波的解码旁路）；
+    仅 min→max 开运算（w=11，648px 图幅按公式求得）→ 解码同码。
+    执行路径：方形 bbox 使 v0 先行，边框环拒读触发矫正兜底，滤波在矫正支路生效。
     """
     striped = _photo_scale_stripes(width_px=10)
     observation = make_reader(

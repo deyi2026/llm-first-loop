@@ -238,3 +238,5 @@ C-3b,unit,test_elongated_dark_region_rejected_by_quad_gate,ctp/tests/test_reader
 C-3b,unit,test_tilted_foreign_pattern_still_rejected,ctp/tests/test_reader_rectify.py:164,covered,B8 v1 应拦输入仍拦：外来斜置图案在矫正支路仍被拒、错误码不漂移
 C-2b,unit,test_ambiguous_cells_become_erasures,ctp/tests/test_reader_rectify.py:173,covered,B8 v1 反假 ID：临界灰格按未知位擦除，预算收紧后要么唯一解码要么拒读
 C-2a,unit,test_family_has_no_solid_codeword_nearby,ctp/tests/test_reader_rectify.py:185,covered,B8 v1 码族性质：36h11 无实心码字近邻（擦除安全前提）
+C-2b,unit,test_decode_diagnostic_clean_word_ties_across_orientations,ctp/tests/test_reader_decode.py:217,covered,B8 v1.1 诊断接口：干净码字逐取向 wall 语义（唯一解码 None、旋转取向 budget=d_min）与 best/second 平局感知排序
+C-2b,unit,test_decode_diagnostic_labels_budget_and_known_bits_floor,ctp/tests/test_reader_decode.py:230,covered,B8 v1.1 诊断接口：budget 墙（6 翻转/预算 5）与 known_bits_floor 墙（11 擦除）标注；生产 decode() 对超限输入仍拒解
