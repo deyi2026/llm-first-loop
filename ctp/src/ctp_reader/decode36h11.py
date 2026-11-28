@@ -49,11 +49,15 @@ AMBIGUITY_MARGIN_GRAY = 30  # v1：单元中位灰与二值化阈值差小于此
 # 解出 8/20 为实证）；擦除把裁决权交还 2t+e ≤ 10 预算：要么唯一解码，要么诚实拒读。
 
 
-def sample_cells_with_ambiguity(image: np.ndarray, grid: CellGrid) -> tuple[np.ndarray, np.ndarray]:
+def sample_cells_with_ambiguity(
+    image: np.ndarray, grid: CellGrid, *, margin: int = AMBIGUITY_MARGIN_GRAY
+) -> tuple[np.ndarray, np.ndarray]:
     """同 sample_cells，但中位灰落在阈值歧义带内的单元按未知位处理（known=False）。
 
-    v1 反假 ID：贴阈值格的"非黑即白"是错误码字的主要来源；擦除后预算自动收紧（2t+e ≤ 10），
+    v1 反假 ID：贴阈值格的"非黑即白"是错误码字的主要来源；擦除后预算自动收紧（2t + e ≤ 10），
     损坏越重预算越紧，宁可拒读不输出赌出来的 ID。
+    margin：歧义带半宽（灰度级）。生产链路用默认值；诊断探针可收紧/放宽以做归因，
+    放宽单副本判定不放松 2t + e ≤ 10 预算本身。
     """
     dark_values = image[image <= grid.threshold]
     light_values = image[image > grid.threshold]
@@ -68,11 +72,52 @@ def sample_cells_with_ambiguity(image: np.ndarray, grid: CellGrid) -> tuple[np.n
             value = grid.median(image, cx, cy)
             if value is None:
                 continue
-            if abs(value - midpoint) <= AMBIGUITY_MARGIN_GRAY:
+            if abs(value - midpoint) <= margin:
                 continue  # 歧义：按擦除处理，不参与黑白判定
             known[cy, cx] = True
             dark[cy, cx] = value <= grid.threshold
     return dark, known
+
+
+def decode_diagnostic(dark: np.ndarray, known: np.ndarray) -> dict:
+    """诊断专用（不参与生产判读）：四取向逐项统计距离，不抛错、不裁决。
+
+    只回答"离可解码有多远"：每个取向的已知位数/擦除数/预算、最小距离与次小距离、
+    撞的是预算墙（minimum > budget）还是唯一性墙（minimum ≤ budget 但候选 ≥ 2）。
+    供真实照片逐层归因用；绝不能把它返回的候选当读数。
+    """
+    per_orientation = []
+    best = None  # (distance, candidate, turns)
+    second = None
+    for turns in range(4):
+        turned_dark = np.rot90(dark, turns)
+        turned_known = np.rot90(known, turns)
+        word, mask = _word_and_mask(turned_dark, turned_known)
+        known_bits = bin(mask).count("1")
+        erasures = table.NBITS - known_bits
+        budget = (MAX_ERASURES - erasures) // 2
+        if known_bits < MIN_KNOWN_BITS or budget < 0:
+            per_orientation.append({"turns": turns, "known_bits": known_bits, "budget": budget, "usable": False})
+            continue
+        distances = sorted(bin((word ^ code) & mask).count("1") for code in table.CODES)
+        per_orientation.append(
+            {
+                "turns": turns,
+                "known_bits": known_bits,
+                "erasures": erasures,
+                "budget": budget,
+                "usable": True,
+                "min_distance": distances[0],
+                "second_distance": distances[1],
+                "wall": "uniqueness" if distances[0] <= budget else "budget",
+            }
+        )
+        if best is None or distances[0] < best[0]:
+            second = best
+            best = (distances[0], distances[1], turns)
+        elif second is None:
+            second = (distances[0], distances[1], turns)
+    return {"per_orientation": per_orientation, "best": best, "second": second}
 
 
 def _word_and_mask(dark: np.ndarray, known: np.ndarray) -> tuple[int, int]:
