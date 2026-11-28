@@ -19,7 +19,7 @@ import time
 import uuid
 import weakref
 from collections import OrderedDict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -1043,6 +1043,22 @@ class EventStore:
 
         多段形态时跨段合并——按 segment_seq 递增依次读取各段事件，合并后按 seq 升序返回。
         """
+        return self._read_matching(session_id, None)
+
+    def read_matching(
+        self, session_id: str, predicate: Callable[[Event], bool],
+    ) -> list[Event]:
+        """Fresh canonical read, retaining only matching events.
+
+        Parse every row exactly as read() does, including malformed-row counts
+        and single/multi-segment failure behavior. No cached or inferred facts.
+        The retained list is sorted by seq, as with filtering read() afterward.
+        """
+        return self._read_matching(session_id, predicate)
+
+    def _read_matching(
+        self, session_id: str, predicate: Callable[[Event], bool] | None,
+    ) -> list[Event]:
         try:
             session_id = _validate_session_id(session_id)
         except ValueError:
@@ -1061,7 +1077,8 @@ class EventStore:
                                 continue
                             event = self._parse_line(line)
                             if event is not None:
-                                events.append(event)
+                                if predicate is None or predicate(event):
+                                    events.append(event)
                             else:
                                 skipped += 1
                 except OSError as exc:
@@ -1083,7 +1100,8 @@ class EventStore:
                         continue
                     event = self._parse_line(line)
                     if event is not None:
-                        events.append(event)
+                        if predicate is None or predicate(event):
+                            events.append(event)
                     else:
                         skipped += 1  # 损坏行：如实跳过并计数（不伪造）
         except OSError as exc:

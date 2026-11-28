@@ -1,0 +1,30 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261128-provider-hydration-bounded",
+  "summary": "Bound provider-call hydration in event_log read_matching to per-line parsing keeping only call_id-matched lines; synthetic 32MiB log tracemalloc peak 32.56MiB to 0.33MiB (99% reduction) with ordering, bad-line counting and single/multi-segment exception semantics unchanged; legacy injected stores without read_matching keep getattr fallback. No production deployment claim in this candidate.",
+  "components": [
+    {
+      "component_id": "provider-hydration-bounded",
+      "paths": [
+        "src/llm_loop/event_log/store.py",
+        "src/llm_loop/resources/provider_settlement.py",
+        "tests/unit/test_event_store_matching.py",
+        "tests/unit/test_provider_call_settlement.py",
+        "docs/governance/submissions/20261128-provider-hydration-bounded.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "Existing EventStore read_matching hydration path and provider settlement resource accounting.",
+      "disposition": "read_matching now streams the journal line by line and retains only lines whose parsed payload matches the requested call_id, instead of materializing full segments before filtering. Ordering, bad-line counting and single/multi-segment exception semantics are preserved. provider_settlement.py call sites aligned; stores lacking read_matching continue through the existing getattr fallback. No new persistence, control authority or runtime deployment.",
+      "evidence": [
+        "R9 r4 three-step gate all green in clean worktree clone (ci_gate = ruff + env-pin declaration gate + pyright + tier0 precheck + full gate parallel set + serial_signal serial rerun), receipt data/r9-gate-receipt-20261128-provider-hydration-r4.log.",
+        "Synthetic 32MiB log tracemalloc peak 32.56MiB to 0.33MiB (99% reduction); regression tests 71-line new test_event_store_matching.py plus expanded test_provider_call_settlement.py.",
+        "Third-attempt R9 failure root cause was embodied test collection missing mujoco in the clone venv; installed mujoco==4.0.1 matching CI workflow; unrelated to this change.",
+        "Push pre-review (RULE-AI-28) tree scope PASS by glm/glm-5.3-flash, child subagent_92b855da153e, candidate_sha256 aac04f41f8d9394e46de876d4ed6af9cb90d725a36957e25cfafdc7fd783b8be."
+      ],
+      "verification_level": "R9 full gate + independent push review PASS done; PR #162 remote CI (gate pytest+ruff+pyright, privacy-gate, D4, install acceptance, A.5 presence gate) in progress.",
+      "model_evidence_veto_recovery_exit": "Read path optimization only; no authority change, no new execution/reclaim permission, no durable truth migration; canonical semantics and legacy store compatibility preserved.",
+      "rollback_route": "Protected revert of the single commit 00ef5d0c4 and its tests; no runtime data migration."
+    }
+  ],
+  "declarations": []
+}

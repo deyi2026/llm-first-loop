@@ -20,7 +20,7 @@ on:
   workflow_dispatch:
     inputs:
       recovery_tag:
-        description: "Immutable release recovery (pinned v0.6.37 / v0.6.47 / v0.6.48)"
+        description: "Immutable release recovery (pinned v0.6.37 / v0.6.47 / v0.6.48 / v0.6.59)"
         required: true
         type: string
 
@@ -48,7 +48,7 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.recovery_tag || github.ref }}
-      - name: 不可变 v0.6.37 / v0.6.47 / v0.6.48 恢复身份（仅手动入口）
+      - name: 不可变 v0.6.37 / v0.6.47 / v0.6.48 / v0.6.59 恢复身份（仅手动入口）
         if: ${{ github.event_name == 'workflow_dispatch' }}
         shell: bash
         run: |
@@ -68,6 +68,11 @@ jobs:
               test "$(git rev-parse refs/tags/v0.6.48)" = "d1fac53225e382448052bd0e2824145588d6f975"
               test "$(git rev-parse 'refs/tags/v0.6.48^{commit}')" = "e635bc1e688776e431df76fd92e3ed8fa4441080"
               ;;
+            v0.6.59)
+              test "$(git rev-parse HEAD)" = "b9cb866883029fa11528fd84a1e799546f5ca310"
+              test "$(git rev-parse refs/tags/v0.6.59)" = "b9cb866883029fa11528fd84a1e799546f5ca310"
+              test "$(git rev-parse 'refs/tags/v0.6.59^{commit}')" = "b9cb866883029fa11528fd84a1e799546f5ca310"
+              ;;
             *)
               echo "release recovery denied: unsupported immutable tag" >&2
               exit 1
@@ -79,6 +84,10 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - name: 安装依赖（uv.lock 冻结环境，与本地 ci_gate 同一面）
         run: uv sync --locked --extra dev
+      - name: 安装 embodied 物理仿真依赖（与 ci.yml 门禁同一面，缺则 embodied_m1/m2 收集失败）
+        run: |
+          uv pip install --python .venv/bin/python 'mujoco==4.0.1'
+          .venv/bin/python -c "from importlib.metadata import version; assert version('mujoco') == '4.0.1'"
       - name: tag 与包版本一致性
         run: |
           PACKAGE_VERSION="$(uv run --no-sync python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
@@ -111,13 +120,13 @@ jobs:
     name: 生成 Release 草稿
     needs: gate
     runs-on: ubuntu-24.04
-    if: ${{ github.event_name != 'workflow_dispatch' || (github.ref == 'refs/heads/main' && (inputs.recovery_tag == 'v0.6.37' || inputs.recovery_tag == 'v0.6.47' || inputs.recovery_tag == 'v0.6.48')) }}
+    if: ${{ github.event_name != 'workflow_dispatch' || (github.ref == 'refs/heads/main' && (inputs.recovery_tag == 'v0.6.37' || inputs.recovery_tag == 'v0.6.47' || inputs.recovery_tag == 'v0.6.48' || inputs.recovery_tag == 'v0.6.59')) }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.recovery_tag || github.ref }}
-      - name: 不可变 v0.6.37 / v0.6.47 / v0.6.48 恢复身份（仅手动入口）
+      - name: 不可变 v0.6.37 / v0.6.47 / v0.6.48 / v0.6.59 恢复身份（仅手动入口）
         if: ${{ github.event_name == 'workflow_dispatch' }}
         shell: bash
         run: |
@@ -136,6 +145,11 @@ jobs:
               test "$(git rev-parse HEAD)" = "e635bc1e688776e431df76fd92e3ed8fa4441080"
               test "$(git rev-parse refs/tags/v0.6.48)" = "d1fac53225e382448052bd0e2824145588d6f975"
               test "$(git rev-parse 'refs/tags/v0.6.48^{commit}')" = "e635bc1e688776e431df76fd92e3ed8fa4441080"
+              ;;
+            v0.6.59)
+              test "$(git rev-parse HEAD)" = "b9cb866883029fa11528fd84a1e799546f5ca310"
+              test "$(git rev-parse refs/tags/v0.6.59)" = "b9cb866883029fa11528fd84a1e799546f5ca310"
+              test "$(git rev-parse 'refs/tags/v0.6.59^{commit}')" = "b9cb866883029fa11528fd84a1e799546f5ca310"
               ;;
             *)
               echo "release recovery denied: unsupported immutable tag" >&2
@@ -159,7 +173,7 @@ jobs:
       - name: 将 Linux 用户级安装/卸载脚本纳入发行工件
         run: cp scripts/install_linux.sh scripts/uninstall_linux.sh dist/
       - name: 将受管发布收敛工具纳入新标签工件（含固定 v0.6.47/v0.6.48 恢复，不改变 v0.6.37）
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.recovery_tag == 'v0.6.47' || inputs.recovery_tag == 'v0.6.48' }}
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.recovery_tag == 'v0.6.47' || inputs.recovery_tag == 'v0.6.48' || inputs.recovery_tag == 'v0.6.59' }}
         run: cp scripts/verify_managed_release.py scripts/finish_managed_release.py dist/
       - name: 独立安装与本地 Web 验收（禁止模型调用）
         shell: bash
@@ -186,7 +200,7 @@ jobs:
         env:
           # The immutable checkout is the package source; workflow_dispatch
           # github.sha points to the dispatch branch, not the frozen tag.
-          RELEASE_COMMIT_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.recovery_tag == 'v0.6.48' && 'e635bc1e688776e431df76fd92e3ed8fa4441080' || github.event_name == 'workflow_dispatch' && inputs.recovery_tag == 'v0.6.47' && '07adee68fcab273a2eddadfeb1acb2459bb8e942' || github.sha }}
+          RELEASE_COMMIT_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.recovery_tag == 'v0.6.59' && 'b9cb866883029fa11528fd84a1e799546f5ca310' || github.event_name == 'workflow_dispatch' && inputs.recovery_tag == 'v0.6.48' && 'e635bc1e688776e431df76fd92e3ed8fa4441080' || github.event_name == 'workflow_dispatch' && inputs.recovery_tag == 'v0.6.47' && '07adee68fcab273a2eddadfeb1acb2459bb8e942' || github.sha }}
         run: |
           python scripts/release_finalize.py manifest \
             --from-dir dist \
@@ -211,7 +225,7 @@ jobs:
             dist/SHA256SUMS
             dist/release-artifacts-manifest.json
       - name: 新标签及 v0.6.47/v0.6.48 恢复补齐受管发布工具资产（纳入同一 Release manifest）
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.recovery_tag == 'v0.6.47' || inputs.recovery_tag == 'v0.6.48' }}
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.recovery_tag == 'v0.6.47' || inputs.recovery_tag == 'v0.6.48' || inputs.recovery_tag == 'v0.6.59' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$RELEASE_TAG" dist/verify_managed_release.py dist/finish_managed_release.py
