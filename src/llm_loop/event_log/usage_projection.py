@@ -10,7 +10,12 @@ import threading
 from collections import OrderedDict
 from collections.abc import Callable
 
-from llm_loop.event_log.model import Event
+from llm_loop.event_log.model import (
+    EVENT_EXTERNAL_EXECUTION_CANCEL_REQUESTED,
+    EVENT_EXTERNAL_EXECUTION_LAUNCHED,
+    EVENT_EXTERNAL_EXECUTION_TERMINAL,
+    Event,
+)
 
 _TYPES = frozenset({
     "request.usage", "provider.transport.opened",
@@ -121,3 +126,14 @@ class SettlementEventProjection(SegmentEventProjection):
     def accepts(cls, event: Event) -> bool:
         return (cls.includes(event.type) and isinstance(event.payload, dict)
                 and event.payload.get("tool_name") == "subagent_result")
+
+
+class ExternalExecutionEventProjection(SegmentEventProjection):
+    """Only mechanical job lifecycle events, for owner-scoped Web display."""
+
+    _types = frozenset({
+        EVENT_EXTERNAL_EXECUTION_LAUNCHED,
+        EVENT_EXTERNAL_EXECUTION_CANCEL_REQUESTED,
+        EVENT_EXTERNAL_EXECUTION_TERMINAL,
+    })
+    _markers = tuple(sorted(_types))
