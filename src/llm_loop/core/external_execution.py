@@ -8,7 +8,7 @@ be reclaimed/restarted.  EventStore remains the append-only source of truth.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 from llm_loop.event_log.model import (
     EVENT_EXTERNAL_EXECUTION_CANCEL_REQUESTED,
@@ -190,7 +190,19 @@ class ExternalExecutionJournal:
             }
         )
 
-    def nonterminal(self, session_id: str) -> tuple[ExternalExecutionState, ...]:
+    def _events(self, session_id: str, *, for_display: bool) -> list[Any]:
+        store = self.event_store
+        if store is None:
+            return []
+        if for_display:
+            reader = getattr(store, "read_external_execution_events_for_display", None)
+            if callable(reader):
+                return cast(list[Any], reader(session_id) or [])
+        return getattr(store, "read_cached", store.read)(session_id) or []
+
+    def nonterminal(
+        self, session_id: str, *, for_display: bool = False,
+    ) -> tuple[ExternalExecutionState, ...]:
         """List durable launched-without-terminal executions for one exact owner session."""
         store = self.event_store
         if not self.enabled or store is None or not session_id or not store.exists(session_id):
@@ -199,7 +211,7 @@ class ExternalExecutionJournal:
         cancelled: dict[str, Any] = {}
         terminal_ids: set[str] = set()
         order: list[str] = []
-        for event in getattr(store, "read_cached", store.read)(session_id) or []:
+        for event in self._events(session_id, for_display=for_display):
             payload = dict(getattr(event, "payload", None) or {})
             job_id = str(payload.get("job_id") or "")
             if not job_id:
@@ -240,7 +252,9 @@ class ExternalExecutionJournal:
             )
         return tuple(states)
 
-    def state(self, session_id: str, job_id: str) -> ExternalExecutionState | None:
+    def state(
+        self, session_id: str, job_id: str, *, for_display: bool = False,
+    ) -> ExternalExecutionState | None:
         """Rebuild one job from the owner's append-only event stream."""
         store = self.event_store
         if not self.enabled or store is None or not session_id or not store.exists(session_id):
@@ -248,7 +262,7 @@ class ExternalExecutionJournal:
         launch: Any | None = None
         terminal: Any | None = None
         cancel: Any | None = None
-        for event in getattr(store, "read_cached", store.read)(session_id) or []:
+        for event in self._events(session_id, for_display=for_display):
             payload = dict(getattr(event, "payload", None) or {})
             if str(payload.get("job_id") or "") != job_id:
                 continue

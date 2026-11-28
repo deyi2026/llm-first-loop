@@ -1,0 +1,30 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261128-web-jobs-display-projection",
+  "summary": "Measured Web jobs-list polling hotspot after generation 463 rollout; reuse bounded segment display projection for external execution lifecycle events only. No production deployment claim for this candidate.",
+  "components": [
+    {
+      "component_id": "web-jobs-display-projection",
+      "paths": [
+        "src/llm_loop/core/external_execution.py",
+        "src/llm_loop/event_log/store.py",
+        "src/llm_loop/event_log/usage_projection.py",
+        "src/llm_loop/tools/builtin/job_registry.py",
+        "tests/unit/test_external_execution_restart.py",
+        "docs/governance/submissions/20261128-web-jobs-display-projection.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "Existing EventStore segment display projection and owner-scoped JobRegistry list view.",
+      "disposition": "Add an external execution lifecycle display projection using the existing bounded segment cache and source-stamp validation. Only snapshots_for_session opts into the display path. Direct snapshot, journal launch/cancel/terminal and authorization paths retain canonical reads. Unknown/unstable layouts fall back to canonical replay. No new persistence or control authority.",
+      "evidence": [
+        "Generation 463 live 8-session read-only warm poll: jobs median 1071.85ms, max 3201ms; other endpoint maxima status 18.8ms, continuity 368.9ms, schedule 45.3ms. CPU sample 100.1% during jobs, RSS 2289.7 to 2759.5MiB; two real active Runs, not eight.",
+        "29 directed tests passed in 1.08s, including eight-session repeated list polls with zero canonical reads, exactly eight lifecycle parses, cross-writer cancellation/terminal invalidation, owner isolation, canonical direct status. Ruff and diff checks pass.",
+        "Read-only actual stable event sources: 105.05MiB projection cold 211.49ms/warm 0.16ms vs canonical cold 493.30ms, equal zero orphan jobs; 36.2MiB cold 81.12ms/warm 0.11ms vs canonical 155.30ms, equal one orphan job. Separate process; no live candidate acceptance claim."
+      ],
+      "verification_level": "Directed tests and read-only source equivalence passed; independent review, full R9, remote CI and live acceptance pending.",
+      "model_evidence_veto_recovery_exit": "Display projection is not authority, no new execution/reclaim/kill permission or durable truth. Source identity and stamp validation, existing bounded retention and canonical fallback preserved.",
+      "rollback_route": "Protected revert of this isolated display-only change and test; no runtime data migration."
+    }
+  ],
+  "declarations": []
+}
