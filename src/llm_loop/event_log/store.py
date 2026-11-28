@@ -26,6 +26,7 @@ from typing import Any
 
 from llm_loop.event_log.model import EVENT_MESSAGE_RETRACTED, Event, serialize_event
 from llm_loop.event_log.usage_projection import (
+    ExternalExecutionEventProjection,
     SegmentEventProjection,
     SettlementEventProjection,
     UsageEventProjection,
@@ -119,6 +120,7 @@ class EventStore:
         self._retraction_cache_max_bytes = 1024 * 1024
         self._usage_projection = UsageEventProjection()
         self._settlement_projection = SettlementEventProjection()
+        self._external_execution_projection = ExternalExecutionEventProjection()
 
     def set_rotate_manager(self, manager: Any | None) -> None:
         """接线滚动管理器（P1-1：append/run 末自动检查滚动；None 解除接线）."""
@@ -631,6 +633,7 @@ class EventStore:
     def _invalidate_read_cache(self, session_id: str) -> None:
         self._usage_projection.invalidate(session_id)
         self._settlement_projection.invalidate(session_id)
+        self._external_execution_projection.invalidate(session_id)
         with self._read_cache_lock:
             self._read_cache.pop(session_id, None)
             self._retraction_cache.pop(session_id, None)
@@ -722,6 +725,10 @@ class EventStore:
     def read_settlement_events_for_display(self, session_id: str) -> list[Event]:
         """Read only receipt/commit events; never a settlement authorization proof."""
         return self._read_projected_events(session_id, self._settlement_projection)
+
+    def read_external_execution_events_for_display(self, session_id: str) -> list[Event]:
+        """Read only job lifecycle events; never a launch, kill or reclaim proof."""
+        return self._read_projected_events(session_id, self._external_execution_projection)
 
     def _read_projected_events(
         self, session_id: str, projection: SegmentEventProjection,

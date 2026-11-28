@@ -396,3 +396,71 @@ def test_in_run_session_cancel_infers_current_generation_for_long_lived_hooks(
         current_run_generation.reset(gen_token)
         current_session_id.reset(sid_token)
     assert proc.terminated is False
+
+
+def test_web_job_poll_projects_only_lifecycle_events_across_eight_sessions(tmp_path, monkeypatch):
+    events = EventStore(tmp_path / "events", enabled=True)
+    journal = ExternalExecutionJournal(events)
+    owners = [f"owner-display-{i}" for i in range(8)]
+    jobs = {}
+    for owner in owners:
+        for i in range(40):
+            events.append(owner, "message.appended", {"role": "assistant", "content": f"unrelated {i}"})
+        job_id = f"job-{owner}"
+        jobs[owner] = job_id
+        assert journal.launched(
+            session_id=owner, job_id=job_id, workspace_root=str(tmp_path),
+            executor="execute_command", command_sha256="a" * 64,
+        ) is not None
+
+    reg = _fresh_registry(events)
+    canonical_reads = []
+    full_reads = []
+    parsed = []
+    original_read_cached = events.read_cached
+    original_read = events.read
+    original_parse = events._parse_line
+
+    def counted_read(session_id):
+        canonical_reads.append(session_id)
+        return original_read_cached(session_id)
+
+    def counted_full_read(session_id):
+        full_reads.append(session_id)
+        return original_read(session_id)
+
+    def counted_parse(line):
+        parsed.append(1)
+        return original_parse(line)
+
+    monkeypatch.setattr(events, "read_cached", counted_read)
+    monkeypatch.setattr(events, "read", counted_full_read)
+    monkeypatch.setattr(events, "_parse_line", counted_parse)
+    for _ in range(3):
+        for owner in owners:
+            rows = reg.snapshots_for_session(owner)
+            assert len(rows) == 1
+            assert rows[0]["job_id"] == jobs[owner]
+            assert rows[0]["state"] == "orphaned"
+            assert rows[0]["local_handle"] is False
+            assert rows[0]["auto_reclaim"] is False
+    assert canonical_reads == []
+    assert full_reads == []
+    assert len(parsed) == len(owners)
+
+    # A separate writer changes the canonical source; the next display poll
+    # must observe cancellation and terminal state without a stale orphan.
+    writer = ExternalExecutionJournal(EventStore(tmp_path / "events", enabled=True))
+    owner = owners[0]
+    assert writer.cancel_requested(session_id=owner, job_id=jobs[owner], reason="test")
+    assert reg.snapshots_for_session(owner)[0]["cancel_requested"] is True
+    assert writer.terminal(session_id=owner, job_id=jobs[owner], exit_code=0, killed=False)
+    assert reg.snapshots_for_session(owner) == ()
+    assert len(reg.snapshots_for_session(owners[1])) == 1
+    assert canonical_reads == []
+    assert full_reads == []
+
+    # Direct status and authority-facing journal reads keep canonical semantics.
+    assert reg.snapshot(jobs[owner], session_id=owner)["state"] == "completed"
+    assert canonical_reads == [owner]
+    assert reg.snapshot(jobs[owner], session_id=owners[1]) is None
