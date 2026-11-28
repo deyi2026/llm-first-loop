@@ -627,3 +627,25 @@ def test_primary_1210_retry_and_fallback_share_one_ordered_transport_lineage(tmp
     assert len({row["call_id"] for row in attempts}) == 1
     assert snapshot["known_usage_sum"]["total_tokens"] == 15
     assert snapshot["usage_complete"]["total_tokens"] is True
+
+
+def test_cold_provider_hydration_uses_fresh_matching_read(tmp_path, monkeypatch):
+    store, journal, _ = _journal(tmp_path)
+    first = _call(journal)
+    # A separate journal simulates eviction/restart without a cached call.
+    cold = ProviderCallSettlementJournal(store, clock=lambda: 100.0)
+    calls = []
+    original = store.read_matching
+
+    def matching(session_id, predicate):
+        calls.append(session_id)
+        return original(session_id, predicate)
+
+    def no_full_read(_session_id):
+        pytest.fail("provider hydration must not retain all historical payloads")
+
+    monkeypatch.setattr(store, "read_matching", matching)
+    monkeypatch.setattr(store, "read", no_full_read)
+    assert _call(cold).call_id == first.call_id
+    assert calls == ["s1"]
+    assert len(original("s1", lambda event: event.type == journal.CALL_OPENED)) == 1
