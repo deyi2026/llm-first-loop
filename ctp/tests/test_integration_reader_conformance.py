@@ -34,6 +34,7 @@ def make_reader(*, min_corners: int = 4, min_ratio: float = 1.0) -> Reader:
         camera=PinholeCamera(fx=800.0, fy=800.0, cx=side / 2.0, cy=side / 2.0),
         tag_size_m=0.05,
         sigma_px=0.3,
+        sigma_px_rectified=0.5,
         coverage_factor_k=2.0,
         reader_id=READER_ID,
         reader_version="0.0.1",

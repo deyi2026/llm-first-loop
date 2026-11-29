@@ -24,6 +24,9 @@ from .errors import INVALID_INPUT, ReaderError
 from .image import BORDER_CELLS, CellGrid
 
 UNCERTAINTY_MODEL = "reader-v0-pixel-first-order"
+# B8 矫正路径（R2 审查 P1-1）：真实四角 PnP 的误差含 quad/切线拟合的系统项，与 v0 的
+# i.i.d. 像素量化噪声不是同一模型——不确定性声明必须携带来源标签，不许沿用 v0 标签。
+UNCERTAINTY_MODEL_RECTIFIED = "reader-v1-rectified-pixel-first-order"
 
 
 def _z_rotation(angle: float) -> np.ndarray:
@@ -136,16 +139,23 @@ def rotation_to_quaternion(rotation: np.ndarray) -> tuple[float, float, float, f
     return quat[0] / norm, quat[1] / norm, quat[2] / norm, quat[3] / norm
 
 
-def declaration(coverage_factor_k: float, covariance: np.ndarray) -> Uncertainty:
+def declaration(
+    coverage_factor_k: float,
+    covariance: np.ndarray,
+    *,
+    model: str = UNCERTAINTY_MODEL,
+) -> Uncertainty:
     """协方差对角（m / rad）→ C-5 不确定度声明（平移 m、旋转 deg，k 原样带出）。
 
     先过 ctp_calib.UncertaintyTemplate 的校验（k > 0、σ 非负且不全零），再转成 C-5 的 Uncertainty。
+    model：不确定性模型来源标签——v0 路径用默认 reader-v0-pixel-first-order；
+    矫正路径必须传 UNCERTAINTY_MODEL_RECTIFIED（C-5 诚实性：来源不同不许共用标签）。
     """
     diagonal = np.diag(np.asarray(covariance, dtype=float))
     translation = tuple(math.sqrt(max(float(value), 0.0)) for value in diagonal[:3])
     rotation_deg = tuple(math.degrees(math.sqrt(max(float(value), 0.0))) for value in diagonal[3:])
     template = UncertaintyTemplate(
-        model=UNCERTAINTY_MODEL,
+        model=model,
         k=coverage_factor_k,
         translation_sigma_m=translation,  # type: ignore[arg-type]
         rotation_sigma_deg=rotation_deg,  # type: ignore[arg-type]

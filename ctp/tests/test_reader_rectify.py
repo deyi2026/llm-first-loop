@@ -45,6 +45,8 @@ def test_axis_aligned_input_takes_the_v0_path_unchanged():
     observation = make_reader().read(image, timestamp=TIMESTAMP)
     assert observation.target_index == 100
     assert observation.pose.position_m.z == pytest.approx(expected_depth(), rel=1e-6)
+    # v0 路径的不确定度声明带 v0 来源标签（R2 审查 P1-1：来源可区分）
+    assert observation.uncertainty.model == "reader-v0-pixel-first-order"
 
 
 def test_foreshortened_photo_decodes_and_v0_would_reject():
@@ -76,6 +78,8 @@ def test_foreshortened_photo_decodes_and_v0_would_reject():
     )
     assert norm == pytest.approx(1.0, abs=1e-6)
     assert 0.2 < observation.pose.position_m.z < 0.8
+    # 矫正路径的不确定度声明带矫正来源标签（R2 审查 P1-1：不许沿用 v0 标签冒充）
+    assert observation.uncertainty.model == "reader-v1-rectified-pixel-first-order"
 
 
 @pytest.mark.parametrize("angle", [8, 20])

@@ -40,7 +40,7 @@ from .image import BORDER_CELLS, SQUARE_TOLERANCE_PX, CellGrid, locate_tag, otsu
 QUAD_SIDE_RATIO_MAX = 2.0  # 最长/最短边比上限：超过则按"不是正方形靶标的合理投影"拒读
 QUAD_ANGLE_DEG_MIN = 50.0  # 内角下限（度）
 QUAD_ANGLE_DEG_MAX = 130.0  # 内角上限（度）
-QUAD_MIN_SIDE_PX = 2.0 * BORDER_CELLS  # 最长边低于 2 格像素：矫正后 cell < 2px，不值得算
+QUAD_MIN_SIDE_PX = 2.0 * BORDER_CELLS  # 暗区最长边低于 2·BORDER_CELLS 像素（=2 格×每格 2px）：太小无法可靠提取角点，不值得矫正（矫正后 cell 尺寸另由 warp 画布决定）
 RECTIFY_MARGIN_FRACTION = 0.15  # 矫正画布四周静区边距（相对边长；探针 v5 实测参数）
 _EDGE_FIT_BAND = 0.2  # 每条边取中间 (1−2×0.2)=60% 段采样边界点，避开角部混叠
 _EDGE_FIT_MIN_POINTS = 12  # 边界拟合所需最少采样点（低于此视为边不可见）

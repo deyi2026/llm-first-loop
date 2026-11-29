@@ -15,6 +15,7 @@ from ctp_reader.reader import Reader
 TIMESTAMP = "2026-11-24T12:00:00+08:00"
 TAG_SIZE_M = 0.05  # 靶标黑边框外沿边长（测试参数）
 SIGMA_PX = 0.3
+SIGMA_PX_RECTIFIED = 0.5  # 矫正路径角点量化+拟合系统项，测试参数大于 v0（数字只作测试参数）
 COVERAGE_K = 2.0
 FX = FY = 800.0
 
@@ -29,6 +30,7 @@ def make_reader(*, min_corners: int = 4, min_ratio: float = 1.0, width: int = 21
         camera=camera(width, height),
         tag_size_m=TAG_SIZE_M,
         sigma_px=SIGMA_PX,
+        sigma_px_rectified=SIGMA_PX_RECTIFIED,
         coverage_factor_k=COVERAGE_K,
         reader_id="reader-v0-test",
         reader_version="0.0.1",
