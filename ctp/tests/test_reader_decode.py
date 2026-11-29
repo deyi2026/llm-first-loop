@@ -12,6 +12,7 @@ from ctp_reader.decode36h11 import (
     MAX_ERASURES,
     MIN_KNOWN_BITS,
     decode,
+    decode_diagnostic,
     sample_cells,
 )
 from ctp_reader.errors import INVALID_INPUT, NO_TAG_FOUND, UNKNOWN_VERSION, ReaderError
@@ -196,3 +197,47 @@ def test_border_check_rejects_misaligned_grid():
         _verify_border(image, misaligned)
     assert excinfo.value.code == NO_TAG_FOUND
     assert excinfo.value.path == "border"
+
+
+def _diagnostic_arrays(unknown: int, errors: int):
+    """构造 (dark, known)：前 unknown 位标记未知，随后 errors 位在已知位上翻转。"""
+    grid = locate_tag(render_tag(100))
+    dark, known = sample_cells(render_tag(100), grid)
+    positions = list(range(table.NBITS))
+    for index in positions[:unknown]:
+        x, y = table.BIT_X[index] + 1, table.BIT_Y[index] + 1
+        known[y, x] = False
+        dark[y, x] = False
+    for index in positions[unknown : unknown + errors]:
+        x, y = table.BIT_X[index] + 1, table.BIT_Y[index] + 1
+        dark[y, x] = not dark[y, x]
+    return dark, known
+
+
+def test_decode_diagnostic_clean_word_ties_across_orientations():
+    """干净码字：turns=0 唯一可解码（wall=None、min=0）；其余三个取向的旋转词不在码族内、
+    恰好落在族最小距离 d_min=11 上（wall="budget"）。best/second 按平局感知排序——
+    turns=1/2/3 并列 11 时取 turns 最小者。"""
+    dark, known = _diagnostic_arrays(unknown=0, errors=0)
+    report = decode_diagnostic(dark, known)
+    walls = {o["turns"]: o["wall"] for o in report["per_orientation"]}
+    assert walls == {0: None, 1: "budget", 2: "budget", 3: "budget"}
+    best, second = report["best"], report["second"]
+    assert best == (0, 11, 0)  # 正确取向零距离；次小距离 = d_min
+    assert second[0] == table.MIN_HAMMING and second[2] == 1  # 三个并列 11 的取向按 turns 升序取最小
+
+
+def test_decode_diagnostic_labels_budget_and_known_bits_floor():
+    """6 位翻转（e=0, budget=5）→ budget 墙；11 位擦除（超 d−1=10）→ known_bits_floor 墙，
+    且此时 best/second 为空、生产 decode() 一律拒解。"""
+    flipped = decode_diagnostic(*_diagnostic_arrays(unknown=0, errors=6))
+    walls = {o["turns"]: o["wall"] for o in flipped["per_orientation"]}
+    assert set(walls.values()) == {"budget"}
+    assert flipped["best"][0] == 6  # 最小距离 = 翻转位数
+
+    floored = decode_diagnostic(*_diagnostic_arrays(unknown=11, errors=0))
+    assert all(o["usable"] is False and o["wall"] == "known_bits_floor" for o in floored["per_orientation"])
+    assert floored["best"] is None and floored["second"] is None
+    with pytest.raises(ReaderError) as excinfo:
+        decode(*_diagnostic_arrays(unknown=11, errors=0))
+    assert excinfo.value.code == UNKNOWN_VERSION

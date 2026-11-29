@@ -1,0 +1,101 @@
+{
+ "url": "https://zhuanlan.zhihu.com/p/2110488185667065335",
+ "title": "上下文一压缩，91% 的案例里授权跟了摘要走",
+ "title_ok": true,
+ "h2": 8,
+ "h2_expect": 8,
+ "imgs": 5,
+ "img_detail": [
+  {
+   "w": 1000,
+   "h": 782,
+   "alt": "",
+   "src": "https://pic3.zhimg.com/80/v2-f7dbff5b7506d09ee157663e35ec258"
+  },
+  {
+   "w": 1000,
+   "h": 681,
+   "alt": "",
+   "src": "https://pica.zhimg.com/80/v2-6279866536f20c7da26e64b30d47edd"
+  },
+  {
+   "w": 1000,
+   "h": 630,
+   "alt": "",
+   "src": "https://pic4.zhimg.com/80/v2-72cf18b8aaef1131bbda7187ac99522"
+  },
+  {
+   "w": 1000,
+   "h": 660,
+   "alt": "",
+   "src": "https://pica.zhimg.com/80/v2-0542c6ebed5550e0205a9d82554d649"
+  },
+  {
+   "w": 200,
+   "h": 200,
+   "alt": "用户头像",
+   "src": "https://pic2.zhimg.com/v2-e538cc7e3f48ac6bc0383e134b07d80a_x"
+  }
+ ],
+ "img_dims_expect": [
+  [
+   1000,
+   782
+  ],
+  [
+   1000,
+   681
+  ],
+  [
+   1000,
+   630
+  ],
+  [
+   1000,
+   660
+  ]
+ ],
+ "imgs_loaded_1000px": 4,
+ "txt_nonws": 10624,
+ "txt_lines": 77,
+ "txt_miss": 0,
+ "miss_sample": [],
+ "caps_hit": [
+  [
+   0,
+   true
+  ],
+  [
+   1,
+   true
+  ],
+  [
+   2,
+   true
+  ],
+  [
+   3,
+   true
+  ]
+ ],
+ "has_fig_placeholder": false,
+ "ai_declaration": true,
+ "ai_declaration_segment": "包含 AI 辅助创作 作者对内容负责\nAIAgent\nAI安",
+ "topics": [
+  [
+   "AIAgent",
+   true
+  ],
+  [
+   "AI安全",
+   true
+  ]
+ ],
+ "body_head": "关注 推荐 热榜 专栏 圈子 AI Works Beta 故事 ​ 直答 3 消息 10 私信 创作中心 上下文一压缩，91% 的案例里授权跟了摘要走 上下文一压缩，91% 的案例里授权跟了摘要走 yyj 期号：第 124 期 · 晚班 20:00 班 本文按 LFL 的纪律写作：先保真再优化，事实与推测分开写，对外发布前另设与执行者分离的审查闸。 论文：arXiv:2611.32194v1《LL",
+ "autolink_delta": {
+  "observed": "许可段裸域名 arXiv.org 在公网被平台自动链接化为 http://arXiv.org",
+  "normalized_in_match": true,
+  "content_missing": false
+ },
+ "all_pass": true
+}

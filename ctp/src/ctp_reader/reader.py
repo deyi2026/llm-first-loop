@@ -1,9 +1,12 @@
-"""读码器封装 v0（B3）：单帧灰度图（含一枚 36h11）→ ctp_contract.Observation（C-5 全字段）。
+"""读码器封装（B3 v0 + B8 v1 矫正支路）：单帧灰度图（含一枚 36h11）→ ctp_contract.Observation（C-5 全字段）。
 
 读取顺序（计划 §4.1 K6 fail-closed）：
-校验输入与时间戳 → 定位靶标并估计格阵 → 几何证据过闸门（不允许即 below_min_readable，
-不解码、不输出）→ 解码（纠错能力外即 unknown_version，不输出 ID）→ 位姿与不确定度 →
-组装观测 → 用 ctp_contract.parse_observation 自检后才返回。
+校验输入与时间戳 → 定位靶标并估计格阵（v1：被正对性门拒绝的未截断输入先做极值角点单应
+矫正，见 rectify.py；v0 可定位输入的定位/几何判定路径与 v0 相同）→ 几何证据过闸门（不允许
+即 below_min_readable，不解码、不输出）→ 解码（全部路径用歧义带擦除 AMBIGUITY_MARGIN_GRAY：
+临界灰格从强行黑白改为未知位，典型输入结论不变、临界输入判读可能变化——反假 ID 取向，宁拒读
+不错读；纠错能力外即 unknown_version，不输出 ID）→ 位姿与不确定度（矫正路径用原图真实四角
+PnP）→ 组装观测 → 用 ctp_contract.parse_observation 自检后才返回。
 """
 
 from __future__ import annotations
@@ -27,7 +30,7 @@ from ctp_calib import pixel as pixel_model
 
 from . import pose as pose_module
 from .config import ThresholdConfig
-from .decode36h11 import decode, sample_cells
+from .decode36h11 import decode, sample_cells_with_ambiguity
 from .errors import (
     BELOW_MIN_READABLE,
     CONFIG_INVALID,
@@ -35,7 +38,8 @@ from .errors import (
     ReaderError,
 )
 from .gate import ReadEvidence, ReadGate
-from .image import locate_tag, validate, visible_corners, visible_data_ratio
+from .image import validate, visible_corners, visible_data_ratio
+from .rectify import locate_tag_auto
 
 
 def _positive(value: Any, name: str) -> float:
@@ -65,6 +69,7 @@ class Reader:
         camera: pixel_model.PinholeCamera,
         tag_size_m: float,
         sigma_px: float,
+        sigma_px_rectified: float,
         coverage_factor_k: float,
         reader_id: str,
         reader_version: str,
@@ -79,6 +84,10 @@ class Reader:
         self._camera = camera
         self._tag_size_m = _positive(tag_size_m, "tag_size_m")
         self._sigma_px = _positive(sigma_px, "sigma_px")
+        # R2 审查 P1-1：矫正路径用真实四角 PnP，误差含 quad 拟合系统项，sigma 必须
+        # 按输入类别分别声明（pose.solve_pose docstring 的既定要求）——不给默认值，
+        # 缺配置就构造失败（fail-closed），绝不静默沿用 v0 理想值。
+        self._sigma_px_rectified = _positive(sigma_px_rectified, "sigma_px_rectified")
         self._coverage_factor_k = _positive(coverage_factor_k, "coverage_factor_k")
         self._reader_id = _text(reader_id, "reader_id")
         self._reader_version = _text(reader_version, "reader_version")
@@ -111,9 +120,11 @@ class Reader:
         except ValueError as exc:
             raise ReaderError(INVALID_INPUT, "degradation", f"unknown degradation flag {degradation!r}") from exc
 
-        grid = locate_tag(frame)
+        located = locate_tag_auto(frame)
+        grid = located.grid
+        sample_image = located.image  # 矫正路径 = 矫正图（格阵坐标所在）；v0 路径 = 原图
         evidence = ReadEvidence(
-            visible_corners=visible_corners(frame, grid),
+            visible_corners=visible_corners(sample_image, grid),
             visible_data_ratio=visible_data_ratio(grid),
         )
         decision = self._gate.evaluate(evidence)
@@ -126,14 +137,23 @@ class Reader:
                 f"visible_data_ratio={evidence.visible_data_ratio:.3f})",
             )
 
-        dark, known = sample_cells(frame, grid)
+        dark, known = sample_cells_with_ambiguity(sample_image, grid)
         result = decode(dark, known)
+        # 不确定度按路径来源声明（R2 审查 P1-1，C-5 诚实性）：v0 = 轴对齐角点 + i.i.d.
+        # 像素量化噪声；矫正路径 = 原图真实四角 PnP + quad 拟合系统项（σ 与模型标签都分支）。
+        if located.rectified:
+            sigma_px = self._sigma_px_rectified
+            uncertainty_model = pose_module.UNCERTAINTY_MODEL_RECTIFIED
+        else:
+            sigma_px = self._sigma_px
+            uncertainty_model = pose_module.UNCERTAINTY_MODEL
         pose_matrix, covariance = pose_module.solve_pose(
             self._camera,
             grid,
             tag_size_m=self._tag_size_m,
             quarter_turns=result.quarter_turns,
-            sigma_px=self._sigma_px,
+            sigma_px=sigma_px,
+            corners_image=located.corners_image,
         )
         qx, qy, qz, qw = pose_module.rotation_to_quaternion(pose_matrix[:3, :3])
         logical_id = self._resolve(result.target_index, resolver)
@@ -146,7 +166,9 @@ class Reader:
                 quaternion=Quaternion(qx, qy, qz, qw),
                 frame_ref=self._frame_ref,
             ),
-            uncertainty=pose_module.declaration(self._coverage_factor_k, covariance),
+            uncertainty=pose_module.declaration(
+                self._coverage_factor_k, covariance, model=uncertainty_model
+            ),
             degradation_flag=flag,
             timestamp=when,
             reader_id=self._reader_id,

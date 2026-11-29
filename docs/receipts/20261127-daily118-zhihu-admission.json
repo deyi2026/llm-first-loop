@@ -1,0 +1,32 @@
+{
+  "kind": "文章发表准入（宿主独立审查）",
+  "tool": "review_admission",
+  "qualification": "PASS",
+  "candidate_sha256": "8c97a869b5d35b78a11fda02f4516229bbf36410c3824c15c21a2cb2494cefde",
+  "reviewer_model": "glm/glm-5.3-flash",
+  "artifact_reviewed": true,
+  "child_id": "subagent_ae065f38876c",
+  "target": "文章发表:发布",
+  "scope_requested": "patch",
+  "scope_effective": "tree",
+  "paths_ignored": true,
+  "scope_reason": "not_applicable_for_article_publish",
+  "material_chars": 37270,
+  "manuscript_path": "docs/promotion/20261127-lfl-daily-118.zhihu.txt",
+  "artifact_paths": [
+    "docs/promotion/20261127-lfl-daily-118.zhihu.html",
+    "docs/promotion/20261127-lfl-daily-118.zhihu.meta.json",
+    "docs/promotion/img/fig500_setup.png",
+    "docs/promotion/img/fig501_extra_edits.png",
+    "docs/promotion/img/fig502_provenance.png",
+    "docs/promotion/img/fig503_pruning.png"
+  ],
+  "browser_binding": {"page_id": "18524A5455D5DEBC4A6020780579F539", "url": "https://zhuanlan.zhihu.com/p/2109608856682876981/edit"},
+  "time": "2026-11-27T11:45:46+0800",
+  "superseded_first_attempt": {
+    "child_id": "subagent_d5d217e55663",
+    "candidate_sha256": "6a4448f2e2bf3201b086762395d6e2514a588189af240e0474beba9a94933057",
+    "qualification": "PASS",
+    "why_superseded": "该资格按整树内容摘要冻结；其后就地改动仓库文件（发布辅助脚本），整树摘要变化导致资格在消费时失效，宿主闸以 parent_mismatch 拒绝执行。改为：先收口全部仓库改动，再重新发起准入并立即发布。"
+  }
+}

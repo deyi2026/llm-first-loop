@@ -1,0 +1,79 @@
+{
+  "gate": "article",
+  "reviewer": "subagent_r2_daily124_zhihu",
+  "verdict": "PASS",
+  "issue": "daily124-zhihu",
+  "scope": "narrow",
+  "findings": [
+    {
+      "id": "P1-1",
+      "decision": "ACCEPTED",
+      "evidence": "zhihu.txt:31「用四个特征拟合、再加入第五个特征（请求能否使用该标识符）后重拟并冻结的模型，在 Table V 的 9 个格子里有 8 个的预测与实测相差不超过 .10……（第 612 行）」；arxiv_html_2611.32194v1.txt:612「We then added one feature, whether the request can use the identifier, and froze the refit model before running gpt-5.6-luna ... The refit model predicted that compactor within .10 in 8 of the 9 cells of Table V」",
+      "note": "新句把 8/9、.10 归属到五特征重拟并冻结模型，与第 612 行一致；旧措辞残留「用四个特征拟合的模型，」=0，「重拟并冻结的模型」=1"
+    },
+    {
+      "id": "P1-2",
+      "decision": "ACCEPTED",
+      "evidence": "zhihu.txt:60、:68、:75 三处提到 review_host_admission.py 均写成「第 83 到 86 行」；review_host_admission.py:83 reviewer_model、:84-85 fail-closed 判定条款（:85 含「（fail closed）」）、:86 reviewer_observed_model，全部落在 83-86 范围内",
+      "note": "旧范围残留「第 83 到 84 行」=0；全文「第 83 到 86 行」=5（review_host_admission 3 处 + merge_queue 2 处）"
+    },
+    {
+      "id": "P2-1",
+      "decision": "ACCEPTED",
+      "evidence": "zhihu.txt:22「…（第 623 行，译自原文）」→ 论文:623 英文逐字引语「continue the conversation from where it left off without asking the user any further questions」；zhihu.txt:44「结论那一段的意思是（第 905 行，译述）」→ 论文:905「We proved that an authorizer reading text alone can tell a forged record from its legitimate twin no better than their statistical distance allows」，位于结论节（:902「VIII Conclusion」起，止于 :907）",
+      "note": "逐字引语标「译自原文」、结论段中文转述标「译述」；计数 译自原文=1、译述=1，合计 2"
+    },
+    {
+      "id": "P2-2",
+      "decision": "ACCEPTED",
+      "evidence": "zhihu.txt:72 参考来源「原文抓取」行含「第 881 行（冻结策略）」，计数=1；论文:881「A policy frozen at the first request is out of a summary's reach ...」确为冻结策略段",
+      "note": "覆盖清单已补入此前唯一缺失的正文行号指针"
+    },
+    {
+      "id": "P2-3",
+      "decision": "ACCEPTED",
+      "evidence": "meta.json:42-46「\"zhihu_topics\": [\"AIAgent\", \"AI安全\", \"LFL\"]」三值与要求逐字一致；正文「#AIAgent#」残留=0",
+      "note": "取值正确"
+    },
+    {
+      "id": "P2-4",
+      "decision": "ACCEPTED",
+      "evidence": "meta.json:47「\"title_field_required\": true」；meta.json:48「\"title_field_note\": \"知乎标题栏填 meta.title 原文；正文第 1 行保持期号行，不重复标题\"」",
+      "note": "两字段均存在，note 非空有指引"
+    }
+  ],
+  "applied": [],
+  "rejected": [],
+  "artifact_sha256": "f2b68ba40c6998a9f82f37e6bdfdcf5f061f30d0902bce342ba3f67abce4c590",
+  "previous_review": "docs/receipts/20261129-daily124-zhihu-review.json",
+  "new_issues": 0,
+  "unverified": [
+    "核对项「__FIG_」期望 4：实测 .zhihu.txt=0、.zhihu.html=4（__FIG_0__..__FIG_3__ 各 1）；按 meta.json note「txt=落版逐字稿（已剔除 4 行编辑占位符）」属设计内差异、非缺陷，不计为新问题；未核验粘贴时图块替换流程",
+    "窄复审范围：仅实开 6 个指定判据位置与 sha/残留核对，未做全文通读、未核验 HTML 渲染稿与母稿 md 的逐段一致性"
+  ],
+  "checks": {
+    "sha256_zhihu_txt": "f2b68ba40c6998a9f82f37e6bdfdcf5f061f30d0902bce342ba3f67abce4c590",
+    "sha256_txt_match": true,
+    "sha256_mother_md": "9d3eb6b953f9b8d09d0e743304d033fcf1dfd425d000a09ac222cbae586bc81b",
+    "sha256_md_match": true,
+    "residual_counts": {
+      "第 83 到 84 行": 0,
+      "用四个特征拟合的模型，": 0,
+      "#AIAgent#": 0,
+      "__FIG_": 0
+    },
+    "expected_counts": {
+      "第 83 到 86 行": 5,
+      "重拟并冻结的模型": 1,
+      "第 881 行（冻结策略）": 1,
+      "译自原文+译述": 2
+    },
+    "observed_counts": {
+      "第 83 到 86 行": 5,
+      "重拟并冻结的模型": 1,
+      "第 881 行（冻结策略）": 1,
+      "译自原文": 1,
+      "译述": 1
+    }
+  }
+}

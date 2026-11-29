@@ -1,0 +1,28 @@
+{
+  "check": "zhihu_precheck_daily118",
+  "time": "2026-11-27T11:21:39+0800",
+  "account": "yyj (Lv 4)",
+  "login_state": true,
+  "editor_page": "https://zhuanlan.zhihu.com/write",
+  "editor_state_at_precheck": {"editor": true, "title_value": "", "text_nonws_len": 0, "data_blocks": 1, "imgs": 0, "publish_button_disabled": true},
+  "published_articles_recent_titles": [
+    "从模型调用到可信执行：开源 Agent Runtime LFL 的架构路线、证据与应用前景（发布于 11-11）",
+    "夸出来的胆子：AI 越学越敢不问你就动手（发布于 10-30）",
+    "从改模型到改外壳：RRSI 与 LFL 的自我进化对照（发布于 10-25）",
+    "26 个子代理会话全被拒之后：LFL 把执行权做成了两道闸（发布于 10-23）",
+    "两年后回看那批 4 分钟和 4 小时：AI 的能力读数被自己的作者改了两次（编辑于 10-20）"
+  ],
+  "content_management_total": 26,
+  "article_draft_count": 13,
+  "article_draft_titles": [
+    "从模型调用到可信执行：开源 Agent Runtime LFL 的架构路线、证据与应用前景（11-11）",
+    "踩过的坑不踩第二次，新的坑照样栽：AI 复盘的真相（10-20）",
+    "「人机交互（HCI）视角的 UI 易用性」vs「大模型/AI 视角的易用性」（10-18 ×2）",
+    "我给 AI 存了 471 条经验，却一次都没验证过它们有没有用（10-15 ×3）",
+    "AI 说“改好了”却没改，不是它变笨了，是没人逼它“拿证据说话”（10-14 ×2）",
+    "两个 Agent 一写一审，311 项测试才揪出一个符号错（10-13）"
+  ],
+  "duplicate_check": {"keyword": "7,660", "published_page_hit": -1, "article_draft_page_hit": -1, "verdict": "NO_DUPLICATE"},
+  "same_draft_cross_platform": "母稿 20261127-lfl-daily-118.md 已于 2026-11-27 08:34 在今日头条发布并完成公网实见验收（STATUS-20261127-daily118.md）；本班为同稿跨站知乎发布，按 PLAN 硬门 4 不另计新主题、适度错时。",
+  "notes": "草稿箱默认 tab 为回答草稿；文章草稿子标签真实路径 /creator/manage/creation/draft?type=article（/creator/manage/draft 为 404）。"
+}
