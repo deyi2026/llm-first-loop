@@ -541,17 +541,22 @@ class SubAgentRunner:
             while len(self._durable_topology) > self._max_handles:
                 self._durable_topology.popitem(last=False)
 
-    def _durable_state(self, child_id: str) -> SubAgentTopologyState | None:
-        """Read-through bounded topology cache with Session/Event parent cross-check."""
+    def _durable_state(
+        self, child_id: str, *, display_only: bool = False,
+    ) -> SubAgentTopologyState | None:
+        """Cross-check Session/Event parent; never cache display facts as authority."""
         sid = str(child_id or "")
         if not sid:
             return None
-        with self._children_guard:
-            cached = self._durable_topology.get(sid)
-            if cached is not None:
-                self._durable_topology.move_to_end(sid)
-                return cached
-        state = self._topology_journal.recover(sid)
+        if not display_only:
+            with self._children_guard:
+                cached = self._durable_topology.get(sid)
+                if cached is not None:
+                    self._durable_topology.move_to_end(sid)
+                    return cached
+        recover = (self._topology_journal.recover_for_display if display_only
+                   else self._topology_journal.recover)
+        state = recover(sid)
         if state is None or not state.parent_id:
             return None
         try:
@@ -563,7 +568,8 @@ class SubAgentRunner:
             return None
         if session_parent != state.parent_id:
             return None
-        self._cache_durable_topology(state)
+        if not display_only:
+            self._cache_durable_topology(state)
         return state
 
     def _refresh_topology_state(self, child_id: str) -> SubAgentTopologyState | None:
@@ -588,7 +594,7 @@ class SubAgentRunner:
             return None
         with self._children_guard:
             handle = self._handles.get(sid)
-        durable = None if handle is not None else self._durable_state(sid)
+        durable = None if handle is not None else self._durable_state(sid, display_only=display_only)
         with self._children_guard:
             handle = self._handles.get(sid)
             if handle is not None:

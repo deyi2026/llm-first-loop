@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 from llm_loop.event_log.model import (
     EVENT_SUBAGENT_GENERATION_RELEASED,
@@ -151,6 +151,16 @@ class SubAgentTopologyJournal:
         if not self._enabled() or store is None or not store.exists(child_id):
             return None
         return self.fold(store.read(child_id) or [], child_id)
+
+    def recover_for_display(self, child_id: str) -> SubAgentTopologyState | None:
+        """Fold display facts without replaying or retaining the transcript."""
+        store = self.event_store
+        if not self._enabled() or store is None or not store.exists(child_id):
+            return None
+        reader = getattr(store, "read_topology_events_for_display", None)
+        if not callable(reader):
+            return self.recover(child_id)
+        return self.fold(cast(list[Any], reader(child_id) or []), child_id)
 
     def linked(self, *, child_id: str, parent_id: str, generation: str, depth: int) -> bool:
         current = self.recover(child_id)

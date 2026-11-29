@@ -30,6 +30,7 @@ from llm_loop.event_log.usage_projection import (
     ExternalExecutionEventProjection,
     SegmentEventProjection,
     SettlementEventProjection,
+    TopologyEventProjection,
     UsageEventProjection,
 )
 from llm_loop.timekeeping import system_local_now
@@ -123,6 +124,7 @@ class EventStore:
         self._settlement_projection = SettlementEventProjection()
         self._external_execution_projection = ExternalExecutionEventProjection()
         self._continuity_projection = ContinuityEventProjection()
+        self._topology_projection = TopologyEventProjection()
 
     def set_rotate_manager(self, manager: Any | None) -> None:
         """接线滚动管理器（P1-1：append/run 末自动检查滚动；None 解除接线）."""
@@ -637,6 +639,7 @@ class EventStore:
         self._settlement_projection.invalidate(session_id)
         self._external_execution_projection.invalidate(session_id)
         self._continuity_projection.invalidate(session_id)
+        self._topology_projection.invalidate(session_id)
         with self._read_cache_lock:
             self._read_cache.pop(session_id, None)
             self._retraction_cache.pop(session_id, None)
@@ -732,6 +735,10 @@ class EventStore:
     def read_external_execution_events_for_display(self, session_id: str) -> list[Event]:
         """Read only job lifecycle events; never a launch, kill or reclaim proof."""
         return self._read_projected_events(session_id, self._external_execution_projection)
+
+    def read_topology_events_for_display(self, session_id: str) -> list[Event]:
+        """Read topology facts for Web display, not ownership authorization."""
+        return self._read_projected_events(session_id, self._topology_projection)
 
     def read_continuity_events_for_display(self, session_id: str) -> list[Event]:
         """Read compact continuity facts, not execution-recovery authority."""

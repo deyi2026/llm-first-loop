@@ -15,6 +15,10 @@ from llm_loop.event_log.model import (
     EVENT_EXTERNAL_EXECUTION_CANCEL_REQUESTED,
     EVENT_EXTERNAL_EXECUTION_LAUNCHED,
     EVENT_EXTERNAL_EXECUTION_TERMINAL,
+    EVENT_SUBAGENT_GENERATION_RELEASED,
+    EVENT_SUBAGENT_GENERATION_STARTED,
+    EVENT_SUBAGENT_LINKED,
+    EVENT_SUBAGENT_TERMINAL,
     Event,
     serialize_event,
 )
@@ -148,6 +152,23 @@ class ExternalExecutionEventProjection(SegmentEventProjection):
         EVENT_EXTERNAL_EXECUTION_TERMINAL,
     })
     _markers = tuple(sorted(_types))
+
+
+class TopologyEventProjection(SegmentEventProjection):
+    """Only generation-fenced topology facts, never execution authority."""
+
+    _types = frozenset({
+        EVENT_SUBAGENT_LINKED,
+        EVENT_SUBAGENT_GENERATION_STARTED,
+        EVENT_SUBAGENT_GENERATION_RELEASED,
+        EVENT_SUBAGENT_TERMINAL,
+    })
+    _markers = tuple(sorted(_types))
+
+    def __init__(self) -> None:
+        # A fleet may contain thousands of historical children. Keep the
+        # small fact segments, not their transcript bodies; bound both limits.
+        super().__init__(max_segments=8192, max_bytes=16 * 1024 * 1024)
 
 
 class ContinuityEventProjection(SegmentEventProjection):
