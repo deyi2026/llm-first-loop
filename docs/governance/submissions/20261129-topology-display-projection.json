@@ -1,0 +1,30 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261129-topology-display-projection",
+  "summary": "Remove full child event replay from the agent tree display path while preserving authoritative topology recovery.",
+  "components": [
+    {
+      "component_id": "topology-display-projection",
+      "paths": [
+        "src/llm_loop/core/subagent_topology.py",
+        "src/llm_loop/event_log/store.py",
+        "src/llm_loop/event_log/usage_projection.py",
+        "src/llm_loop/subagent/runner.py",
+        "tests/unit/test_topology_display_projection.py",
+        "docs/governance/submissions/20261129-topology-display-projection.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "Existing EventStore bounded segment display projection and subagent topology fold",
+      "disposition": "Reuse the existing source-stamped segment projection for four topology event types only. Display recovery uses the same generation-fenced fold and session parent cross-check without populating authoritative topology cache. Cache empty projections and bound to 8192 segments / 16 MiB serialized rows; measured 3992 legacy child logs, 1045.5 MiB. Canonical recovery and all non-display ownership paths unchanged.",
+      "evidence": [
+        "Gen467 Web PID46943 actual 102.6% CPU, RSS4390128KiB. Registered SIGUSR1 stack: fs_tree._build_agents_tree -> topology_display_snapshot -> topology_snapshot -> _durable_state -> subagent_topology.recover full read.",
+        "37 focused tests passed; Ruff and source Pyright clean. Tests cover generation fencing, foreign owner, terminal state, escaped marker, empty projection, changed tail, delete invalidation, 140-child fleet reuse and display not populating authority cache.",
+        "Read-only benchmark on 24 historical stable child logs (82.94 MiB, all 24 nonempty canonical topology states): exact canonical parity; full replay 0.3345s, projected cold 0.2382s, hot 0.0004s, retained serialized rows 36504 bytes. Source stamps unchanged. This is isolated replay timing, not live CPU/RSS acceptance."
+      ],
+      "verification_level": "Focused tests, source static checks and read-only replay benchmark passed; independent review, original full R9, remote CI and real deployment acceptance pending.",
+      "model_evidence_veto_recovery_exit": "Display-only facts cannot authorize ownership, collection, execution or revival. Source stamp instability falls back to canonical matching reads. No new control plane, provider route or transcript mutation.",
+      "rollback_route": "Protected revert of six paths; original authoritative journal recovery remains unchanged."
+    }
+  ],
+  "declarations": []
+}
