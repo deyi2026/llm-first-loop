@@ -1,0 +1,56 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261128-r9-readonly-resource-locks",
+  "summary": "Use read-only descriptors for existing shared R9 resource locks without widening the sandbox.",
+  "components": [
+    {
+      "component_id": "r9-readonly-resource-locks",
+      "paths": [
+        "scripts/ci_gate.sh",
+        "src/llm_loop/tools/review_host_admission.py",
+        "tests/unit/test_r9_parallel_gate.py",
+        "docs/governance/submissions/20261128-r9-readonly-resource-locks.json"
+      ],
+      "control_machinery": true,
+      "declaration_id": "reuse-r9-shared-locks",
+      "owning_subsystem": "Existing R9 shared resource holders and official gate pin.",
+      "disposition": "Keep the exact common-dir lock paths, two slots, shared/exclusive phases, timeout, and all test steps. Open existing locks read-only with no-follow/nonblocking and regular single-link validation; exclusive creation using the original umask only for missing locks in an already authorized writable checkout. If a linked worktree cannot create a missing lock, HOLD with explicit Host provisioning diagnostic. Synchronize the reviewed official gate byte pin. No additional sandbox write roots, no per-worktree fallback, no review or deployment bypass.",
+      "evidence": [
+        "Actual original gate job-28882f10636941f3b88f failed at common-dir open(a+) with EPERM before any tests.",
+        "Real Mac Seatbelt deny file-write* proof: read-only flock preserves both slots and shared/exclusive phase locking.",
+        "Six exact embedded-holder regression tests passed, including actual Seatbelt contention, safe creation, and rejection of symlink/hardlink/directory/FIFO.",
+        "Independent review subagent_7456ae38db04 REVISE: clarify that each holder acquires only one slot, explicitly occupy slot 1 and verify a second holder selects slot 2; third waits until release. Updated exact-holder regression: six passed on macOS including missing lock HOLD, with no skips.",
+        "The official gate pin is recomputed from the revised script; missing/unreadable locks and a disappearance during exclusive-create race share an explicit Host provisioning diagnostic."
+      ],
+      "verification_level": "Targeted real local regression; independent review, original complete R9 test sequence, remote CI and protected merge pending.",
+      "model_evidence_veto_recovery_exit": "Missing shared locks in a nonwritable common dir require explicit Host provisioning of the fixed lock files. Unsafe lock identity fails closed. Do not broaden .git writes or change the lock namespace.",
+      "rollback_route": "Reviewed corrective revision; retain the original shared lock namespace and all resource controls."
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "reuse-r9-shared-locks",
+      "g1": {
+        "necessity": "Original R9 fails before tests because append-mode open requests unnecessary write permission for existing common-dir locks."
+      },
+      "g2": {
+        "authority_owner": "Existing R9 gate and Host official-gate recognition.",
+        "relationship": "reuse",
+        "non_duplication": "No new lock namespace, authorization mechanism, sandbox exception or test runner."
+      },
+      "g3": {
+        "model_evidence": [
+          "Actual native R9 EPERM receipt; real macOS read-only flock contention and exact holder tests."
+        ],
+        "recovery_or_reason": "Existing locks need only read access. Missing files are created exclusively only under existing write permissions; otherwise HOLD."
+      },
+      "g4": {
+        "rollback": "Reviewed corrective revision preserving shared lock identity and all gate tests.",
+        "verification": [
+          "Independent Reviewer, complete R9, CI, protected merge.",
+          "Re-run the P0 revocation candidate against the merged lock repair and verify the real revoked-session negative case."
+        ]
+      }
+    }
+  ]
+}

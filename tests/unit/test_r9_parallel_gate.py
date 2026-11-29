@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import contextlib
 import os
+import select
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -403,3 +405,126 @@ DEV_MODE="$1"
             release.touch()
             if proc.poll() is None:
                 proc.wait(timeout=15)
+
+
+# Exercise the exact Python holder embedded in the official gate, not a copy.
+def _ci_holder_code() -> str:
+    script = (ROOT / "scripts/ci_gate.sh").read_text()
+    return script.split("<<'CI_LOCK_PY' &\n", 1)[1].split("\nCI_LOCK_PY", 1)[0]
+
+
+def _start_ci_holder(mode, paths, *, sandbox=False):
+    argv = [sys.executable, "-B", "-u", "-c", _ci_holder_code(),
+            str(os.getpid()), mode, *(str(p) for p in paths)]
+    if sandbox:
+        argv = ["/usr/bin/sandbox-exec", "-p",
+                "(version 1)(allow default)(deny file-write*)", *argv]
+    return subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+
+def _holder_ready(proc, timeout=5):
+    assert proc.stdout is not None
+    return bool(select.select([proc.stdout], [], [], timeout)[0])
+
+
+def _stop_holder(proc):
+    if proc.poll() is None:
+        proc.terminate()
+    proc.communicate(timeout=5)
+
+
+def test_ci_holder_creates_missing_lock_without_replacing_inode(tmp_path):
+    lock = tmp_path / "shared.lock"
+    proc = _start_ci_holder("exclusive", [lock])
+    try:
+        assert _holder_ready(proc)
+        assert proc.stdout.readline().strip() == "ACQUIRED"
+        identity = lock.stat()
+        assert identity.st_nlink == 1 and identity.st_size == 0
+    finally:
+        _stop_holder(proc)
+    proc = _start_ci_holder("exclusive", [lock])
+    try:
+        assert _holder_ready(proc)
+        assert proc.stdout.readline().strip() == "ACQUIRED"
+        assert lock.stat().st_ino == identity.st_ino
+    finally:
+        _stop_holder(proc)
+
+
+@pytest.mark.parametrize("kind", ["symlink", "hardlink", "directory", "fifo"])
+def test_ci_holder_rejects_unsafe_lock_identity(tmp_path, kind):
+    target = tmp_path / "target"
+    target.write_bytes(b"unchanged")
+    lock = tmp_path / "shared.lock"
+    if kind == "symlink":
+        lock.symlink_to(target)
+    elif kind == "hardlink":
+        os.link(target, lock)
+    elif kind == "directory":
+        lock.mkdir()
+    else:
+        os.mkfifo(lock)
+    proc = _start_ci_holder("exclusive", [lock])
+    try:
+        stdout, _stderr = proc.communicate(timeout=5)
+        assert proc.returncode != 0 and "ACQUIRED" not in stdout
+        assert target.read_bytes() == b"unchanged"
+    finally:
+        _stop_holder(proc)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="real macOS Seatbelt regression")
+def test_ci_holder_parallel_slots_and_phases_under_readonly_seatbelt(tmp_path):
+    paths = [tmp_path / name for name in ("slot-1.lock", "slot-2.lock", "resource.lock")]
+    for p in paths:
+        p.touch()
+    # Nested Seatbelt may be unavailable in a sandboxed CI runner; the real
+    # local acceptance must separately run this test without a skip.
+    probe = subprocess.run(["/usr/bin/sandbox-exec", "-p",
+                            "(version 1)(allow default)(deny file-write*)",
+                            sys.executable, "-B", "-c", "pass"], capture_output=True)
+    if probe.returncode != 0:
+        pytest.skip("Seatbelt cannot be applied by this runner")
+    missing = tmp_path / "missing.lock"
+    denied = _start_ci_holder("exclusive", [missing], sandbox=True)
+    try:
+        stdout, stderr = denied.communicate(timeout=5)
+        assert denied.returncode != 0 and "ACQUIRED" not in stdout
+        assert "Host must provision readable lock" in stderr
+        assert not missing.exists()
+    finally:
+        _stop_holder(denied)
+    holders = []
+    def start(mode, selected, *, ready=True):
+        proc = _start_ci_holder(mode, selected, sandbox=True)
+        holders.append(proc)
+        if ready:
+            assert _holder_ready(proc)
+            assert proc.stdout.readline().strip() == "ACQUIRED"
+        else:
+            assert not _holder_ready(proc, timeout=0.5)
+        return proc
+    try:
+        # Explicitly occupy slot 1. The second holder receives the actual
+        # two-slot candidate list and must skip the busy first slot, taking
+        # slot 2. A third holder cannot acquire either until one is released.
+        first = start("exclusive", [paths[0]])
+        second = start("exclusive", paths[:2])
+        assert first.poll() is None and second.poll() is None
+        third = start("exclusive", paths[:2], ready=False)
+        _stop_holder(first)
+        assert _holder_ready(third)
+        assert third.stdout.readline().strip() == "ACQUIRED"
+        assert second.poll() is None and third.poll() is None
+        shared1 = start("shared", paths[2:])
+        shared2 = start("shared", paths[2:])
+        exclusive = start("exclusive", paths[2:], ready=False)
+        _stop_holder(shared1)
+        assert not _holder_ready(exclusive, timeout=0.5)
+        _stop_holder(shared2)
+        assert _holder_ready(exclusive)
+        assert exclusive.stdout.readline().strip() == "ACQUIRED"
+    finally:
+        for proc in holders:
+            _stop_holder(proc)

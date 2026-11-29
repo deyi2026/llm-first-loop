@@ -3341,7 +3341,7 @@ def _full_test_target_for_command(workdir: str, command: str) -> tuple[str, str]
 
 # Pin the deployed policy's official gate bytes, not a candidate-writable Git ref.
 # If the gate changes, the old strict admission remains until the new pin is reviewed.
-_OFFICIAL_R9_GATE_SHA256 = "4d345899573b717e4b385be6007c303721a376ef311e392fcdf615bcd6c4949e"
+_OFFICIAL_R9_GATE_SHA256 = "0b5d2b55ecb680071852e651b476c751e1795001e1e20cce14174f02c0f625f7"
 
 
 def _direct_r9_check_evidence(workdir: str, command: str) -> dict[str, str] | None:

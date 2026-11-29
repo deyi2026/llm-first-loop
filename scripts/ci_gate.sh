@@ -89,9 +89,36 @@ ci_acquire_holder() {
   shift
   CI_LOCK_ACK="$(mktemp /tmp/r9-resource.XXXXXX)"
   python3 -u - "$$" "$mode" "$@" > "$CI_LOCK_ACK" 2>&1 <<'CI_LOCK_PY' &
-import fcntl, os, sys, time
+import fcntl, os, stat, sys, time
 parent, mode = int(sys.argv[1]), sys.argv[2]
-files = [open(path, "a+") for path in sys.argv[3:]]
+
+def open_lock(path):
+    # flock on local POSIX filesystems needs no write access to an existing
+    # inode. Keep the same shared Git-common-dir locks across worktrees.
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        try:
+            fd = os.open(path, flags)
+        except FileNotFoundError:
+            # Fresh checkouts may create their own locks with the existing
+            # umask. Read-only linked trees need Host-provisioned shared locks.
+            # Never fall back to a per-worktree lock or widen the sandbox.
+            try:
+                fd = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o666)
+            except FileExistsError:
+                fd = os.open(path, flags)
+    except (PermissionError, FileNotFoundError):
+        sys.exit("R9 shared lock unavailable; Host must provision readable lock: " + path)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("R9 shared lock is not a single-link regular file: " + path)
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+files = [open_lock(path) for path in sys.argv[3:]]
 lock = fcntl.LOCK_SH if mode == "shared" else fcntl.LOCK_EX
 deadline = time.monotonic() + 3600
 while os.getppid() == parent:
