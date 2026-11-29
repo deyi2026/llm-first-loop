@@ -1,0 +1,32 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261129-continuity-display-projection",
+  "summary": "Bound Web continuity polling memory using existing segment display projection, preserving canonical recovery facts and source revision checks.",
+  "components": [
+    {
+      "component_id": "continuity-display-projection",
+      "paths": [
+        "src/llm_loop/event_log/store.py",
+        "src/llm_loop/event_log/usage_projection.py",
+        "src/llm_loop/web/continuity_view.py",
+        "tests/unit/test_continuity_event_projection.py",
+        "tests/web/test_product_surface.py",
+        "docs/governance/submissions/20261129-continuity-display-projection.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "Existing EventStore segment projection and Web continuity scalar cache",
+      "disposition": "Reuse existing bounded segment cache, source stamps and single-flight build lock. Continuity display reads only required event types and compact payload fields; keep cross-run external job lifecycle, terminal model answer detection, checkpoint choice and tool execution states through existing pure fold. Canonical read and execution recovery unchanged; unstable layout fallback streams canonical matching rows and projects before retention.",
+      "evidence": [
+        "Gen465 Web PID67107 after successful four-service deployment still ~100% CPU and ~4.9GiB RSS. Official SIGUSR1 Python stacks showed continuity_facts -> read_cached and session_stats -> usage_projection._scan; largest session event log 336.4MiB/34 segments.",
+        "27 focused unit/Web tests PASS (including canonical equality, legacy escaped/list-pair metadata, prior-run external job, terminal answer, sealed segment reuse, fallback, delete invalidation and 8-session polling). Ruff PASS.",
+        "Synthetic 32.079MiB event log: same continuity result; canonical peak32.547MiB, compact cold0.285MiB, hot0.004MiB; cold time0.0415s vs0.0477s, hot0.0002s. Synthetic not live CPU/RSS acceptance.",
+        "Final source Pyright 0 errors after explicit reader return type; same 27 tests re-run PASS.",
+        "Independent full_test review subagent_127c5878b3a8 returned REVISE P0=0 P1=1 P2=2 on the earlier candidate. Canonical read() directly delegates to _read_matching and retains retraction declarations and original messages; display-only projection preserves that raw replay contract. Added explicit fallback comment and four parity cases across legacy/segmented and stable/fallback reads, with escaped markers, nonempty boundary payloads, whitespace checkpoint tails, tool calls, interrupted/absent metadata and retracted terminal model answer. Focused regression 19 passed, 4 deselected; Ruff clean. Final independent review and full R9 still required."
+      ],
+      "verification_level": "Focused tests and synthetic allocation benchmark passed; independent review, original full R9, remote CI and live performance acceptance pending.",
+      "model_evidence_veto_recovery_exit": "Display only, no authority or re-execution. Unknown/changed source layouts retain canonical fallback. No transcript deletion or modification; no provider route or recovery decision changes.",
+      "rollback_route": "Protected revert of these paths; canonical read_cached remains available; no migration."
+    }
+  ],
+  "declarations": []
+}

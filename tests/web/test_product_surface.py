@@ -167,14 +167,14 @@ def test_continuity_poll_eight_sessions_reuses_scalar_projection(
     for sid in sessions:
         events.append(sid, "request.meta", {"model": "m"})
         events.append(sid, "llm.partial_checkpoint", {"text_chars": 1})
-    original = events.read_cached
+    original = events.read_continuity_events_for_display
     calls = []
 
     def counted(sid):
         calls.append(sid)
         return original(sid)
 
-    monkeypatch.setattr(events, "read_cached", counted)
+    monkeypatch.setattr(events, "read_continuity_events_for_display", counted)
     client = _client(engine)
     for _ in range(3):
         for sid in sessions:
