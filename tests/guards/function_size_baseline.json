@@ -1,6 +1,6 @@
 {
   "_meta": {
-    "head_commit": "0d1febf8e",
+    "head_commit": "3b2c82946",
     "head_compare": true,
     "ratchet": "only-decrease",
     "schema": 2,
@@ -1087,6 +1087,7 @@
       "src/llm_loop/methods/evidence_report.py": "Method census/declaration 离线普查命令，仅按用户显式 --output 参数生成一次性报告工件（mkdir+write_text 单点），不承载运行态恢复 SoT（F批整合经全量R9 tier0 守卫暴露后补登记）。",
       "src/llm_loop/methods/learning_plane.py": "learning admission heartbeat：观测信号（state/reason/queued 节拍，20s 节流，tmp+os.replace 原子写，fail-open debug 日志），不承载恢复态 payload，非 durable SoT（同 learning_runtime.py lockfile 先例）。",
       "src/llm_loop/realtime/keyframe_pipeline.py": "实时关键帧缓存：由会话事件流可重建的派生工件（write_bytes 直写），丢失/截断只影响一次回放体验，不作为 durable 恢复 SoT；登记为豁免而非 surface，避免把可重建缓存误报成需要 fsync 栅栏的持久层。",
+      "src/llm_loop/runtime/audit_health.py": "Bounded runtime audit-access probe only: writes synthetic receipt.tmp inside a unique temporary directory, renames and removes it; trace append-open writes no existing log payload. Temporary probe artifacts are not runtime recovery state, audit evidence, or authority; actual durable journal writes remain separately registered.",
       "src/llm_loop/skills/loader.py": "P1-5 技能完整性清单：人工审批入口（scripts/approve_skills.py）生成的审批工件，不是运行态恢复 SoT；覆盖写非原子，但清单损坏/不可解析时加载器按缺失处理并 fail-closed（LFL_SKILLS_REQUIRE_MANIFEST=1 时拒载），不依赖本文件恢复任何会话状态。",
       "src/llm_loop/terminal/editor.py": "Explicit external-editor scratch draft only; removed on return, never conversation or runtime evidence authority.",
       "src/llm_loop/terminal/records.py": "Explicit user export creates a new destination exclusively; original session is read-only and remains authority.",
@@ -1197,10 +1198,10 @@
     "src/llm_loop/resources/lfrt_runtime.py::parse_lfrt_status": 122,
     "src/llm_loop/resources/vendor_adapters/minimax.py::map_token_plan_remains_response": 130,
     "src/llm_loop/runtime/doctor.py::inspect_first_use": 189,
-    "src/llm_loop/runtime/service_control.py::_run_physical_restart_once": 140,
+    "src/llm_loop/runtime/service_control.py::_run_physical_restart_once": 131,
     "src/llm_loop/runtime/service_control.py::compose_lifecycle_evidence_view": 101,
     "src/llm_loop/runtime/service_control.py::compose_service_identity_view": 94,
-    "src/llm_loop/runtime/service_control.py::run_action_worker": 287,
+    "src/llm_loop/runtime/service_control.py::run_action_worker": 278,
     "src/llm_loop/semantic_logic/rules.py::_evaluate_predicate_evaluate": 169,
     "src/llm_loop/semantic_logic/rules.py::_evaluate_version_assess": 190,
     "src/llm_loop/semantic_logic/serialization.py::_fact_graph_from_dict": 143,
@@ -1296,7 +1297,7 @@
     "src/llm_loop/llm/client.py::_stream_openai": 538,
     "src/llm_loop/runtime/service_control.py::main": 555,
     "src/llm_loop/subagent/runner.py::_execute_subagent": 603,
-    "src/llm_loop/subagent/runner.py::start": 389,
+    "src/llm_loop/subagent/runner.py::start": 394,
     "src/llm_loop/tools/builtin/browser_perceive.py::execute": 350,
     "src/llm_loop/web/routes.py::chat_stream": 373,
     "src/llm_loop/core/lane_main_write_guard.py::_git_verbs": 459

@@ -1,0 +1,78 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261129-spawn-audit-health",
+  "summary": "Bounded actual audit-write health probe, fail-closed subagent admission and managed release preflight. No new permission authority or sandbox relaxation.",
+  "components": [
+    {
+      "component_id": "audit-health-runtime-admission",
+      "paths": [
+        "src/llm_loop/runtime/audit_health.py",
+        "src/llm_loop/runtime/launch.py",
+        "src/llm_loop/runtime/manifest.py",
+        "src/llm_loop/runtime/service_control.py",
+        "src/llm_loop/runtime/unified_release.py",
+        "src/llm_loop/subagent/runner.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "Existing SubAgentRunner, service-control and unified-release admission",
+      "disposition": "Reuse existing audit receipt paths and service identity; check real temporary receipt create/rename/remove before allocating a child or publishing a new desired generation. Explicit unhealthy manifest prevents successful deployment status.",
+      "evidence": [
+        "Mac service logs recorded EPERM under data/audit/tool_execution; isolated sandbox experiment reproduced EPERM in direct and detached restricted processes, while trusted probe succeeded.",
+        "Independent incremental review subagent_c65d82737f6d qualification PASS for executable candidate 7bd23e8b1df0; full R9 job-20e7b08601c948cb84fe exit 0."
+      ],
+      "verification_level": "Executable candidate reviewed and full R9 passed; production audit and concurrent spawn acceptance pending managed deployment.",
+      "model_evidence_veto_recovery_exit": "A failed required audit probe denies admission; do not create phantom child handles or publish a new desired generation. Recovery requires actual writable trusted service context, not disabled audit or fabricated PASS. Optional trace degradation is reported separately.",
+      "rollback_route": "Protected corrective revision; retain audit protection and fail-closed behavior; do not force restart or broaden permissions.",
+      "declaration_id": "reuse-audit-admission"
+    },
+    {
+      "component_id": "audit-health-regression-and-declaration",
+      "paths": [
+        "docs/governance/submissions/20261129-spawn-audit-health.json",
+        "tests/guards/function_size_baseline.json",
+        "tests/test_write_scope_spawn.py",
+        "tests/unit/test_audit_write_health.py",
+        "tests/unit/test_service_control_status_views_and_coverage.py",
+        "tests/unit/test_service_control_two_phase_restart.py",
+        "tests/unit/test_unified_release_four.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "Existing regression suites and architecture submission checker",
+      "disposition": "Cover real temporary journal initialization, EPERM, restart and release denial/recovery; register synthetic temporary probe writes as non-durable only, without changing durable audit authority.",
+      "evidence": [
+        "92 targeted tests passed after fixing the old __new__ fixture; final executable candidate full R9 17561 parallel tests passed, WebUI 754, serial gates passed.",
+        "This manifest describes the existing reviewed executable candidate and does not alter executable code or test assertions."
+      ],
+      "verification_level": "Existing executable R9 and independent review; exact A.5 coverage and updated candidate delivery gates required.",
+      "model_evidence_veto_recovery_exit": "Any actual audit failure or failed required check remains blocking; no test skipping or baseline relaxation of durable journal writes.",
+      "rollback_route": "Correct declaration or tests through normal protected revision."
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "reuse-audit-admission",
+      "g1": {
+        "necessity": "Audit directory EPERM can prevent child start and contaminate detached service workers; preflight avoids allocating unrecoverable work or publishing an unhealthy generation."
+      },
+      "g2": {
+        "authority_owner": "Existing trusted runtime, audit journal, SubAgentRunner and unified-release generation CAS",
+        "relationship": "reuse",
+        "non_duplication": "No new permission grant, state authority, approval channel or audit store; health probe is transient evidence only."
+      },
+      "g3": {
+        "model_evidence": [
+          "Independent GLM-5.3-Flash review subagent_c65d82737f6d PASS; prior review chain retained.",
+          "Actual Mac sandbox inheritance experiment and full R9 job-20e7b08601c948cb84fe exit 0 for 7bd23e8b1df0."
+        ],
+        "recovery_or_reason": "Fail closed on required audit denial; retry only after trusted write health recovers. Production inheritance cause and recovery require actual service verification."
+      },
+      "g4": {
+        "rollback": "Protected corrective revision preserving audit security; coordinated deployment only after gates.",
+        "verification": [
+          "Exact changed-path A.5 check, required remote CI and protected merge.",
+          "After coordinated deployment verify four service identities and actual audit writes; exercise 1/4/8 concurrent subagents, denial and recovery without leaked slots."
+        ]
+      }
+    }
+  ]
+}

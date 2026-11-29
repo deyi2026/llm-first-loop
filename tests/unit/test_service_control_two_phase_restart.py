@@ -445,3 +445,25 @@ def test_feishu_restart_waits_for_requester_even_with_idle_heartbeat(
     final = store.read_action(action.action_id)
     assert final is not None and final.status == "succeeded"
     assert (tmp_path / "marker.txt").read_text().strip() == "target=feishu"
+
+
+def test_audit_write_preflight_blocks_before_physical_restart(tmp_path, fast_waits, monkeypatch):
+    from llm_loop.runtime import audit_health
+
+    store = ManagedServiceDeploymentStore(tmp_path / "data")
+    _record_target_script(tmp_path)
+    deployment = _git_deployment(tmp_path)
+    _write_verify_head(tmp_path, deployment)
+    store.compare_and_swap(deployment, expected_generation=0)
+    action = store.accept_restart(target="web", expected_generation=1, requester_session_id="session-A")
+    monkeypatch.setattr(audit_health, "probe_audit_write", lambda *_args, **_kw: {
+        "ok": False, "stage": "tool_execution_atomic_write", "errno": 1,
+        "error_type": "PermissionError",
+    })
+    rc = run_action_worker(store, action.action_id)
+    assert rc != 0
+    final = store.read_action(action.action_id)
+    assert final is not None and final.status == "failed"
+    assert "audit_write_unavailable" in final.detail
+    assert final.stage_fact == "not_started"
+    assert not (tmp_path / "marker.txt").exists()

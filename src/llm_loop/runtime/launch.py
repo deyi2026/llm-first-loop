@@ -14,7 +14,9 @@ from __future__ import annotations
 import argparse
 import runpy
 import sys
+from pathlib import Path
 
+from .audit_health import probe_audit_write
 from .identity import check_identity
 from .manifest import build_manifest, write_manifest
 from .resolver import apply_to_environ, legacy_env_snapshot, resolve_effective
@@ -92,6 +94,7 @@ def main(argv: list[str] | None = None) -> int:
     apply_to_environ(ec)
     # R3: 启动即写 manifest（身份 + 配置指纹 + providers source/effective hashes 的唯一事实源）
     manifest = build_manifest(args.service, ec, report)
+    manifest["audit_write_health"] = probe_audit_write(Path(report.data_dir) / "audit")
     mf_path = write_manifest(manifest, report.data_dir)
     print(f"[runtime-launch] manifest: {mf_path} "
           f"config_hash={manifest['config_hash'][:12]}", file=sys.stderr)

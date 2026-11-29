@@ -1946,6 +1946,11 @@ class SubAgentRunner:
                 self.max_iterations if max_rounds is None else max(1, int(max_rounds)),
                 3,
             )
+        from llm_loop.runtime.audit_health import audit_failure_detail, probe_audit_write
+
+        audit = probe_audit_write(self._audit_dir(), tool_root=self._tool_journal.result_root)
+        if not audit["ok"]:
+            return self._start_failure_result(depth, audit_failure_detail(audit))
         if inherit:
             context = self._inherit_parent_context(context)
         reserved = self._reserve_background_child(parent_sid, depth)

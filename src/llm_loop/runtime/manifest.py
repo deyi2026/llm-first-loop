@@ -423,6 +423,9 @@ def write_runtime_manifest(service: str, data_dir: str | Path | None = None) -> 
         ec = resolve_effective(service)
         manifest = build_manifest(service, ec, report)
         target_data_dir = data_dir or report.data_dir
+        from .audit_health import probe_audit_write
+
+        manifest["audit_write_health"] = probe_audit_write(Path(target_data_dir) / "audit")
         from .knowledge_health import (
             ensure_knowledge_baseline,
             inspect_knowledge_health,

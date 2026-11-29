@@ -19,6 +19,8 @@ from unittest import mock
 import pytest
 
 from llm_loop.core.run_context import current_write_scope
+from llm_loop.core.session import SessionStore
+from llm_loop.core.tool_execution_journal import ToolExecutionJournal
 from llm_loop.core.write_scope import WriteScope, parse_write_scope
 from llm_loop.subagent.runner import SubAgentResult, SubAgentRunner
 from llm_loop.tools.builtin.spawn_subagent import SpawnSubAgentTool
@@ -80,10 +82,17 @@ def _set_parent_scope(scope, tokens) -> None:
     tokens.append(current_write_scope.set(scope))
 
 
-def _async_probe_runner(record: list):
+def _async_probe_runner(record: list, tmp_path):
     """start() 异步路径最小构造：探针记录 worker 线程内看到的 write scope."""
     r = SubAgentRunner.__new__(SubAgentRunner)
     r.registry = _FakeRegistry()
+    # Keep the real audit probe enabled with the same journal layout as __init__.
+    r.session_store = SessionStore(tmp_path / "sessions")
+    r._tool_journal = ToolExecutionJournal(
+        event_store=r.session_store.event_store,
+        result_root=tmp_path / "audit" / "tool_execution",
+        session_store=r.session_store,
+    )
     r.max_depth = 3
     r.llm = object()
     r._llm_resolver = None
@@ -225,9 +234,9 @@ class TestIllegalStructureParamError:
 
 
 class TestOverflowRefused:
-    def test_start_refuses_before_reserving_child(self, ws_tokens):
+    def test_start_refuses_before_reserving_child(self, ws_tokens, tmp_path):
         record: list = []
-        r, _ = _async_probe_runner(record)
+        r, _ = _async_probe_runner(record, tmp_path)
         parent = parse_write_scope({"paths": ["src/a/**"]})
         _set_parent_scope(parent, ws_tokens)
         child_req = parse_write_scope({"paths": ["src/a/**", "src/b/**"]})
@@ -276,10 +285,10 @@ class TestOverflowRefused:
 
 
 class TestParentFullChildWins:
-    def test_start_child_constraint_effective_async(self, ws_tokens):
+    def test_start_child_constraint_effective_async(self, ws_tokens, tmp_path):
         _set_parent_scope(None, ws_tokens)
         record: list = []
-        r, sid = _async_probe_runner(record)
+        r, sid = _async_probe_runner(record, tmp_path)
         child_req = parse_write_scope({"paths": ["src/x/**"]})
         with _no_grant():
             started = r.start(task="受限写", required_write_scope=child_req)
@@ -292,11 +301,11 @@ class TestParentFullChildWins:
         # 主线程父 scope 不受 child 线程注入影响（copy_context 隔离 + 无泄漏）
         assert current_write_scope.get() is None
 
-    def test_start_undeclared_inherits_parent_async(self, ws_tokens):
+    def test_start_undeclared_inherits_parent_async(self, ws_tokens, tmp_path):
         parent = parse_write_scope({"paths": ["src/a/**"]})
         _set_parent_scope(parent, ws_tokens)
         record: list = []
-        r, _ = _async_probe_runner(record)
+        r, _ = _async_probe_runner(record, tmp_path)
         with _no_grant():
             started = r.start(task="继承写域")
         assert started["accepted"] is True, started
@@ -415,10 +424,10 @@ def _scope_names(value) -> set:
 class TestP1aToolSurface:
     """受限写域 → child 工具面**保留** execute_command（P1-a 口径；P1-b 剔除口径已作废）。"""
 
-    def test_t17_async_start_restricted_child_keeps_execute_command(self, ws_tokens):
+    def test_t17_async_start_restricted_child_keeps_execute_command(self, ws_tokens, tmp_path):
         _set_parent_scope(None, ws_tokens)
         record: list = []
-        r, sid = _async_probe_runner(record)
+        r, sid = _async_probe_runner(record, tmp_path)
         child_req = parse_write_scope({"paths": ["src/x/**"]})
         with _no_grant():
             started = r.start(task="受限写", required_write_scope=child_req)
@@ -457,10 +466,10 @@ class TestP1aToolSurface:
             "未受限 child 的同步结果不得声称写侧闸生效"
         )
 
-    def test_t19_undeclared_write_scope_keeps_execute_command(self, ws_tokens):
+    def test_t19_undeclared_write_scope_keeps_execute_command(self, ws_tokens, tmp_path):
         _set_parent_scope(None, ws_tokens)
         record: list = []
-        r, _ = _async_probe_runner(record)
+        r, _ = _async_probe_runner(record, tmp_path)
         with _no_grant():
             started = r.start(task="未声明写域")
         assert started["accepted"] is True, started
@@ -470,20 +479,20 @@ class TestP1aToolSurface:
             "未受限 child 的回执不得声称写侧闸生效（P2-2：回执不得超额声明）"
         )
 
-    def test_t20_parent_declared_child_inherits_and_keeps_execute_command(self, ws_tokens):
+    def test_t20_parent_declared_child_inherits_and_keeps_execute_command(self, ws_tokens, tmp_path):
         parent = parse_write_scope({"paths": ["src/a/**"]})
         _set_parent_scope(parent, ws_tokens)
         record: list = []
-        r, _ = _async_probe_runner(record)
+        r, _ = _async_probe_runner(record, tmp_path)
         with _no_grant():
             started = r.start(task="继承父写域")
         assert started["accepted"] is True, started
         assert "execute_command" in started["tool_scope"]
 
-    def test_t21_declared_tools_with_execute_command_is_kept_not_refused(self, ws_tokens):
+    def test_t21_declared_tools_with_execute_command_is_kept_not_refused(self, ws_tokens, tmp_path):
         _set_parent_scope(None, ws_tokens)
         record: list = []
-        r, _ = _async_probe_runner(record)
+        r, _ = _async_probe_runner(record, tmp_path)
         child_req = parse_write_scope({"paths": ["src/x/**"]})
         with _no_grant():
             started = r.start(
@@ -496,22 +505,22 @@ class TestP1aToolSurface:
         assert "execute_command" in scope
         assert "read_file" in scope
 
-    def test_t22_explicit_readonly_scope_keeps_tool_surface(self, ws_tokens):
+    def test_t22_explicit_readonly_scope_keeps_tool_surface(self, ws_tokens, tmp_path):
         """显式只读写域：工具面保留（命令能力在），写侧由命令族闸拦截。"""
         _set_parent_scope(None, ws_tokens)
         record: list = []
-        r, _ = _async_probe_runner(record)
+        r, _ = _async_probe_runner(record, tmp_path)
         readonly = parse_write_scope({"paths": [], "mode": "allow"})
         with _no_grant():
             started = r.start(task="显式只读", required_write_scope=readonly)
         assert started["accepted"] is True, started
         assert "execute_command" in started["tool_scope"]
 
-    def test_t23_full_surface_is_materialized_with_execute_command(self, ws_tokens):
+    def test_t23_full_surface_is_materialized_with_execute_command(self, ws_tokens, tmp_path):
         """P1-a：全量面保持全量（含 execute_command），不被写域裁窄。"""
         _set_parent_scope(None, ws_tokens)
         record: list = []
-        r, _ = _async_probe_runner(record)
+        r, _ = _async_probe_runner(record, tmp_path)
         child_req = parse_write_scope({"paths": ["src/x/**"]})
         with _full_grant():
             started = r.start(task="全量面物化", required_write_scope=child_req)
@@ -539,7 +548,6 @@ class TestRunnerToGateIntegration:
 
     def test_child_command_outside_scope_is_rejected_and_not_executed(self, tmp_path, ws_tokens):
         from llm_loop.core.run_context import current_session_id, current_workspace_root
-        from llm_loop.core.session import SessionStore
         from llm_loop.event_log.store import EventStore
         from llm_loop.llm.client import LLMResponse
         from llm_loop.subagent.runner import SubAgentRunner
