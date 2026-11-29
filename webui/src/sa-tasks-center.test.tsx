@@ -188,6 +188,21 @@ describe("筛选按真实字段", () => {
     expect(screen.getAllByTestId("task-row").length).toBe(4);
   });
 
+  it("同一任务的后续协助项命中当前会话时，不被首条无关协助项遮蔽", async () => {
+    await mountTasks();
+    const snapshot = board();
+    const channel = snapshot.channel as { help_items: unknown[] };
+    channel.help_items = [
+      { id: "other", need: "info", topic: "无关请求", to_session: "cur-2", lane_id: "l-unbound" },
+      { id: "mine", need: "block", topic: "当前会话需要处理", to_session: "cur-1", lane_id: "l-unbound" },
+    ];
+    act(() => h.push(snapshot));
+    fireEvent.click(screen.getByTestId("tasks-filter-mine"));
+    const rows = screen.getAllByTestId("task-row");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toHaveTextContent("当前会话需要处理");
+  });
+
   it("筛选无结果时显示空态而非静默空白", async () => {
     await mountTasks();
     act(() => {

@@ -58,11 +58,14 @@ def dispatch_operation_id() -> str:
     return ""
 
 
-def register_dispatch_job(job_id: str, command: str, workspace: str) -> bool:
+def register_dispatch_job(job_id: str, command: str, workspace: str) -> bool | None:
+    """None: no CI registration requested; False: CI binding rejected."""
     binding = current_dispatch_binding.get()
-    if binding and dispatch_operation_id() and binding[0][3] is not None:
-        return binding[0][3](job_id, command, workspace)
-    return False
+    if not binding or binding[0][3] is None:
+        return None
+    if not dispatch_operation_id():
+        return False
+    return binding[0][3](job_id, command, workspace)
 
 
 # CR-R1.1（审查项7）: 当前 LLM 轮次（engine run 循环每轮 set；cognitive

@@ -1109,6 +1109,56 @@ def test_real_ci_red_and_hold_resume_only_original_owner(tmp_path, build_test_en
     assert settle_pending_ci(queue, restarted, engine.workspace_root) == []
 
 
+@pytest.mark.parametrize(
+    ("mode", "expected", "calls"),
+    [("ordinary", "wait", 0), ("non_ci", "wait", 0),
+     ("stale", "hold", 0), ("declined", "hold", 1),
+     ("error", "hold", 1), ("registered", "registered", 1)],
+)
+def test_background_job_receipt_distinguishes_ci_binding(tmp_path, monkeypatch, caplog, mode, expected, calls):
+    from llm_loop.core.run_context import (
+        current_dispatch_binding,
+        current_run_generation,
+        current_session_id,
+    )
+    from llm_loop.tools.builtin.execute_command import ExecuteCommandTool
+    from llm_loop.tools.builtin.job_registry import JobRegistry
+
+    registry = JobRegistry()
+    monkeypatch.setattr(JobRegistry, "_instance", registry)
+    invoked = []
+
+    def register(job_id, command, workspace):
+        invoked.append((job_id, command, workspace))
+        if mode == "error":
+            raise RuntimeError("test registration failure")
+        return mode == "registered"
+
+    sid = "receipt-worker"
+    binding = None if mode == "ordinary" else [
+        (sid, "old" if mode == "stale" else "current", "op", None if mode == "non_ci" else register)
+    ]
+    st = current_session_id.set(sid)
+    gt = current_run_generation.set("current")
+    bt = current_dispatch_binding.set(binding)
+    try:
+        result = ExecuteCommandTool(timeout_s=15).execute(
+            command="echo receipt-test", workdir=str(tmp_path), run_in_background=True,
+        )
+        assert result.status.name == "SUCCESS", result.content
+        assert len(invoked) == calls
+        assert ("CI自动接续登记HOLD" in result.content) == (expected == "hold")
+        assert ("CI观察任务已登记自动接续" in result.content) == (expected == "registered")
+        assert ("wait(seconds=120" in result.content) == (expected == "wait")
+        assert ("job_output(job_id=" in result.content) == (expected == "wait")
+        assert ("CI continuation registration" in caplog.text) == (expected == "hold")
+    finally:
+        registry.cancel_session(sid)
+        current_dispatch_binding.reset(bt)
+        current_run_generation.reset(gt)
+        current_session_id.reset(st)
+
+
 def test_ci_registration_refuses_wrong_command_scope_and_duplicate(tmp_path):
     from llm_loop.web.coordinator_ci import ci_wait_spec, registration_callback
 

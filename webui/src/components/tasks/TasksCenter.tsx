@@ -131,20 +131,22 @@ export function TasksCenter({ onNavigate }: { onNavigate?: () => void } = {}) {
 
   // 帮助项索引：lane_id → 阻塞/协助原因（仅真实字段）。
   const helpByLane = useMemo(() => {
-    const map = new Map<string, HelpItem>();
+    const map = new Map<string, HelpItem[]>();
     const items = data?.channel?.help_items;
     if (Array.isArray(items)) {
       for (const h of items) {
-        if (h && typeof h.lane_id === "string" && h.lane_id && !map.has(h.lane_id)) {
-          map.set(h.lane_id, h);
+        if (h && typeof h.lane_id === "string" && h.lane_id) {
+          const group = map.get(h.lane_id);
+          if (group) group.push(h);
+          else map.set(h.lane_id, [h]);
         }
       }
     }
     return map;
   }, [data]);
 
-  // 本工作区可达性判定（字段真实）：绑定 session 出现在当前会话 store 中 = 本工作区；
-  // 不在 = 跨工作区（scope 热修复部署验证前禁用导航，明示原因）。
+  // Only allow navigation to a session present in the current list. Absence
+  // is not proof of a foreign workspace (the list may be incomplete/stale).
   const knownSessionIds = useMemo(
     () => new Set(sessions.map((s) => s.session_id)),
     [sessions],
@@ -155,18 +157,15 @@ export function TasksCenter({ onNavigate }: { onNavigate?: () => void } = {}) {
     return list.filter((l) => l.status !== "merged" && l.status !== "closed" && l.status !== "abandoned");
   }, [data]);
 
+  const relevantHelp = useCallback(
+    (h: HelpItem): boolean =>
+      (h.need === "block" || h.need === "info") &&
+      (!h.to_session || h.to_session === currentId),
+    [currentId],
+  );
   const isMine = useCallback(
-    (laneId: string): boolean => {
-      const h = helpByLane.get(laneId);
-      if (!h) return false;
-      // 设计 §2「待我处理」字段严格口径：need=block|info 且 to_session 为空
-      // 或等于当前会话（review P2-4：need 条件不可省——广播类 info 也算
-      // 待我处理，但与本用户无关的 to_session 定向项不算）
-      const needRelevant = h.need === "block" || h.need === "info";
-      const sessionMatches = !h.to_session || h.to_session === currentId;
-      return needRelevant && sessionMatches;
-    },
-    [helpByLane, currentId],
+    (laneId: string): boolean => (helpByLane.get(laneId) ?? []).some(relevantHelp),
+    [helpByLane, relevantHelp],
   );
 
   const visibleLanes = useMemo(() => {
@@ -312,9 +311,10 @@ export function TasksCenter({ onNavigate }: { onNavigate?: () => void } = {}) {
         ) : (
           visibleLanes.map((lane) => {
             const bound = sessionByLane.get(lane.lane_id);
-            const help = helpByLane.get(lane.lane_id);
+            const helpItems = helpByLane.get(lane.lane_id) ?? [];
+            const help = helpItems.find(relevantHelp) ?? helpItems[0];
             const boundAndKnown = bound !== undefined && knownSessionIds.has(bound.session_id);
-            const boundForeign = bound !== undefined && !knownSessionIds.has(bound.session_id);
+            const boundUnconfirmed = bound !== undefined && !knownSessionIds.has(bound.session_id);
             const canOpen = bound !== undefined && !duplicateLanes.has(lane.lane_id) && boundAndKnown;
             const goalLabel = lane.goal_id || "未关联 Goal";
             return (
@@ -356,8 +356,8 @@ export function TasksCenter({ onNavigate }: { onNavigate?: () => void } = {}) {
                     title={
                       duplicateLanes.has(lane.lane_id)
                         ? "多会话绑定冲突，需人工处理"
-                        : boundForeign
-                          ? "跨工作区会话：待 scope 热修复部署验证后开放"
+                        : boundUnconfirmed
+                          ? "当前会话列表未确认该绑定（可能跨工作区），暂不开放导航"
                           : bound === undefined
                             ? "该任务未绑定会话"
                             : "打开绑定会话"

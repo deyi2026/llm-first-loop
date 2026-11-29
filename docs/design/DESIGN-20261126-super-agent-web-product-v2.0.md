@@ -58,8 +58,9 @@ coordinationBoard 模块管理），零新增轮询、零新增账本、零新�
 - 「完成」计数：快照无「任务完成」字段，**不显示**「完成」计数（仅有合并 merged
   状态可作已收敛证据）——宁可少一项也不伪造。最终计数集合：活跃 lane / 待协助 /
   阻塞 / 合并队列 / 待人工决策，五类，全部有真实字段来源。
-- 「待我处理」= help_items 中 need=block|info 且 to_session 为空或等于当前会话，
-  或 help 指向我所在 workspace——严格按字段，不做启发式猜测。
+- 「待我处理」= help_items 中至少一条 need=block|info 且 to_session 为空或等于当前会话。
+  当前快照没有 help workspace 字段，因此不按 workspace 扩展匹配；同 lane 多条 help 逐条判断，
+  优先显示匹配当前会话的协助项，不做启发式猜测。
 - 跨 workspace 禁用：检测方式为「当前 workspace 与任务 workspace 不一致且 scope
   热修复未部署」→ 按钮禁用 + tooltip 说明原因；scope 修复部署后此限制自动解除
   （判定字段来自快照，无需本组件维护开关）。
@@ -122,9 +123,14 @@ P1 期间 P0 表现：能力未就绪占位，不伪造。
 ## 7. 明确非目标
 
 - 不做百分比进度；不做全局汇总指标（无跨 workspace 证据）；不新增后端端点；
-- 不改动 EvolutionPanel.tsx（lane-5b063995 owner 域）、routes.py/human_turn_queue/
-  queue_recovery（lane-654037a3 owner=90c63e89 域）、model_roles/factory
+- 不改动 EvolutionPanel.tsx（lane-5b063995 owner 域）、model_roles/factory
   （lane-b6fd24e1 主筹域）；
+- 原 P0 阶段不改 routes.py/human_turn_queue/queue_recovery 的限制，在本次 CI 接续集成中
+  仅对服务端 accepted Run 绑定、原子接续及既有 /ci-continue 接线解除。旧 scope lane-654037a3
+  已关闭并重登记为 lane-6ff5d250，后者因 PR134（fc20833bf）完整吸收 scope 修复而关闭。
+  唯一正式交付 lane-9ffe29f0（owner=83179e63-a587-4572-b471-aab9a38ce37e）已声明三文件，
+  原 owner 于 2026-11-29 23:01:04+08:00 通过 help_resolve 回执 13c7c19f74e3 确认归属、
+  范围授权及 ChatGPT 直接修订安排；保留 PR134 scope 语义，不扩大其他 owner 域。
 - 不在本 PR 实现 P1 短 Router。
 
 ## 2026-11-28 集成收口：受管启用与 CI 等待
@@ -138,7 +144,7 @@ P1 期间 P0 表现：能力未就绪占位，不伪造。
 
 ### CI终态自动接续（实际接线）
 
-- 经既有 coordinator token/role 授权的派工卡可显式提供 `ci_wait={repo,pr,base,head,timeout,interval}`。服务端规范化精确命令；Worker 用 `execute_command(argv=..., run_in_background=true)` 启动观察器。accepted Run 的真实 operation/generation、workspace 与命令必须匹配才登记；每卡一Job、每scope最多16项。工具回执明确已登记时结束Run，无需等待；登记失败为HOLD，不重启已启动Job。
+- 经既有 coordinator token/role 授权的派工卡可显式提供 `ci_wait={repo,pr,base,head,timeout,interval}`。服务端规范化精确命令；Worker 用 `execute_command(argv=..., run_in_background=true)` 启动观察器。accepted Run 的真实 operation/generation、workspace 与命令必须匹配才登记；每卡一Job、每scope最多16项。工具回执明确已登记时结束Run，无需等待；真实 CI 绑定登记失败为HOLD，不重启已启动Job。普通后台任务或无 ci_wait 的派工保留 wait/job_output 回执，不标 CI HOLD。
 - 复用 ExternalExecutionJournal 持久化 operation_id 与 command_sha256，重启仅采信同owner持久事实。复用 QueueServerFallback 既有tick（默认15s）有界读取已登记Job，无额外网络轮询/线程/模型。终态0/1/3及可证实孤儿HOLD通过同一队列事务创建一次性后续任务；取消或绑定不可证实不唤醒，过期记HOLD；disabled/无token暂停未来接续。已入队通知按既有队列取消规则处理。
 - `/ci-continue` 是既有token保护下的已登记事实查询/补触发入口，不接受调用方CI结果。自动接续只通知原owner重新核验真实CI/Goal/候选，不授予review/merge/Host权限；不伪造真人Schedule wake grant。
 - 验收使用真实Runner、EventStore、execute_command子进程、重启后的JobRegistry与真实队列，隔离观察器模拟0/1/3，真实GitHub网络结果尚需远端验收。

@@ -1331,12 +1331,11 @@ class ExecuteCommandTool:
             )
         ci_registration = ""
         try:
-            if register_dispatch_job(job_id, spec.command if spec.exec_argv is not None else spec.launch_command, str(workdir or "")):
+            registration = register_dispatch_job(job_id, spec.command if spec.exec_argv is not None else spec.launch_command, str(workdir or ""))
+            if registration is True:
                 ci_registration = "registered"
-            else:
-                # review 第六轮 P1：命令与卡片规范不匹配时 register 返回 False
-                # ——必须与异常同路径 HOLD（否则 CI-wait 卡既无 registered 也
-                # 无 hold_reason，静默搁浅无自动接续）
+            elif registration is False:
+                # Only a rejected CI binding is HOLD; ordinary jobs keep the wait hint.
                 ci_registration = "hold"
                 logging.getLogger(__name__).warning(
                     "CI continuation registration declined (command mismatch) for %s", job_id

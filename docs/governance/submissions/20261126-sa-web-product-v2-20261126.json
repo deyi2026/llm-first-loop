@@ -18,7 +18,8 @@
       "disposition": "modify",
       "evidence": [
         "保留原任务中心 8 路径补丁中的前端实现；最新基线 TypeScript 检查及 10 项任务中心测试已通过。共享 subscribeCoordinationBoard，不新增轮询；导航/审批复用现有入口。",
-        "最新集成工作树全量 Vitest 77 files / 764 tests passed；TypeScript exit0。"
+        "最新集成工作树全量 Vitest 77 files / 764 tests passed；TypeScript exit0。",
+        "同 lane 多条 help 逐条匹配当前会话，优先显示相关协助项；无 workspace 字段不扩大匹配。"
       ],
       "verification_level": "targeted+typecheck; final independent review/R9/CI pending",
       "model_evidence_veto_recovery_exit": "任一审查否决或远端 CI fail 即 revert 本分支提交并重走闸链；线性提交，回退路径确定。",
@@ -75,8 +76,7 @@
       "component_id": "sa-ci-terminal-observer",
       "paths": [
         "scripts/ci_terminal_wait.py",
-        "scripts/premerge_host.py",
-        "scripts/rule_presence_audit.py"
+        "scripts/premerge_host.py"
       ],
       "control_machinery": true,
       "owning_subsystem": "host-governance",
@@ -84,7 +84,6 @@
       "declaration_id": "sa-final-reuse",
       "evidence": [
         "Read-only exact PR/head/base and pinned workflow identity, bounded public API; terminal hint only; no scheduler lock I/O, no merge authority.",
-        "Existing rule_presence_audit.py change is only the final newline; no audit rule or executable behavior changed.",
         "Real subprocess + JobRegistry + production job_terminal predicate + existing authorized ScheduleTool: exit 0/1/3 each claimed exactly once; automatic CI registration remains pending.",
         "Automatic registration and existing fallback settlement wired; /ci-continue only checks registered facts. Worker receipt instructs end Run without polling. Public API access still subject to rate limit; observer exit is wake hint only."
       ],
@@ -129,7 +128,8 @@
       "evidence": [
         "Accepted-boundary queue claim CAS persists actual Run generation, trusted lifecycle holder carries operation to real JobRegistry; payload owner/generation never authorize resume. Atomic queue continuation+marker, frozen scope, no duplicate execution after poke failure or restart. Real Runner/EventStore/execute_command subprocess with fake LLM verified.",
         "Latest base 7040c5617: 199 targeted backend/architecture tests passed, including actual dispatch/job and restart continuation. No ratchet baseline increase.",
-        "Explicit authenticated CI card -> accepted Run -> exact observer command Job -> durable origin_operation_id and command hash -> existing bounded queue tick -> one original-owner continuation; no human wake grant fabricated; no merge authority. Disabled role pauses future settlement, cancelled/expired unprovable jobs HOLD."
+        "Explicit authenticated CI card -> accepted Run -> exact observer command Job -> durable origin_operation_id and command hash -> existing bounded queue tick -> one original-owner continuation; no human wake grant fabricated; no merge authority. Disabled role pauses future settlement, cancelled/expired unprovable jobs HOLD.",
+        "正式唯一 Lane lane-9ffe29f0，owner 83179e63-a587-4572-b471-aab9a38ce37e，help_resolve 13c7c19f74e3（2026-11-29T23:01:04+08:00）确认三文件范围与直接修订；旧 scope lane-654037a3/6ff5d250 已关闭，PR134 fc20833bf 已吸收原 scope 修复。普通后台任务与无 ci_wait 派工不进入 CI HOLD；真实 CI 拒绝/异常保持 HOLD。"
       ],
       "verification_level": "real subprocess integration + durable restart + negative tests; independent review pending",
       "model_evidence_veto_recovery_exit": "Claim mismatch, absent actual generation, unrelated Job, failed Job, uncertain persistence HOLD; continuation is wake hint only, no merge authority.",
