@@ -1,0 +1,754 @@
+{
+  "records": [
+    {
+      "file": "r1c1.png",
+      "sha256": "ce37867acce2d44be06afd12a3561de0526c2f77764fd4fd305e4ed96919a6a9",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            916,
+            978
+          ],
+          "code": "no_tag_found"
+        }
+      ],
+      "ok": false,
+      "code": "ALL_WINDOWS_FAILED",
+      "detail": "no_tag_found: no_tag_found @ border: border cell (1,1) is not dark: not a tag or grid misaligned"
+    },
+    {
+      "file": "r1c2.png",
+      "sha256": "67cc6851cb47c68ff72cb38c5a98c18a05d230c0e66c07196fe1f0346690b027",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            930,
+            980
+          ],
+          "code": "no_tag_found"
+        }
+      ],
+      "ok": false,
+      "code": "ALL_WINDOWS_FAILED",
+      "detail": "no_tag_found: no_tag_found @ border: border cell (2,1) is not dark: not a tag or grid misaligned"
+    },
+    {
+      "file": "r1c3.png",
+      "sha256": "1b9543583fb694eb95bb2c98141dffa12d6640b3682ef74c0c4b8a62c26f5e8c",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            920,
+            982
+          ],
+          "result": "decoded"
+        }
+      ],
+      "ok": true,
+      "target_index": 2,
+      "resolution": "unresolved",
+      "logical_id": null,
+      "q_xyzw": [
+        0.008472,
+        0.204612,
+        -0.000378,
+        0.978807
+      ],
+      "position_m_xyz": [
+        -0.00084,
+        6e-05,
+        0.24613
+      ],
+      "uncertainty": {
+        "k": 2.0,
+        "model": "reader-v1-rectified-pixel-first-order",
+        "translation_1sigma_m": {
+          "x": 0.0007624477451194915,
+          "y": 0.0008088279454555981,
+          "z": 0.00023012811408843563
+        },
+        "rotation_1sigma_deg": {
+          "x": 0.18672671909549207,
+          "y": 0.17618956109841882,
+          "z": 0.05601472901338833
+        },
+        "covariance_6x6": null,
+        "extensions": {}
+      },
+      "observation_json": {
+        "target_index": "2",
+        "logical_id": "None",
+        "resolution": "unresolved",
+        "pose": "{'position_m': \"{'x': '-0.0008443117287166123', 'y': '6.210193925377822e-05', 'z': '0.24612765384865218'}\", 'quaternion': \"{'x': '0.008471800753054358', 'y': '0.20461150164790776', 'z': '-0.0003782493175804626', 'w': '0.9788065278250052'}\", 'frame_ref': 'frame:ctp-probe/photo'}",
+        "uncertainty": "{'k': '2.0', 'model': 'reader-v1-rectified-pixel-first-order', 'translation_1sigma_m': \"{'x': '0.0007624477451194915', 'y': '0.0008088279454555981', 'z': '0.00023012811408843563'}\", 'rotation_1sigma_deg': \"{'x': '0.18672671909549207', 'y': '0.17618956109841882', 'z': '0.05601472901338833'}\", 'covariance_6x6': 'None', 'extensions': '{}'}",
+        "degradation_flag": "none",
+        "timestamp": "2026-11-28T16:15:30+08:00",
+        "reader_id": "reader-v1-probe",
+        "reader_version": "1.0.0",
+        "schema_version": "None",
+        "extensions": "{}"
+      }
+    },
+    {
+      "file": "r1c4.png",
+      "sha256": "97ad4184c4d67a51f15393e67d40fcd4a15ef31030bb76af9f05ff5b984c36c1",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            908,
+            984
+          ],
+          "code": "no_tag_found"
+        }
+      ],
+      "ok": false,
+      "code": "ALL_WINDOWS_FAILED",
+      "detail": "no_tag_found: no_tag_found @ border: border cell (8,2) is not dark: not a tag or grid misaligned"
+    },
+    {
+      "file": "r1c5.png",
+      "sha256": "ef0faac06b7220d9bb883df355fd9371aa646697b600fd7ce9927771015f0254",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            918,
+            982
+          ],
+          "code": "no_tag_found"
+        }
+      ],
+      "ok": false,
+      "code": "ALL_WINDOWS_FAILED",
+      "detail": "no_tag_found: no_tag_found @ border: border cell (2,1) is not dark: not a tag or grid misaligned"
+    },
+    {
+      "file": "r1c6.png",
+      "sha256": "c293e4ad7424e34ed21540791d402bcc07dcec43a2675b4cebc7c35c698667e6",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            902,
+            972
+          ],
+          "code": "no_tag_found"
+        }
+      ],
+      "ok": false,
+      "code": "ALL_WINDOWS_FAILED",
+      "detail": "no_tag_found: no_tag_found @ border: border cell (2,1) is not dark: not a tag or grid misaligned"
+    },
+    {
+      "file": "r2c1.png",
+      "sha256": "52637a358007fa0121122a4eb69115f8410665b55027debf6bd328090c36c3e6",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            912,
+            908
+          ],
+          "code": "no_tag_found"
+        }
+      ],
+      "ok": false,
+      "code": "ALL_WINDOWS_FAILED",
+      "detail": "no_tag_found: no_tag_found @ border: border cell (1,1) is not dark: not a tag or grid misaligned"
+    },
+    {
+      "file": "r2c2.png",
+      "sha256": "e617bb2335f8fce4050fa7994b991c605226f6dd2aa9308895e7bfbcc245ce69",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            922,
+            906
+          ],
+          "code": "no_tag_found"
+        }
+      ],
+      "ok": false,
+      "code": "ALL_WINDOWS_FAILED",
+      "detail": "no_tag_found: no_tag_found @ border: border cell (5,1) is not dark: not a tag or grid misaligned"
+    },
+    {
+      "file": "r2c3.png",
+      "sha256": "c44d3298b2c2ccb747a3369faee6c2a0225a3a82f49f799caf81842856ac9010",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            916,
+            904
+          ],
+          "result": "decoded"
+        }
+      ],
+      "ok": true,
+      "target_index": 8,
+      "resolution": "resolved",
+      "logical_id": "ORG-CTPP:00000003",
+      "q_xyzw": [
+        0.078793,
+        -0.001823,
+        -0.000364,
+        0.996889
+      ],
+      "position_m_xyz": [
+        -0.00016,
+        0.00048,
+        0.27319
+      ],
+      "uncertainty": {
+        "k": 2.0,
+        "model": "reader-v1-rectified-pixel-first-order",
+        "translation_1sigma_m": {
+          "x": 0.0021213587112334496,
+          "y": 0.0020488137631252575,
+          "z": 0.0002647370741157392
+        },
+        "rotation_1sigma_deg": {
+          "x": 0.426285571819917,
+          "y": 0.44133102737020447,
+          "z": 0.0565549135703314
+        },
+        "covariance_6x6": null,
+        "extensions": {}
+      },
+      "observation_json": {
+        "target_index": "8",
+        "logical_id": "ORG-CTPP:00000003",
+        "resolution": "resolved",
+        "pose": "{'position_m': \"{'x': '-0.00015913408228354072', 'y': '0.0004793237369342842', 'z': '0.27318774204471735'}\", 'quaternion': \"{'x': '0.07879316624188662', 'y': '-0.0018232770115551127', 'z': '-0.00036358530087061665', 'w': '0.9968892518330442'}\", 'frame_ref': 'frame:ctp-probe/photo'}",
+        "uncertainty": "{'k': '2.0', 'model': 'reader-v1-rectified-pixel-first-order', 'translation_1sigma_m': \"{'x': '0.0021213587112334496', 'y': '0.0020488137631252575', 'z': '0.0002647370741157392'}\", 'rotation_1sigma_deg': \"{'x': '0.426285571819917', 'y': '0.44133102737020447', 'z': '0.0565549135703314'}\", 'covariance_6x6': 'None', 'extensions': '{}'}",
+        "degradation_flag": "none",
+        "timestamp": "2026-11-28T16:15:30+08:00",
+        "reader_id": "reader-v1-probe",
+        "reader_version": "1.0.0",
+        "schema_version": "None",
+        "extensions": "{}"
+      }
+    },
+    {
+      "file": "r2c4.png",
+      "sha256": "a5ef6aef75dd9b1fdb548e6f5af7445ad4d2608b5829c4f63a13c11cca07761e",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            904,
+            900
+          ],
+          "code": "no_tag_found"
+        }
+      ],
+      "ok": false,
+      "code": "ALL_WINDOWS_FAILED",
+      "detail": "no_tag_found: no_tag_found @ border: border cell (8,2) is not dark: not a tag or grid misaligned"
+    },
+    {
+      "file": "r2c5.png",
+      "sha256": "675b850d394fc9fb70e302114f772f2afa391eb007116adbd3234ce8c450616e",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            912,
+            900
+          ],
+          "code": "no_tag_found"
+        }
+      ],
+      "ok": false,
+      "code": "ALL_WINDOWS_FAILED",
+      "detail": "no_tag_found: no_tag_found @ border: border cell (2,1) is not dark: not a tag or grid misaligned"
+    },
+    {
+      "file": "r2c6.png",
+      "sha256": "2d9094eb7fefecedd7d34975bd82636856fc73cdf9be5c3e08ba7e282862563c",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            1338,
+            1344
+          ],
+          "code": "no_tag_found"
+        },
+        {
+          "win": [
+            160,
+            161,
+            1178,
+            1183
+          ],
+          "code": "no_tag_found"
+        }
+      ],
+      "ok": false,
+      "code": "ALL_WINDOWS_FAILED",
+      "detail": "no_tag_found: no_tag_found @ border: border cell (8,1) is not dark: not a tag or grid misaligned"
+    },
+    {
+      "file": "r3c1.png",
+      "sha256": "92b70c2aa407f5ed510962bec776e5ea00d80d32035fd82bf10ee352b2adfaf8",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            1365,
+            1326
+          ],
+          "code": "no_tag_found"
+        },
+        {
+          "win": [
+            163,
+            159,
+            1202,
+            1167
+          ],
+          "code": "no_tag_found"
+        }
+      ],
+      "ok": false,
+      "code": "ALL_WINDOWS_FAILED",
+      "detail": "no_tag_found: no_tag_found @ border: border cell (1,1) is not dark: not a tag or grid misaligned"
+    },
+    {
+      "file": "r3c2.png",
+      "sha256": "eb22dade10b9fe2203bb0e12f7a7e0dbf65f0a4f3dce6570b26402f5d16ed755",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            1383,
+            1317
+          ],
+          "code": "no_tag_found"
+        },
+        {
+          "win": [
+            165,
+            158,
+            1218,
+            1159
+          ],
+          "code": "no_tag_found"
+        }
+      ],
+      "ok": false,
+      "code": "ALL_WINDOWS_FAILED",
+      "detail": "no_tag_found: no_tag_found @ border: border cell (8,2) is not dark: not a tag or grid misaligned"
+    },
+    {
+      "file": "r3c3.png",
+      "sha256": "9b682d79a01f6ad58e80aeb9133ce15e6aa598d8ab45bde5b1a01e947566436d",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            1371,
+            1311
+          ],
+          "code": "no_tag_found"
+        },
+        {
+          "win": [
+            164,
+            157,
+            1207,
+            1154
+          ],
+          "code": "no_tag_found"
+        }
+      ],
+      "ok": false,
+      "code": "ALL_WINDOWS_FAILED",
+      "detail": "no_tag_found: no_tag_found @ border: border cell (1,3) is not dark: not a tag or grid misaligned"
+    },
+    {
+      "file": "r3c4.png",
+      "sha256": "bf541ba2d066b454d25dce19da241ff101ba39c1eae37028099e18b8fa48f720",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            1359,
+            1308
+          ],
+          "result": "decoded"
+        }
+      ],
+      "ok": true,
+      "target_index": 15,
+      "resolution": "unresolved",
+      "logical_id": null,
+      "q_xyzw": [
+        -0.134584,
+        -0.000613,
+        0.000755,
+        0.990902
+      ],
+      "position_m_xyz": [
+        -5e-05,
+        -0.00093,
+        0.1874
+      ],
+      "uncertainty": {
+        "k": 2.0,
+        "model": "reader-v1-rectified-pixel-first-order",
+        "translation_1sigma_m": {
+          "x": 0.0006393102183601752,
+          "y": 0.000589161316443519,
+          "z": 0.00012523078201579418
+        },
+        "rotation_1sigma_deg": {
+          "x": 0.17736506657970236,
+          "y": 0.19232037923378684,
+          "z": 0.040374080922860406
+        },
+        "covariance_6x6": null,
+        "extensions": {}
+      },
+      "observation_json": {
+        "target_index": "15",
+        "logical_id": "None",
+        "resolution": "unresolved",
+        "pose": "{'position_m': \"{'x': '-4.7772337854457975e-05', 'y': '-0.0009313624002149844', 'z': '0.1874013077181584'}\", 'quaternion': \"{'x': '-0.13458363065269233', 'y': '-0.0006126891120819889', 'z': '0.0007554976099072937', 'w': '0.9909017611225409'}\", 'frame_ref': 'frame:ctp-probe/photo'}",
+        "uncertainty": "{'k': '2.0', 'model': 'reader-v1-rectified-pixel-first-order', 'translation_1sigma_m': \"{'x': '0.0006393102183601752', 'y': '0.000589161316443519', 'z': '0.00012523078201579418'}\", 'rotation_1sigma_deg': \"{'x': '0.17736506657970236', 'y': '0.19232037923378684', 'z': '0.040374080922860406'}\", 'covariance_6x6': 'None', 'extensions': '{}'}",
+        "degradation_flag": "none",
+        "timestamp": "2026-11-28T16:15:30+08:00",
+        "reader_id": "reader-v1-probe",
+        "reader_version": "1.0.0",
+        "schema_version": "None",
+        "extensions": "{}"
+      }
+    },
+    {
+      "file": "r3c5.png",
+      "sha256": "269837afcfaabac3908118a3ae47eabd2b8ef14e271618185d159c6dc19e0564",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            1368,
+            1311
+          ],
+          "code": "no_tag_found"
+        },
+        {
+          "win": [
+            164,
+            157,
+            1204,
+            1154
+          ],
+          "code": "no_tag_found"
+        }
+      ],
+      "ok": false,
+      "code": "ALL_WINDOWS_FAILED",
+      "detail": "no_tag_found: no_tag_found @ border: border cell (7,1) is not dark: not a tag or grid misaligned"
+    },
+    {
+      "file": "r3c6.png",
+      "sha256": "91a3bf281a5dcf6c3270a9493dce1343b579a08e0e5ed27a3787cca1ec22c565",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            1341,
+            1299
+          ],
+          "code": "no_tag_found"
+        },
+        {
+          "win": [
+            160,
+            155,
+            1181,
+            1144
+          ],
+          "code": "no_tag_found"
+        }
+      ],
+      "ok": false,
+      "code": "ALL_WINDOWS_FAILED",
+      "detail": "no_tag_found: no_tag_found @ border: border cell (6,1) is not dark: not a tag or grid misaligned"
+    },
+    {
+      "file": "r4c1.png",
+      "sha256": "c85b2b75da1275b6f10da9c9b385fb4610254b6f2ab8be67ae3d4ded83fedebc",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            1383,
+            1335
+          ],
+          "code": "no_tag_found"
+        },
+        {
+          "win": [
+            165,
+            160,
+            1218,
+            1175
+          ],
+          "code": "no_tag_found"
+        }
+      ],
+      "ok": false,
+      "code": "ALL_WINDOWS_FAILED",
+      "detail": "no_tag_found: no_tag_found @ border: border cell (1,1) is not dark: not a tag or grid misaligned"
+    },
+    {
+      "file": "r4c2.png",
+      "sha256": "6245355c0b7fd36d44ef3cde21d0969c6780d6331b507319b8eebc68c836ffaf",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            1386,
+            1335
+          ],
+          "code": "no_tag_found"
+        },
+        {
+          "win": [
+            166,
+            160,
+            1220,
+            1175
+          ],
+          "code": "no_tag_found"
+        }
+      ],
+      "ok": false,
+      "code": "ALL_WINDOWS_FAILED",
+      "detail": "no_tag_found: no_tag_found @ border: border cell (7,1) is not dark: not a tag or grid misaligned"
+    },
+    {
+      "file": "r4c3.png",
+      "sha256": "700b7f3f311bfbe19750f747c5a5a51e5f39a7999d882a35ea9edc0e3576dcfb",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            1371,
+            1332
+          ],
+          "result": "decoded"
+        }
+      ],
+      "ok": true,
+      "target_index": 20,
+      "resolution": "unresolved",
+      "logical_id": null,
+      "q_xyzw": [
+        0.069959,
+        -0.010008,
+        0.001597,
+        0.997498
+      ],
+      "position_m_xyz": [
+        0.00016,
+        0.00048,
+        0.18649
+      ],
+      "uncertainty": {
+        "k": 2.0,
+        "model": "reader-v1-rectified-pixel-first-order",
+        "translation_1sigma_m": {
+          "x": 0.0008667716522520945,
+          "y": 0.0008303859926636712,
+          "z": 0.00011340834316098088
+        },
+        "rotation_1sigma_deg": {
+          "x": 0.2507357887626253,
+          "y": 0.2616717251322397,
+          "z": 0.03566328222849065
+        },
+        "covariance_6x6": null,
+        "extensions": {}
+      },
+      "observation_json": {
+        "target_index": "20",
+        "logical_id": "None",
+        "resolution": "unresolved",
+        "pose": "{'position_m': \"{'x': '0.0001601139153753659', 'y': '0.0004786185294824844', 'z': '0.18649267865909047'}\", 'quaternion': \"{'x': '0.06995851895318916', 'y': '-0.010007733229247754', 'z': '0.0015973930228402437', 'w': '0.9974984206689347'}\", 'frame_ref': 'frame:ctp-probe/photo'}",
+        "uncertainty": "{'k': '2.0', 'model': 'reader-v1-rectified-pixel-first-order', 'translation_1sigma_m': \"{'x': '0.0008667716522520945', 'y': '0.0008303859926636712', 'z': '0.00011340834316098088'}\", 'rotation_1sigma_deg': \"{'x': '0.2507357887626253', 'y': '0.2616717251322397', 'z': '0.03566328222849065'}\", 'covariance_6x6': 'None', 'extensions': '{}'}",
+        "degradation_flag": "none",
+        "timestamp": "2026-11-28T16:15:31+08:00",
+        "reader_id": "reader-v1-probe",
+        "reader_version": "1.0.0",
+        "schema_version": "None",
+        "extensions": "{}"
+      }
+    },
+    {
+      "file": "r4c4.png",
+      "sha256": "efa836d91d9c510764a00f4a25c33634e41cd8b2d86118fb6b69cd589513877a",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            1368,
+            1335
+          ],
+          "code": "no_tag_found"
+        },
+        {
+          "win": [
+            164,
+            160,
+            1204,
+            1175
+          ],
+          "code": "no_tag_found"
+        }
+      ],
+      "ok": false,
+      "code": "ALL_WINDOWS_FAILED",
+      "detail": "no_tag_found: no_tag_found @ border: border cell (8,1) is not dark: not a tag or grid misaligned"
+    },
+    {
+      "file": "r4c5.png",
+      "sha256": "f267b0714df0f8b7e5aba4969f1dfaca1795f7610be3b3e48af93aa644a64df6",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            1371,
+            1320
+          ],
+          "code": "no_tag_found"
+        },
+        {
+          "win": [
+            164,
+            158,
+            1207,
+            1162
+          ],
+          "code": "no_tag_found"
+        }
+      ],
+      "ok": false,
+      "code": "ALL_WINDOWS_FAILED",
+      "detail": "no_tag_found: no_tag_found @ border: border cell (2,1) is not dark: not a tag or grid misaligned"
+    },
+    {
+      "file": "r4c6.png",
+      "sha256": "582acd467d193e1ef51256efa8d7d7620ae7f127c89724389760b4ba967ad657",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            1344,
+            1311
+          ],
+          "code": "no_tag_found"
+        },
+        {
+          "win": [
+            161,
+            157,
+            1183,
+            1154
+          ],
+          "code": "no_tag_found"
+        }
+      ],
+      "ok": false,
+      "code": "ALL_WINDOWS_FAILED",
+      "detail": "no_tag_found: no_tag_found @ border: border cell (1,1) is not dark: not a tag or grid misaligned"
+    }
+  ],
+  "evidence": {
+    "board": {
+      "board-matrices.json": "24802cc7492ecd91652014d4ec130eb497fa3bab79f10a58ca9de93785c7b48a",
+      "layout.json": "9ccd861f02b4814d16d5a51f802451c4a1adf92fc64543649dc365870cdd9987",
+      "manifest.json": "6a9b524dbb3c4a27245fa997315d3e7561095fd404482fff0110a236494b1a9d",
+      "target-board.pdf": "46bc4a7723504e30f4293e12ddff4094d60c0f61aed8f6222b72433bdd5e9e6f"
+    },
+    "registry": {
+      "authority_private_key.pem": "45977555f0a58a5c89e03551c911511d93a047cf3f3215a5b60519ae79f842a0",
+      "authority_public_key.hex": "e94beea7bddc8e0268ace3ffc47e20f256e731325595a2f9d43bc78ac7261dc5",
+      "index_to_target_id.json": "e8911cf9eacf285cb3859031f5eb59c82663b6cf98b42daa762f9054e6b135d5",
+      "registry.jsonl": "0479f4a1967e7958c656ed802c491c6edd70810f5ca772e738a212f0341aa6ab"
+    },
+    "photos_dir": "ctp/probe/runs/l3/photos",
+    "photos": {
+      "r1c1.png": "ce37867acce2d44be06afd12a3561de0526c2f77764fd4fd305e4ed96919a6a9",
+      "r1c2.png": "67cc6851cb47c68ff72cb38c5a98c18a05d230c0e66c07196fe1f0346690b027",
+      "r1c3.png": "1b9543583fb694eb95bb2c98141dffa12d6640b3682ef74c0c4b8a62c26f5e8c",
+      "r1c4.png": "97ad4184c4d67a51f15393e67d40fcd4a15ef31030bb76af9f05ff5b984c36c1",
+      "r1c5.png": "ef0faac06b7220d9bb883df355fd9371aa646697b600fd7ce9927771015f0254",
+      "r1c6.png": "c293e4ad7424e34ed21540791d402bcc07dcec43a2675b4cebc7c35c698667e6",
+      "r2c1.png": "52637a358007fa0121122a4eb69115f8410665b55027debf6bd328090c36c3e6",
+      "r2c2.png": "e617bb2335f8fce4050fa7994b991c605226f6dd2aa9308895e7bfbcc245ce69",
+      "r2c3.png": "c44d3298b2c2ccb747a3369faee6c2a0225a3a82f49f799caf81842856ac9010",
+      "r2c4.png": "a5ef6aef75dd9b1fdb548e6f5af7445ad4d2608b5829c4f63a13c11cca07761e",
+      "r2c5.png": "675b850d394fc9fb70e302114f772f2afa391eb007116adbd3234ce8c450616e",
+      "r2c6.png": "2d9094eb7fefecedd7d34975bd82636856fc73cdf9be5c3e08ba7e282862563c",
+      "r3c1.png": "92b70c2aa407f5ed510962bec776e5ea00d80d32035fd82bf10ee352b2adfaf8",
+      "r3c2.png": "eb22dade10b9fe2203bb0e12f7a7e0dbf65f0a4f3dce6570b26402f5d16ed755",
+      "r3c3.png": "9b682d79a01f6ad58e80aeb9133ce15e6aa598d8ab45bde5b1a01e947566436d",
+      "r3c4.png": "bf541ba2d066b454d25dce19da241ff101ba39c1eae37028099e18b8fa48f720",
+      "r3c5.png": "269837afcfaabac3908118a3ae47eabd2b8ef14e271618185d159c6dc19e0564",
+      "r3c6.png": "91a3bf281a5dcf6c3270a9493dce1343b579a08e0e5ed27a3787cca1ec22c565",
+      "r4c1.png": "c85b2b75da1275b6f10da9c9b385fb4610254b6f2ab8be67ae3d4ded83fedebc",
+      "r4c2.png": "6245355c0b7fd36d44ef3cde21d0969c6780d6331b507319b8eebc68c836ffaf",
+      "r4c3.png": "700b7f3f311bfbe19750f747c5a5a51e5f39a7999d882a35ea9edc0e3576dcfb",
+      "r4c4.png": "efa836d91d9c510764a00f4a25c33634e41cd8b2d86118fb6b69cd589513877a",
+      "r4c5.png": "f267b0714df0f8b7e5aba4969f1dfaca1795f7610be3b3e48af93aa644a64df6",
+      "r4c6.png": "582acd467d193e1ef51256efa8d7d7620ae7f127c89724389760b4ba967ad657"
+    },
+    "code_contract": {
+      "valid_fixture": "<WORKSPACE>/ctp/tests/fixtures/valid/v01_minimal_code.json",
+      "valid_parse": "pass",
+      "invalid_fixture": "<WORKSPACE>/ctp/tests/fixtures/invalid/i06_logical_null_with_code.json",
+      "invalid_rejected": true,
+      "invalid_error_count": 1
+    },
+    "counts": {
+      "decoded": 4,
+      "resolved": 1,
+      "unresolved": 3,
+      "rejected": 20,
+      "total": 24
+    }
+  }
+}

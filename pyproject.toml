@@ -59,6 +59,8 @@ ignore = ["E501"]
 [tool.ruff.lint.per-file-ignores]
 # sys.path 引导型独立脚本（main 前 import 属合法模式；R9-B2-P1-05 收编）
 "scripts/injection_r8_remote_ab.py" = ["E402"]
+# 离线探针存证脚本（已执行原件的脱敏入库副本，按字节保真原则不改语义；2026-11-30 L3 证据入库）
+"ctp/probe/*.py" = ["I001", "SIM115", "F401", "F841", "E741", "N806", "E702"]
 
 [tool.ruff.format]
 quote-style = "double"
