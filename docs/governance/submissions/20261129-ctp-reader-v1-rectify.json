@@ -6,8 +6,6 @@
     {
       "component_id": "ctp-reader-v1-rectify",
       "paths": [
-        "ctp/docs/reader-v1-rectify.md",
-        "ctp/probe/b8_l3_v1.py",
         "ctp/src/ctp_reader/decode36h11.py",
         "ctp/src/ctp_reader/pose.py",
         "ctp/src/ctp_reader/reader.py",
