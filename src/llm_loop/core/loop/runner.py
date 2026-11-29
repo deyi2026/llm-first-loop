@@ -39,6 +39,9 @@ logger = logging.getLogger(__name__)
 
 _RUNNER_CONFIG = business_config_snapshot("runner")
 
+# Epoch-bound requests may wait briefly for another session lookup/admission.
+_WORKSPACE_ADMISSION_WAIT_S = 1.0
+
 # EVO-20260825（任务12 §5.12）: 残留 run 巡检/清理配置（spec §6.11）
 _STALE_RUN_INSPECT_HOURS = float(_RUNNER_CONFIG.get("STALE_RUN_INSPECT_HOURS", "24"))
 _RUN_CLEANUP_SHUTDOWN_TIMEOUT_SEC = float(
@@ -846,7 +849,14 @@ class BackgroundRunner:
         workspace_guard = getattr(self._engine, "_workspace_transition_guard", None)
         acquired_workspace = True
         if workspace_guard is not None:
-            acquired_workspace = workspace_guard.acquire(blocking=False)
+            # The Web/queue caller resolved this session under a workspace epoch.
+            # Brief snapshot/admission contention is not a same-session busy Run.
+            # Wait only for an epoch-bound request, then recheck the epoch below;
+            # unbound callers retain the original fail-fast admission semantics.
+            if expected_workspace_epoch is not None:
+                acquired_workspace = workspace_guard.acquire(timeout=_WORKSPACE_ADMISSION_WAIT_S)
+            else:
+                acquired_workspace = workspace_guard.acquire(blocking=False)
         if not acquired_workspace:
             return None, None
         try:
