@@ -68,6 +68,9 @@ from llm_loop.desktop.models import (
     BoundsPt,
     DesktopErrorCode,
     DispatchBasis,
+    DispatchState,
+    EffectState,
+    VerificationState,
     WindowInfo,
     ax_error_reason,
     ax_error_to_code,
@@ -533,9 +536,9 @@ def _xcode_save_hold(reason: str, *, dispatched: bool = False) -> ActOutcome:
         error=DesktopErrorCode.BACKEND_ERROR,
         detail=f"Xcode 精确文档保存 HOLD: {reason}（未放宽全局键盘权限）",
         verified=False if dispatched else None,
-        dispatch_state="dispatched" if dispatched else "not_dispatched",
-        effect_state="unknown" if dispatched else "not_observed",
-        verification_state="failed" if dispatched else "unavailable",
+        dispatch_state=DispatchState.DISPATCHED if dispatched else DispatchState.NOT_DISPATCHED,
+        effect_state=EffectState.UNKNOWN if dispatched else EffectState.NOT_OBSERVED,
+        verification_state=VerificationState.FAILED if dispatched else VerificationState.UNAVAILABLE,
         verification_reason=reason,
         attempted=dispatched,  # R3-P0（REVISE subagent_3cec3f4079dd）：与上方注释极性一致
         dispatch_basis=DispatchBasis.AX_ACCEPTED if dispatched else None,
@@ -624,8 +627,8 @@ def ax_save_xcode_document(
             error=DesktopErrorCode.BACKEND_ERROR,
             detail=f"Xcode File/Save AXPress 结果不可判定（可能已投递）：{reason}",
             ax_error=-1,
-            dispatch_state="unknown",
-            effect_state="unknown",
+            dispatch_state=DispatchState.UNKNOWN,
+            effect_state=EffectState.UNKNOWN,
             dispatch_basis=None,  # R3-P2.1：不可判定不声称 AX_ACCEPTED
         )
     if err != 0:
@@ -644,8 +647,8 @@ def ax_save_xcode_document(
             saved = _xcode_read_exact_regular_file(expected_path)
             if saved is not None and hashlib.sha256(saved).digest() == expected_sha:
                 return ActOutcome(
-                    ok=True, verified=True, dispatch_state="dispatched",
-                    effect_state="confirmed", verification_state="passed",
+                    ok=True, verified=True, dispatch_state=DispatchState.DISPATCHED,
+                    effect_state=EffectState.CONFIRMED, verification_state=VerificationState.PASSED,
                     verification_reason="xcode_exact_file_saved_to_disk",
                     dispatch_basis=DispatchBasis.AX_ACCEPTED,
                 )
@@ -785,7 +788,7 @@ def act_outcome_from_ax_err(err: int, what: str) -> ActOutcome:
     """
     if err == 0:
         return ActOutcome(
-            ok=True, dispatch_state="dispatched",
+            ok=True, dispatch_state=DispatchState.DISPATCHED,
             dispatch_basis=DispatchBasis.AX_ACCEPTED,
         )
     reason = ax_error_reason(err)
@@ -794,8 +797,8 @@ def act_outcome_from_ax_err(err: int, what: str) -> ActOutcome:
         error=ax_error_to_code(err),
         detail=f"{what} 未投递成功：{reason}",
         ax_error=err,
-        dispatch_state="unknown",  # AX 返回错误码：已尝试、结果不可判定（§5.3）
-        effect_state="unknown",
+        dispatch_state=DispatchState.UNKNOWN,  # AX 返回错误码：已尝试、结果不可判定（§5.3）
+        effect_state=EffectState.UNKNOWN,
         dispatch_basis=None,  # R3-P2.1：AX 报错=未接受，不得挂 AX_ACCEPTED
     )
 
