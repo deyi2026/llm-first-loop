@@ -413,7 +413,12 @@ class RootOwnedTaskAuthority:
         return claims
 
     def discover_for_session(self, session_id: str) -> TaskLeaseClaims | None:
-        """Resolve one Host-owned session binding; ambiguous active leases HOLD."""
+        """Resolve one Host-owned session binding, never downgrade a bound session.
+
+        Only an absent session binding directory means legacy execution. A
+        bound session with no active lease must HOLD until a fresh Host grant;
+        an expired or revoked historical lease is not permission to fall back.
+        """
         if not isinstance(session_id, str) or not 0 < len(session_id) <= 256:
             raise TaskAuthorityError("authority_session_invalid")
         issuer_uid, _public = self._trust()
@@ -470,4 +475,6 @@ class RootOwnedTaskAuthority:
             active.append(claims)
             if len(active) > 1:
                 raise TaskAuthorityError("authority_bindings_ambiguous")
-        return active[0] if active else None
+        if not active:
+            raise TaskAuthorityError("authority_no_active_lease")
+        return active[0]
