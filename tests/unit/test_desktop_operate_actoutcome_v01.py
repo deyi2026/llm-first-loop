@@ -106,25 +106,30 @@ class FakeOutcomeBackend:
         self.act_calls.append({"do": "type", "ax_ref": ax_ref, "text": text})
         return self.set_value_outcome
 
+    # M3 保真（EVO-20261128-d3ffc7fa）：fake outcome 必须如实声明 dispatch_state
+    # 与通道 basis（对齐真实 backend 行为）；否则成功回执会如实暴露 unknown。
     def act_press(self, window, ax_ref):
         self.act_calls.append({"do": "click", "ax_ref": ax_ref})
-        return ActOutcome(ok=True)
+        return ActOutcome(ok=True, dispatch_state="dispatched", dispatch_basis="ax_accepted")
 
     def act_scroll(self, window, signed_lines):
         self.act_calls.append({"do": "scroll", "signed_lines": signed_lines})
-        return ActOutcome(ok=True)
+        return ActOutcome(ok=True, dispatch_state="dispatched",
+                          dispatch_basis="event_posted_unverified")
 
     def act_key(self, keycode, flags):
         self.act_calls.append({"do": "press_key", "keycode": keycode, "flags": flags})
-        return ActOutcome(ok=True)
+        return ActOutcome(ok=True, dispatch_state="dispatched",
+                          dispatch_basis="event_posted_unverified")
 
     def act_click_point(self, x_pt, y_pt):
         self.act_calls.append({"do": "click_point", "x": x_pt, "y": y_pt})
-        return ActOutcome(ok=True)
+        return ActOutcome(ok=True, dispatch_state="dispatched",
+                          dispatch_basis="event_posted_unverified")
 
     def act_scroll_into_view(self, window, ax_ref):
         self.act_calls.append({"do": "scroll_into_view", "ax_ref": ax_ref})
-        return ActOutcome(ok=True)
+        return ActOutcome(ok=True, dispatch_state="dispatched", dispatch_basis="ax_accepted")
 
 
 _IDS = itertools.count()
@@ -300,3 +305,41 @@ def test_mismatch_receipt_serializes_null_not_false():
     )).content
     assert '"applied": null' in raw
     assert '"applied": false' not in raw
+
+
+# ── R3 回归（REVISE subagent_3cec3f4079dd）：hold 极性 + AX 错误 basis 诚实性 ──
+
+
+def test_xcode_save_hold_attempted_polarity_follows_dispatched():
+    """P0：dispatched=True（已投递、效果未知）→ attempted=True。
+
+    极性反转会经派生点产出 not_attempted + retry_safe=True，把「可能已写盘」
+    改写成「从未尝试」并放行自动重试（T-05 违规）。
+    """
+    from llm_loop.desktop.models import derive_delivery_disposition
+
+    post_press = macos_actuate._xcode_save_hold(
+        "xcode_focus_or_document_changed_after_press", dispatched=True,
+    )
+    assert post_press.attempted is True
+    assert post_press.dispatch_state == "dispatched"
+    assert post_press.dispatch_basis == "ax_accepted"
+    derived = derive_delivery_disposition(post_press)
+    assert derived.disposition == "delivery_uncertain"
+    assert derived.retry_safe is False
+
+    pre_check = macos_actuate._xcode_save_hold("xcode_editor_unavailable")
+    assert pre_check.attempted is False
+    derived_pre = derive_delivery_disposition(pre_check)
+    assert derived_pre.disposition == "not_attempted"
+    assert derived_pre.retry_safe is True
+
+
+def test_ax_error_unknown_outcome_does_not_claim_ax_accepted():
+    """P2.1：AX 明确报错（err!=0）= AX 未接受，dispatch_basis 不得挂 AX_ACCEPTED。"""
+    outcome = macos_actuate.act_outcome_from_ax_err(-25204, "Xcode File/Save AXPress")
+    assert outcome.dispatch_state == "unknown"
+    assert outcome.dispatch_basis is None
+    accepted = macos_actuate.act_outcome_from_ax_err(0, "Xcode File/Save AXPress")
+    assert accepted.dispatch_state == "dispatched"
+    assert accepted.dispatch_basis == "ax_accepted"

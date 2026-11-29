@@ -36,10 +36,14 @@ from llm_loop.desktop.models import (
     AxView,
     CaptureOutcome,
     DesktopErrorCode,
+    DispatchBasis,
+    DispatchState,
     DisplayInfo,
+    EffectState,
     PermissionSnapshot,
     PlatformInfo,
     SessionSnapshot,
+    VerificationState,
     WindowInfo,
 )
 
@@ -327,17 +331,19 @@ class MacOSDesktopBackend:
                     ax_error=None,
                     verified=False,
                     # D-02（§5.3）：写入已发生（dispatched）、影响未知、验证失败。
-                    dispatch_state="dispatched",
-                    effect_state="unknown",
-                    verification_state="failed",
+                    dispatch_state=DispatchState.DISPATCHED,
+                    effect_state=EffectState.UNKNOWN,
+                    verification_state=VerificationState.FAILED,
                     verification_reason="readback_mismatch",
+                    dispatch_basis=DispatchBasis.AX_ACCEPTED,
                 )
             return ActOutcome(
                 ok=True,
                 verified=True,
-                dispatch_state="dispatched",
-                effect_state="confirmed",
-                verification_state="passed",
+                dispatch_state=DispatchState.DISPATCHED,
+                effect_state=EffectState.CONFIRMED,
+                verification_state=VerificationState.PASSED,
+                dispatch_basis=DispatchBasis.AX_ACCEPTED,
             )
         finally:
             el.release()
@@ -361,10 +367,16 @@ class MacOSDesktopBackend:
                 ok=False,
                 error=DesktopErrorCode.BACKEND_ERROR,
                 detail=f"CGEvent 点击投递失败: {type(exc).__name__}: {exc}",
-                dispatch_state="unknown",  # CGEvent 抛异常：投递结果不可观测（§5.3）
-                effect_state="unknown",
+                dispatch_state=DispatchState.UNKNOWN,  # CGEvent 抛异常：投递结果不可观测（§5.3）
+                effect_state=EffectState.UNKNOWN,
+                dispatch_basis=DispatchBasis.EVENT_POSTED_UNVERIFIED,
             )
-        return ActOutcome(ok=True, dispatch_state="dispatched")
+        # D3/M2：CGEventPost 无返回值、失败不可观测——dispatched 仅指「未抛异常」，
+        # 派生层据此映射 delivery_uncertain（不得声称已投递）。
+        return ActOutcome(
+            ok=True, dispatch_state=DispatchState.DISPATCHED,
+            dispatch_basis=DispatchBasis.EVENT_POSTED_UNVERIFIED,
+        )
 
     def act_key(self, keycode: int, flags: int) -> ActOutcome:
         """press_key：CGEvent 命名键 down+up（闭合键集；字母通道被 IME 污染，不提供）。"""
@@ -375,10 +387,14 @@ class MacOSDesktopBackend:
                 ok=False,
                 error=DesktopErrorCode.BACKEND_ERROR,
                 detail=f"CGEvent 按键投递失败: {type(exc).__name__}: {exc}",
-                dispatch_state="unknown",
-                effect_state="unknown",
+                dispatch_state=DispatchState.UNKNOWN,
+                effect_state=EffectState.UNKNOWN,
+                dispatch_basis=DispatchBasis.EVENT_POSTED_UNVERIFIED,
             )
-        return ActOutcome(ok=True, dispatch_state="dispatched")
+        return ActOutcome(
+            ok=True, dispatch_state=DispatchState.DISPATCHED,
+            dispatch_basis=DispatchBasis.EVENT_POSTED_UNVERIFIED,
+        )
 
     def act_scroll(self, window: WindowInfo, signed_lines: int) -> ActOutcome:
         """scroll：滚轮事件定向投递到窗口所属 pid（不挪动用户光标）。"""
@@ -389,10 +405,14 @@ class MacOSDesktopBackend:
                 ok=False,
                 error=DesktopErrorCode.BACKEND_ERROR,
                 detail=f"CGEvent 滚轮投递失败: {type(exc).__name__}",
-                dispatch_state="unknown",
-                effect_state="unknown",
+                dispatch_state=DispatchState.UNKNOWN,
+                effect_state=EffectState.UNKNOWN,
+                dispatch_basis=DispatchBasis.EVENT_POSTED_UNVERIFIED,
             )
-        return ActOutcome(ok=True, dispatch_state="dispatched")
+        return ActOutcome(
+            ok=True, dispatch_state=DispatchState.DISPATCHED,
+            dispatch_basis=DispatchBasis.EVENT_POSTED_UNVERIFIED,
+        )
 
     @staticmethod
     def _resolution_failure(failure: str | None) -> ActOutcome:
@@ -418,6 +438,6 @@ class MacOSDesktopBackend:
                 else DesktopErrorCode.AX_UNAVAILABLE
             ),
             detail=detail,
-            dispatch_state="not_dispatched",  # 元素解析失败：根本未尝试投递（§5.3）
+            dispatch_state=DispatchState.NOT_DISPATCHED,  # 元素解析失败：根本未尝试投递（§5.3）
         )
 

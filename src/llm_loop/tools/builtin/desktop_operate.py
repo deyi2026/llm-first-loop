@@ -82,10 +82,13 @@ from llm_loop.desktop.models import (
     AX_NODE_LIMIT_DEFAULT,
     MAX_AX_DEPTH,
     DesktopErrorCode,
+    DispatchState,
     PermissionSnapshot,
     WindowInfo,
+    derive_delivery_disposition,
     jsonable,
 )
+from llm_loop.desktop.occlusion import assess_point_occlusion
 from llm_loop.desktop.operate import (
     CONFIRM_TOKEN_TTL_S,
     MAX_TYPE_CHARS,
@@ -213,6 +216,11 @@ class _ActFlow:
     # P2-1（R6）：会话免令牌的目标身份键（session_target_key 产物）——
     # 免令牌放行从 (app, do) 收紧到 (app, do, 目标)，换目标即须新令牌。
     target_key: str = ""
+    # EVO-20261128：point-click 遮挡门（仅 click+point 通道评估；其余动作恒 None，
+    # 不进 world 指纹——M6.8：并入会波及既有令牌与 D4 绑定）。
+    occlusion_state: str | None = None  # clear | occluded | undetermined
+    occluder_window_id: int | None = None
+    occluder_bundle_id: str | None = None
 
 
 class DesktopOperateTool:
@@ -1225,6 +1233,9 @@ class DesktopOperateTool:
         target_identity = flow.target_identity
         risk_class, world, action_fp = flow.risk_class, flow.world, flow.action_fp
         frontmost_before, risk_note = flow.frontmost_before, flow.risk_note
+        # EVO-20261128 R2-c：point click 的遮挡预判（只作提示，不构成 act 阶段
+        # 依据——§3.5：dry_run 与 act 之间世界会变）。
+        self._assess_point_occlusion(flow)
         token = self._tokens.issue(
             window_id=window.window_id,
             do=do,
@@ -1235,8 +1246,15 @@ class DesktopOperateTool:
             now=time.time(),
         )
         audit.update(
-            {"applied": False, "confirm_token_id": self._tokens.token_id(token)}
+            {"applied": False, "confirm_token_id": self._tokens.token_id(token),
+             # EVO-20261128 R1 §2.5：dry_run 亦是回执构造点，走同一派生 helper。
+             **self._delivery_fields(None, attempted=False)}
         )
+        if flow.occlusion_state is not None:
+            audit["occlusion_state"] = flow.occlusion_state
+            audit["occlusion_basis"] = "pre_delivery_observation"
+            if flow.occlusion_state == "undetermined":
+                audit["residual"] = "occlusion_unproven"
         self._audit_event(audit)
         dry_payload: dict[str, Any] = {
             "applied": False,
@@ -1250,9 +1268,11 @@ class DesktopOperateTool:
             "world_version": world,
             # R5：前台口径 = 前台 app bundle（lsappinfo）；探测失败为 None
             "foreground_before": frontmost_before,
+            **self._delivery_fields(None, attempted=False),
         }
         if risk_note:
             dry_payload["risk_note"] = risk_note
+        self._attach_occlusion_hint(flow, dry_payload)
         return self._envelope(
             do=do, ok=True, error_code=None, guidance=None, started=started,
             base=base, payload=dry_payload,
@@ -1260,7 +1280,8 @@ class DesktopOperateTool:
     def _apply(self, flow: _ActFlow) -> ToolResult:
         """apply 真实投递链调度（每一关失败都拒绝且不投递；关卡顺序不可变：
         D7 人在场/force 凭据 → 写开关 → EXEC_MODE → 会话/令牌 → D4 世界重绑
-        （R5 前台 app 口径）→ U18 AX 探针 → 投递与回执）。"""
+        （R5 前台 app 口径）→ U18 AX 探针 → point 遮挡门（EVO-20261128）→
+        投递与回执）。"""
         flow.audit["dry_run"] = False
         refused = self._gate_hid_user_present(flow)
         if refused is not None:
@@ -1284,7 +1305,124 @@ class DesktopOperateTool:
         refused = self._gate_ax_probe(flow)
         if refused is not None:
             return refused
+        # EVO-20261128：point 遮挡门（末位新增闸；既有闸顺序不变，只收紧不放宽。
+        # 令牌已在 session 闸兑换——此处拒绝即作废本次确认，§3.7）。
+        refused = self._gate_point_occlusion(flow)
+        if refused is not None:
+            return refused
         return self._deliver_and_receipt(flow)
+
+    # ── EVO-20261128：投递处置派生 + point-click 遮挡门 ────────────────────
+
+    def _delivery_fields(
+        self, outcome: Any, *, attempted: bool | None = None,
+        audit: dict[str, Any] | None = None,
+        effect_observed: Any = None, verification_observed: Any = None,
+    ) -> dict[str, Any]:
+        """delivery_disposition / delivery_retry_safe 唯一派生点（R1 §2.5）。
+
+        三个回执构造点（dry_run/失败/成功）一律经此取值，禁止自行组合三段
+        字段。invariant_violated（断言3/4 防御路径）→ 审计写
+        disposition_invariant_violated 留痕（断言5：降级+留痕，不改三段原值）。
+        成功路径必须传 effect_observed/verification_observed（工具层 post 观测的
+        回执值，§2.4 责任矩阵）——backend 自称 confirmed 不得绕过 post 观测。
+        """
+        derived = derive_delivery_disposition(
+            outcome, attempted=attempted,
+            effect_observed=effect_observed,
+            verification_observed=verification_observed,
+        )
+        if derived.invariant_violated and audit is not None:
+            audit["disposition_invariant_violated"] = True
+        return {
+            "delivery_disposition": derived.disposition.value,
+            "delivery_retry_safe": derived.retry_safe,
+        }
+
+    def _assess_point_occlusion(self, flow: _ActFlow) -> None:
+        """point-click 遮挡评估（只读现算；结果写 flow，判定语义见 occlusion 模块）。"""
+        target = flow.options.get("target")
+        if flow.do != "click" or not isinstance(target, dict) or "point" not in target:
+            return
+        point = target["point"]
+        try:
+            # M6.1：必须用 list_windows()——get_window 只返回目标一个窗口，
+            # 兄弟窗口与其相对 z 序被丢弃，遮挡者不可见。
+            windows = flow.backend.list_windows()
+            verdict = assess_point_occlusion(
+                windows, int(flow.window.window_id),
+                float(point["x"]), float(point["y"]),
+            )
+        except Exception as exc:  # noqa: BLE001 - 枚举失败按 undetermined（§3.2）
+            flow.occlusion_state = "undetermined"
+            flow.audit["occlusion_probe_error"] = type(exc).__name__
+            return
+        flow.occlusion_state = verdict.state
+        flow.occluder_window_id = verdict.occluder_window_id
+        flow.occluder_bundle_id = verdict.occluder_bundle_id
+
+    def _gate_point_occlusion(self, flow: _ActFlow) -> ToolResult | None:
+        """point-click 遮挡门（EVO-20261128-e9aa6f51 R2 / d3ffc7fa M6）。
+
+        仅 do=click 且 target=point 适用（§3.1 硬边界：scroll 无光标位置、
+        press_key 无窗口级焦点、ax_ref 走 AX 不经 HID——纳入即假安全感）。
+        occluded → 拒投递（独立错误码 point_occluded；不复用 dispatch_state、
+        不并入 world 指纹——M6.8）；undetermined → 放行但回执标注
+        occlusion_unproven（§3.3 fail-open + 标注）。TOCTOU 残余：本判定是
+        投递前瞬时观测（occlusion_basis=pre_delivery_observation，§3.5），
+        不是「目标未被遮挡」的证明。
+        """
+        self._assess_point_occlusion(flow)
+        if flow.occlusion_state != "occluded":
+            return None
+        audit = flow.audit
+        audit["error_code"] = DesktopErrorCode.POINT_OCCLUDED.value
+        audit["occlusion_state"] = "occluded"
+        audit["occlusion_basis"] = "pre_delivery_observation"
+        if flow.occluder_window_id is not None:
+            audit["occluder_window_id"] = flow.occluder_window_id
+        if flow.occluder_bundle_id is not None:
+            audit["occluder_bundle_id"] = flow.occluder_bundle_id
+        self._audit_event(audit)
+        occluder = f"window_id={flow.occluder_window_id}"
+        if flow.occluder_bundle_id:
+            occluder += f" bundle={flow.occluder_bundle_id}"
+        payload: dict[str, Any] = {
+            "applied": False,
+            "needs_confirmation": False,
+            "risk_class": flow.risk_class,
+            "hid_idle_ms": flow.idle_ms,
+            "occlusion_state": "occluded",
+            "occlusion_basis": "pre_delivery_observation",
+            # 遮挡拒绝 = 未尝试投递（经同一派生点；M4：不复用 dispatch_state）
+            **self._delivery_fields(None, attempted=False),
+        }
+        if flow.occluder_window_id is not None:
+            payload["occluder_window_id"] = flow.occluder_window_id
+        if flow.occluder_bundle_id is not None:
+            payload["occluder_bundle_id"] = flow.occluder_bundle_id
+        return self._envelope(
+            do=flow.do, ok=False, error_code=DesktopErrorCode.POINT_OCCLUDED,
+            guidance=(
+                f"目标点被其他窗口遮挡（{occluder}）：拒绝投递（遮挡可恢复、"
+                "误点不可恢复，fail-closed）。移开遮挡窗口后重新 dry_run，"
+                "或改用 ax_ref 通道（AXPress 直达元素，不经全局 HID tap）。"
+            ),
+            started=flow.started, base=flow.base, payload=payload,
+        )
+
+    def _attach_occlusion_hint(self, flow: _ActFlow, payload: dict[str, Any]) -> None:
+        """把遮挡结论附到回执（仅 point click 通道有值；§3.3/§3.5 口径）。"""
+        if flow.occlusion_state is None:
+            return
+        payload["occlusion_state"] = flow.occlusion_state
+        payload["occlusion_basis"] = "pre_delivery_observation"
+        if flow.occlusion_state == "undetermined":
+            payload["residual"] = "occlusion_unproven"
+        if flow.occluder_window_id is not None:
+            payload["occluder_window_id"] = flow.occluder_window_id
+        if flow.occluder_bundle_id is not None:
+            payload["occluder_bundle_id"] = flow.occluder_bundle_id
 
     def _gate_hid_user_present(self, flow: _ActFlow) -> ToolResult | None:
         """D7 用户在场闸（最外层人类安全闸；P2-4/R2：先于写开关/EXEC_MODE）。"""
@@ -1704,14 +1842,23 @@ class DesktopOperateTool:
             # D-02（§5.3）：投递已发生但未确认（如回读不一致）不得再报
             # applied=false——不可判定按 null 上报，序列化边界不得折叠为 false。
             applied = False if outcome.dispatch_state == "not_dispatched" else None
+            # EVO-20261128 R1 §2.5/M8：唯一派生点，失败 payload 与审计同步写入。
+            delivery_fields = self._delivery_fields(outcome, audit=audit)
             audit.update(
                 {"error_code": (outcome.error or DesktopErrorCode.BACKEND_ERROR).value,
                  "applied": applied,
                  "dispatch_state": outcome.dispatch_state,
+                 "dispatch_basis": outcome.dispatch_basis,  # D3 验收：强度依据可读
                  "effect_state": outcome.effect_state,
                  "verification_state": outcome.verification_state,
-                 "verification_reason": outcome.verification_reason}
+                 "verification_reason": outcome.verification_reason,
+                 **delivery_fields}
             )
+            if flow.occlusion_state is not None:
+                audit["occlusion_state"] = flow.occlusion_state
+                audit["occlusion_basis"] = "pre_delivery_observation"
+                if flow.occlusion_state == "undetermined":
+                    audit["residual"] = "occlusion_unproven"
             self._audit_event(audit)
             failure_payload: dict[str, Any] = {
                 "applied": applied,
@@ -1719,17 +1866,23 @@ class DesktopOperateTool:
                 "risk_class": risk_class,
                 "hid_idle_ms": idle_ms,
                 "dispatch_state": outcome.dispatch_state,
+                "dispatch_basis": outcome.dispatch_basis,  # D3 验收：强度依据可读
                 "effect_state": outcome.effect_state,
                 "verification": {
                     "state": outcome.verification_state,
                     "reason": outcome.verification_reason,
                 },
+                **delivery_fields,
             }
             if applied is None:
+                # R1-c：automatic_retry 与 delivery_retry_safe 同源派生（字段名/
+                # 类型不变）。本分支仅在 dispatch=dispatched/unknown 时进入，
+                # 派生值恒 False——旧语义向后兼容，但值不再是硬编码。
                 failure_payload["recovery"] = {
                     "action": "observe_target",
-                    "automatic_retry": False,
+                    "automatic_retry": bool(delivery_fields["delivery_retry_safe"]),
                 }
+            self._attach_occlusion_hint(flow, failure_payload)
             return self._envelope(
                 do=do, ok=False,
                 error_code=(outcome.error or DesktopErrorCode.BACKEND_ERROR),
@@ -1790,15 +1943,31 @@ class DesktopOperateTool:
             else "failed" if outcome.verified is False
             else outcome.verification_state
         )
+        # EVO-20261128 R1 §2.5/M8：唯一派生点，成功 payload 与审计同步写入。
+        # effect/verification 传工具层 post 观测值（§2.4 责任矩阵：backend 自称
+        # confirmed 不得绕过 post 观测——R3.2 lying backend 由此被压回 uncertain）。
+        delivery_fields = self._delivery_fields(
+            outcome, audit=audit,
+            effect_observed=effect_state, verification_observed=verification_state,
+        )
         audit.update(
             {"applied": True, "post_sha256": post_sha, "foreground_after": foreground_after,
              "error_code": None,
-             "dispatch_state": "dispatched",
+             # M3（d3ffc7fa）：成功路径用 outcome 观测值，禁硬编码——backend 引入
+             # ok=True+unknown 不确定态时，回执不得退化为断言值。
+             "dispatch_state": outcome.dispatch_state,
+             "dispatch_basis": outcome.dispatch_basis,  # D3 验收：强度依据可读
              "effect_state": effect_state,
              "post_observation": post_observation,
              "verification_state": verification_state,
-             "verification_reason": outcome.verification_reason}
+             "verification_reason": outcome.verification_reason,
+             **delivery_fields}
         )
+        if flow.occlusion_state is not None:
+            audit["occlusion_state"] = flow.occlusion_state
+            audit["occlusion_basis"] = "pre_delivery_observation"
+            if flow.occlusion_state == "undetermined":
+                audit["residual"] = "occlusion_unproven"
         self._audit_event(audit)
         payload: dict[str, Any] = {
             "applied": True,
@@ -1813,14 +1982,17 @@ class DesktopOperateTool:
             "foreground_before": frontmost_before,
             "foreground_after": foreground_after,
             "force_used": force_used,
-            "dispatch_state": "dispatched",
+            "dispatch_state": outcome.dispatch_state,  # M3：观测值（禁硬编码）
+            "dispatch_basis": outcome.dispatch_basis,  # D3 验收：强度依据可读
             "effect_state": effect_state,
             "post_observation": post_observation,
             "verification": {
                 "state": verification_state,
                 "reason": outcome.verification_reason,
             },
+            **delivery_fields,
         }
+        self._attach_occlusion_hint(flow, payload)
         if outcome.verified is not None:
             payload["verified"] = outcome.verified
         if risk_note:
@@ -1842,7 +2014,8 @@ class DesktopOperateTool:
                 return ActOutcome(
                     ok=False, error=DesktopErrorCode.BACKEND_ERROR,
                     detail="target 缺失（入口校验被绕过）",
-                    dispatch_state="not_dispatched",
+                    dispatch_state=DispatchState.NOT_DISPATCHED,
+                    attempted=False,  # EVO-20261128 R1：未进入投递
                 )
         if do == "click":
             if "ax_ref" in target:
@@ -1856,7 +2029,8 @@ class DesktopOperateTool:
             if not path or str(window.bundle_id or "").lower() != "com.apple.dt.xcode":
                 from llm_loop.desktop.models import ActOutcome
                 return ActOutcome(ok=False, error=DesktopErrorCode.APP_NOT_ALLOWED,
-                                  detail="缺少签名 Host 精确文档绑定", dispatch_state="not_dispatched")
+                                  detail="缺少签名 Host 精确文档绑定", dispatch_state=DispatchState.NOT_DISPATCHED,
+                                  attempted=False)
             return backend.act_save_document(
                 window, str(target["ax_ref"]), path,
                 str(options.get("_task_pre_save_sha256") or ""),
@@ -1868,7 +2042,8 @@ class DesktopOperateTool:
 
                 return ActOutcome(
             ok=False, error=DesktopErrorCode.KEY_NOT_ALLOWED, detail=canonical,
-            dispatch_state="not_dispatched",  # 键策略拒绝：零投递（RULE-AI-35）
+            dispatch_state=DispatchState.NOT_DISPATCHED,  # 键策略拒绝：零投递（RULE-AI-35）
+            attempted=False,
         )
             from llm_loop.desktop.operate import KEY_KEYCODES
 
@@ -1881,5 +2056,6 @@ class DesktopOperateTool:
 
         return ActOutcome(
             ok=False, error=DesktopErrorCode.BACKEND_ERROR, detail=f"未知动作: {do}",
-            dispatch_state="not_dispatched",
+            dispatch_state=DispatchState.NOT_DISPATCHED,
+            attempted=False,
         )

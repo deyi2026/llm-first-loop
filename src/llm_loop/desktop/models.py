@@ -70,6 +70,65 @@ class DesktopErrorCode(StrEnum):
     CONFIRM_TOKEN_EXPIRED = "confirm_token_expired"  # T6/P2-3：一次性令牌超 TTL 未兑换，按过期拒绝
     # ── R3 修复轮（P0 寻址链路）──
     AX_REF_NOT_FOUND = "ax_ref_not_found"  # R3：act-time ax_ref 解析失败与窗口解绑分口径（原并入 window_unbound，掩盖真因）
+    POINT_OCCLUDED = "point_occluded"  # EVO-20261128：point-click 遮挡门拒绝（独立错误码，不并入 dispatch_state）
+
+
+# ── 投递语义受控词表（EVO-20261128-ec93bc32 D4：裸 str → StrEnum + 构造期校验）──
+# 取值字符串与既有注释/断言完全一致（StrEnum 与 str 比较成立，序列化原样）。
+
+
+class DispatchState(StrEnum):
+    """dispatch_state 三值：是否已把动作交给系统。"""
+
+    NOT_DISPATCHED = "not_dispatched"
+    DISPATCHED = "dispatched"
+    UNKNOWN = "unknown"
+
+
+class EffectState(StrEnum):
+    """effect_state 三值：动作影响是否被观测确认。"""
+
+    CONFIRMED = "confirmed"
+    UNKNOWN = "unknown"
+    NOT_OBSERVED = "not_observed"
+
+
+class VerificationState(StrEnum):
+    """verification_state 四值：验证通道结果。"""
+
+    PASSED = "passed"
+    FAILED = "failed"
+    UNAVAILABLE = "unavailable"
+    NOT_REQUESTED = "not_requested"
+
+
+class DispatchBasis(StrEnum):
+    """dispatched 的强度依据，按投递通道区分（EVO-20261128-ec93bc32 D3）。
+
+    AX 通道：AXUIElementPerformAction 返回 err==0 才计 dispatched（AX 接受了
+    动作）；CGEvent/HID 通道：CGEventPost 无返回值、投递失败不可观测
+    （macos_actuate 自认残余），dispatched 仅指「post 未抛异常」——强度弱于
+    AX，派生层据此一律映射 delivery_uncertain（EVO-20261128-d3ffc7fa M2），
+    不得声称已投递。
+    """
+
+    AX_ACCEPTED = "ax_accepted"
+    EVENT_POSTED_UNVERIFIED = "event_posted_unverified"
+
+
+class DeliveryDisposition(StrEnum):
+    """delivery_disposition 六值（EVO-20261128-e9aa6f51 R1 / d3ffc7fa M1 修正表）。
+
+    唯一权威处置，由 derive_delivery_disposition 机械派生；retry_safe 只允许
+    从它推导（not_attempted/not_delivered ⟺ True，其余 ⟺ False）。
+    """
+
+    NOT_ATTEMPTED = "not_attempted"
+    NOT_DELIVERED = "not_delivered"
+    DELIVERY_UNCERTAIN = "delivery_uncertain"
+    DELIVERED_UNVERIFIED = "delivered_unverified"
+    DELIVERED_VERIFIED = "delivered_verified"
+    UNKNOWN = "unknown"
 
 
 # AX 错误码 → (确定性错误码, 人类可读 reason)。-25211 是权限类（给修复指引）；
@@ -180,6 +239,13 @@ class WindowInfo:
     layer: int
     on_screen: bool
     is_foreground: bool
+    # EVO-20261128（d3ffc7fa M6.7）：遮挡门数据源。alpha=kCGWindowAlpha——窗口
+    # 整体不透明度，**非逐点合成 alpha**（只能粗筛整体透明窗口，不能支持
+    # 「该点其实可穿透」判定）；缺失=None（未知 → 不参与遮挡判定）。
+    # z_index=本次 CGWindowList 枚举序下标（front→back；CG 序官方不保证等于
+    # z 序，见上方 is_foreground 口径声明）。带默认值（M5）——既有构造点/fake 不破。
+    alpha: float | None = None
+    z_index: int | None = None
 
 
 @dataclass(frozen=True)
@@ -250,6 +316,11 @@ class ActOutcome:
 
     ok=True 表示动作已真实投递（AX err==0 或 CGEvent 已 post）；
     ok=False 时 error 给出确定性错误码，detail 给不含栈的原因。
+
+    EVO-20261128-ec93bc32 D3：dispatched 的强度按通道不同——AX 通道
+    dispatch_basis=AX_ACCEPTED（AX 接受了动作）；CGEvent/HID 通道
+    dispatch_basis=EVENT_POSTED_UNVERIFIED（post 无返回值、失败不可观测，
+    dispatched 仅指「未抛异常」）。读 dispatch_state 时必须一并读 dispatch_basis。
     """
 
     ok: bool
@@ -263,10 +334,130 @@ class ActOutcome:
     #   post 指纹观测在工具层补 confirmed）；
     # verification_state: passed|failed|unavailable|not_requested（验证通道；
     #   verification_reason 携带失败原因如 readback_mismatch）。
-    dispatch_state: str = "unknown"
-    effect_state: str = "not_observed"
-    verification_state: str = "not_requested"
+    # EVO-20261128-ec93bc32 D4：裸 str → StrEnum（取值字符串不变），构造期
+    # 非法取值/矛盾组合直接拒绝（__post_init__），不再静默传播拼写错误。
+    dispatch_state: DispatchState = DispatchState.UNKNOWN
+    effect_state: EffectState = EffectState.NOT_OBSERVED
+    verification_state: VerificationState = VerificationState.NOT_REQUESTED
     verification_reason: str | None = None
+    # EVO-20261128-e9aa6f51 R1（d3ffc7fa M5：新字段必须带默认值，置于尾部）：
+    # attempted 拆开 not_dispatched 的两义——False=未进入投递（解析失败/策略
+    # 拒绝/dry_run），True=已尝试（含「尝试未投递」与「尝试且不可判定」）。
+    attempted: bool = True
+    # D3：dispatched 强度依据（通道）。None=未标注（旧构造点/测试 fake）——
+    # 派生层对 None + dispatched 按 fail-closed 处理（delivery_uncertain）。
+    dispatch_basis: DispatchBasis | None = None
+
+    def __post_init__(self) -> None:
+        # 构造期校验（ec93bc32 D4 / e9aa6f51 §2.3）：受控词表 + 矛盾组合拒绝。
+        # frozen dataclass 经 object.__setattr__ 把合法裸 str 归一成枚举成员。
+        for name, enum_cls in (
+            ("dispatch_state", DispatchState),
+            ("effect_state", EffectState),
+            ("verification_state", VerificationState),
+        ):
+            raw = getattr(self, name)
+            if not isinstance(raw, enum_cls):
+                try:
+                    coerced = enum_cls(raw)
+                except ValueError as exc:
+                    raise ValueError(f"ActOutcome.{name} 非法取值: {raw!r}") from exc
+                object.__setattr__(self, name, coerced)
+        if self.dispatch_basis is not None and not isinstance(
+            self.dispatch_basis, DispatchBasis
+        ):
+            try:
+                object.__setattr__(
+                    self, "dispatch_basis", DispatchBasis(self.dispatch_basis)
+                )
+            except ValueError as exc:
+                raise ValueError(
+                    f"ActOutcome.dispatch_basis 非法取值: {self.dispatch_basis!r}"
+                ) from exc
+        if self.ok and self.dispatch_state is DispatchState.NOT_DISPATCHED:
+            raise ValueError("ActOutcome 矛盾组合: ok=True 且 dispatch_state=not_dispatched")
+        if (
+            self.effect_state is EffectState.CONFIRMED
+            and self.verification_state is not VerificationState.PASSED
+        ):
+            raise ValueError(
+                "ActOutcome 矛盾组合: effect_state=confirmed 要求 verification_state=passed"
+            )
+
+
+@dataclass(frozen=True)
+class DeliveryDispositionResult:
+    """derive_delivery_disposition 的机械派生结果（e9aa6f51 §2.5 单一派生点）。"""
+
+    disposition: DeliveryDisposition
+    retry_safe: bool
+    invariant_violated: bool = False  # 断言3/4 防御路径命中（调用方写审计留痕）
+
+
+def derive_delivery_disposition(
+    outcome: ActOutcome | None,
+    *,
+    attempted: bool | None = None,
+    effect_observed: str | EffectState | None = None,
+    verification_observed: str | VerificationState | None = None,
+) -> DeliveryDispositionResult:
+    """delivery_disposition / delivery_retry_safe 唯一派生点（d3ffc7fa M1 修正表）。
+
+    映射（顺序即优先级；retry_safe 只由 disposition 推导——断言1）：
+    - outcome=None 且未显式 attempted=False → unknown（fail-closed，§5 入口校验；
+      dry_run 走 attempted=False → not_attempted）；
+    - attempted=False（参数或 outcome）→ not_attempted（未进入投递，retry_safe）；
+    - dispatch_state=not_dispatched → not_delivered（尝试过且确认未投递，retry_safe）；
+    - dispatch_state=unknown → delivery_uncertain；
+    - dispatched 且 basis=EVENT_POSTED_UNVERIFIED → delivery_uncertain（M2：HID
+      通道不得声称已投递，即便后续字段被伪造为 confirmed 也不放行）；
+    - dispatched 且 basis=None → delivery_uncertain（fail-closed：无强度依据
+      不声称已投递；生产构造点 D3 已全量标注 basis）；
+    - dispatched 且 effect=unknown → delivery_uncertain（M1：补映射缺口——
+      投递已发生、post 观测无法判定效果，不得折叠进「连投递都不可判定」兜底）；
+    - dispatched 且 effect=not_observed → delivered_unverified（AX 通道可达）；
+    - dispatched 且 effect=confirmed → delivered_verified 当且仅当 verified is
+      True 且 verification=passed（断言4）；否则按不变量冲突降级 unknown
+      （断言3/5：降级+留痕，不改三段原值——构造期已拒绝该组合，此处为防御路径）。
+    断言2（T-05）：dispatched 绝不折叠为 not_delivered/未发生语义。
+
+    effect_observed / verification_observed：工具层 post 观测的**回执观测值**
+    （§2.4 责任矩阵——delivered_unverified/delivered_verified 的保证者是工具层
+    post 观测，不是 backend 自述）。提供时以观测值为准（如 post 失效 → unknown
+    压过 backend 自称的 confirmed），未提供时回退 outcome 自身字段。
+    比较一律用 ==（StrEnum 与裸 str 等值），不依赖构造期归一是否发生。
+    """
+    if outcome is None:
+        if attempted is False:
+            return DeliveryDispositionResult(DeliveryDisposition.NOT_ATTEMPTED, True)
+        return DeliveryDispositionResult(DeliveryDisposition.UNKNOWN, False)
+    if attempted is False or outcome.attempted is False:
+        return DeliveryDispositionResult(DeliveryDisposition.NOT_ATTEMPTED, True)
+    dispatch = outcome.dispatch_state
+    effect = effect_observed if effect_observed is not None else outcome.effect_state
+    verification = (
+        verification_observed
+        if verification_observed is not None
+        else outcome.verification_state
+    )
+    if dispatch == DispatchState.NOT_DISPATCHED:
+        return DeliveryDispositionResult(DeliveryDisposition.NOT_DELIVERED, True)
+    if dispatch == DispatchState.UNKNOWN:
+        return DeliveryDispositionResult(DeliveryDisposition.DELIVERY_UNCERTAIN, False)
+    if dispatch == DispatchState.DISPATCHED:
+        if outcome.dispatch_basis in (None, DispatchBasis.EVENT_POSTED_UNVERIFIED):
+            return DeliveryDispositionResult(DeliveryDisposition.DELIVERY_UNCERTAIN, False)
+        if effect == EffectState.UNKNOWN:
+            return DeliveryDispositionResult(DeliveryDisposition.DELIVERY_UNCERTAIN, False)
+        if effect == EffectState.NOT_OBSERVED:
+            return DeliveryDispositionResult(DeliveryDisposition.DELIVERED_UNVERIFIED, False)
+        if effect == EffectState.CONFIRMED:
+            if outcome.verified is True and verification == VerificationState.PASSED:
+                return DeliveryDispositionResult(DeliveryDisposition.DELIVERED_VERIFIED, False)
+            return DeliveryDispositionResult(
+                DeliveryDisposition.UNKNOWN, False, invariant_violated=True
+            )
+    return DeliveryDispositionResult(DeliveryDisposition.UNKNOWN, False)
 
 
 @dataclass(frozen=True)
