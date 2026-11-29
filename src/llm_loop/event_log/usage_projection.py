@@ -9,12 +9,14 @@ import os
 import threading
 from collections import OrderedDict
 from collections.abc import Callable
+from dataclasses import replace
 
 from llm_loop.event_log.model import (
     EVENT_EXTERNAL_EXECUTION_CANCEL_REQUESTED,
     EVENT_EXTERNAL_EXECUTION_LAUNCHED,
     EVENT_EXTERNAL_EXECUTION_TERMINAL,
     Event,
+    serialize_event,
 )
 
 _TYPES = frozenset({
@@ -49,6 +51,14 @@ class SegmentEventProjection:
     @classmethod
     def accepts(cls, event: Event) -> bool:
         return cls.includes(event.type)
+
+    @classmethod
+    def project(cls, event: Event) -> Event:
+        return event
+
+    @classmethod
+    def retained_size(cls, event: Event, raw: str) -> int:
+        return len(raw.encode("utf-8"))
 
     def invalidate(self, session_id: str) -> None:
         with self._lock:
@@ -102,8 +112,9 @@ class SegmentEventProjection:
                     continue
                 event = parse(raw.strip())
                 if event is not None and cls.accepts(event):
-                    events.append(event)
-                    retained += len(raw.encode("utf-8"))
+                    projected = cls.project(event)
+                    events.append(projected)
+                    retained += cls.retained_size(projected, raw)
             if _stamp(os.fstat(source.fileno())) != before:
                 raise OSError("projection source changed during read")
         return tuple(events), retained
@@ -137,3 +148,60 @@ class ExternalExecutionEventProjection(SegmentEventProjection):
         EVENT_EXTERNAL_EXECUTION_TERMINAL,
     })
     _markers = tuple(sorted(_types))
+
+
+class ContinuityEventProjection(SegmentEventProjection):
+    """Display-only continuity facts; never retain transcript or checkpoint bodies."""
+
+    _types = frozenset({"run.end", "request.meta", "llm.partial_checkpoint", "message.appended"})
+    _markers = ("run.end", "request.meta", "llm.partial_checkpoint",
+                "answer_origin", "tool.execution.", "external.execution.")
+
+    @classmethod
+    def includes(cls, event_type: str) -> bool:
+        return (event_type in cls._types
+                or event_type.startswith(("tool.execution.", "external.execution.")))
+
+    @classmethod
+    def accepts(cls, event: Event) -> bool:
+        if not cls.includes(event.type):
+            return False
+        if event.type != "message.appended":
+            return True
+        try:
+            metadata = dict(event.payload.get("metadata") or {})
+        except (TypeError, ValueError):
+            return False
+        return metadata.get("answer_origin") == "model"
+
+    @classmethod
+    def project(cls, event: Event) -> Event:
+        payload = event.payload
+        kind = event.type
+        if kind == "llm.partial_checkpoint":
+            compact = {key: payload[key] for key in
+                       ("provider", "model", "text_chars", "reasoning_chars") if key in payload}
+            # The shared selector tests only whether these tails contain bytes.
+            for key in ("text_tail", "reasoning_tail"):
+                compact[key] = bool(str(payload.get(key) or ""))
+        elif kind == "message.appended":
+            metadata = dict(payload.get("metadata") or {})
+            compact = {
+                "role": payload.get("role"),
+                "metadata": {key: metadata.get(key) for key in
+                             ("answer_origin", "llm_interrupted", "run_end_reason")},
+                "tool_calls": bool(payload.get("tool_calls")),
+            }
+        elif kind.startswith("tool.execution."):
+            compact = {key: payload[key] for key in
+                       ("execution_id", "round", "tool_call_id", "tool_name", "recovered")
+                       if key in payload}
+        elif kind.startswith("external.execution."):
+            compact = {key: payload[key] for key in ("job_id", "executor") if key in payload}
+        else:
+            compact = {}
+        return replace(event, payload=compact)
+
+    @classmethod
+    def retained_size(cls, event: Event, raw: str) -> int:
+        return len(serialize_event(event).encode("utf-8"))

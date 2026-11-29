@@ -1,7 +1,7 @@
 """Compact read-only restart-continuity projection for repeated Web polling."""
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 from llm_loop.core.interruption_resume import open_execution_facts, select_open_checkpoint_events
 
@@ -26,7 +26,10 @@ def _mechanical_projection(facts: dict[str, Any]) -> dict[str, Any]:
 
 
 def continuity_facts(estore: Any, session_id: str) -> dict[str, Any]:
-    events = getattr(estore, "read_cached", estore.read)(session_id) or []
+    reader = getattr(estore, "read_continuity_events_for_display", None)
+    if not callable(reader):
+        reader = getattr(estore, "read_cached", estore.read)
+    events = cast(list[Any], reader(session_id) or [])
     last_run_end = next(
         (pos for pos in range(len(events) - 1, -1, -1)
          if str(getattr(events[pos], "type", "")) == "run.end"),
