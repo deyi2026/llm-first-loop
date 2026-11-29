@@ -118,7 +118,9 @@ def assess_point_occlusion(
             occluders.append(window)
 
     if occluders:
-        front = min(occluders, key=lambda window: window.z_index)
+        # 入列前已滤 z_index=None（L97-99），`or 0` 仅为满足 min key 的
+        # SupportsRichComparison 类型约束的不可达兜底。
+        front = min(occluders, key=lambda window: window.z_index or 0)
         return OcclusionVerdict(
             "occluded",
             occluder_window_id=front.window_id,
