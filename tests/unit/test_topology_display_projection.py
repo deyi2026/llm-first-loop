@@ -123,3 +123,32 @@ def test_fleet_larger_than_generic_segment_limit_reuses_empty_projections(tmp_pa
     monkeypatch.setattr(store._topology_projection, "_scan",
                         lambda *args: (_ for _ in ()).throw(AssertionError("rescan")))
     assert all(journal.recover_for_display(sid) is None for sid in sids)
+
+
+def test_display_result_identity_compact_and_generation_fenced(tmp_path, monkeypatch):
+    from llm_loop.core.subagent_delivery import SubAgentDeliveryJournal
+
+    store = EventStore(tmp_path, enabled=True)
+    journal = SubAgentDeliveryJournal(store)
+    sid = "subagent-result-display"
+    path = tmp_path / f"{sid}.jsonl"
+    binding = {"child_id": sid, "parent_id": "parent", "generation": "g1"}
+    body = {"content": "x" * 2000000}
+    path.write_text(
+        _row(sid, 1, "subagent.result.available", {**binding, "result_id": "r1", "result": body})
+        + _row(sid, 2, "subagent.result.available", {**binding, "result_id": "invalid", "result": []})
+        + _row(sid, 3, "subagent.result.available", {**binding, "generation": "g2", "result_id": "r2", "result": body}),
+        encoding="utf-8",
+    )
+    canonical = journal.result(sid, "g1")
+    assert canonical is not None and canonical.result_id == "r1" and canonical.payload == body
+    monkeypatch.setattr(store, "read", lambda *_: (_ for _ in ()).throw(AssertionError("full replay")))
+    assert journal.result_id_for_display(sid, "g1") == "r1"
+    assert journal.result_id_for_display(sid, "g2") == "r2"
+    assert journal.result_id_for_display(sid, "g3") is None
+    assert store._topology_projection._bytes < 4096
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(_row(sid, 4, "subagent.result.available", {**binding, "result_id": "r3", "result": {}}))
+    assert journal.result_id_for_display(sid, "g1") == "r3"
+    store.delete_session(sid)
+    assert journal.result_id_for_display(sid, "g1") is None
