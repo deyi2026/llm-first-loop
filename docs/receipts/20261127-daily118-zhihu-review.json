@@ -1,0 +1,28 @@
+{
+  "gate": "article",
+  "issue": "LFL 推广第 118 期 · 知乎跨站版（docs/promotion/20261127-lfl-daily-118.zhihu.txt）",
+  "scope": "full",
+  "reviewer": "subagent_1cad3da4ef6f",
+  "model": "minimax/MiniMax-M3.1-Flash",
+  "verdict": "REVISE",
+  "findings": [
+    {"id": "P1-1", "category": "comply/residue", "issue": "参考来源末条仍写「平台为头条号」，知乎公开正文自述发布平台错误", "fix": "改为「第 118 期 · 早班 08:00 班；本稿为头条首发、知乎跨站同稿。」"},
+    {"id": "P2-1", "category": "structure", "issue": "开头引用块 5 行被并成 1 段，行间粘读", "fix": "知乎侧保留 5 行断行（拆为 5 个独立段落）"},
+    {"id": "P2-2", "category": "title_tag", "issue": "话题方案需实开知乎话题库核对三个词是否真可选", "fix": "发布前在话题控件实开确认；不可选则剔除，不得回退为正文 #话题# 文本"},
+    {"id": "P2-3", "category": "fact", "issue": "第六节 89% 省掉「做了行为探针的那部分」限定（分母是 3,559 探针单元而非全部 3,987）", "fix": "补回探针限定"},
+    {"id": "P2-4", "category": "quote", "issue": "「删掉任何一块都会挂」「开发者不会写的代码」等中文引号内为意译或自造标签", "fix": "去掉引号改为转述"}
+  ],
+  "applied": ["P1-1", "P2-1", "P2-3", "P2-4"],
+  "rejected": [],
+  "artifact_sha256": {"txt": "c77d1c0b1419721bc928b23a852b8373c4d750e3f6c2a7204f093b2d3f35a139", "html": "eda7f2abb9ecb77c47e672572ba76aadfa1c6f417fe98dd70ff9c8f9867d2701", "src_md": "ab62672dbc9281640f0d4e99ad4f36c657b69d90822de729fa6de926fbb7253c"},
+  "narrow_recheck": {
+    "reviewer": "subagent_83b5bd8a4260",
+    "model": "minimax/MiniMax-M3.1-Flash",
+    "scope": "narrow",
+    "verdict": "PASS",
+    "accepted": ["P1-1", "P2-1", "P2-3", "P2-4"],
+    "new_issues": 0,
+    "note": "R2 只对本次 4 处修订负责；另确认 4 处之外与母稿的差异仅为平台适配（去标题与话题行、图注转文本行、参考来源去列表符、末条新增 AI 声明段）。"
+  },
+  "time": "2026-11-27T11:45:46+0800"
+}
