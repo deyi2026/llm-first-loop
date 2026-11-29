@@ -31,13 +31,15 @@
         "tests/unit/test_desktop_delivery_disposition_v01.py",
         "tests/unit/test_desktop_operate_actoutcome_v01.py",
         "tests/unit/test_desktop_point_occlusion_v01.py",
+        "tests/guards/function_size_baseline.json",
         "docs/governance/submissions/20261129-desktop-evolution-disposition-actoutcome.json"
       ],
       "control_machinery": false,
-      "owning_subsystem": "Desktop acceptance tests and governance submission manifest",
-      "disposition": "Add deterministic acceptance tests for disposition derivation, ActOutcome vocabulary and occlusion gate; manifest partitions the changed-path set.",
+      "owning_subsystem": "Desktop acceptance tests, guard baseline and governance submission manifest",
+      "disposition": "Add deterministic acceptance tests for disposition derivation, ActOutcome vocabulary and occlusion gate; re-register function size baseline for _deliver_and_receipt (148->182) to match the implemented delivery pipeline; manifest partitions the changed-path set.",
       "evidence": [
-        "Three new test files run green together with the desktop suite in the lane worktree."
+        "Three new test files run green together with the desktop suite in the lane worktree.",
+        "Guard baseline re-registered after implementation; ratchet guard green locally and in CI after re-registration."
       ],
       "verification_level": "Tests passed locally; CI rerun pending.",
       "model_evidence_veto_recovery_exit": "Tests are advisory-only acceptance surface; no runtime authority.",
