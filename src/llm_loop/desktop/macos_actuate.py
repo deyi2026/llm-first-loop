@@ -67,8 +67,13 @@ from llm_loop.desktop.models import (
     AxNode,
     BoundsPt,
     DesktopErrorCode,
+    DispatchBasis,
+    DispatchState,
+    EffectState,
+    VerificationState,
     WindowInfo,
     ax_error_reason,
+    ax_error_to_code,
 )
 
 _ACT_READY = False
@@ -523,15 +528,20 @@ def _xcode_press_exact_save_menu(window: WindowInfo) -> tuple[int | None, str]:
 
 
 def _xcode_save_hold(reason: str, *, dispatched: bool = False) -> ActOutcome:
+    # EVO-20261128-e9aa6f51 R1：attempted 拆开 not_dispatched 两义——
+    # dispatched=False 是「未进入投递」（前置校验失败）→ attempted=False；
+    # dispatched=True 是「已投递但影响不确定」→ attempted=True + AX 通道 basis。
     return ActOutcome(
         ok=False,
         error=DesktopErrorCode.BACKEND_ERROR,
         detail=f"Xcode 精确文档保存 HOLD: {reason}（未放宽全局键盘权限）",
         verified=False if dispatched else None,
-        dispatch_state="dispatched" if dispatched else "not_dispatched",
-        effect_state="unknown" if dispatched else "not_observed",
-        verification_state="failed" if dispatched else "unavailable",
+        dispatch_state=DispatchState.DISPATCHED if dispatched else DispatchState.NOT_DISPATCHED,
+        effect_state=EffectState.UNKNOWN if dispatched else EffectState.NOT_OBSERVED,
+        verification_state=VerificationState.FAILED if dispatched else VerificationState.UNAVAILABLE,
         verification_reason=reason,
+        attempted=dispatched,  # R3-P0（REVISE subagent_3cec3f4079dd）：与上方注释极性一致
+        dispatch_basis=DispatchBasis.AX_ACCEPTED if dispatched else None,
     )
 
 
@@ -608,6 +618,19 @@ def ax_save_xcode_document(
     err, reason = _xcode_press_exact_save_menu(window)
     if err is None:
         return _xcode_save_hold(reason)
+    if err == -1:
+        # D1（EVO-20261128-ec93bc32）：AXPress 抛异常 = 结果不可判定（可能已
+        # 投递）。不得写「未投递成功」——对不可逆写盘动作，该文案会诱导不安全
+        # 重试（T-05：不得把可能已发生改写成「从未发生」）。reason 原文保留。
+        return ActOutcome(
+            ok=False,
+            error=DesktopErrorCode.BACKEND_ERROR,
+            detail=f"Xcode File/Save AXPress 结果不可判定（可能已投递）：{reason}",
+            ax_error=-1,
+            dispatch_state=DispatchState.UNKNOWN,
+            effect_state=EffectState.UNKNOWN,
+            dispatch_basis=None,  # R3-P2.1：不可判定不声称 AX_ACCEPTED
+        )
     if err != 0:
         return act_outcome_from_ax_err(err, "Xcode File/Save AXPress")
     # After a successful AXPress, a focus/document switch makes the effect
@@ -624,9 +647,10 @@ def ax_save_xcode_document(
             saved = _xcode_read_exact_regular_file(expected_path)
             if saved is not None and hashlib.sha256(saved).digest() == expected_sha:
                 return ActOutcome(
-                    ok=True, verified=True, dispatch_state="dispatched",
-                    effect_state="confirmed", verification_state="passed",
+                    ok=True, verified=True, dispatch_state=DispatchState.DISPATCHED,
+                    effect_state=EffectState.CONFIRMED, verification_state=VerificationState.PASSED,
                     verification_reason="xcode_exact_file_saved_to_disk",
+                    dispatch_basis=DispatchBasis.AX_ACCEPTED,
                 )
         except OSError:
             pass
@@ -757,17 +781,25 @@ def cg_post_key(keycode: int, flags: int) -> None:
 
 
 def act_outcome_from_ax_err(err: int, what: str) -> ActOutcome:
-    """AX err → 确定性 ActOutcome（未知码按 backend_error，带原始原因文本）。"""
+    """AX err → 确定性 ActOutcome（未知码按 backend_error，带原始原因文本）。
+
+    D2（EVO-20261128-ec93bc32）：错误码走 models.ax_error_to_code 契约——
+    已知码 → AX_UNAVAILABLE，未知码 → BACKEND_ERROR（兑现 docstring 承诺）。
+    """
     if err == 0:
-        return ActOutcome(ok=True, dispatch_state="dispatched")
+        return ActOutcome(
+            ok=True, dispatch_state=DispatchState.DISPATCHED,
+            dispatch_basis=DispatchBasis.AX_ACCEPTED,
+        )
     reason = ax_error_reason(err)
     return ActOutcome(
         ok=False,
-        error=DesktopErrorCode.AX_UNAVAILABLE,
+        error=ax_error_to_code(err),
         detail=f"{what} 未投递成功：{reason}",
         ax_error=err,
-        dispatch_state="unknown",  # AX 返回错误码：已尝试、结果不可判定（§5.3）
-        effect_state="unknown",
+        dispatch_state=DispatchState.UNKNOWN,  # AX 返回错误码：已尝试、结果不可判定（§5.3）
+        effect_state=EffectState.UNKNOWN,
+        dispatch_basis=None,  # R3-P2.1：AX 报错=未接受，不得挂 AX_ACCEPTED
     )
 
 
