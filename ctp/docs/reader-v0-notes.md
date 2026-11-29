@@ -49,3 +49,28 @@
 
 `unknown_version`、`below_min_readable`、`no_tag_found`、`invalid_input`、`config_invalid`
 （定义于 `ctp_reader/errors.py`，风格对齐 `ctp_contract.errors`）。全部构造参数必填、无默认值。
+
+## 6. v1 边界更新（2026-11-30，B8 矫正支路合入 main=1025a87ad）
+
+v1 在 v0 之上新增"单靶暗区几何矫正支路"（`ctp_reader/rectify.py`，定位入口 `locate_tag_auto`）；
+v0 轴对齐路径行为不变（定位结果一致性有测试断言）。§1–§5 对 v0 路径仍然成立。
+
+v1 新增能力（如实，限单靶干净窗口）：
+
+- 未截断的轻度倾斜/离轴单靶：暗区四角估计（四边边界二次曲线拟合首选、直线拟合兜底，
+  fail-closed 双尝试，各次尝试都完整走过 v0 fail-closed 链路）→ 单应矫正 → 原样走 v0 判读链；
+  四边形合理性门：凸性、内角 50–130°、最长/最短边比 ≤2.0、最小边长。
+- 低墨打印的竖向白缝（≤ 格宽−1 px）：矫正前水平灰度开运算桥接（开运算对直边无净增长）。
+- 矫正路径位姿用原图真实四角 PnP（非轴对齐包围盒角点）；σ 与不确定度模型标签按路径
+  分支声明（矫正=`reader-v1-rectified-pixel-first-order`；`sigma_px_rectified` 构造必填、
+  无默认值，缺配置构造失败——不同误差来源不共用 σ 与模型标签）。
+
+v1 仍然做不到 / 实测限制（L3 真实照片 24 码重判读，2026-11-30，
+回执 `ctp/receipts/20261130-l3-v1-reread.md`）：
+
+- 截断、多靶同图、大面积缺角/遮挡、整板照片直接送入：仍拒读（多靶属 B8 后续范围）；
+  边缘拟合要求每条边有足够完整的可见段。
+- 真实打印件实测解出 9/24（原生分辨率）/ 4/24（2×/3× 放大窗口——为过探针 MIN_WINDOW=900
+  机械门槛的真实捕获像素重采样输入），其余 fail-closed 拒读；13/13 解码 index 与 4×(2×3)
+  拼版位一致、假 ID=0（`ctp/probe/runs/l3_v1*/layout-consistency.json`）。
+- `sigma_px_rectified` 尚无实测标定（探针声明值 0.6=2×v0）；角点像素级量化噪声未量化。

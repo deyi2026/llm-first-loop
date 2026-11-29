@@ -1,0 +1,36 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261130-ctp-reader-v1-evidence",
+  "summary": "CTP reader v1 测试证据入库（docs lane）：reader-v0-notes §6 v1 边界 + L3 重判读回执 + probe 产物 JSON 与复算脚本随树入库（WORKSPACE 脱敏+原件 SHA-256 存证）；.gitignore 对全局 runs/ scoped 再包含两证据目录；pyproject ruff per-file-ignores 保存证脚本字节保真。",
+  "components": [
+    {
+      "component_id": "ctp-reader-v1-evidence",
+      "paths": [
+        ".gitignore",
+        "pyproject.toml",
+        "ctp/docs/reader-v0-notes.md",
+        "ctp/receipts/20261130-l3-v1-reread.md",
+        "ctp/probe/b8_probe_v1.py",
+        "ctp/probe/layout_check2.py",
+        "ctp/probe/runs/l3_v1/probe-results.json",
+        "ctp/probe/runs/l3_v1/layout-consistency.json",
+        "ctp/probe/runs/l3_v1/README-evidence.md",
+        "ctp/probe/runs/l3_v1_native/probe-results.json",
+        "ctp/probe/runs/l3_v1_native/layout-consistency.json",
+        "docs/governance/submissions/20261130-ctp-reader-v1-evidence.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "CTP reader 文档与实测证据链（ctp/docs、ctp/receipts、ctp/probe 存证）+ 仓库卫生配置（.gitignore/pyproject）",
+      "disposition": "纯文档/证据/配置变更，零运行时代码语义变更：notes §6 与回执为 v1 能力边界的如实声明（原生 9/24、放大 4/24、fake_id=0、sigma_rectified 未标定）；证据 JSON 为探针实测产物脱敏副本（原件 SHA-256 记入 README 可审计）；复算脚本为已执行原件脱敏副本不改语义；.gitignore 仅对 runs/ 全局规则做两证据目录 scoped 再包含（check-ignore 实测 latest/l3/l3_native 等兄弟目录仍忽略）；pyproject 仅增 per-file-ignores（ctp/probe/*.py，7 码 21 处）。",
+      "evidence": [
+        "lane-203c50ed merge review 四轮收敛：subagent_ee4bca521a40 REVISE（P1x2 证据不入库）→2867e97fb94d REVISE（P1 .gitignore 语义+P2 文档）→bd469b80bc0c PASS（p0=0 p1=0，SHA 绑定 156f73cae）；verify_ref=lane-203c50ed:1025a87a 人工签发；S0 四检 pass。",
+        "证据一致性实测：probe-results.json 解码计数 4/9 与断言一致；两份 layout-consistency.json fake_id_count=0；候选树 /Users/ 绝对路径残留 0。",
+        "git_push 独立审查 PASS（tree scope，candidate=4b33b775…，整树执行面 pytest/git push）；首轮 CI 唯一失败为 A.5 缺本 manifest（机械 presence），本清单即补齐。"
+      ],
+      "verification_level": "ruff check 全绿（含新增 per-file-ignores）；git_security_scan 通过；A.5 --staged 机检通过后提交；CI 全套在本 PR 运行；证据可随树复核（JSON+脚本+SHA 存证）。",
+      "model_evidence_veto_recovery_exit": "无控制平面/权限/模型路由/审计变更；探针与判读链保持 fail-closed 拒读偏置（未放水），证据仅存证不改变 reader 行为。",
+      "rollback_route": "保护分支 revert 本 PR 单链一步可逆；纯附加证据与配置豁免，回滚不影响 v1 代码语义（代码在 main=1025a87ad 已独立稳定）。"
+    }
+  ],
+  "declarations": []
+}

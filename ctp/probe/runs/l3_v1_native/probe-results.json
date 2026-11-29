@@ -1,0 +1,995 @@
+{
+  "records": [
+    {
+      "file": "r1c1.png",
+      "sha256": "bc020d4b4405206b4a94d956fb2c3f2d750064f5787583fd773e2d2efe1d185d",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            458,
+            489
+          ],
+          "code": "no_tag_found"
+        },
+        {
+          "win": [
+            54,
+            58,
+            404,
+            431
+          ],
+          "code": "no_tag_found"
+        }
+      ],
+      "ok": false,
+      "code": "ALL_WINDOWS_FAILED",
+      "detail": "no_tag_found: no_tag_found @ border: border cell (2,1) is not dark: not a tag or grid misaligned"
+    },
+    {
+      "file": "r1c2.png",
+      "sha256": "1abcd4c00c3e1b68a6171eb4580f942ac3fd58b6cf5721047806437cedffd4c6",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            465,
+            490
+          ],
+          "code": "no_tag_found"
+        },
+        {
+          "win": [
+            55,
+            58,
+            410,
+            432
+          ],
+          "code": "no_tag_found"
+        }
+      ],
+      "ok": false,
+      "code": "ALL_WINDOWS_FAILED",
+      "detail": "no_tag_found: no_tag_found @ border: border cell (2,1) is not dark: not a tag or grid misaligned"
+    },
+    {
+      "file": "r1c3.png",
+      "sha256": "c0eb3af9cfd50b4f5f3fa06b0076732661d96857e7c5e2b57c3d75fdd7f6a9bb",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            460,
+            491
+          ],
+          "result": "decoded"
+        }
+      ],
+      "ok": true,
+      "target_index": 2,
+      "resolution": "unresolved",
+      "logical_id": null,
+      "q_xyzw": [
+        0.005515,
+        0.228559,
+        -0.000702,
+        0.973514
+      ],
+      "position_m_xyz": [
+        -0.00053,
+        -0.0002,
+        0.48618
+      ],
+      "uncertainty": {
+        "k": 2.0,
+        "model": "reader-v1-rectified-pixel-first-order",
+        "translation_1sigma_m": {
+          "x": 0.0028026522587830454,
+          "y": 0.002848154863969607,
+          "z": 0.0009333536544850915
+        },
+        "rotation_1sigma_deg": {
+          "x": 0.33499193878545164,
+          "y": 0.3297376020502578,
+          "z": 0.11132499446132625
+        },
+        "covariance_6x6": null,
+        "extensions": {}
+      },
+      "observation_json": {
+        "target_index": "2",
+        "logical_id": "None",
+        "resolution": "unresolved",
+        "pose": "{'position_m': \"{'x': '-0.0005258031421376178', 'y': '-0.00020302482740444503', 'z': '0.4861770990727184'}\", 'quaternion': \"{'x': '0.005515236746570334', 'y': '0.22855868238188243', 'z': '-0.0007022128358830812', 'w': '0.9735142617181426'}\", 'frame_ref': 'frame:ctp-probe/photo'}",
+        "uncertainty": "{'k': '2.0', 'model': 'reader-v1-rectified-pixel-first-order', 'translation_1sigma_m': \"{'x': '0.0028026522587830454', 'y': '0.002848154863969607', 'z': '0.0009333536544850915'}\", 'rotation_1sigma_deg': \"{'x': '0.33499193878545164', 'y': '0.3297376020502578', 'z': '0.11132499446132625'}\", 'covariance_6x6': 'None', 'extensions': '{}'}",
+        "degradation_flag": "none",
+        "timestamp": "2026-11-28T16:15:30+08:00",
+        "reader_id": "reader-v1-probe",
+        "reader_version": "1.0.0",
+        "schema_version": "None",
+        "extensions": "{}"
+      }
+    },
+    {
+      "file": "r1c4.png",
+      "sha256": "0058321b063c23949243f06a296ea35886d2886255d178b477d545e1c9ef55d5",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            454,
+            492
+          ],
+          "code": "no_tag_found"
+        },
+        {
+          "win": [
+            54,
+            59,
+            400,
+            433
+          ],
+          "code": "no_tag_found"
+        }
+      ],
+      "ok": false,
+      "code": "ALL_WINDOWS_FAILED",
+      "detail": "no_tag_found: no_tag_found @ border: border cell (8,2) is not dark: not a tag or grid misaligned"
+    },
+    {
+      "file": "r1c5.png",
+      "sha256": "0ddbcf7ab5c59bfef4514b274e2971815abe80b836829279f429fa3f54c12a81",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            459,
+            491
+          ],
+          "code": "no_tag_found"
+        },
+        {
+          "win": [
+            55,
+            58,
+            404,
+            433
+          ],
+          "code": "no_tag_found"
+        }
+      ],
+      "ok": false,
+      "code": "ALL_WINDOWS_FAILED",
+      "detail": "no_tag_found: no_tag_found @ border: border cell (2,1) is not dark: not a tag or grid misaligned"
+    },
+    {
+      "file": "r1c6.png",
+      "sha256": "b86932ee5021d9b601b8a80531723ffa2229008e3774fcb1c3236429875fa100",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            451,
+            486
+          ],
+          "code": "no_tag_found"
+        },
+        {
+          "win": [
+            54,
+            58,
+            397,
+            428
+          ],
+          "code": "no_tag_found"
+        }
+      ],
+      "ok": false,
+      "code": "ALL_WINDOWS_FAILED",
+      "detail": "no_tag_found: no_tag_found @ border: border cell (2,1) is not dark: not a tag or grid misaligned"
+    },
+    {
+      "file": "r2c1.png",
+      "sha256": "5cf831399c9b140fbb801ac14d35cf0a4673d4c77e4e96935a854e1843fe16e9",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            456,
+            454
+          ],
+          "code": "no_tag_found"
+        },
+        {
+          "win": [
+            54,
+            54,
+            402,
+            400
+          ],
+          "code": "no_tag_found"
+        }
+      ],
+      "ok": false,
+      "code": "ALL_WINDOWS_FAILED",
+      "detail": "no_tag_found: no_tag_found @ border: border cell (7,1) is not dark: not a tag or grid misaligned"
+    },
+    {
+      "file": "r2c2.png",
+      "sha256": "270b3e8e0e48aa8af4216eb66fcdc744ad991772f5a857e47ce47387dfc092fd",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            461,
+            453
+          ],
+          "code": "no_tag_found"
+        },
+        {
+          "win": [
+            55,
+            54,
+            406,
+            399
+          ],
+          "code": "no_tag_found"
+        }
+      ],
+      "ok": false,
+      "code": "ALL_WINDOWS_FAILED",
+      "detail": "no_tag_found: no_tag_found @ border: border cell (8,4) is not dark: not a tag or grid misaligned"
+    },
+    {
+      "file": "r2c3.png",
+      "sha256": "511c076cf8b122679d2fbda1367d38dc1d1e666b8163a61e8e213ad9b8cfa846",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            458,
+            452
+          ],
+          "result": "decoded"
+        }
+      ],
+      "ok": true,
+      "target_index": 8,
+      "resolution": "resolved",
+      "logical_id": "ORG-CTPP:00000003",
+      "q_xyzw": [
+        -0.113653,
+        -0.001508,
+        0.000264,
+        0.993519
+      ],
+      "position_m_xyz": [
+        -0.00023,
+        -0.00028,
+        0.54356
+      ],
+      "uncertainty": {
+        "k": 2.0,
+        "model": "reader-v1-rectified-pixel-first-order",
+        "translation_1sigma_m": {
+          "x": 0.007092957176733583,
+          "y": 0.006998925254426123,
+          "z": 0.0011544260500382442
+        },
+        "rotation_1sigma_deg": {
+          "x": 0.7363336729336539,
+          "y": 0.7461846718388356,
+          "z": 0.1228054078570268
+        },
+        "covariance_6x6": null,
+        "extensions": {}
+      },
+      "observation_json": {
+        "target_index": "8",
+        "logical_id": "ORG-CTPP:00000003",
+        "resolution": "resolved",
+        "pose": "{'position_m': \"{'x': '-0.00023004674252655153', 'y': '-0.00027901119324469977', 'z': '0.5435577497410078'}\", 'quaternion': \"{'x': '-0.11365278008799079', 'y': '-0.0015082526920812878', 'z': '0.00026415652986822697', 'w': '0.9935193510815054'}\", 'frame_ref': 'frame:ctp-probe/photo'}",
+        "uncertainty": "{'k': '2.0', 'model': 'reader-v1-rectified-pixel-first-order', 'translation_1sigma_m': \"{'x': '0.007092957176733583', 'y': '0.006998925254426123', 'z': '0.0011544260500382442'}\", 'rotation_1sigma_deg': \"{'x': '0.7363336729336539', 'y': '0.7461846718388356', 'z': '0.1228054078570268'}\", 'covariance_6x6': 'None', 'extensions': '{}'}",
+        "degradation_flag": "none",
+        "timestamp": "2026-11-28T16:15:30+08:00",
+        "reader_id": "reader-v1-probe",
+        "reader_version": "1.0.0",
+        "schema_version": "None",
+        "extensions": "{}"
+      }
+    },
+    {
+      "file": "r2c4.png",
+      "sha256": "109bf2ef4d71a1b8724db2090633150eb9a0da8552789072b6ceb7e24b039a53",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            452,
+            450
+          ],
+          "code": "no_tag_found"
+        },
+        {
+          "win": [
+            54,
+            54,
+            398,
+            396
+          ],
+          "code": "no_tag_found"
+        }
+      ],
+      "ok": false,
+      "code": "ALL_WINDOWS_FAILED",
+      "detail": "no_tag_found: no_tag_found @ border: border cell (8,2) is not dark: not a tag or grid misaligned"
+    },
+    {
+      "file": "r2c5.png",
+      "sha256": "15c8799bbbf7d2db78bffc2de5bd0c52194ac188429fe161ecdd2c848f6268a1",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            456,
+            450
+          ],
+          "result": "decoded"
+        }
+      ],
+      "ok": true,
+      "target_index": 10,
+      "resolution": "unresolved",
+      "logical_id": null,
+      "q_xyzw": [
+        -0.099973,
+        -0.002395,
+        -0.000154,
+        0.994987
+      ],
+      "position_m_xyz": [
+        -8e-05,
+        -0.00043,
+        0.55061
+      ],
+      "uncertainty": {
+        "k": 2.0,
+        "model": "reader-v1-rectified-pixel-first-order",
+        "translation_1sigma_m": {
+          "x": 0.008189164664296327,
+          "y": 0.00808466643384535,
+          "z": 0.001181295470324441
+        },
+        "rotation_1sigma_deg": {
+          "x": 0.8397066695696564,
+          "y": 0.8505244093909814,
+          "z": 0.123615139827655
+        },
+        "covariance_6x6": null,
+        "extensions": {}
+      },
+      "observation_json": {
+        "target_index": "10",
+        "logical_id": "None",
+        "resolution": "unresolved",
+        "pose": "{'position_m': \"{'x': '-8.421704887980007e-05', 'y': '-0.00042662690985857866', 'z': '0.5506052709984647'}\", 'quaternion': \"{'x': '-0.09997333630481132', 'y': '-0.0023953362767704226', 'z': '-0.00015444210415598814', 'w': '0.9949872212947475'}\", 'frame_ref': 'frame:ctp-probe/photo'}",
+        "uncertainty": "{'k': '2.0', 'model': 'reader-v1-rectified-pixel-first-order', 'translation_1sigma_m': \"{'x': '0.008189164664296327', 'y': '0.00808466643384535', 'z': '0.001181295470324441'}\", 'rotation_1sigma_deg': \"{'x': '0.8397066695696564', 'y': '0.8505244093909814', 'z': '0.123615139827655'}\", 'covariance_6x6': 'None', 'extensions': '{}'}",
+        "degradation_flag": "none",
+        "timestamp": "2026-11-28T16:15:30+08:00",
+        "reader_id": "reader-v1-probe",
+        "reader_version": "1.0.0",
+        "schema_version": "None",
+        "extensions": "{}"
+      }
+    },
+    {
+      "file": "r2c6.png",
+      "sha256": "114599a1004f25ddd80a627ce9de761d6a856a88dabd6fdfd652d3fe97226130",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            446,
+            448
+          ],
+          "result": "decoded"
+        }
+      ],
+      "ok": true,
+      "target_index": 11,
+      "resolution": "unresolved",
+      "logical_id": null,
+      "q_xyzw": [
+        0.050494,
+        0.060989,
+        -0.000356,
+        0.99686
+      ],
+      "position_m_xyz": [
+        -0.00026,
+        -0.0,
+        0.56414
+      ],
+      "uncertainty": {
+        "k": 2.0,
+        "model": "reader-v1-rectified-pixel-first-order",
+        "translation_1sigma_m": {
+          "x": 0.010557118891735303,
+          "y": 0.01058106915070844,
+          "z": 0.0012316616981905635
+        },
+        "rotation_1sigma_deg": {
+          "x": 1.0726149502311801,
+          "y": 1.070192575261589,
+          "z": 0.12473773512158413
+        },
+        "covariance_6x6": null,
+        "extensions": {}
+      },
+      "observation_json": {
+        "target_index": "11",
+        "logical_id": "None",
+        "resolution": "unresolved",
+        "pose": "{'position_m': \"{'x': '-0.00025705517680028574', 'y': '-1.2068106254666467e-06', 'z': '0.5641412724566695'}\", 'quaternion': \"{'x': '0.05049380558293364', 'y': '0.06098878736703053', 'z': '-0.0003563821996435321', 'w': '0.9968603795943441'}\", 'frame_ref': 'frame:ctp-probe/photo'}",
+        "uncertainty": "{'k': '2.0', 'model': 'reader-v1-rectified-pixel-first-order', 'translation_1sigma_m': \"{'x': '0.010557118891735303', 'y': '0.01058106915070844', 'z': '0.0012316616981905635'}\", 'rotation_1sigma_deg': \"{'x': '1.0726149502311801', 'y': '1.070192575261589', 'z': '0.12473773512158413'}\", 'covariance_6x6': 'None', 'extensions': '{}'}",
+        "degradation_flag": "none",
+        "timestamp": "2026-11-28T16:15:30+08:00",
+        "reader_id": "reader-v1-probe",
+        "reader_version": "1.0.0",
+        "schema_version": "None",
+        "extensions": "{}"
+      }
+    },
+    {
+      "file": "r3c1.png",
+      "sha256": "9d1c3c47d5091153374515738ce8fbf4cd27a5e38d6ee532f732baca7864e5d8",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            455,
+            442
+          ],
+          "code": "no_tag_found"
+        },
+        {
+          "win": [
+            54,
+            53,
+            401,
+            389
+          ],
+          "code": "no_tag_found"
+        }
+      ],
+      "ok": false,
+      "code": "ALL_WINDOWS_FAILED",
+      "detail": "no_tag_found: no_tag_found @ border: border cell (1,1) is not dark: not a tag or grid misaligned"
+    },
+    {
+      "file": "r3c2.png",
+      "sha256": "edd84ddcbebe3ea6281f9638182b317243d888d18c112207f3f8bb5292bfc286",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            461,
+            439
+          ],
+          "code": "no_tag_found"
+        },
+        {
+          "win": [
+            55,
+            52,
+            406,
+            387
+          ],
+          "code": "no_tag_found"
+        }
+      ],
+      "ok": false,
+      "code": "ALL_WINDOWS_FAILED",
+      "detail": "no_tag_found: no_tag_found @ border: border cell (8,2) is not dark: not a tag or grid misaligned"
+    },
+    {
+      "file": "r3c3.png",
+      "sha256": "e59a661aa2b875ee05f91062aa8a1e6acd7bb2fdf5bbe656cc0b13ff868c8667",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            457,
+            437
+          ],
+          "result": "decoded"
+        }
+      ],
+      "ok": true,
+      "target_index": 14,
+      "resolution": "unresolved",
+      "logical_id": null,
+      "q_xyzw": [
+        0.194807,
+        -0.008996,
+        -0.001539,
+        0.980799
+      ],
+      "position_m_xyz": [
+        0.0,
+        0.0003,
+        0.54633
+      ],
+      "uncertainty": {
+        "k": 2.0,
+        "model": "reader-v1-rectified-pixel-first-order",
+        "translation_1sigma_m": {
+          "x": 0.004233875571495431,
+          "y": 0.004178879053148187,
+          "z": 0.0011794095732245407
+        },
+        "rotation_1sigma_deg": {
+          "x": 0.437569788318924,
+          "y": 0.4432543296983729,
+          "z": 0.12499806764287703
+        },
+        "covariance_6x6": null,
+        "extensions": {}
+      },
+      "observation_json": {
+        "target_index": "14",
+        "logical_id": "None",
+        "resolution": "unresolved",
+        "pose": "{'position_m': \"{'x': '1.79854248816886e-06', 'y': '0.0003024894887174565', 'z': '0.5463253103117486'}\", 'quaternion': \"{'x': '0.1948068830914961', 'y': '-0.008996110432571291', 'z': '-0.0015391428198080193', 'w': '0.9807991534135017'}\", 'frame_ref': 'frame:ctp-probe/photo'}",
+        "uncertainty": "{'k': '2.0', 'model': 'reader-v1-rectified-pixel-first-order', 'translation_1sigma_m': \"{'x': '0.004233875571495431', 'y': '0.004178879053148187', 'z': '0.0011794095732245407'}\", 'rotation_1sigma_deg': \"{'x': '0.437569788318924', 'y': '0.4432543296983729', 'z': '0.12499806764287703'}\", 'covariance_6x6': 'None', 'extensions': '{}'}",
+        "degradation_flag": "none",
+        "timestamp": "2026-11-28T16:15:30+08:00",
+        "reader_id": "reader-v1-probe",
+        "reader_version": "1.0.0",
+        "schema_version": "None",
+        "extensions": "{}"
+      }
+    },
+    {
+      "file": "r3c4.png",
+      "sha256": "65e0ee921fe2e17b5554ca5f6f7b9f3139f441213357fda9e804a39f1065a729",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            453,
+            436
+          ],
+          "result": "decoded"
+        }
+      ],
+      "ok": true,
+      "target_index": 15,
+      "resolution": "unresolved",
+      "logical_id": null,
+      "q_xyzw": [
+        -0.161172,
+        0.004096,
+        0.000937,
+        0.986917
+      ],
+      "position_m_xyz": [
+        -8e-05,
+        -0.00028,
+        0.55601
+      ],
+      "uncertainty": {
+        "k": 2.0,
+        "model": "reader-v1-rectified-pixel-first-order",
+        "translation_1sigma_m": {
+          "x": 0.005305023211602409,
+          "y": 0.005237206545826075,
+          "z": 0.0012189355198728943
+        },
+        "rotation_1sigma_deg": {
+          "x": 0.5387867108547825,
+          "y": 0.5457038196749169,
+          "z": 0.12687391338474246
+        },
+        "covariance_6x6": null,
+        "extensions": {}
+      },
+      "observation_json": {
+        "target_index": "15",
+        "logical_id": "None",
+        "resolution": "unresolved",
+        "pose": "{'position_m': \"{'x': '-8.082698309540752e-05', 'y': '-0.0002756839752197935', 'z': '0.5560056471441099'}\", 'quaternion': \"{'x': '-0.16117197566159278', 'y': '0.004095677397386282', 'z': '0.0009368706700890593', 'w': '0.9869173936866971'}\", 'frame_ref': 'frame:ctp-probe/photo'}",
+        "uncertainty": "{'k': '2.0', 'model': 'reader-v1-rectified-pixel-first-order', 'translation_1sigma_m': \"{'x': '0.005305023211602409', 'y': '0.005237206545826075', 'z': '0.0012189355198728943'}\", 'rotation_1sigma_deg': \"{'x': '0.5387867108547825', 'y': '0.5457038196749169', 'z': '0.12687391338474246'}\", 'covariance_6x6': 'None', 'extensions': '{}'}",
+        "degradation_flag": "none",
+        "timestamp": "2026-11-28T16:15:30+08:00",
+        "reader_id": "reader-v1-probe",
+        "reader_version": "1.0.0",
+        "schema_version": "None",
+        "extensions": "{}"
+      }
+    },
+    {
+      "file": "r3c5.png",
+      "sha256": "572ca5bef0632f75a8281f5da0395d91fae51a0f59f664a37e90e5b80e6fcef6",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            456,
+            437
+          ],
+          "code": "no_tag_found"
+        },
+        {
+          "win": [
+            54,
+            52,
+            402,
+            385
+          ],
+          "code": "no_tag_found"
+        }
+      ],
+      "ok": false,
+      "code": "ALL_WINDOWS_FAILED",
+      "detail": "no_tag_found: no_tag_found @ border: border cell (7,1) is not dark: not a tag or grid misaligned"
+    },
+    {
+      "file": "r3c6.png",
+      "sha256": "e2e8fc8bd83fae79cf37a64cd97eaffac22bfa6a7c5e6e7d4ec54529f94bc07b",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            447,
+            433
+          ],
+          "result": "decoded"
+        }
+      ],
+      "ok": true,
+      "target_index": 17,
+      "resolution": "unresolved",
+      "logical_id": null,
+      "q_xyzw": [
+        -0.147184,
+        -0.014752,
+        -5e-05,
+        0.988999
+      ],
+      "position_m_xyz": [
+        -0.00021,
+        -0.00049,
+        0.57272
+      ],
+      "uncertainty": {
+        "k": 2.0,
+        "model": "reader-v1-rectified-pixel-first-order",
+        "translation_1sigma_m": {
+          "x": 0.006122576850293088,
+          "y": 0.006049427954474529,
+          "z": 0.0012942540730224892
+        },
+        "rotation_1sigma_deg": {
+          "x": 0.6042393834881833,
+          "y": 0.6114939699748357,
+          "z": 0.13033988810193672
+        },
+        "covariance_6x6": null,
+        "extensions": {}
+      },
+      "observation_json": {
+        "target_index": "17",
+        "logical_id": "None",
+        "resolution": "unresolved",
+        "pose": "{'position_m': \"{'x': '-0.00021064108294360515', 'y': '-0.00048531831916320773', 'z': '0.5727220157727566'}\", 'quaternion': \"{'x': '-0.1471835267130438', 'y': '-0.014752030994786301', 'z': '-5.001218444838865e-05', 'w': '0.9889991832881466'}\", 'frame_ref': 'frame:ctp-probe/photo'}",
+        "uncertainty": "{'k': '2.0', 'model': 'reader-v1-rectified-pixel-first-order', 'translation_1sigma_m': \"{'x': '0.006122576850293088', 'y': '0.006049427954474529', 'z': '0.0012942540730224892'}\", 'rotation_1sigma_deg': \"{'x': '0.6042393834881833', 'y': '0.6114939699748357', 'z': '0.13033988810193672'}\", 'covariance_6x6': 'None', 'extensions': '{}'}",
+        "degradation_flag": "none",
+        "timestamp": "2026-11-28T16:15:30+08:00",
+        "reader_id": "reader-v1-probe",
+        "reader_version": "1.0.0",
+        "schema_version": "None",
+        "extensions": "{}"
+      }
+    },
+    {
+      "file": "r4c1.png",
+      "sha256": "0a9a37c275d3b526227c37f0d64c2d1569ac8e00088681b7ce32f405f90c64af",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            461,
+            445
+          ],
+          "code": "no_tag_found"
+        },
+        {
+          "win": [
+            55,
+            53,
+            406,
+            392
+          ],
+          "code": "no_tag_found"
+        }
+      ],
+      "ok": false,
+      "code": "ALL_WINDOWS_FAILED",
+      "detail": "no_tag_found: no_tag_found @ border: border cell (1,1) is not dark: not a tag or grid misaligned"
+    },
+    {
+      "file": "r4c2.png",
+      "sha256": "bca914331b99e97f9cd831d20079bed478ad2cde3f8b2f2747fb37a47e84359d",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            462,
+            445
+          ],
+          "code": "no_tag_found"
+        },
+        {
+          "win": [
+            55,
+            53,
+            407,
+            392
+          ],
+          "code": "no_tag_found"
+        }
+      ],
+      "ok": false,
+      "code": "ALL_WINDOWS_FAILED",
+      "detail": "no_tag_found: no_tag_found @ border: border cell (7,1) is not dark: not a tag or grid misaligned"
+    },
+    {
+      "file": "r4c3.png",
+      "sha256": "2bb33a4052a57f90e91b234e9033398916caca2909dcd4dec1ee0987f778d37f",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            457,
+            444
+          ],
+          "result": "decoded"
+        }
+      ],
+      "ok": true,
+      "target_index": 20,
+      "resolution": "unresolved",
+      "logical_id": null,
+      "q_xyzw": [
+        0.128822,
+        -0.013857,
+        0.001373,
+        0.99157
+      ],
+      "position_m_xyz": [
+        -3e-05,
+        0.00015,
+        0.55325
+      ],
+      "uncertainty": {
+        "k": 2.0,
+        "model": "reader-v1-rectified-pixel-first-order",
+        "translation_1sigma_m": {
+          "x": 0.006501340034824927,
+          "y": 0.006419383741477991,
+          "z": 0.00120073012163208
+        },
+        "rotation_1sigma_deg": {
+          "x": 0.6635836788895279,
+          "y": 0.6720090437760445,
+          "z": 0.12566235287155927
+        },
+        "covariance_6x6": null,
+        "extensions": {}
+      },
+      "observation_json": {
+        "target_index": "20",
+        "logical_id": "None",
+        "resolution": "unresolved",
+        "pose": "{'position_m': \"{'x': '-2.978363928782864e-05', 'y': '0.00015414677443586995', 'z': '0.5532535341914455'}\", 'quaternion': \"{'x': '0.12882180866609155', 'y': '-0.013857223732555863', 'z': '0.0013733521809456053', 'w': '0.9915699838469345'}\", 'frame_ref': 'frame:ctp-probe/photo'}",
+        "uncertainty": "{'k': '2.0', 'model': 'reader-v1-rectified-pixel-first-order', 'translation_1sigma_m': \"{'x': '0.006501340034824927', 'y': '0.006419383741477991', 'z': '0.00120073012163208'}\", 'rotation_1sigma_deg': \"{'x': '0.6635836788895279', 'y': '0.6720090437760445', 'z': '0.12566235287155927'}\", 'covariance_6x6': 'None', 'extensions': '{}'}",
+        "degradation_flag": "none",
+        "timestamp": "2026-11-28T16:15:31+08:00",
+        "reader_id": "reader-v1-probe",
+        "reader_version": "1.0.0",
+        "schema_version": "None",
+        "extensions": "{}"
+      }
+    },
+    {
+      "file": "r4c4.png",
+      "sha256": "dce70a0556f1b1bd87dc00265d5701331d45848243cbcfab6b132f78d65523f2",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            456,
+            445
+          ],
+          "code": "no_tag_found"
+        },
+        {
+          "win": [
+            54,
+            53,
+            402,
+            392
+          ],
+          "code": "no_tag_found"
+        }
+      ],
+      "ok": false,
+      "code": "ALL_WINDOWS_FAILED",
+      "detail": "no_tag_found: no_tag_found @ border: border cell (8,2) is not dark: not a tag or grid misaligned"
+    },
+    {
+      "file": "r4c5.png",
+      "sha256": "e8943af8e4829c4d6fbdae076b05521e7f8f4ecf51c22c07ed187f002e2b5501",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            457,
+            440
+          ],
+          "code": "no_tag_found"
+        },
+        {
+          "win": [
+            54,
+            52,
+            403,
+            388
+          ],
+          "code": "no_tag_found"
+        }
+      ],
+      "ok": false,
+      "code": "ALL_WINDOWS_FAILED",
+      "detail": "no_tag_found: no_tag_found @ border: border cell (2,1) is not dark: not a tag or grid misaligned"
+    },
+    {
+      "file": "r4c6.png",
+      "sha256": "737ef685c6b9faaacc9f201f00c1c114f44441e8a4ee42bfca10fc392a778533",
+      "attempts": [
+        {
+          "win": [
+            0,
+            0,
+            448,
+            437
+          ],
+          "result": "decoded"
+        }
+      ],
+      "ok": true,
+      "target_index": 23,
+      "resolution": "unresolved",
+      "logical_id": null,
+      "q_xyzw": [
+        -0.112176,
+        -0.006244,
+        -0.001261,
+        0.993668
+      ],
+      "position_m_xyz": [
+        -0.00046,
+        -0.00025,
+        0.57271
+      ],
+      "uncertainty": {
+        "k": 2.0,
+        "model": "reader-v1-rectified-pixel-first-order",
+        "translation_1sigma_m": {
+          "x": 0.00798510526980221,
+          "y": 0.007889650822247057,
+          "z": 0.0012836541953391066
+        },
+        "rotation_1sigma_deg": {
+          "x": 0.7879404763657982,
+          "y": 0.7974347334505829,
+          "z": 0.129538893550648
+        },
+        "covariance_6x6": null,
+        "extensions": {}
+      },
+      "observation_json": {
+        "target_index": "23",
+        "logical_id": "None",
+        "resolution": "unresolved",
+        "pose": "{'position_m': \"{'x': '-0.0004617143545308986', 'y': '-0.00025020461972923903', 'z': '0.5727054080946699'}\", 'quaternion': \"{'x': '-0.1121764117211739', 'y': '-0.006244499057997117', 'z': '-0.0012605362669017755', 'w': '0.993667887139962'}\", 'frame_ref': 'frame:ctp-probe/photo'}",
+        "uncertainty": "{'k': '2.0', 'model': 'reader-v1-rectified-pixel-first-order', 'translation_1sigma_m': \"{'x': '0.00798510526980221', 'y': '0.007889650822247057', 'z': '0.0012836541953391066'}\", 'rotation_1sigma_deg': \"{'x': '0.7879404763657982', 'y': '0.7974347334505829', 'z': '0.129538893550648'}\", 'covariance_6x6': 'None', 'extensions': '{}'}",
+        "degradation_flag": "none",
+        "timestamp": "2026-11-28T16:15:31+08:00",
+        "reader_id": "reader-v1-probe",
+        "reader_version": "1.0.0",
+        "schema_version": "None",
+        "extensions": "{}"
+      }
+    }
+  ],
+  "evidence": {
+    "board": {
+      "board-matrices.json": "24802cc7492ecd91652014d4ec130eb497fa3bab79f10a58ca9de93785c7b48a",
+      "layout.json": "9ccd861f02b4814d16d5a51f802451c4a1adf92fc64543649dc365870cdd9987",
+      "manifest.json": "6a9b524dbb3c4a27245fa997315d3e7561095fd404482fff0110a236494b1a9d",
+      "target-board.pdf": "46bc4a7723504e30f4293e12ddff4094d60c0f61aed8f6222b72433bdd5e9e6f"
+    },
+    "registry": {
+      "authority_private_key.pem": "45977555f0a58a5c89e03551c911511d93a047cf3f3215a5b60519ae79f842a0",
+      "authority_public_key.hex": "e94beea7bddc8e0268ace3ffc47e20f256e731325595a2f9d43bc78ac7261dc5",
+      "index_to_target_id.json": "e8911cf9eacf285cb3859031f5eb59c82663b6cf98b42daa762f9054e6b135d5",
+      "registry.jsonl": "0479f4a1967e7958c656ed802c491c6edd70810f5ca772e738a212f0341aa6ab"
+    },
+    "photos_dir": "ctp/probe/runs/l3_native/photos",
+    "photos": {
+      "r1c1.png": "bc020d4b4405206b4a94d956fb2c3f2d750064f5787583fd773e2d2efe1d185d",
+      "r1c2.png": "1abcd4c00c3e1b68a6171eb4580f942ac3fd58b6cf5721047806437cedffd4c6",
+      "r1c3.png": "c0eb3af9cfd50b4f5f3fa06b0076732661d96857e7c5e2b57c3d75fdd7f6a9bb",
+      "r1c4.png": "0058321b063c23949243f06a296ea35886d2886255d178b477d545e1c9ef55d5",
+      "r1c5.png": "0ddbcf7ab5c59bfef4514b274e2971815abe80b836829279f429fa3f54c12a81",
+      "r1c6.png": "b86932ee5021d9b601b8a80531723ffa2229008e3774fcb1c3236429875fa100",
+      "r2c1.png": "5cf831399c9b140fbb801ac14d35cf0a4673d4c77e4e96935a854e1843fe16e9",
+      "r2c2.png": "270b3e8e0e48aa8af4216eb66fcdc744ad991772f5a857e47ce47387dfc092fd",
+      "r2c3.png": "511c076cf8b122679d2fbda1367d38dc1d1e666b8163a61e8e213ad9b8cfa846",
+      "r2c4.png": "109bf2ef4d71a1b8724db2090633150eb9a0da8552789072b6ceb7e24b039a53",
+      "r2c5.png": "15c8799bbbf7d2db78bffc2de5bd0c52194ac188429fe161ecdd2c848f6268a1",
+      "r2c6.png": "114599a1004f25ddd80a627ce9de761d6a856a88dabd6fdfd652d3fe97226130",
+      "r3c1.png": "9d1c3c47d5091153374515738ce8fbf4cd27a5e38d6ee532f732baca7864e5d8",
+      "r3c2.png": "edd84ddcbebe3ea6281f9638182b317243d888d18c112207f3f8bb5292bfc286",
+      "r3c3.png": "e59a661aa2b875ee05f91062aa8a1e6acd7bb2fdf5bbe656cc0b13ff868c8667",
+      "r3c4.png": "65e0ee921fe2e17b5554ca5f6f7b9f3139f441213357fda9e804a39f1065a729",
+      "r3c5.png": "572ca5bef0632f75a8281f5da0395d91fae51a0f59f664a37e90e5b80e6fcef6",
+      "r3c6.png": "e2e8fc8bd83fae79cf37a64cd97eaffac22bfa6a7c5e6e7d4ec54529f94bc07b",
+      "r4c1.png": "0a9a37c275d3b526227c37f0d64c2d1569ac8e00088681b7ce32f405f90c64af",
+      "r4c2.png": "bca914331b99e97f9cd831d20079bed478ad2cde3f8b2f2747fb37a47e84359d",
+      "r4c3.png": "2bb33a4052a57f90e91b234e9033398916caca2909dcd4dec1ee0987f778d37f",
+      "r4c4.png": "dce70a0556f1b1bd87dc00265d5701331d45848243cbcfab6b132f78d65523f2",
+      "r4c5.png": "e8943af8e4829c4d6fbdae076b05521e7f8f4ecf51c22c07ed187f002e2b5501",
+      "r4c6.png": "737ef685c6b9faaacc9f201f00c1c114f44441e8a4ee42bfca10fc392a778533"
+    },
+    "code_contract": {
+      "valid_fixture": "<WORKSPACE>/ctp/tests/fixtures/valid/v01_minimal_code.json",
+      "valid_parse": "pass",
+      "invalid_fixture": "<WORKSPACE>/ctp/tests/fixtures/invalid/i06_logical_null_with_code.json",
+      "invalid_rejected": true,
+      "invalid_error_count": 1
+    },
+    "counts": {
+      "decoded": 9,
+      "resolved": 1,
+      "unresolved": 8,
+      "rejected": 15,
+      "total": 24
+    }
+  }
+}

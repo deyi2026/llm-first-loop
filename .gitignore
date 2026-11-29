@@ -201,3 +201,11 @@ work/*/out/*.log
 #   既有口径不入库（超 1MB 上限且含本机绝对路径）；可由该文档所载命令原样重生成
 reports/LFL-vs-Anthropic-Subagent-20261031.pdf
 reports/qualification-r4/mech-all-sample.json
+
+# L3 v1 实测证据存证（2026-11-30 第三轮审查 P1 修复：scoped 再包含，同 data/*、/artifacts/* 先例——
+# 放行父目录后裸名 `runs/` 规则不再约束其兄弟子目录，故须先整体恢复 runs 子树忽略，
+# 再仅放行 l3_v1/l3_v1_native 两个证据目录；其余 runs/ 子目录维持不入库惯例）
+!ctp/probe/runs/
+ctp/probe/runs/*
+!ctp/probe/runs/l3_v1/
+!ctp/probe/runs/l3_v1_native/
