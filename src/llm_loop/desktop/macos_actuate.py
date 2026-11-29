@@ -537,7 +537,7 @@ def _xcode_save_hold(reason: str, *, dispatched: bool = False) -> ActOutcome:
         effect_state="unknown" if dispatched else "not_observed",
         verification_state="failed" if dispatched else "unavailable",
         verification_reason=reason,
-        attempted=not dispatched,
+        attempted=dispatched,  # R3-P0（REVISE subagent_3cec3f4079dd）：与上方注释极性一致
         dispatch_basis=DispatchBasis.AX_ACCEPTED if dispatched else None,
     )
 
@@ -626,7 +626,7 @@ def ax_save_xcode_document(
             ax_error=-1,
             dispatch_state="unknown",
             effect_state="unknown",
-            dispatch_basis=DispatchBasis.AX_ACCEPTED,
+            dispatch_basis=None,  # R3-P2.1：不可判定不声称 AX_ACCEPTED
         )
     if err != 0:
         return act_outcome_from_ax_err(err, "Xcode File/Save AXPress")
@@ -796,7 +796,7 @@ def act_outcome_from_ax_err(err: int, what: str) -> ActOutcome:
         ax_error=err,
         dispatch_state="unknown",  # AX 返回错误码：已尝试、结果不可判定（§5.3）
         effect_state="unknown",
-        dispatch_basis=DispatchBasis.AX_ACCEPTED,
+        dispatch_basis=None,  # R3-P2.1：AX 报错=未接受，不得挂 AX_ACCEPTED
     )
 
 

@@ -305,3 +305,41 @@ def test_mismatch_receipt_serializes_null_not_false():
     )).content
     assert '"applied": null' in raw
     assert '"applied": false' not in raw
+
+
+# ── R3 回归（REVISE subagent_3cec3f4079dd）：hold 极性 + AX 错误 basis 诚实性 ──
+
+
+def test_xcode_save_hold_attempted_polarity_follows_dispatched():
+    """P0：dispatched=True（已投递、效果未知）→ attempted=True。
+
+    极性反转会经派生点产出 not_attempted + retry_safe=True，把「可能已写盘」
+    改写成「从未尝试」并放行自动重试（T-05 违规）。
+    """
+    from llm_loop.desktop.models import derive_delivery_disposition
+
+    post_press = macos_actuate._xcode_save_hold(
+        "xcode_focus_or_document_changed_after_press", dispatched=True,
+    )
+    assert post_press.attempted is True
+    assert post_press.dispatch_state == "dispatched"
+    assert post_press.dispatch_basis == "ax_accepted"
+    derived = derive_delivery_disposition(post_press)
+    assert derived.disposition == "delivery_uncertain"
+    assert derived.retry_safe is False
+
+    pre_check = macos_actuate._xcode_save_hold("xcode_editor_unavailable")
+    assert pre_check.attempted is False
+    derived_pre = derive_delivery_disposition(pre_check)
+    assert derived_pre.disposition == "not_attempted"
+    assert derived_pre.retry_safe is True
+
+
+def test_ax_error_unknown_outcome_does_not_claim_ax_accepted():
+    """P2.1：AX 明确报错（err!=0）= AX 未接受，dispatch_basis 不得挂 AX_ACCEPTED。"""
+    outcome = macos_actuate.act_outcome_from_ax_err(-25204, "Xcode File/Save AXPress")
+    assert outcome.dispatch_state == "unknown"
+    assert outcome.dispatch_basis is None
+    accepted = macos_actuate.act_outcome_from_ax_err(0, "Xcode File/Save AXPress")
+    assert accepted.dispatch_state == "dispatched"
+    assert accepted.dispatch_basis == "ax_accepted"

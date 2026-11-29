@@ -98,13 +98,17 @@ def assess_point_occlusion(
             metadata_incomplete = True
             continue
         if window.z_index < target.z_index:
-            if (
+            superset_of_target = (
                 target_bounds is not None
                 and bounds.x <= target_bounds.x
                 and bounds.y <= target_bounds.y
                 and bounds.x + bounds.w >= target_bounds.x + target_bounds.w
                 and bounds.y + bounds.h >= target_bounds.y + target_bounds.h
-            ):
+            )
+            # R3-P2.2（REVISE subagent_3cec3f4079dd）：目标 bounds 缺失时
+            # 无法排除「候选是全屏级覆盖」→ 与 superset 同落 undetermined，
+            # 不判 occluded（M7.2 同类误判面：宁可放行+residual，不据低置信拒投递）。
+            if target_bounds is None or superset_of_target:
                 # 全屏级覆盖（2026-11-28 真机 M7.2 核对：Dock layer-20 全屏
                 # backdrop）：CGWindowList 无法给出逐点合成 alpha（M6.3），
                 # 无法确证该点真被覆盖 → 不可判定（fail-open + residual 标注），

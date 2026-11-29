@@ -239,3 +239,20 @@ def test_live_cgwindowlist_positive_and_negative_verdicts():
     # 至少在真实多窗口环境下能观察到一次负向；单窗口环境如实跳过（不外推）。
     if not negative_seen:
         pytest.skip("真机单窗口/无覆盖场景，负向不可观测（不外推）")
+
+
+def test_target_bounds_missing_coverer_is_undetermined_not_occluded():
+    """P2.2：目标窗口 bounds 缺失 → 无法排除「候选是全屏级覆盖」。
+
+    不得把候选当确证遮挡者（M7.2 同类误判面）：落 undetermined
+    （fail-open + residual），不判 occluded。
+    """
+    target = WindowInfo(
+        window_id=1, pid=101, app="App1", bundle_id="com.example.a",
+        title=None, title_available=False, title_redacted=False,
+        bounds_pt=None, layer=0, on_screen=True, is_foreground=False, z_index=1,
+    )
+    backdrop = _w(15, 0, bounds=(0, 0, 1512, 982))
+    verdict = assess_point_occlusion([backdrop, target], 1, 100.0, 100.0)
+    assert verdict.state == "undetermined"
+    assert verdict.occluder_window_id is None
