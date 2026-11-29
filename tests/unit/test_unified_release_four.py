@@ -599,3 +599,39 @@ def test_release_journal_uses_authoritative_host_local_clock(rig):
         parsed = datetime.fromisoformat(state[key])
         assert parsed.tzinfo is not None
         assert parsed.utcoffset() == local_offset
+
+
+def test_audit_denial_before_generation_publish(rig, monkeypatch):
+    from llm_loop.runtime import audit_health
+
+    monkeypatch.setattr(audit_health, "probe_audit_write", lambda *_a, **_kw: {
+        "ok": False, "stage": "tool_execution_mkdir", "errno": 1,
+        "error_type": "PermissionError",
+    })
+    with pytest.raises(RuntimeError, match="audit_write_unavailable"):
+        ur.run_release(rig.store, "release-test", timeout_s=0.1, poll_s=0)
+    assert rig.store.current is None
+    assert rig.store.calls == []
+    assert ur._read(rig.journal)["status"] == "blocked"
+    # Same durable release can resume after legitimate permission recovery.
+    monkeypatch.setattr(audit_health, "probe_audit_write", lambda *_a, **_kw: {"ok": True})
+    result = ur.run_release(rig.store, "release-test", timeout_s=0.1, poll_s=0)
+    assert result["status"] == "succeeded"
+    assert rig.store.calls.count(("cas", 11)) == 1
+
+
+def test_unified_live_identity_rejects_explicit_audit_denial(rig, monkeypatch):
+    rig.store.current = rig.candidate
+    original = ur.sc.compose_service_identity_view
+
+    def identity(store):
+        view = original(store)
+        view["services"]["web"]["live"]["audit_write_health"] = {
+            "ok": False, "stage": "tool_execution_atomic_write", "errno": 1,
+            "error_type": "PermissionError",
+        }
+        return view
+
+    monkeypatch.setattr(ur.sc, "compose_service_identity_view", identity)
+    with pytest.raises(RuntimeError, match="web: audit_write_unavailable"):
+        ur._verify_live(rig.store, rig.candidate, ("web",))

@@ -279,6 +279,11 @@ def _verify_live(store: sc.ManagedServiceDeploymentStore, candidate: Any, names:
         if not isinstance(row, dict) or not isinstance(row.get("live"), dict):
             raise RuntimeError(f"service identity view missing {name}")
         live = row["live"]
+        audit = live.get("audit_write_health")
+        if isinstance(audit, dict) and audit.get("ok") is False:
+            from llm_loop.runtime.audit_health import audit_failure_detail
+
+            raise RuntimeError(f"{name}: {audit_failure_detail(audit)}")
         if (
             not live.get("pid_alive")
             or not live.get("matches_desired_generation")
@@ -337,6 +342,13 @@ def _run_locked(store: sc.ManagedServiceDeploymentStore, journal: Path, state: d
             raise RuntimeError("candidate SHA does not match explicitly reviewed SHA")
         current = store.read()
         if current is None or current.generation == expected:
+            # A detached coordinator inherits the caller's OS sandbox. Refuse
+            # a new desired generation before any cutover or admission barrier.
+            from llm_loop.runtime.audit_health import audit_failure_detail, probe_audit_write
+
+            audit = probe_audit_write(Path(store.data_dir) / "audit")
+            if not audit["ok"]:
+                raise RuntimeError(audit_failure_detail(audit))
             store.compare_and_swap(candidate, expected_generation=expected)
         else:
             _assert_desired(store, candidate)
