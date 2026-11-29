@@ -556,7 +556,7 @@ def test_display_settlement_does_not_mutate_collection_or_read_full_parent(tmp_p
     original = events.read
 
     def no_parent_replay(session_id):
-        assert session_id != parent, "Web display must not replay the full parent log"
+        assert session_id not in (parent, child), "Web display must not replay full parent/child logs"
         return original(session_id)
 
     with monkeypatch.context() as patch:
