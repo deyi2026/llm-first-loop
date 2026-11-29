@@ -612,16 +612,22 @@ class SubAgentRunner:
             else:
                 return None
 
-        result_record = self._delivery_journal.result(sid, generation) if terminal else None
+        result_id = None
+        if terminal:
+            if display_only:
+                result_id = self._delivery_journal.result_id_for_display(sid, generation)
+            else:
+                result_record = self._delivery_journal.result(sid, generation)
+                result_id = result_record.result_id if result_record is not None else None
         settlement_check = (self._delivery_journal.settlement_committed_for_display
                             if display_only else self._delivery_journal.settlement_committed)
         durable_settled = bool(
-            result_record is not None
+            result_id is not None
             and settlement_check(
                 child_id=sid,
                 parent_id=parent_id,
                 generation=generation,
-                result_id=result_record.result_id,
+                result_id=result_id,
             )
         )
         if not display_only and handle is not None and durable_settled and not collected:
