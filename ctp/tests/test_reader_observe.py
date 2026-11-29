@@ -137,6 +137,7 @@ def test_constructor_requires_valid_configuration():
         "camera",
         "tag_size_m",
         "sigma_px",
+        "sigma_px_rectified",
         "coverage_factor_k",
         "reader_id",
         "reader_version",
@@ -147,6 +148,7 @@ def test_constructor_requires_valid_configuration():
     for overrides in (
         dict(tag_size_m=0.0),
         dict(sigma_px=-1.0),
+        dict(sigma_px_rectified=-1.0),
         dict(coverage_factor_k=0.0),
         dict(reader_id="   "),
         dict(reader_version=""),

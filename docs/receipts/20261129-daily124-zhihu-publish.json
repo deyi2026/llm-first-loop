@@ -1,0 +1,70 @@
+{
+  "gate": "article-publish",
+  "issue": "daily124-zhihu",
+  "platform": "zhuanlan.zhihu.com",
+  "account": "yyj / Lv 4 / 创作分 5809",
+  "url": "https://zhuanlan.zhihu.com/p/2110488185667065335",
+  "title": "上下文一压缩，91% 的案例里授权跟了摘要走",
+  "published_at": "2026-11-29T21:50+08:00",
+  "mother_md": "docs/promotion/20261129-lfl-daily-124.md",
+  "mother_md_sha256": "9d3eb6b953f9b8d09d0e743304d033fcf1dfd425d000a09ac222cbae586bc81b",
+  "mother_md_modified": false,
+  "artifact": {
+    "txt": "docs/promotion/receipts/d124zhihu/20261129-lfl-daily-124.zhihu.txt",
+    "txt_sha256": "f2b68ba40c6998a9f82f37e6bdfdcf5f061f30d0902bce342ba3f67abce4c590",
+    "html": "docs/promotion/receipts/d124zhihu/20261129-lfl-daily-124.zhihu.html",
+    "html_sha256": "be94ab4bbb33b3dd33989aa961c5a1e7f45b745cedc77e36508762981adf7b1f",
+    "meta": "docs/promotion/receipts/d124zhihu/20261129-lfl-daily-124.zhihu.meta.json",
+    "plain_nonws": 10394,
+    "txt_lines": 77
+  },
+  "reviews": {
+    "r1": {"child_id": "subagent_2a87eaab46bc", "verdict": "REVISE", "receipt": "docs/receipts/20261129-daily124-zhihu-review.json"},
+    "adjudication": {"receipt": "docs/receipts/20261129-daily124-zhihu-adjudication.json", "accepted": 6, "rejected": 0},
+    "r2_first_attempt": {"child_id": "subagent_65f313cf8e16", "outcome": "truncated_without_verdict", "used_as_verdict": false},
+    "r2": {"child_id": "subagent_f3f06274f479", "verdict": "PASS", "new_issues": 0, "receipt": "docs/receipts/20261129-daily124-zhihu-review-narrow.json"},
+    "host_admission_first": {"child_id": "subagent_c85efbbdbea9", "qualification": "REVISE", "finding": "P1-1 图724 图块在页面上渲染「上传失败」", "report": "data/review_admission/subagent_c85efbbdbea9-article_publish.md"},
+    "host_admission_final": {"child_id": "subagent_44d3f3a035b3", "qualification": "PASS", "reviewer_model": "glm/glm-5.3-flash", "candidate_sha256": "881e0a6933768204aa31821a61599bf6ba1a0bea73dd6a2c975507c5e2881d14", "target": "article_publish:发布"}
+  },
+  "preconfirm": {
+    "title_ok": true,
+    "chars": 10466,
+    "h2": 8,
+    "imgs": 4,
+    "img_dims": ["1000x782", "1000x681", "1000x630", "1000x660"],
+    "fig_placeholder_left": 0,
+    "publish_disabled": false,
+    "ai_declaration": "包含 AI 辅助创作 作者对内容负责",
+    "topics": ["AIAgent", "AI安全"],
+    "txt_miss": 0,
+    "local_gate": "PASS"
+  },
+  "incident": {
+    "what": "首轮贴图时 fig724_numbers.png 在知乎侧上传失败，图块显示「上传失败」，img src 仍是本地 blob: URL",
+    "detected_by": "宿主文章发表准入（第一次，subagent_c85efbbdbea9）从页面可见文本发现；编辑器侧 img 元素的 naturalWidth 仍为 1000x630，机械闸查不出来",
+    "fix": "定位含「上传失败」的数据块 → 点击选中 → Home/Shift+End/Backspace 删除该块 → 重新以 ClipboardEvent 贴入同一 PNG → 复核该图 src 变为 pic-private.zhihu.com",
+    "verified": {"err_blocks": 0, "page_wide_upload_fail_text": 0, "img_srcs": "4 张全部为 https://pic-private.zhihu.com/…", "caption_order": "图722→图723→图724→图725"}
+  },
+  "topics_note": {
+    "requested": ["AIAgent", "AI安全", "LFL"],
+    "published": ["AIAgent", "AI安全"],
+    "dropped": ["LFL"],
+    "why": "知乎话题库实开搜索「LFL」无任何候选（自造词不在话题库），按 D118 先例剔除，且未回退为正文 #话题# 文本",
+    "first_pass_misfire": "首轮按候选列表末位取词，误挂「微信AIAgent」「AI安全伦理」，已删除并改为精确匹配后重挂"
+  },
+  "public_verification": {
+    "receipt": "docs/receipts/20261129-daily124-zhihu-public-verified.json",
+    "all_pass": true,
+    "title_ok": true,
+    "h2": 8,
+    "body_images_loaded_1000px": 4,
+    "txt_lines": 77,
+    "txt_miss": 0,
+    "captions_hit": "4/4",
+    "fig_placeholder_left": false,
+    "ai_declaration_present": true,
+    "topics_visible": ["AIAgent", "AI安全"],
+    "creator_center": "内容管理 28 条内容（原 27），本篇卡片「发布于刚刚」唯一 1 条"
+  },
+  "note": "本文件记录实际发布事实；正文工件（txt/html/meta）自 R1 处置后冻结，发布后未再改动。"
+}

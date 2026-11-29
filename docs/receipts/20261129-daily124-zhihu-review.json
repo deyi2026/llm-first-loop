@@ -1,0 +1,49 @@
+{
+  "gate": "article",
+  "reviewer": "independent-reviewer/daily124-zhihu/20261129",
+  "verdict": "REVISE",
+  "issue": "daily124-zhihu",
+  "scope": "full",
+  "findings": [
+    {
+      "id": "P1-1",
+      "category": "fact",
+      "issue": "定位 .zhihu.txt 第 31 行：用四个特征拟合的模型，在 Table V 的 9 个格子里有 8 个的预测与实测相差不超过 .10。实开论文纯文本第 612 行：四特征拟合后，论文又加了一个特征（whether the request can use the identifier）并冻结重拟模型，随后才写 The refit model predicted that compactor within .10 in 8 of the 9 cells of Table V。正文把 8/9 这一读数挂到四特征模型上，属读数归属错误（内容与分母 9 格/8 格属实，错在模型归属；母稿第 59 行已存在，非知乎适配引入）。",
+      "fix": "替换前：用四个特征拟合的模型，在 Table V 的 9 个格子里有 8 个的预测与实测相差不超过 .10 —— 替换后：用四个特征拟合、再加入第五个特征（请求能否使用该标识符）后重拟并冻结的模型，在 Table V 的 9 个格子里有 8 个的预测与实测相差不超过 .10（.zhihu.txt 第 31 行；.zhihu.html 对应同一段文字同步替换）。"
+    },
+    {
+      "id": "P1-2",
+      "category": "citation",
+      "issue": "定位 .zhihu.txt 第 60 行（第 83 到 84 行写明 provider 自报的模型与 reviewer_model 不一致即资格不可用）、第 68 行（src/llm_loop/tools/review_host_admission.py 第 83 到 84 行）、第 75 行（review_host_admission.py（第 83 到 84 行、第 104 到 108 行））。实读 src/llm_loop/tools/review_host_admission.py：83 行是 reviewer_model 字段声明，84 行是注释开头（Provider 响应自报的 model，缺省为空=未核验），决定性的判定条款「都要求非空且与 reviewer_model 一致，否则资格不可用（fail closed）」在第 85 行、reviewer_observed_model 字段在第 86 行。所引 83 到 84 行范围不含该条款，指针范围不足（结论本身属实；母稿已存在，非适配引入）。",
+      "fix": "3 处替换前：第 83 到 84 行 —— 替换后：第 83 到 86 行（.zhihu.txt 第 60 行、第 68 行、第 75 行；.zhihu.html 同位置同步替换）。"
+    },
+    {
+      "id": "P2-1",
+      "category": "citation",
+      "issue": "定位 .zhihu.txt 第 44 行：结论那一段是这么写的（第 905 行）。该处是英文原句（an authorizer reading text alone can tell a forged record from its legitimate twin no better than their statistical distance allows）的中文转述，措辞「是这么写的」易被读作逐字引语；同类还有第 22 行把第 623 行英译中放进「」但未标明为译文。无引语无源问题（各条出处均在源文件命中），属转述与引语的区分度不足。",
+      "fix": "第 44 行替换前：结论那一段是这么写的（第 905 行）： —— 替换后：结论那一段的意思是（第 905 行，译述）：；第 22 行替换前：「从离开的地方继续对话，不要再向用户提问」（第 623 行） —— 替换后：「从离开的地方继续对话，不要再向用户提问」（第 623 行，译自原文）。"
+    },
+    {
+      "id": "P2-2",
+      "category": "structure",
+      "issue": "定位 .zhihu.txt 第 14 行（如果把策略冻结在第一个请求上，策略就够不到摘要（第 881 行））与第 72 行（原文抓取：…第 879 行（子代理这类 carrier）、第 883 行（自述局限）、第 885 行（部署）、第 903 到 907 行（结论））。用脚本逐条抽出正文全部论文行号指针后比对：881 是唯一落在文末自述覆盖清单之外的指针（374/378/385 为 ai_rules.md 指针，不在论文范围表内）。读者按第 72 行的清单核对会漏掉第 881 行。",
+      "fix": "第 72 行替换前：第 879 行（子代理这类 carrier）、第 883 行（自述局限） —— 替换后：第 879 行（子代理这类 carrier）、第 881 行（冻结策略）、第 883 行（自述局限）。"
+    },
+    {
+      "id": "P2-3",
+      "category": "title",
+      "issue": "定位 meta.json 第 16 行 dropped_topic 字段（值 #AIAgent# #AI安全# #LFL#）。正文侧合规：实测 .zhihu.txt 中 #话题# 形态命中 0 次、无 markdown 残留，剥离干净。但 meta 只登记了被剥离的 markdown 形态，没有登记知乎「文章话题」控件应填的话题名，发布人无据可填；若发布时漏设，D2（至少 1 个话题且含 LFL 相关标签）不成立。",
+      "fix": "meta.json 增补一行（不改 txt/html）：\"zhihu_topics\": [\"AIAgent\", \"AI安全\", \"LFL\"]，并在发布清单写明「文章话题」控件填这 3 个。"
+    },
+    {
+      "id": "P2-4",
+      "category": "compliance",
+      "issue": "定位 meta.json 第 2 行 title 字段与 .zhihu.txt 第 1 行（期号：第 124 期 · 晚班 20:00 班）。知乎标题走标题字段、母稿 h1 按适配层移除且正文不重复（实测 html 中 h1=0、h2=8，txt 无标题回显），属平台正确做法；但「标题与正文首行一致」这一检查项在知乎版只能靠发布时人工把 meta.title 填入标题栏来保证，meta 无「标题栏已填」字段，正文也无标题回显，发布漏填则线上无标题。",
+      "fix": "meta.json 增补 \"title_field_required\": true，并在发布清单写明「标题栏填 meta.title 的原文，正文第 1 行保持期号行」。"
+    }
+  ],
+  "applied": [],
+  "rejected": [],
+  "artifact_sha256": "c3dcffb2f83b1b506c37b120d5615446303dad501f9cc37d6e84320895d8dfab",
+  "narrow_recheck": null
+}

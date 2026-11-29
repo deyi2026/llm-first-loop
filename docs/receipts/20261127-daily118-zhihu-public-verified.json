@@ -1,0 +1,95 @@
+{
+ "url": "https://zhuanlan.zhihu.com/p/2109608856682876981",
+ "title": "7,660 个补丁，11% 多余，其中 89% 会改行为",
+ "title_ok": true,
+ "h2": 8,
+ "h2_expect": 8,
+ "imgs": 4,
+ "img_detail": [
+  {
+   "w": 1000,
+   "h": 603,
+   "alt": "",
+   "src": "https://pic3.zhimg.com/v2-572e5996f5a5a55442b911fe21675362_1"
+  },
+  {
+   "w": 1000,
+   "h": 665,
+   "alt": "",
+   "src": "https://pica.zhimg.com/v2-d29a7965ce4de5fc32bd3a8137278460_1"
+  },
+  {
+   "w": 1000,
+   "h": 640,
+   "alt": "",
+   "src": "https://pica.zhimg.com/v2-5923ed8bf8e9d0c6dfe7713d8afca96c_1"
+  },
+  {
+   "w": 1000,
+   "h": 711,
+   "alt": "",
+   "src": "https://picx.zhimg.com/v2-f7fbf5453cb3401ebe922c8521cef465_1"
+  }
+ ],
+ "img_dims_expect": [
+  [
+   1000,
+   603
+  ],
+  [
+   1000,
+   665
+  ],
+  [
+   1000,
+   640
+  ],
+  [
+   1000,
+   711
+  ]
+ ],
+ "imgs_loaded_1000px": 4,
+ "txt_nonws": 7269,
+ "txt_lines": 65,
+ "txt_miss": 0,
+ "miss_sample": [],
+ "caps_hit": [
+  [
+   0,
+   true
+  ],
+  [
+   1,
+   true
+  ],
+  [
+   2,
+   true
+  ],
+  [
+   3,
+   true
+  ]
+ ],
+ "has_fig_placeholder": false,
+ "ai_declaration": true,
+ "ai_declaration_segment": "包含 AI 辅助创作 作者对内容负责\nAIAgent\nai编",
+ "topics": [
+  [
+   "AIAgent",
+   true
+  ],
+  [
+   "ai编程",
+   true
+  ]
+ ],
+ "body_head": "关注 推荐 热榜 专栏 圈子 AI Works Beta 故事 ​ 直答 消息 9 私信 创作中心 7,660 个补丁，11% 多余，其中 89% 会改行为 7,660 个补丁，11% 多余，其中 89% 会改行为 yyj 期号：第 118 期 · 早班 08:00 班 本文按 LFL 的纪律写作：先保真再优化，改动范围由程序收口，对外发布前另设与执行者分离的审查闸。 论文：arXiv:2611.",
+ "autolink_delta": {
+  "observed": "许可段裸域名 arXiv.org 在公网被平台自动链接化为 http://arXiv.org",
+  "normalized_in_match": true,
+  "content_missing": false
+ },
+ "all_pass": true
+}

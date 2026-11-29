@@ -1,0 +1,71 @@
+{
+  "gate": "article-adjudication",
+  "issue": "daily124-zhihu",
+  "scope": "r1-adjudication",
+  "r1": {
+    "child_id": "subagent_2a87eaab46bc",
+    "receipt": "docs/receipts/20261129-daily124-zhihu-review.json",
+    "verdict": "REVISE",
+    "findings": 6,
+    "new_issues_from_adaptation": 2,
+    "inherited_from_mother_md": 4
+  },
+  "adjudication": [
+    {
+      "id": "P1-1",
+      "decision": "接受",
+      "reason": "实开论文纯文本第 612 行核对成立：该行先写四特征模型冻结在前，随后加入第五个特征（whether the request can use the identifier）并冻结重拟模型，「within .10 in 8 of the 9 cells of Table V」属重拟模型；原句把 8/9 挂到四特征模型属归属错误。",
+      "action": "只改知乎适配层：正文该句改为「用四个特征拟合、再加入第五个特征（请求能否使用该标识符）后重拟并冻结的模型，在 Table V 的 9 个格子里有 8 个的预测与实测相差不超过 .10」；母稿 md 一字不动。",
+      "verified_by_parent": "已实开 arxiv_html_2611.32194v1.txt 第 611 到 613 行逐字核对"
+    },
+    {
+      "id": "P1-2",
+      "decision": "接受",
+      "reason": "实读 src/llm_loop/tools/review_host_admission.py：83 行 reviewer_model 字段、85 行「都要求非空且与 reviewer_model 一致，否则资格不可用（fail closed）」、86 行 reviewer_observed_model；原指针「第 83 到 84 行」不含决定性条款。",
+      "action": "适配层 3 处「第 83 到 84 行」→「第 83 到 86 行」（正文第 111 行段、第 133 行段、参考来源 LFL 代码指针行）；母稿不动。",
+      "verified_by_parent": "已实开 review_host_admission.py 第 80 到 90 行核对"
+    },
+    {
+      "id": "P2-1",
+      "decision": "接受",
+      "reason": "两处均为译述而非逐字引语，措辞「是这么写的」易被读作引语；补标注属低成本且不改变事实。",
+      "action": "适配层 2 处补标注：论文第 623 行英译中引语补「，译自原文」；第 905 行结论转述改为「结论那一段的意思是（第 905 行，译述）：」。",
+      "verified_by_parent": "已实读 txt 第 22/44 行语境"
+    },
+    {
+      "id": "P2-2",
+      "decision": "接受",
+      "reason": "母稿正文确有第 881 行指针（冻结策略），而参考来源「原文抓取」覆盖清单未列 881，读者按清单核对会漏。",
+      "action": "适配层在参考来源该行补「、第 881 行（冻结策略）」。",
+      "verified_by_parent": "已实读母稿第 25 行段与第 139 行段"
+    },
+    {
+      "id": "P2-3",
+      "decision": "接受",
+      "reason": "meta 只登记被剥离的 markdown 话题形态，未登记知乎「文章话题」控件应填名，发布人无据可填。",
+      "action": "meta 增 zhihu_topics=[AIAgent, AI安全, LFL]；正文 #话题# 形态已实测 0 命中。",
+      "verified_by_parent": "已实测 txt 中 #AIAgent# 计数 0"
+    },
+    {
+      "id": "P2-4",
+      "decision": "接受",
+      "reason": "知乎标题走标题栏，正文不重复标题，meta 需登记该发布前置条件以免漏填。",
+      "action": "meta 增 title_field_required=true 与 title_field_note。",
+      "verified_by_parent": "已实测 html h1=0、h2=8、txt 首行为期号行"
+    }
+  ],
+  "rejected": [],
+  "artifact_before": {
+    "txt_sha256": "c3dcffb2f83b1b506c37b120d5615446303dad501f9cc37d6e84320895d8dfab",
+    "html_sha256": "af6cd546e81eaba22c3dbf988850a634c0ef22f6c0b99920f57e5d23fac801b8",
+    "plain_nonws": 10348
+  },
+  "artifact_after": {
+    "txt_sha256": "f2b68ba40c6998a9f82f37e6bdfdcf5f061f30d0902bce342ba3f67abce4c590",
+    "html_sha256": "be94ab4bbb33b3dd33989aa961c5a1e7f45b745cedc77e36508762981adf7b1f",
+    "plain_nonws": 10394
+  },
+  "mother_md_sha256": "9d3eb6b953f9b8d09d0e743304d033fcf1dfd425d000a09ac222cbae586bc81b",
+  "mother_md_modified": false,
+  "note": "本文件是父代理对独立审稿 6 条 findings 的逐条裁决记录；审稿原文保留在 docs/receipts/20261129-daily124-zhihu-review.json，未被改写。"
+}

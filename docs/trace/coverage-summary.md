@@ -1,6 +1,6 @@
 # CTP 追溯矩阵覆盖总结（A3 交付，Wave-3 更新）
 
-依据：SPEC-20261123-cooperative-target-protocol-v0.9.md（v0.9.2）第 4–10 章；ctp/tests/ 十六个测试文件只读盘点（2026-11-25；含 B3 读码器、B4 闸门、B7 一致性 runner、集成与异常传播回归钉；conformance_stubs.py 与 reader_testkit.py 为测试辅助模块非用例；docs/conformance/ 9 份规程已建、实测回执未产生）。
+依据：SPEC-20261123-cooperative-target-protocol-v0.9.md（v0.9.2）第 4–10 章；ctp/tests/ 十七个测试文件只读盘点（2026-11-25；含 B3 读码器、B4 闸门、B7 一致性 runner、集成与异常传播回归钉；conformance_stubs.py 与 reader_testkit.py 为测试辅助模块非用例；docs/conformance/ 9 份规程已建、实测回执未产生）。
 
 ## 一、总体覆盖统计
 
@@ -21,9 +21,9 @@ covered 条目（13）：C-2a（36h11 码族与码空间）、C-2b（纠错预�
 
 partial 条目（11）：P-3b、P-5b、C-1b、C-1d、C-4b-2、C-5b、M-1、M-3、M-5b、F-3、VC-3（逐条理由见第三节）。
 
-测试资产：16 个测试文件 / 170 个测试函数（AST 静态计数：contract_valid 6、contract_invalid 6、schema_parity 5、uncertainty 13、pixel_uncertainty 7、generator 13、registry 33、gate 16、reader_decode 13、reader_observe 12、error_propagation 4、conformance_receipt 7、conformance_v7 6、conformance_v4 13、conformance_v8 9、integration_reader_conformance 7；每个函数在矩阵中有独立行）；参数化展开后的用例总数不在本文件手抄具体数字——单一真值为 ctp/receipts/ 最新回执（手抄计数已两轮漂移，r1/r2 审查 P1-1/P2-2，改引用制）；conformance 规程 9 份已建（docs/conformance/），V1–V8 以 12 行 pending 占位待实测回执。
+测试资产：17 个测试文件 / 183 个测试函数（AST 静态计数：contract_valid 6、contract_invalid 6、schema_parity 5、uncertainty 13、pixel_uncertainty 7、generator 13、registry 33、gate 16、reader_decode 15、reader_observe 12、reader_rectify 11、error_propagation 4、conformance_receipt 7、conformance_v7 6、conformance_v4 13、conformance_v8 9、integration_reader_conformance 7；每个函数在矩阵中有独立行）；参数化展开后的用例总数不在本文件手抄具体数字——单一真值为 ctp/receipts/ 最新回执（手抄计数已两轮漂移，r1/r2 审查 P1-1/P2-2，改引用制）；conformance 规程 9 份已建（docs/conformance/），V1–V8 以 12 行 pending 占位待实测回执。
 
-矩阵规模：228 数据行 = unit 170 + pending 占位 46 + conformance 12；行级状态 covered 112 / partial 70 / pending 46。
+矩阵规模：241 数据行 = unit 183 + pending 占位 46 + conformance 12；行级状态 covered 125 / partial 70 / pending 46。
 
 ## 二、pending 清单（35 条，按依赖分组）
 
