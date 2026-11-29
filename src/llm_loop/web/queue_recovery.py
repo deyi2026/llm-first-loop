@@ -279,6 +279,7 @@ class QueueServerFallback:
         if task_admission_barrier(data_dir, "web_queue_dispatch") is not None:
             return 0
 
+        self._settle_ci_waits(settings)
         now = time.time()
         # M1（SA-M1M3-20261125-1236）：tick 与事件路径共用 _dispatch_session_now
         # ——同一原子裁决（屏障/liveness/A05 退避/epoch 守卫/scope 队首阻断，
@@ -288,6 +289,17 @@ class QueueServerFallback:
         for sid, _oldest in self._due_sessions(now):
             started += self._dispatch_session_now(sid)
         return started
+
+    def _settle_ci_waits(self, settings: Any) -> None:
+        # Disabled role or absent token revokes future automatic continuation.
+        if (getattr(settings, "coordinator_light_role", "") not in {"worker", "orchestrator"}
+                or not getattr(settings, "coordinator_light_token", "")):
+            return
+        from llm_loop.tools.builtin.job_registry import JobRegistry
+        from llm_loop.web.coordinator_ci import settle_pending_ci
+
+        for sid in settle_pending_ci(self._hq, JobRegistry.instance(), self._current_workspace_scope() or ""):
+            self.poke_session(sid)
 
     def _reap_orphan_interjects(self, runner: Any) -> None:
         """interject_pending 孤儿回收：live run 已消失/换代的项回滚 queued.
@@ -349,7 +361,11 @@ class QueueServerFallback:
 
         def _terminal(status: str, run_error: str | None) -> None:
             try:
-                self._hq.mark_terminal(sid, qid, status, run_error)
+                if status == "not_started":
+                    self._hq.release(sid, qid)
+                    self._record_start_failure(sid)
+                else:
+                    self._hq.mark_terminal(sid, qid, status, run_error)
             except Exception:  # noqa: BLE001 - 回写失败只记日志
                 logger.exception(
                     "queue fallback terminal 回写失败: sid=%s qid=%s status=%s",
@@ -371,6 +387,9 @@ class QueueServerFallback:
 
             # expected_workspace_epoch（M0 绑定）：None 时 runner 既有守卫缺省
             # 跳过（测试注入/无代次概念的引擎不受影响）。
+            from llm_loop.web.human_turn_queue import coordinator_claim_callback
+
+            claim_callback = coordinator_claim_callback(self._hq, claimed)
             handle, _q = runner.start(
                 sid,
                 message,
@@ -379,6 +398,7 @@ class QueueServerFallback:
                 reasoning_mode=str(claimed.get("reasoning_mode") or "auto"),
                 ingress=issue_ingress("web"),
                 terminal_callback=_terminal,
+                **({"before_start": claim_callback} if claim_callback is not None else {}),
                 user_metadata=user_metadata,
                 expected_workspace_epoch=expected_workspace_epoch,
             )

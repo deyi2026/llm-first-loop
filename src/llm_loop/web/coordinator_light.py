@@ -54,6 +54,10 @@ class CoordinatorResumeApprovalBody(BaseModel):
     require_binding: dict = {}
 
 
+class CoordinatorCIContinueBody(BaseModel):
+    queue_id: str
+
+
 class CoordinatorResumeJobBody(BaseModel):
     """POST /resume-job 请求体（模块级）：真实 JobRegistry 权威接续."""
 
@@ -143,7 +147,15 @@ def dispatch_task_card(
             "card-only 投递不可领取不可恢复，拒绝）",
         }
 
+    from llm_loop.web.coordinator_ci import ci_wait_spec
+
     payload = dict(card)
+    try:
+        ci_spec = ci_wait_spec(payload)
+    except ValueError as exc:
+        return {"accepted": False, "reason": str(exc)}
+    if ci_spec is not None:
+        payload["ci_wait"] = ci_spec
     payload["card_id"] = operation_id
     payload["role"] = role
     message = _canonical(payload)
@@ -408,6 +420,7 @@ def derive_job_receipt(
             # SA-PR145-FINAL-ATOMIC-RESUME：创建时冻结的派工 operation_id
             # （enqueue_once 盖章 origin_operation_id）——Job 关联核验凭据
             "origin_operation_id": it.get("origin_operation_id"),
+            "accepted_run_generation": it.get("accepted_run_generation"),
             # 派工声明面（payload_declared）：非实际 Job/产物权威，消费方
             # 不得当作 CI/合并凭证
             "payload_declared": {
@@ -591,7 +604,9 @@ def _resume_job_from_registry(
             status_code=404,
         )
     declared = derived["job_record"].get("payload_declared") or {}
-    owner = str(declared.get("owner_session") or derived["job_record"].get("session_id") or "")
+    if declared.get("ci_wait") is not None:
+        return JSONResponse(content={"ok": False, "error": "CI wait uses registered ci-continue"}, status_code=409)
+    owner = str(derived["job_record"].get("session_id") or "")
     candidate = str(declared.get("candidate_sha256") or "")
     if not _is_sha256(candidate):
         return JSONResponse(
@@ -606,10 +621,10 @@ def _resume_job_from_registry(
     # SA-PR145-EXACT-JOB-BINDING：派工卡必须带 bound_run_generation（派工时
     # 冻结的代次绑定）与 origin_operation_id（enqueue_once 盖章）——缺失即
     # 不可证明"该 Job 对应本 operation"，HOLD。
-    bound_generation = str(declared.get("bound_run_generation") or "")
+    bound_generation = str(derived["job_record"].get("accepted_run_generation") or "")
     if not bound_generation:
         return JSONResponse(
-            content={"ok": False, "error": "派工卡无 bound_run_generation，不可证明 Job 对应关系（HOLD）"},
+            content={"ok": False, "error": "派工卡无实际 accepted_run_generation，不可证明 Job 对应关系（HOLD）"},
             status_code=409,
         )
     card_operation = str(derived["job_record"].get("origin_operation_id") or "")
@@ -650,7 +665,7 @@ def _resume_job_from_registry(
             "resumed": False,
             "reason": (
                 f"generation mismatch（Job origin_run_generation={job_generation!r} "
-                f"≠ 派工卡 bound_run_generation={bound_generation!r}，旧/不相关 Job 不可接续）"
+                f"≠ 派工卡 accepted_run_generation={bound_generation!r}，旧/不相关 Job 不可接续）"
             ),
         }, status_code=409)
     # SA-PR145-FINAL-ATOMIC-RESUME（P1-1）：精确 operation 关联核验——Job 创建
@@ -666,12 +681,29 @@ def _resume_job_from_registry(
                 f"≠ 派工卡 origin_operation_id={card_operation!r}，无关联 Job 不可接续）"
             ),
         }, status_code=409)
+    return _persist_job_continuation(request, body, queue, poke, derived, receipt, owner, candidate, bound_generation)
+
+
+def _persist_job_continuation(request, body, queue, poke, derived, receipt, owner, candidate, bound_generation):
     # SA-PR145-FINAL-ATOMIC-RESUME（P1-2/P1-3）：全部核验通过后一次性原子接续
     # 标记——幂等权威面在队列条目自身（_exclusive_locked flock+fresh reload
     # 单事务），cards 审计附件不可作权威、best-effort 写非原子。标记成功后才
     # 允许 poke；duplicate（同 job 重放）/conflict（异 Job 重绑）/persist
     # 不确定一律不唤醒（fail-closed）。拒绝路径在标记之前早退，零回滚。
-    mark = queue.mark_resumed_once(body.queue_id, str(body.job_id))
+    # Process success is a wake hint, not candidate qualification. Validate before
+    # persisting the actual continuation; never consume a failed/unknown Job.
+    if receipt.get("job_state") != "completed" or type(receipt.get("exit_code")) is not int or receipt["exit_code"] != 0:
+        return JSONResponse(content={"ok": False, "poked": False, "reason": "job not exit0"})
+    continuation = _canonical({
+        "kind": "job_terminal_continuation", "authority": "wake_hint_only",
+        "original_queue_id": body.queue_id, "job_id": str(body.job_id),
+        "candidate_sha256": candidate, "accepted_run_generation": bound_generation,
+        "message": "读取真实后台 Job 回执，核对当前任务、候选及授权后继续；不得将此通知视为审查、CI 或合并授权。",
+    })
+    mark = queue.mark_resumed_once(
+        body.queue_id, str(body.job_id), expected_generation=bound_generation,
+        continuation_message=continuation,
+    )
     if mark.get("missing"):
         return JSONResponse(
             content={"ok": False, "error": "queue_item_not_found", "reason": "queue item missing"},
@@ -728,10 +760,10 @@ def _resume_job_from_registry(
             _atomic_write_json(
                 card_path, {**_read_card_fact(card_path), "resumed_job_id": str(body.job_id)}
             )
-    if not outcome.get("poked"):
-        # 唤醒未发生（resume_on_job 内部核验拒绝）→ 回滚标记保持"未接续"
-        queue.mark_resumed_once(body.queue_id, "", unmark=True)
-    return JSONResponse(content={"ok": bool(outcome.get("poked")), **outcome})
+    # Poke is only a latency hint. The real continuation is already durable;
+    # a crash or full wake queue must not delete/replay it. Fallback owns delivery.
+    return JSONResponse(content={"ok": True, **outcome, "queued": True,
+                                 "continuation_queue_id": mark.get("continuation_queue_id")})
 
 
 def _dispatch_card_response(
@@ -778,6 +810,22 @@ def _job_receipt_response(request: Any, queue: Any, queue_id: str) -> JSONRespon
 def _coordinator_data_dir(request: Any) -> str:
     engine = getattr(request.app.state, "engine", None)
     return str(getattr(getattr(engine, "settings", None), "data_dir", "./data"))
+
+
+def _ci_continue_response(request, body, queue, poke):
+    from llm_loop.tools.builtin.job_registry import JobRegistry
+    from llm_loop.web.coordinator_ci import settle_ci_wait
+
+    if queue is None or poke is None:
+        return JSONResponse(content={"ok": False, "error": "not_wired"}, status_code=503)
+    item = next((it for it in queue.pending_ci_waits() if it["queue_id"] == body.queue_id), None)
+    if item is None:
+        return JSONResponse(content={"ok": False, "state": "not_pending"})
+    scope = str(getattr(request.app.state.engine, "workspace_root", "") or "")
+    result = settle_ci_wait(queue, item, JobRegistry.instance(), scope)
+    if result.get("marked"):
+        poke(str(item["session_id"]))
+    return JSONResponse(content={"ok": result.get("state") in {"pending", "queued"}, **result})
 
 
 def build_coordinator_light_router(
@@ -904,13 +952,10 @@ def build_coordinator_light_router(
         return _resume_job_from_registry(request, body, queue, poke)
 
     @router.post("/ci-continue")
-    def light_ci_continue(request: Request) -> Response:
+    def light_ci_continue(body: CoordinatorCIContinueBody, request: Request) -> Response:
         denied = _guard(request)
         if denied is not None:
             return denied
-        return JSONResponse(
-            content={"ok": False, "error": "not_implemented（可信 CI 自动接续接口本版未实现，不假造）"},
-            status_code=501,
-        )
+        return _ci_continue_response(request, body, _queue_from(request), _poke_of(request))
 
     return router

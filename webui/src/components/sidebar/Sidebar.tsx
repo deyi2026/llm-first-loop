@@ -648,6 +648,17 @@ export function Sidebar({ collapsed, onNavigate }: { collapsed: boolean; onNavig
           >
             🛠 服务
           </button>
+          <button
+            type="button"
+            className={`v2-tool-entry ${mainView === "tasks" ? "active" : ""}`}
+            data-testid="sa-entry"
+            onClick={() => {
+              mainViewStore.setView("tasks");
+              onNavigate?.();
+            }}
+          >
+            🤖 任务
+          </button>
         </div>
       ) : null}
       <div className="v2-sidebar-footer">

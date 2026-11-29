@@ -66,7 +66,7 @@ from .auth import (
     session_cookie_value,
 )
 from .coordination_routes import router as coordination_board_router
-from .human_turn_queue import HumanTurnQueue, QueuePersistError
+from .human_turn_queue import HumanTurnQueue, QueuePersistError, coordinator_claim_callback
 from .local_runtime_admin import router as local_runtime_router
 from .provider_routes import router as provider_admin_router
 from .schemas import (
@@ -367,6 +367,15 @@ def _queue_terminal_callback(
         _poke_queue_fallback(request, session_id)
 
     return _on_terminal
+
+
+def _queue_run_callbacks(request, store, claim, session_id, queue_id, before_start):
+    if not queue_id or store is None or claim is None:
+        return before_start, None
+    return (
+        coordinator_claim_callback(store, claim, before_start),
+        _queue_terminal_callback(store, session_id, str(queue_id), request),
+    )
 
 
 def _queue_claim_state(engine: Any, session_id: str, queue_id: str) -> str:
@@ -1926,6 +1935,10 @@ def chat_stream(
 
     _queue_id = getattr(payload, "queue_id", None)
     _queue_store: HumanTurnQueue | None = None
+    # _claimed 赋值链路（review P1 澄清）：此处仅初始化占位；下方同函数
+    # L1952 经 _queue_store.claimed_item(session_id, _queue_id) 权威核验后
+    # 赋值——回执链路完整，不存在"从未赋值"的静默禁用。
+    _claimed: dict[str, Any] | None = None
     if _queue_id:
         if bool(getattr(payload, "resume", False)):
             return UTF8JSONResponse(
@@ -2057,15 +2070,9 @@ def chat_stream(
             if (_persist_model_ref and not _resume)
             else None
         )
-        # 排队派发承接（feature/webui-human-turn-queue-20260910）：本次 run 若承接
-        # 队列项（queue_id），终态时回写队列状态；fail-open 不影响响应流。
-        _queue_terminal: Callable[[str, str | None], None] | None = None
-        if _queue_id and _queue_store is not None:
-            queue_id = str(_queue_id)
-            queue_store = _queue_store
-            _queue_terminal = _queue_terminal_callback(
-                queue_store, session_id, queue_id, request
-            )
+        _before_start, _queue_terminal = _queue_run_callbacks(
+            request, _queue_store, _claimed, session_id, _queue_id, _before_start
+        )
 
         if runner is not None and runner.enabled:
             yield from _stream_background(

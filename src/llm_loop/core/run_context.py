@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextvars
 import threading
 from collections.abc import Callable
+from contextlib import contextmanager
 
 from llm_loop.core.write_scope import WriteScope
 
@@ -31,6 +32,41 @@ current_session_id: contextvars.ContextVar[str] = contextvars.ContextVar(
 current_run_generation: contextvars.ContextVar[str] = contextvars.ContextVar(
     "llm_loop_current_run_generation", default=""
 )
+
+# Server-accepted dispatch provenance, not a capability grant. A mutable holder
+# survives the lifecycle's per-yield context restoration. Never populate from
+# user metadata, model arguments, or the dispatch payload.
+DispatchBinding = tuple[str, str, str, Callable[[str, str, str], bool] | None]
+current_dispatch_binding: contextvars.ContextVar[list[DispatchBinding] | None] = (
+    contextvars.ContextVar("llm_loop_current_dispatch_binding", default=None)
+)
+
+
+@contextmanager
+def bind_dispatch_context(holder: list[DispatchBinding]):
+    token = current_dispatch_binding.set(holder)
+    try:
+        yield
+    finally:
+        current_dispatch_binding.reset(token)
+
+
+def dispatch_operation_id() -> str:
+    binding = current_dispatch_binding.get()
+    if binding and binding[0][:2] == (current_session_id.get(), current_run_generation.get()):
+        return binding[0][2]
+    return ""
+
+
+def register_dispatch_job(job_id: str, command: str, workspace: str) -> bool | None:
+    """None: no CI registration requested; False: CI binding rejected."""
+    binding = current_dispatch_binding.get()
+    if not binding or binding[0][3] is None:
+        return None
+    if not dispatch_operation_id():
+        return False
+    return binding[0][3](job_id, command, workspace)
+
 
 # CR-R1.1（审查项7）: 当前 LLM 轮次（engine run 循环每轮 set；cognitive
 # telemetry 归因用——此前 packet_compile 事件的 round 恒 0，attribution 断裂）
