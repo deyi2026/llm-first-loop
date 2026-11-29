@@ -359,6 +359,17 @@ def test_issuer_owned_session_binding_real_signatures_and_ambiguity(
     remaining_claims = authority.discover_for_session(session)
     assert remaining_claims is not None
     assert remaining_claims.lease_id == lease["lease_id"]
+    # A never-bound session remains eligible for the ordinary runtime.
+    assert authority.discover_for_session("never-bound") is None
+    publish(lease, state_status="revoked")
+    with pytest.raises(TaskAuthorityError, match="authority_no_active_lease"):
+        authority.discover_for_session(session)
+    # A new, independently signed lease may restore the same session.
+    replacement = {**lease, "lease_id": "lease-reissued"}
+    publish(replacement)
+    renewed_claims = authority.discover_for_session(session)
+    assert renewed_claims is not None
+    assert renewed_claims.lease_id == replacement["lease_id"]
     (binding_dir / f"{second['lease_id']}.json").write_text(
         json.dumps(
             {
@@ -373,6 +384,56 @@ def test_issuer_owned_session_binding_real_signatures_and_ambiguity(
     binding_dir.chmod(0o777)
     with pytest.raises(TaskAuthorityError, match="authority_bindings_untrusted"):
         authority.discover_for_session(session)
+
+
+@pytest.mark.parametrize("inactive", ["revoked", "expired", "not_yet_valid", "empty"])
+def test_inactive_host_binding_blocks_new_run_before_provider(
+    tmp_path, signed_receipts, monkeypatch, build_test_engine, inactive,
+):
+    """Regression: a revoked/expired bound Run must not enter the legacy shell."""
+    from llm_loop.core.run_context import current_task_execution
+    from llm_loop.tools import task_runtime
+
+    pem, original, state, sign, _request = signed_receipts
+    root = (tmp_path / "authority").resolve()
+    (root / "leases").mkdir(parents=True)
+    (root / "states").mkdir()
+    (root / "trust.json").write_text("test-only trust anchor")
+    session = "s1"
+    binding_dir = root / "bindings" / hashlib.sha256(session.encode()).hexdigest()
+    binding_dir.mkdir(parents=True)
+    monkeypatch.setattr(RootOwnedTaskAuthority, "_trust", lambda self: (os.getuid(), pem))
+    monkeypatch.setattr(task_runtime, "_installed_authority_root", lambda: root)
+    clock = datetime.now(UTC)
+    issued, expiry = clock - timedelta(minutes=1), clock + timedelta(hours=1)
+    if inactive == "expired":
+        issued, expiry = clock - timedelta(hours=1), clock - timedelta(minutes=1)
+    elif inactive == "not_yet_valid":
+        issued, expiry = clock + timedelta(minutes=5), clock + timedelta(hours=1)
+    lease = {
+        **original, "owner_session_id": session,
+        "issued_at": issued.isoformat(), "expires_at": expiry.isoformat(),
+    }
+    lease_id = lease["lease_id"]
+    if inactive != "empty":
+        state = {
+            **state,
+            "lease_sha256": hashlib.sha256(_canonical_json(lease)).hexdigest(),
+            "status": "revoked" if inactive == "revoked" else "active",
+        }
+        (root / "leases" / f"{lease_id}.json").write_bytes(sign(lease, b"lfl.task-lease.v1"))
+        (root / "states" / f"{lease_id}.json").write_bytes(sign(state, b"lfl.task-lease-state.v1"))
+        (binding_dir / f"{lease_id}.json").write_text(json.dumps({
+            "schema": "lfl.task-session-binding/v1",
+            "owner_session_id": session, "lease_id": lease_id,
+        }))
+    engine, _llm = build_test_engine([{"content": "unused"}])
+    entered = []
+    monkeypatch.setattr(engine, "_run_stream_inner", lambda *a, **kw: entered.append(True) or (x for x in ()))
+    with pytest.raises(task_runtime.TaskRuntimeActivationError, match="authority_no_active_lease"):
+        list(engine.run_stream(session, "try ordinary workspace write"))
+    assert entered == []
+    assert current_task_execution.get() is None
 
 
 def test_trusted_task_execution_authorize_app_uses_real_signed_exact_cdp_resource(

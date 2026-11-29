@@ -1,0 +1,53 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261128-task-revocation-fail-closed",
+  "summary": "Prevent an inactive Host-bound session from silently re-entering the legacy runtime.",
+  "components": [
+    {
+      "component_id": "task-revocation-fail-closed",
+      "paths": [
+        "src/llm_loop/tools/task_authority.py",
+        "tests/unit/test_task_authority.py",
+        "docs/governance/submissions/20261128-task-revocation-fail-closed.json"
+      ],
+      "control_machinery": true,
+      "declaration_id": "reuse-existing-task-admission",
+      "owning_subsystem": "Existing Host-owned session bindings and Task runtime activation.",
+      "disposition": "Return None only for a never-bound session; HOLD when an issuer-owned binding directory has no valid lease. Preserve a unique newly signed active lease and existing ambiguity/tamper checks. No signer, permission, ledger, sandbox or ordinary unbound runtime change.",
+      "evidence": [
+        "Mac real signed lease revoked, then legacy execute_command wrote the isolated negative fixture (run 9d575d6eec3b401a809600dc6e1830dc).",
+        "Five regression cases failed on the original code; 79 targeted tests passed after the fix.",
+        "Real Ed25519 fixture signatures, actual Run admission, and no entry into the provider/tool loop for revoked, expired, not-yet-valid or empty bindings."
+      ],
+      "verification_level": "Targeted offline regression; independent review, original full R9, CI, protected merge, managed deployment and real revoked-session replay pending.",
+      "model_evidence_veto_recovery_exit": "An inactive bound session stays HOLD; only a new valid Host grant may reactivate it. Use a separate unbound session for unrelated ordinary work; do not remove historical bindings to bypass denial.",
+      "rollback_route": "Protected corrective revision; do not restore a known fail-open runtime or broaden sandbox permissions."
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "reuse-existing-task-admission",
+      "g1": {
+        "necessity": "Real Mac revocation test demonstrated ordinary workspace write after lease revocation."
+      },
+      "g2": {
+        "authority_owner": "Existing Host issuer and trusted runtime admission.",
+        "relationship": "reuse",
+        "non_duplication": "No new authority, state store, approval or execution route."
+      },
+      "g3": {
+        "model_evidence": [
+          "Actual signed revocation and physical fixture evidence; RED/GREEN regression with real signature verification."
+        ],
+        "recovery_or_reason": "Deny inactive bound sessions before provider/tool entry; retain unique fresh signed replacement and unbound compatibility."
+      },
+      "g4": {
+        "rollback": "Protected corrective revision with fail-closed behavior preserved.",
+        "verification": [
+          "Independent Reviewer, original full R9, remote CI, protected main and unified deployment.",
+          "Replay the existing revoked owner session with an absent isolated fixture; verify denial and no write."
+        ]
+      }
+    }
+  ]
+}
