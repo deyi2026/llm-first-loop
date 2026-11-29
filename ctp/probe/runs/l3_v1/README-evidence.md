@@ -26,4 +26,5 @@
 - 已知限制沿 `rectify.py` 文档：大面积缺角/遮挡仍拒读；角点像素级量化噪声由声明 σ 承担。
 - 本目录与 `l3_v1_native/` 的 JSON 证据与复算脚本已随本 lane 入库（2026-11-30 合并审查 P1 修复：证据可随候选树复核；.gitignore 对全局 `runs/` 规则做了仅限两个证据目录的定向再包含）。入库副本仅做机械脱敏（`<WORKSPACE>`=执行宿主检出根），原始文件 SHA-256：l3_v1/probe-results.json=`6557a31023c05a60a48ebad2284534cfb2140d4eca1f8e34de88e74332f447ea`、l3_v1/layout-consistency.json=`d426202d6aa9e515cffae2263dd24106150c2a10656ae0cd1da7fc67b5571af7`、l3_v1_native/probe-results.json=`11bc04d744c2bab88f8e1c99425d6d54dd2a9f6d4d8cd385fd81b8fc54f5c3d2`、l3_v1_native/layout-consistency.json=`75d60c4b58568145fe87be17f520929f28638fa5151a0e815d83792b3db38703`。
 - 输入照片（`runs/l3_native/photos`、`runs/l3/photos`）与历史 probe 运行产物仍沿既有惯例留在工作区不入库（二进制大体量，溯源口径见 §输入溯源）。
+- 复算前置（第三轮审查 P2 补充）：命令中 `<WORKSPACE>` 需先替换为宿主检出根；且依赖三份未入库工作区输入——`.tmp-l3v1/ctp_src_v1`（1025a87ad `ctp/src` 的 git archive 抽取树）、`ctp/probe/runs/l3_native/photos` 与 `runs/l3/photos`（输入照片，溯源见 §输入溯源）。
 - 复算路径：`.venv/bin/python ctp/probe/b8_probe_v1.py --photos ctp/probe/runs/l3_native/photos --out ctp/probe/runs/l3_v1_native --min-window 300`；一致性核对 `ctp/probe/layout_check2.py`。
