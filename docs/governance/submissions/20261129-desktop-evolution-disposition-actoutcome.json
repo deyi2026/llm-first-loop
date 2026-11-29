@@ -1,0 +1,72 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261129-desktop-evolution-disposition-actoutcome",
+  "summary": "Single-derive delivery disposition with backend/tool precedence, add ActOutcome five-state vocabulary with construction-time validation, and gate point-addressed clicks on real occlusion determinations.",
+  "components": [
+    {
+      "component_id": "desktop-delivery-disposition-actoutcome-occlusion",
+      "paths": [
+        "src/llm_loop/desktop/backend_macos.py",
+        "src/llm_loop/desktop/macos_actuate.py",
+        "src/llm_loop/desktop/macos_windows.py",
+        "src/llm_loop/desktop/models.py",
+        "src/llm_loop/desktop/occlusion.py",
+        "src/llm_loop/tools/builtin/desktop_operate.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "Existing macOS desktop backend observation pipeline, actuation vocabulary and desktop_operate tool post-capture",
+      "disposition": "Reuse the existing backend/backend_safe surfaces. delivery_disposition and delivery_retry_safe are derived at exactly one point with tool-layer post-capture observation overriding backend self-report; attempted is outcome-of-dispatch semantics only; dispatch_basis records AX/honest-derivation provenance; point-addressed clicks wait for a real occlusion determination, refuse on occluded, and proceed with explicit residual disclosure on undetermined.",
+      "evidence": [
+        "Evolution chain EVO e9aa6f51 / d3ffc7fa / ec93bc32; independent REVISE round R3 (subagent_3cec3f4079dd) adopted for attempted polarity, honest AX basis and missing-bounds undetermined handling.",
+        "Desktop suite green in lane worktree: 425 tests across delivery disposition, ActOutcome and occlusion gate files."
+      ],
+      "verification_level": "Focused desktop tests passed (425); merge-queue mechanical checks PASS; independent R9 tree reviews PASS x2; CI pending.",
+      "model_evidence_veto_recovery_exit": "Backend remains the observation authority for absence/staleness; tool-layer observation can only narrow, not widen, delivery claims. Occlusion gate refuses on occluded; undetermined proceeds only with explicit residual disclosure. No new permission grants, no HID broadening, no writes_disabled bypass.",
+      "rollback_route": "Revert of the six desktop paths restores previous vocabulary and ungated point dispatch; no migration or persisted-state change.",
+      "declaration_id": "single-derivation-delivery-disposition"
+    },
+    {
+      "component_id": "desktop-evolution-acceptance",
+      "paths": [
+        "tests/unit/test_desktop_delivery_disposition_v01.py",
+        "tests/unit/test_desktop_operate_actoutcome_v01.py",
+        "tests/unit/test_desktop_point_occlusion_v01.py",
+        "docs/governance/submissions/20261129-desktop-evolution-disposition-actoutcome.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "Desktop acceptance tests and governance submission manifest",
+      "disposition": "Add deterministic acceptance tests for disposition derivation, ActOutcome vocabulary and occlusion gate; manifest partitions the changed-path set.",
+      "evidence": [
+        "Three new test files run green together with the desktop suite in the lane worktree."
+      ],
+      "verification_level": "Tests passed locally; CI rerun pending.",
+      "model_evidence_veto_recovery_exit": "Tests are advisory-only acceptance surface; no runtime authority.",
+      "rollback_route": "Revert the test files and manifest; no runtime impact."
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "single-derivation-delivery-disposition",
+      "g1": {
+        "necessity": "Tool-layer post-capture observation and backend self-report previously raced to produce conflicting dispatch/delivery claims; point-addressed clicks could dispatch to occluded targets without a refusal gate."
+      },
+      "g2": {
+        "authority_owner": "Existing desktop backend observation pipeline and desktop_operate post-capture",
+        "relationship": "reuse",
+        "non_duplication": "No new observation channel, permission grant or dispatch path; vocabulary and gating attach to existing surfaces."
+      },
+      "g3": {
+        "model_evidence": [
+          "425 desktop tests green in lane worktree covering disposition override, attempted polarity, dispatch_basis provenance and occluded/undetermined handling."
+        ],
+        "recovery_or_reason": "Single derivation point with backend-first then tool-override precedence; missing occlusion bounds degrade to undetermined with residual disclosure instead of silent pass."
+      },
+      "g4": {
+        "rollback": "Revert the six implementation paths; vocabulary returns to prior enum set; no data migration.",
+        "verification": [
+          "CI (pytest + ruff + pyright, security scan, env leak gate, Linux install acceptance), independent R9 tree review PASS x2, merge-queue mechanical checks PASS."
+        ]
+      }
+    }
+  ]
+}
