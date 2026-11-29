@@ -44,6 +44,100 @@ def sample_cells(image: np.ndarray, grid: CellGrid) -> tuple[np.ndarray, np.ndar
     return dark, known
 
 
+AMBIGUITY_MARGIN_GRAY = 30  # v1：单元中位灰落在黑白两类代表灰度中点 ±此裕度 → 未知位（erasure）。
+# 歧义带锚点是两类中位灰的中点，不是 Otsu 阈值（阈值在双峰图上是平台 argmax，不能作距离
+# 基准，见 sample_cells_with_ambiguity）。工程常量。条纹缺损/模糊退化格的强行黑白判定是
+# 假 ID 主通道；擦除把裁决权交还 2t+e ≤ 10 预算：要么唯一解码，要么诚实拒读。
+
+
+def sample_cells_with_ambiguity(
+    image: np.ndarray, grid: CellGrid, *, margin: int = AMBIGUITY_MARGIN_GRAY
+) -> tuple[np.ndarray, np.ndarray]:
+    """同 sample_cells，但中位灰落在黑白两类中点歧义带内的单元按未知位处理（known=False）。
+
+    v1 反假 ID：贴中点格的"非黑即白"是错误码字的主要来源；擦除后预算自动收紧（2t + e ≤ 10），
+    损坏越重预算越紧，宁可拒读不输出赌出来的 ID。
+    margin：歧义带半宽（灰度级）。生产链路用默认值；诊断探针可收紧/放宽以做归因，
+    放宽单副本判定不放松 2t + e ≤ 10 预算本身。
+    """
+    dark_values = image[image <= grid.threshold]
+    light_values = image[image > grid.threshold]
+    if dark_values.size == 0 or light_values.size == 0:
+        return sample_cells(image, grid)  # 全黑/全白退化图：无歧义带可言，按原口径
+    # 歧义带以黑白两类代表灰度的中点为基准（阈值在双峰图上是平台 argmax，不能作距离基准）
+    midpoint = (float(np.median(dark_values)) + float(np.median(light_values))) / 2.0
+    dark = np.zeros((table.TOTAL_WIDTH, table.TOTAL_WIDTH), dtype=bool)
+    known = np.zeros((table.TOTAL_WIDTH, table.TOTAL_WIDTH), dtype=bool)
+    for cy in range(table.TOTAL_WIDTH):
+        for cx in range(table.TOTAL_WIDTH):
+            value = grid.median(image, cx, cy)
+            if value is None:
+                continue
+            if abs(value - midpoint) <= margin:
+                continue  # 歧义：按擦除处理，不参与黑白判定
+            known[cy, cx] = True
+            dark[cy, cx] = value <= grid.threshold
+    return dark, known
+
+
+def decode_diagnostic(dark: np.ndarray, known: np.ndarray) -> dict:
+    """诊断专用（不参与生产判读）：四取向逐项统计距离，不抛错、不裁决。
+
+    只回答"离可解码有多远"：每个取向的已知位数/擦除数/预算、最小距离与次小距离、
+    将撞哪堵墙——wall 仅在该取向会拒读时标注："known_bits_floor"（已知位低于
+    MIN_KNOWN_BITS，擦除数超 d−1）、"budget"（已知位达标但 minimum > budget）或
+    "uniqueness"（minimum ≤ budget 但次小 ≤ budget，候选 ≥ 2）；会唯一解码的取向
+    wall=None。供真实照片逐层归因用；绝不能把它的统计当读数。
+    """
+    per_orientation = []
+    ranked = []  # 每个 usable 取向的 (min_distance, second_distance, turns)
+    for turns in range(4):
+        turned_dark = np.rot90(dark, turns)
+        turned_known = np.rot90(known, turns)
+        word, mask = _word_and_mask(turned_dark, turned_known)
+        known_bits = bin(mask).count("1")
+        erasures = table.NBITS - known_bits
+        budget = (MAX_ERASURES - erasures) // 2
+        if known_bits < MIN_KNOWN_BITS or budget < 0:
+            per_orientation.append(
+                {
+                    "turns": turns,
+                    "known_bits": known_bits,
+                    "erasures": erasures,
+                    "budget": budget,
+                    "usable": False,
+                    "wall": "known_bits_floor",
+                }
+            )
+            continue
+        distances = sorted(bin((word ^ code) & mask).count("1") for code in table.CODES)
+        if distances[0] > budget:
+            wall = "budget"
+        elif distances[1] <= budget:
+            wall = "uniqueness"
+        else:
+            wall = None  # 会唯一解码的取向，无墙
+        per_orientation.append(
+            {
+                "turns": turns,
+                "known_bits": known_bits,
+                "erasures": erasures,
+                "budget": budget,
+                "usable": True,
+                "min_distance": distances[0],
+                "second_distance": distances[1],
+                "wall": wall,
+            }
+        )
+        ranked.append((distances[0], distances[1], turns))
+    # 平局感知：按 (min_distance, turns) 全排序取前两名——最小距离持平的取向都保留，
+    # 不因严格小于比较把并列者丢掉。
+    ranked.sort(key=lambda item: (item[0], item[2]))
+    best = ranked[0] if ranked else None
+    second = ranked[1] if len(ranked) > 1 else None
+    return {"per_orientation": per_orientation, "best": best, "second": second}
+
+
 def _word_and_mask(dark: np.ndarray, known: np.ndarray) -> tuple[int, int]:
     word = 0
     mask = 0
