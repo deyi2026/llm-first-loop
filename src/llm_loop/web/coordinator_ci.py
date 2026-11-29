@@ -1,0 +1,124 @@
+"""Bounded CI terminal continuation, reusing the accepted dispatch and queue.
+
+Only an explicitly authorized coordinator card can request this observation.
+The observer is an ordinary Worker Job, never a review or merge credential.
+No network I/O or model call occurs in the queue dispatcher.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import time
+from collections.abc import Callable
+from typing import Any
+
+_SHA = re.compile(r"[0-9a-f]{40}")
+_REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+
+
+def ci_wait_spec(card: dict[str, Any]) -> dict[str, Any] | None:
+    raw = card.get("ci_wait")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("invalid ci_wait")
+    repo, pr, base, head = (raw.get(k) for k in ("repo", "pr", "base", "head"))
+    timeout, interval = raw.get("timeout", 900), raw.get("interval", 120)
+    if (not isinstance(repo, str) or not _REPO.fullmatch(repo)
+            or any(p in (".", "..") for p in repo.split("/"))
+            or type(pr) is not int or pr <= 0
+            or not isinstance(base, str) or not _SHA.fullmatch(base)
+            or not isinstance(head, str) or not _SHA.fullmatch(head)
+            or type(timeout) is not int or not 1 <= timeout <= 1800
+            or type(interval) is not int or not 60 <= interval <= 300):
+        raise ValueError("invalid ci_wait identity or bounds")
+    command = (f"python3 -m scripts.ci_terminal_wait --repo {repo} --pr {pr} "
+               f"--base {base} --head {head} --timeout {timeout} --interval {interval}")
+    return {"repo": repo, "pr": pr, "base": base, "head": head, "timeout": timeout,
+            "interval": interval, "command": command,
+            "command_sha256": hashlib.sha256(command.encode()).hexdigest()}
+
+
+def registration_callback(queue: Any, claim: dict[str, Any], generation: str) -> Callable[[str, str, str], bool] | None:
+    # review 第四轮 P2-3：message 非法 JSON/标量 → 不构造 callback（admission
+    # 在 binding 之后不得因未验证载荷 abort）
+    try:
+        card = json.loads(str(claim.get("message") or "{}"))
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return None
+    if not isinstance(card, dict):
+        return None
+    spec = ci_wait_spec(card)
+    if spec is None:
+        return None
+
+    def register(job_id: str, command: str, workspace: str) -> bool:
+        if command != spec["command"]:
+            return False  # unrelated Jobs do not consume the single CI registration
+        queue.register_ci_wait(claim, generation, job_id, workspace, spec)
+        return True
+
+    return register
+
+
+def settle_ci_wait(queue: Any, item: dict[str, Any], registry: Any, scope: str) -> dict[str, Any]:
+    wait = item.get("registered_ci_wait")
+    if not isinstance(wait, dict) or item.get("resumed_job_id") or item.get("ci_wait_hold_reason"):
+        return {"state": "not_pending"}
+    if (not scope or not item.get("workspace_scope")
+            or not queue.same_workspace_scope(scope, item["workspace_scope"])):
+        return {"state": "hold", "reason": "workspace_mismatch"}
+    job_id, sid = str(wait.get("job_id") or ""), str(item.get("session_id") or "")
+    generation = str(item.get("accepted_run_generation") or "")
+    if not job_id or not sid or not generation or not item.get("origin_operation_id"):
+        return {"state": "hold", "reason": "missing_binding"}
+    entry = registry.get(job_id)
+    if entry is not None and not entry.completion_event.is_set() and time.time() < wait["expires_at"]:
+        return {"state": "pending"}
+    snap = registry.snapshot(job_id, session_id=sid)
+    if (not snap or snap.get("session_id") != sid
+            or snap.get("origin_run_generation") != generation
+            or snap.get("origin_operation_id") != item["origin_operation_id"]
+            or snap.get("command_sha256") != wait["command_sha256"]
+            or not snap.get("workspace_root")
+            or not queue.same_workspace_scope(scope, str(snap["workspace_root"]))):
+        if time.time() >= wait["expires_at"]:
+            queue.hold_ci_wait(item["queue_id"], job_id, generation, "job_binding_unverifiable")
+        return {"state": "hold", "reason": "job_binding_unverifiable"}
+    state = str(snap.get("state") or "")
+    # review 第四轮 P2-4：Job 仍在 running 时不因 expires_at 过期而唤醒原
+    # owner——observer 进程仍在跑，提前 resume 会与真实终态竞争；保持 pending
+    # （事件驱动：completion_event/completion 后下次 settle 收敛）。
+    if state == "running":
+        return {"state": "pending"}
+    code = snap.get("exit_code")
+    outcome = "hold"
+    if snap.get("cancel_requested") or state == "killed":
+        queue.hold_ci_wait(item["queue_id"], job_id, generation, "job_cancelled")
+        return {"state": "hold", "reason": "job_cancelled"}
+    if (state in {"completed", "failed"} and snap.get("state_durable")
+            and type(code) is int and code in (0, 1)):
+        outcome = "terminal_observation"  # even exit0 is NOT CI qualification
+    message = json.dumps({
+        "kind": "ci_terminal_continuation", "authority": "ci_wake_hint_only",
+        "merge_authorized": False, "observation": outcome,
+        "job_id": job_id, "job_state": state, "exit_code": code,
+        "repo": wait["repo"], "pr": wait["pr"], "base": wait["base"], "head": wait["head"],
+        "message": "核对当前候选、Goal及真实CI回执后继续；失败/HOLD只处理异常，不授权合并。",
+    }, ensure_ascii=False, sort_keys=True)
+    result = queue.mark_resumed_once(item["queue_id"], job_id, expected_generation=generation,
+                                    continuation_message=message, require_ci_registration=True)
+    return {"state": "queued" if result.get("marked") else "hold", **result}
+
+
+def settle_pending_ci(queue: Any, registry: Any, scope: str, *, limit: int = 16) -> list[str]:
+    """Bounded reuse of the existing fallback tick; no new thread or remote poll."""
+    owners: list[str] = []
+    items = [item for item in queue.pending_ci_waits() if scope and item.get("workspace_scope")
+             and queue.same_workspace_scope(scope, item["workspace_scope"])]
+    for item in items[:limit]:
+        result = settle_ci_wait(queue, item, registry, scope)
+        if result.get("marked"):
+            owners.append(str(item["session_id"]))
+    return owners

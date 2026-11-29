@@ -6,7 +6,7 @@ import type { SessionMeta } from "./api";
 export type ThemePreference = "system" | "light" | "dark";
 export type ThinkingMode = "auto" | "off" | "on";
 export type SidebarView = "sessions" | "files" | "evo" | "esc" | "archived" | "metrics" | "lanes";
-export type MainView = "chat" | "learning" | "services";
+export type MainView = "chat" | "learning" | "services" | "tasks";
 
 interface SessionState {
   sessions: SessionMeta[];

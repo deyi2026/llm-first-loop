@@ -1,0 +1,177 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261126-sa-web-product-v2-20261126",
+  "summary": "Super Agent Web task center integration on latest main, managed opt-in coordinator settings and bounded read-only CI terminal observation; no new authority or scheduler.",
+  "components": [
+    {
+      "component_id": "sa-tasks-center-ui",
+      "paths": [
+        "webui/src/core/stores.ts",
+        "webui/src/App.tsx",
+        "webui/src/components/sidebar/Sidebar.tsx",
+        "webui/src/components/tasks/TasksCenter.tsx",
+        "webui/src/tokens/app.css",
+        "webui/src/sa-tasks-center.test.tsx"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "webui-frontend",
+      "disposition": "modify",
+      "evidence": [
+        "保留原任务中心 8 路径补丁中的前端实现；最新基线 TypeScript 检查及 10 项任务中心测试已通过。共享 subscribeCoordinationBoard，不新增轮询；导航/审批复用现有入口。",
+        "最新集成工作树全量 Vitest 77 files / 764 tests passed；TypeScript exit0。"
+      ],
+      "verification_level": "targeted+typecheck; final independent review/R9/CI pending",
+      "model_evidence_veto_recovery_exit": "任一审查否决或远端 CI fail 即 revert 本分支提交并重走闸链；线性提交，回退路径确定。",
+      "rollback_route": "git revert 本分支提交即恢复：组件纯新增（stores 仅扩展联合类型、App 仅加分支、Sidebar 仅加一个工具区按钮），CSS 新增类名不影响既有规则，测试文件独立；无状态、无迁移、无 API 变更。"
+    },
+    {
+      "component_id": "sa-web-product-design-doc",
+      "paths": [
+        "docs/design/DESIGN-20261126-super-agent-web-product-v2.0.md"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "docs",
+      "disposition": "add",
+      "evidence": [
+        "设计文档：定位/一次有界反方拷问逐条答复/八项取舍决议/P0 规格/P1 依赖链（scope 热修复→服务端审查→复用 pluggable model_roles 的短 Router）/测试计划/明确非目标。"
+      ],
+      "verification_level": "document-review-local",
+      "model_evidence_veto_recovery_exit": "文档与实现不一致时以代码回执为准修订文档或 revert；文档不改行为。",
+      "rollback_route": "revert 提交即移除文档，无其他影响面。"
+    },
+    {
+      "component_id": "architecture-submission-manifest",
+      "paths": [
+        "docs/governance/submissions/20261126-sa-web-product-v2-20261126.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "host-governance",
+      "disposition": "add",
+      "evidence": [
+        "本清单覆盖当前集成候选全部实际变更；使用 check_architecture_submission.py --staged / 精确最终 base/head 核验。"
+      ],
+      "verification_level": "mechanical-presence-coverage-check-local",
+      "model_evidence_veto_recovery_exit": "校验器机械失败即修正清单或 revert；只改文档不触碰被测代码。",
+      "rollback_route": "revert 即移除清单，无其他影响面。"
+    },
+    {
+      "component_id": "sa-managed-config",
+      "paths": [
+        "src/llm_loop/config.py",
+        "src/llm_loop/runtime/resolver.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "runtime",
+      "disposition": "reuse",
+      "declaration_id": "sa-final-reuse",
+      "evidence": [
+        "Settings loader + canonical runtime resolver opt-in; Web-only role/secret projection, no token repr or runtime.toml secret, default disabled."
+      ],
+      "verification_level": "unit+runtime config regression",
+      "model_evidence_veto_recovery_exit": "Missing/invalid config remains disabled; Host-owned config only, no model authorization.",
+      "rollback_route": "Disable role/revoke token before reverting to old resolver schema."
+    },
+    {
+      "component_id": "sa-ci-terminal-observer",
+      "paths": [
+        "scripts/ci_terminal_wait.py",
+        "scripts/premerge_host.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "host-governance",
+      "disposition": "reuse",
+      "declaration_id": "sa-final-reuse",
+      "evidence": [
+        "Read-only exact PR/head/base and pinned workflow identity, bounded public API; terminal hint only; no scheduler lock I/O, no merge authority.",
+        "Real subprocess + JobRegistry + production job_terminal predicate + existing authorized ScheduleTool: exit 0/1/3 each claimed exactly once; automatic CI registration remains pending.",
+        "Automatic registration and existing fallback settlement wired; /ci-continue only checks registered facts. Worker receipt instructs end Run without polling. Public API access still subject to rate limit; observer exit is wake hint only."
+      ],
+      "verification_level": "unit; real Worker integration pending",
+      "model_evidence_veto_recovery_exit": "Unverifiable/rate-limited/changed candidate returns HOLD/superseded; existing review/R9/CI/merge gates unchanged.",
+      "rollback_route": "Remove observer and stop its own bounded job; existing scheduler unchanged."
+    },
+    {
+      "component_id": "sa-final-regression-tests",
+      "paths": [
+        "tests/web/test_light_coordinator_settings.py",
+        "tests/unit/test_ci_terminal_wait.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "tests",
+      "disposition": "add",
+      "evidence": [
+        "RED/GREEN loader and resolver, secret isolation, wrong role/token, stale/missing/wrong workflow and latest attempt checks."
+      ],
+      "verification_level": "targeted",
+      "model_evidence_veto_recovery_exit": "Test failures block candidate; no production authority.",
+      "rollback_route": "Revert candidate tests with corresponding implementation."
+    },
+    {
+      "component_id": "sa-real-dispatch-provenance",
+      "paths": [
+        "src/llm_loop/core/run_context.py",
+        "src/llm_loop/core/loop/lifecycle.py",
+        "src/llm_loop/tools/builtin/execute_command.py",
+        "src/llm_loop/web/coordinator_light.py",
+        "src/llm_loop/web/human_turn_queue.py",
+        "src/llm_loop/web/queue_recovery.py",
+        "src/llm_loop/web/routes.py",
+        "src/llm_loop/core/external_execution.py",
+        "src/llm_loop/tools/builtin/job_registry.py",
+        "src/llm_loop/web/coordinator_ci.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "web-runtime",
+      "disposition": "reuse",
+      "declaration_id": "sa-final-reuse",
+      "evidence": [
+        "Accepted-boundary queue claim CAS persists actual Run generation, trusted lifecycle holder carries operation to real JobRegistry; payload owner/generation never authorize resume. Atomic queue continuation+marker, frozen scope, no duplicate execution after poke failure or restart. Real Runner/EventStore/execute_command subprocess with fake LLM verified.",
+        "Latest base 7040c5617: 199 targeted backend/architecture tests passed, including actual dispatch/job and restart continuation. No ratchet baseline increase.",
+        "Explicit authenticated CI card -> accepted Run -> exact observer command Job -> durable origin_operation_id and command hash -> existing bounded queue tick -> one original-owner continuation; no human wake grant fabricated; no merge authority. Disabled role pauses future settlement, cancelled/expired unprovable jobs HOLD."
+      ],
+      "verification_level": "real subprocess integration + durable restart + negative tests; independent review pending",
+      "model_evidence_veto_recovery_exit": "Claim mismatch, absent actual generation, unrelated Job, failed Job, uncertain persistence HOLD; continuation is wake hint only, no merge authority.",
+      "rollback_route": "Disable coordinator role; preserve queue entries and audit, use existing recovery, revert candidate as one unit."
+    },
+    {
+      "component_id": "sa-real-dispatch-regression",
+      "paths": [
+        "tests/web/test_light_coordinator_live.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "tests",
+      "disposition": "modify",
+      "evidence": [
+        "Actual claim and Run binding fixtures; real background Runner + EventStore + subprocess, forged generation, stale claim/restart, duplicate wake and durable continuation after poke refusal."
+      ],
+      "verification_level": "targeted integration",
+      "model_evidence_veto_recovery_exit": "Failures block delivery.",
+      "rollback_route": "Revert corresponding tests with implementation."
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "sa-final-reuse",
+      "g1": {
+        "necessity": "Enable deployed coordinator through existing managed runtime configuration and release model Runs during CI wait without blocking scheduler."
+      },
+      "g2": {
+        "authority_owner": "runtime + existing JobRegistry/Scheduler + protected merge",
+        "relationship": "reuse",
+        "non_duplication": "No new queue/ledger, no new merge credential. Existing runtime resolver owns configuration, existing scheduler owns authorized wake, GitHub/Host protected checks own delivery."
+      },
+      "g3": {
+        "model_evidence": [
+          "Caller claims and observer process exit do not authorize merge; exact remote facts are only wake hints."
+        ],
+        "recovery_or_reason": "Default disabled; bounded observer HOLD on unavailable/changed/limited API; actual Worker binding and continuation must pass real acceptance."
+      },
+      "g4": {
+        "rollback": "Disable role and revoke token before old-schema rollback; remove observer; preserve existing queue and gate state.",
+        "verification": [
+          "Targeted settings/SA/runtime/scheduler/CI tests, UI typecheck+10 tests; final independent review, R9 and live acceptance pending."
+        ]
+      }
+    }
+  ]
+}

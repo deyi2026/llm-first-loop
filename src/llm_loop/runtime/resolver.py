@@ -94,6 +94,7 @@ TOML_SCHEMA: Mapping[tuple[str, str], TomlField] = MappingProxyType(
         ("tools", "nonconvergence_fuse_min_delta"): TomlField(("LFL_NONCONV_FUSE_MIN_DELTA",), "int"),
         ("web", "host"): TomlField(("WEB_HOST",), "str"),
         ("web", "port"): TomlField(("WEB_PORT",), "int"),
+        ("web", "coordinator_light_role"): TomlField(("LFL_COORDINATOR_LIGHT_ROLE",), "str"),
         ("web", "task_budget_canary_config"): TomlField(
             ("LFL_TASK_BUDGET_WEB_CANARY_CONFIG",), "str"
         ),
@@ -236,7 +237,7 @@ _LEGACY_GOVERNED_KEYS = (
 BUSINESS_KEYS = tuple(dict.fromkeys((*_TOML_ENV_KEYS, *_LEGACY_GOVERNED_KEYS)))
 _WEB_ONLY_KNOWLEDGE_KEYS = frozenset({
     "LFL_KNOWLEDGE_ADVISOR", "LFL_KNOWLEDGE_ADVISOR_SESSIONS",
-    "LFL_TASK_BUDGET_WEB_CANARY_CONFIG",
+    "LFL_TASK_BUDGET_WEB_CANARY_CONFIG", "LFL_COORDINATOR_LIGHT_ROLE",
 })
 
 # Secret/credential material is never accepted by runtime.toml.
@@ -256,6 +257,7 @@ _SECRET_KEYS = (
     "CODEARTS_IAM_TOKEN",
     "CODEARTS_WEBHOOK_SECRET",
     "EMBEDDING_API_KEY",
+    "LFL_COORDINATOR_LIGHT_TOKEN",
 )
 
 LAUNCH_DEFAULTS = {"SUMMARY_MODE": "off", "TOOL_SCHEMA_LAZY": "1"}
@@ -519,9 +521,9 @@ class RuntimeConfig:
     config_file: str
     toml_file: str
     env_file: str
-    values: Mapping[str, str] = field(default_factory=dict)
+    values: Mapping[str, str] = field(default_factory=dict, repr=False)
     sources: Mapping[str, str] = field(default_factory=dict)
-    ignored_shell_env: Mapping[str, str] = field(default_factory=dict)
+    ignored_shell_env: Mapping[str, str] = field(default_factory=dict, repr=False)
     allow_runtime_override: bool = False
 
     def __post_init__(self) -> None:
@@ -652,6 +654,8 @@ def resolve_effective(
 
     # Secret boundary: environment first; legacy .env only for compatibility.
     for key in _SECRET_KEYS:
+        if key == "LFL_COORDINATOR_LIGHT_TOKEN" and str(service).strip().lower() != "web":
+            continue
         if env_values.get(key):
             values[key] = env_values[key]
             sources[key] = "secret_env"

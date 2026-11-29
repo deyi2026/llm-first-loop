@@ -323,6 +323,128 @@
   outline-offset: 2px;
 }
 
+/* ── Super-Agent 任务中心（DESIGN-20261126 §4；复用 v2-evo 骨架）── */
+.v2-tasks-counts {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: var(--dsw-space-2) var(--dsw-space-3);
+}
+
+.v2-tasks-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  padding: 2px 8px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.v2-tasks-count:disabled {
+  cursor: default;
+}
+
+.v2-tasks-count strong {
+  color: var(--dsw-alias-label-primary);
+  font-size: 12px;
+}
+
+.v2-tasks-filters {
+  flex: none;
+  display: flex;
+  gap: var(--dsw-space-1);
+  padding: 0 var(--dsw-space-3) var(--dsw-space-2);
+}
+
+.v2-task-row {
+  display: flex;
+  align-items: stretch;
+  gap: var(--dsw-space-2);
+  padding: 6px 8px;
+  border-radius: var(--dsw-radius-md);
+}
+
+.v2-task-row:hover {
+  background: var(--dsw-specific-sidebar-nav-item-hover);
+}
+
+.v2-task-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.v2-task-title {
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-primary);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.v2-task-stage,
+.v2-task-meta {
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--dsw-alias-label-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.v2-task-blocked {
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--dsw-alias-state-warning, #ad6800);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.v2-task-actions {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+}
+
+.v2-tasks-p1-placeholder {
+  flex: none;
+  margin: var(--dsw-space-2) var(--dsw-space-3);
+  padding: 6px 8px;
+  border: 1px dashed var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--dsw-alias-label-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.v2-tasks-p1-placeholder small {
+  color: var(--dsw-alias-label-tertiary);
+}
+
+/* 手机抽屉内保持触控目标 */
+@media (max-width: 900px) {
+  .v2-tasks-count {
+    min-height: var(--v2-mobile-touch-target);
+    border-radius: var(--dsw-radius-sm);
+  }
+}
+
 .v2-runtime-alert-text {
   flex: 1;
   min-width: 0;

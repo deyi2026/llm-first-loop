@@ -29,6 +29,8 @@ from llm_loop.core.run_context import (
     current_session_id,
     current_task_execution,
     current_write_scope,
+    dispatch_operation_id,
+    register_dispatch_job,
     workspace_base,
 )
 from llm_loop.core.write_scope import write_scope_audit_record_unverified
@@ -428,6 +430,14 @@ class _ForegroundOutcome:
     proc: subprocess.Popen
     stdout: str
     stderr: str
+
+
+def _background_wait_hint(job_id: str, ci_registration: str) -> str:
+    if ci_registration == "registered":
+        return "CI观察任务已登记自动接续：结束本Run，无需轮询；终态通知不是合并授权。"
+    if ci_registration == "hold":
+        return f"CI自动接续登记HOLD；Job已启动({job_id})，不得重复启动，核对登记与回执。"
+    return f"等进程终态用 wait(seconds=120, job_id={job_id})；用 job_output(job_id={job_id}) 查询退出码与输出。"
 
 
 class ExecuteCommandTool:
@@ -1292,7 +1302,7 @@ class ExecuteCommandTool:
 
     def _register_background_job(
         self, proc: subprocess.Popen, spec: _CommandSpec, workdir: str | None
-    ) -> str | ToolResult:
+    ) -> tuple[str, str] | ToolResult:
         """后台 job 登记: JobRegistry create + 读线程 + 副作用面登记；超限释放进程并拒绝."""
         # DSH 借鉴 021-B: owner 并发上限——超限释放已启动进程并如实拒绝
         # （current_session_id 用模块级 import：函数内重复 import 会遮蔽 198/320 行引用）
@@ -1305,6 +1315,7 @@ class ExecuteCommandTool:
                 session_id=_sid,
                 workspace_root=str(workdir or ""),
                 executor="execute_command",
+                origin_operation_id=dispatch_operation_id(),
             )
         except (JobLimitExceeded, JobDurabilityError) as exc:
             try:
@@ -1318,6 +1329,21 @@ class ExecuteCommandTool:
                 tool_call_id="",
                 tool_name=self.name,
             )
+        ci_registration = ""
+        try:
+            if register_dispatch_job(job_id, spec.command if spec.exec_argv is not None else spec.launch_command, str(workdir or "")):
+                ci_registration = "registered"
+            else:
+                # review 第六轮 P1：命令与卡片规范不匹配时 register 返回 False
+                # ——必须与异常同路径 HOLD（否则 CI-wait 卡既无 registered 也
+                # 无 hold_reason，静默搁浅无自动接续）
+                ci_registration = "hold"
+                logging.getLogger(__name__).warning(
+                    "CI continuation registration declined (command mismatch) for %s", job_id
+                )
+        except Exception:  # noqa: BLE001 - Job exists; registration failure is HOLD, not a new execution
+            ci_registration = "hold"
+            logging.getLogger(__name__).exception("CI continuation registration failed for %s", job_id)
         JobRegistry.instance().start_readers(job_id)
         # Phase3 M3（G3）：后台 job 是可回收副作用，登记进副作用面
         # （停止语义=JobRegistry cancel hook 已回收；revocable=True）。
@@ -1335,7 +1361,7 @@ class ExecuteCommandTool:
             )
         except Exception:  # noqa: BLE001 — 登记失败不阻断工具（观测面 fail-open）
             pass
-        return job_id
+        return job_id, ci_registration
 
     def _run_background(
         self,
@@ -1403,9 +1429,10 @@ class ExecuteCommandTool:
                 start_new_session=True,  # 独立进程组：job_kill 可整树终止（防孤儿进程）
                 pass_fds=(pinned_grant_fd,) if pinned_grant_fd is not None else (),
             )
-        job_id = self._register_background_job(proc, spec, workdir)
-        if isinstance(job_id, ToolResult):
-            return job_id
+        registered = self._register_background_job(proc, spec, workdir)
+        if isinstance(registered, ToolResult):
+            return registered
+        job_id, ci_registration = registered
         bg_content = f"[后台任务已启动] job_id={job_id} status=running\n命令: {spec.command}\n"
         if cwd_line:
             bg_content += f"{cwd_line}\n"
@@ -1425,8 +1452,7 @@ class ExecuteCommandTool:
                         if spec.exec_argv is not None
                         else f"exec_mode={spec.exec_mode}\n"
                     )
-                    + f"等进程终态用 wait(seconds=120, job_id={job_id})；"
-                    f"用 job_output(job_id={job_id}) 查询退出码与输出。",
+                    + _background_wait_hint(job_id, ci_registration),
             tool_call_id="",
             tool_name=self.name,
             # R2 P1-7: 回执文案与结构化字段同一构造点产出（活跃句柄 → 下轮投影选入）

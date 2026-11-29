@@ -383,6 +383,8 @@ class HumanTurnQueue:
         origin: str,
         origin_operation_id: str,
         now: float,
+        *,
+        scope_stamp: tuple[str | None, int | None] | None = None,
     ) -> dict[str, Any]:
         """enqueue 写体（调用方必须已持有 _exclusive_locked；不可重入——
         SA-LIGHT-COORDINATOR-P0-LIVE-WIRING：enqueue_once 复用本写体避免
@@ -410,7 +412,7 @@ class HumanTurnQueue:
         # (scope, epoch)（provider 模式），单例跨 workspace 切换不再
         # 错章；无 provider 退化为构造冻结值（遗留兼容）。epoch 仅记账
         # （审计/追溯），不作领取阻断——同 owner 返回按新执行快照重验。
-        _stamp_scope, _stamp_epoch = self._current_scope_epoch()
+        _stamp_scope, _stamp_epoch = scope_stamp if scope_stamp is not None else self._current_scope_epoch()
         if _stamp_scope:
             item["workspace_scope"] = _stamp_scope
         if _stamp_epoch is not None:
@@ -675,6 +677,11 @@ class HumanTurnQueue:
         except OSError:
             return str(a) == str(b)
 
+    @staticmethod
+    def same_workspace_scope(a: str, b: str) -> bool:
+        """公共谓词（review P2-2）：跨模块调用走此名，不触私有下划线接口。"""
+        return HumanTurnQueue._same_workspace_scope(a, b)
+
     def _hold_locked(self, it: dict[str, Any], reason: str) -> None:
         """队首 HOLD 留队：写可查询原因（幂等——同因不重复落盘）。条目保持
         queued 原样，快照端点经 hold_reason 查询阻断事实。"""
@@ -742,6 +749,9 @@ class HumanTurnQueue:
                         self._hold_locked(head, "queue_hold_legacy_owner_other_workspace")
                         return None
                     head["workspace_scope"] = expected_workspace_scope
+            head.pop("accepted_run_generation", None)
+            head.pop("registered_ci_wait", None)
+            head.pop("ci_wait_hold_reason", None)
             head["status"] = "claimed"
             head["claimed_at"] = _now()
             head["claimed_by"] = claimed_by
@@ -749,6 +759,79 @@ class HumanTurnQueue:
             self._clear_recovery_fields(head)
             self._save()
             return self._public(head)
+
+    def bind_claimed_run(self, claim: dict[str, Any], generation: str) -> str:
+        """Persist actual Run provenance at accepted boundary, under the queue CAS.
+
+        The claim must come from the server's frozen queue, not a request payload.
+        An old claimant cannot bind a later re-claim or overwrite a generation.
+        """
+        if not generation or claim.get("origin") != "coordinator_light":
+            raise ValueError("coordinator claim binding missing")
+        keys = ("queue_id", "session_id", "origin", "origin_operation_id",
+                "workspace_scope", "claimed_at", "claimed_by")
+        with self._exclusive_locked():
+            for it in self._items:
+                if it.get("queue_id") != claim.get("queue_id"):
+                    continue
+                if (it.get("status") != "claimed" or not it.get("origin_operation_id")
+                        or not it.get("workspace_scope") or not it.get("claimed_at")
+                        or any(it.get(k) != claim.get(k) for k in keys)):
+                    break
+                existing = str(it.get("accepted_run_generation") or "")
+                if existing and existing != generation:
+                    break
+                if not existing:
+                    it["accepted_run_generation"] = generation
+                    self._save()
+                return str(it["origin_operation_id"])
+        raise ValueError("coordinator claim changed before Run admission")
+
+    def register_ci_wait(self, claim: dict[str, Any], generation: str, job_id: str,
+                         workspace: str, spec: dict[str, Any]) -> None:
+        """Single registration, tied to the actual accepted claim, never a caller receipt."""
+        with self._exclusive_locked():
+            for it in self._items:
+                if it.get("queue_id") != claim.get("queue_id"):
+                    continue
+                if (it.get("status") != "claimed" or it.get("origin") != "coordinator_light"
+                        or it.get("accepted_run_generation") != generation
+                        or it.get("origin_operation_id") != claim.get("origin_operation_id")
+                        or not workspace or not it.get("workspace_scope")
+                        or not self._same_workspace_scope(workspace, it["workspace_scope"])):
+                    break
+                existing = it.get("registered_ci_wait")
+                if existing:
+                    if existing.get("job_id") == job_id:
+                        return
+                    raise ValueError("CI wait already registered")
+                if sum(1 for row in self._items if row.get("registered_ci_wait")
+                       and not row.get("resumed_job_id") and not row.get("ci_wait_hold_reason")
+                       and row.get("status") in {"claimed", "completed"}
+                       and row.get("workspace_scope")
+                       and self._same_workspace_scope(row["workspace_scope"], it["workspace_scope"])) >= 16:
+                    raise ValueError("CI wait registration capacity reached")
+                it["registered_ci_wait"] = {**spec, "job_id": job_id,
+                                            "expires_at": _now() + spec["timeout"] + 120}
+                self._save()
+                return
+        raise ValueError("CI wait claim changed")
+
+    def pending_ci_waits(self) -> list[dict[str, Any]]:
+        return [it for it in self.snapshot_items() if it.get("registered_ci_wait")
+                and not it.get("resumed_job_id") and not it.get("ci_wait_hold_reason")
+                and it.get("status") in {"claimed", "completed"}]
+
+    def hold_ci_wait(self, queue_id: str, job_id: str, generation: str, reason: str) -> None:
+        """Stop retrying a revoked or expired unprovable observation; retain audit."""
+        with self._exclusive_locked():
+            for it in self._items:
+                if (it.get("queue_id") == queue_id and it.get("accepted_run_generation") == generation
+                        and (it.get("registered_ci_wait") or {}).get("job_id") == job_id
+                        and not it.get("resumed_job_id") and not it.get("ci_wait_hold_reason")):
+                    it["ci_wait_hold_reason"] = reason
+                    self._save()
+                    return
 
     def claimed_item(self, session_id: str, queue_id: str) -> dict[str, Any] | None:
         """Return one currently claimed frozen handoff fact without mutating it."""
@@ -822,7 +905,9 @@ class HumanTurnQueue:
             return False
 
     def mark_resumed_once(
-        self, queue_id: str, job_id: str, *, unmark: bool = False
+        self, queue_id: str, job_id: str, *, unmark: bool = False,
+        expected_generation: str = "", continuation_message: str = "",
+        require_ci_registration: bool = False,
     ) -> dict[str, Any]:
         """一次性原子接续标记（SA-PR145-FINAL-ATOMIC-RESUME）.
 
@@ -847,8 +932,19 @@ class HumanTurnQueue:
             for it in self._items:
                 if it.get("queue_id") != queue_id:
                     continue
+                if expected_generation and (
+                    it.get("accepted_run_generation") != expected_generation
+                    or it.get("status") not in {"claimed", "completed"}
+                    or it.get("origin") != "coordinator_light"
+                ):
+                    return {"marked": False, "conflict": True, "reason": "claim_generation_changed"}
+                if require_ci_registration and ((it.get("registered_ci_wait") or {}).get("job_id") != job_id
+                                                or it.get("ci_wait_hold_reason")):
+                    return {"marked": False, "conflict": True, "reason": "ci_registration_changed"}
                 resumed = str(it.get("resumed_job_id") or "")
                 if unmark:
+                    if it.get("resume_continuation_queued"):
+                        return {"marked": False, "conflict": True, "reason": "durable_continuation_exists"}
                     if not resumed:
                         return {"marked": False, "unmarked": False, "duplicate": False}
                     had = resumed
@@ -874,9 +970,29 @@ class HumanTurnQueue:
                     }
                 it["resumed_job_id"] = str(job_id)
                 try:
+                    if continuation_message:
+                        if not expected_generation or not it.get("workspace_scope"):
+                            raise ValueError("continuation binding missing")
+                        it["resume_continuation_queued"] = True
+                        # One atomic JSON replacement persists both marker and real queued
+                        # continuation. Scope is frozen from the verified original card.
+                        continuation = self._enqueue_locked(
+                            str(it["session_id"]), continuation_message,
+                            None, None, False, None, "auto", None,
+                            "coordinator_light_resume", queue_id, _now(),
+                            scope_stamp=(it["workspace_scope"], it.get("workspace_epoch")),
+                        )
+                        return {"marked": True, "duplicate": False,
+                                "continuation_queue_id": continuation["queue_id"]}
                     self._save()
                 except Exception as exc:  # noqa: BLE001 — 任何持久化异常同样回滚+uncertain（独审 P2-2）
                     it.pop("resumed_job_id", None)
+                    it.pop("resume_continuation_queued", None)
+                    if continuation_message:
+                        self._items = [row for row in self._items if not (
+                            row.get("origin") == "coordinator_light_resume"
+                            and row.get("origin_operation_id") == queue_id
+                        )]
                     return {
                         "marked": False,
                         "duplicate": False,
@@ -895,6 +1011,9 @@ class HumanTurnQueue:
                 it
                 for it in self._items
                 if it.get("status") in ("queued", "claimed", "interject_pending")
+                or (it.get("registered_ci_wait") and not it.get("resumed_job_id") and not it.get("ci_wait_hold_reason")
+                    and it.get("status") == "completed"
+                    and _now() < float(it["registered_ci_wait"].get("expires_at") or 0) + 3600)
             ]
             terminals = [it for it in self._items if it not in actives]
             self._items = actives + terminals[-keep_n:]
@@ -1075,3 +1194,34 @@ class HumanTurnQueue:
         out.update(self._interject_percentile_block(rows))
         out["buckets"] = self._interject_bucket_block(rows)
         return out
+
+
+def coordinator_claim_callback(queue: HumanTurnQueue, claim: dict[str, Any], before_start=None):
+    """Compose existing accepted-boundary callback with trusted dispatch provenance."""
+    if claim.get("origin") != "coordinator_light":
+        return before_start
+
+    def accepted(session):
+        from llm_loop.core.run_context import (
+            current_dispatch_binding,
+            current_run_generation,
+            current_session_id,
+            current_workspace_root,
+        )
+
+        generation = current_run_generation.get()
+        sid = current_session_id.get()
+        scope = current_workspace_root.get()
+        holder = current_dispatch_binding.get()
+        if (holder is None or sid != claim.get("session_id") or not scope
+                or not claim.get("workspace_scope")
+                or not queue._same_workspace_scope(scope, str(claim["workspace_scope"]))):
+            raise ValueError("coordinator Run context does not match claim")
+        operation = queue.bind_claimed_run(claim, generation)
+        from llm_loop.web.coordinator_ci import registration_callback
+
+        holder[:] = [(sid, generation, operation, registration_callback(queue, claim, generation))]
+        if before_start is not None:
+            before_start(session)
+
+    return accepted
