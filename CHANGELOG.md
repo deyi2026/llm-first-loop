@@ -2,6 +2,12 @@
 
 > 此处记录源码与发行候选的变更，**不等于 GitHub 已正式发布版本列表**；实际稳定版以 [GitHub releases/latest](https://github.com/deyi2026/llm-first-loop/releases/latest) 为准。
 
+## v0.6.60 — 受管并发准入与版本身份候选（2026-11-29，未正式发行）
+
+- 修复已绑定工作区代次的后台 Run 在不同会话短暂争用 workspace guard 时误报 session_busy；有界等待后仍复核工作区代次和同会话互斥。
+- 包含已合入 main 的 Provider 账本内存、连续性投影、R9 资源锁及统一部署恢复修复。为最新受管升级候选分配独立版本身份，避免复用不可变 v0.6.59 标签或同版本不同字节。
+- 仍需独立审查、完整 R9、远端 CI、受保护合并及实机验收；本条不表示已发行或已部署。
+
 ## 具身 M2：移动目标重规划 + 鲜观测目标绑定（issue #79，未发版）
 
 - 新增 `embodied_sim/goal_binding.py`：在四个观测点（决策前、动作后、重复意图、验证前）重新观测托盘位姿，digest 变化即作废旧证据、重新绑定目标并重规划；`max_goal_rebinds` 默认 4，耗尽后以 `hold_unknown` 终止，绝不报成功。

@@ -1,0 +1,71 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261129-runner-workspace-admission-0660",
+  "summary": "Fix false session_busy under short epoch-bound workspace admission contention and assign a distinct source candidate version for the next managed upgrade.",
+  "components": [
+    {
+      "component_id": "runner-workspace-admission",
+      "paths": [
+        "src/llm_loop/core/loop/runner.py",
+        "tests/unit/test_runner_workspace_admission.py",
+        "docs/governance/submissions/20261129-runner-workspace-admission-0660.json"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "Existing BackgroundRunner workspace transition guard and epoch binding",
+      "disposition": "Reuse the existing guard. Epoch-bound starts wait at most one second, then retain exact epoch recheck and per-session exclusion. Unbound starts retain nonblocking admission. Timeout refuses admission without a Run.",
+      "evidence": [
+        "Gen467 live four distinct new sessions: one completed, three empty sessions returned session_busy; no duplicate Run replay.",
+        "Deterministic baseline: three failed, one passed; after fix 144 focused tests passed, including 4/8 distinct admissions, epoch change, same-session exclusion, unbound and bounded timeout. Ruff and source Pyright passed."
+      ],
+      "verification_level": "Focused tests passed; independent review, original full R9, CI and real concurrent Run acceptance pending.",
+      "model_evidence_veto_recovery_exit": "Exact epoch mismatch and existing session ownership checks still refuse admission. Timeout remains fail-closed. No change to provider routing, permission grants, restart barriers or persisted state.",
+      "rollback_route": "Protected corrective revert of the two runner paths; no migration.",
+      "declaration_id": "reuse-workspace-admission-guard"
+    },
+    {
+      "component_id": "release-0660-identity",
+      "paths": [
+        "pyproject.toml",
+        "uv.lock",
+        "src/llm_loop/web/routes.py",
+        "README.md",
+        "README.en.md",
+        "CHANGELOG.md"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "Existing package and public version identity surfaces",
+      "disposition": "Bump candidate version to 0.6.60. Preserve v0.6.59 immutable tag and old Deepin 0.6.58 rollback. Do not tag or publish before gates.",
+      "evidence": [
+        "Existing v0.6.59 tag b9cb8668 differs from qualified main 8258ea289. Installer rejects same version different bytes. Existing version consistency tests cover all changed surfaces."
+      ],
+      "verification_level": "Version consistency and new admission tests passed (7 tests); no published release or installation claimed.",
+      "model_evidence_veto_recovery_exit": "Existing tag/package mismatch check remains. No new release authority.",
+      "rollback_route": "Before release, reviewed revert of identity paths; after release, preserve immutable version identities and use managed rollback."
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "reuse-workspace-admission-guard",
+      "g1": {
+        "necessity": "Different sessions were falsely rejected by nonblocking acquisition of the shared workspace guard during brief session lookup/admission contention."
+      },
+      "g2": {
+        "authority_owner": "Existing BackgroundRunner and workspace epoch transition guard",
+        "relationship": "reuse",
+        "non_duplication": "No new lock, queue, authority, permission exception or admission path."
+      },
+      "g3": {
+        "model_evidence": [
+          "Live four-session failure and deterministic real RLock contention tests."
+        ],
+        "recovery_or_reason": "Bound wait only for exact epoch-bound callers; recheck epoch and session ownership; timeout refuses admission."
+      },
+      "g4": {
+        "rollback": "Protected corrective revision, no state migration.",
+        "verification": [
+          "Independent review, original full R9, remote CI, protected merge and real 1/4/8 Run acceptance."
+        ]
+      }
+    }
+  ]
+}
