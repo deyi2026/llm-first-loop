@@ -2558,6 +2558,7 @@ def _live_service_identity(
                     "model_ref": raw.get("model_ref"),
                     "provider_id": raw.get("provider_id"),
                     "config_hash": raw.get("config_hash"),
+                    "audit_write_health": raw.get("audit_write_health") or {},
                     "semantic_scopes": raw.get("semantic_scopes") or {},
                     "semantic_scope_sources": raw.get("semantic_scope_sources") or {},
                 }
@@ -4620,6 +4621,9 @@ def _verify_restart_targets(
                 # 假失败消解：进程由窗口内同代的并发 restart 拉起 → 记明接管来源
                 problems = []
                 adopted[service] = covers[service]
+            audit = raw.get("audit_write_health")
+            if isinstance(audit, dict) and audit.get("ok") is False:
+                problems.append(f"audit_write_unavailable:{audit.get('stage')}:{audit.get('errno')}")
             if problems:
                 failed = True
                 parts.append(f"{service}[" + ",".join(problems) + "]")
@@ -4948,6 +4952,18 @@ def run_action_worker(store: ManagedServiceDeploymentStore, action_id: str) -> i
                 _mark_action(
                     store, latest, status="failed",
                     detail=f"task_service_worker_fence_denied: {task_denial}",
+                    release_barriers=_barrier_services_for_target(latest.target),
+                )
+                return 7, desired_now, "", True
+            # A detached session does not clear inherited OS sandbox restrictions.
+            # Check the actual worker before any old service is stopped.
+            from llm_loop.runtime.audit_health import audit_failure_detail, probe_audit_write
+
+            audit = probe_audit_write(store.data_dir / "audit")
+            if not audit["ok"]:
+                _mark_action(
+                    store, latest, status="failed", detail=audit_failure_detail(audit),
+                    stage_fact="not_started",
                     release_barriers=_barrier_services_for_target(latest.target),
                 )
                 return 7, desired_now, "", True

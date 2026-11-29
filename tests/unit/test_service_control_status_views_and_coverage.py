@@ -326,3 +326,20 @@ def test_concurrent_cover_picks_earliest_settled_regardless_of_read_order(
             object(), ["wecom"], began, deployment, "svc-self"
         )
         assert covers["wecom"] == "svc-early", "读到顺序不该改变接管归属"
+
+
+def test_verify_restart_targets_rejects_audit_write_failure(monkeypatch):
+    began = datetime.now(UTC) - timedelta(seconds=30)
+    manifest = _manifest_started_before(began)
+    manifest["started_at"] = datetime.now(UTC).isoformat()
+    manifest["audit_write_health"] = {"ok": False, "stage": "tool_execution_atomic_write", "errno": 1}
+    monkeypatch.setattr(sc, "_read_runtime_manifest", lambda store, service: manifest)
+    monkeypatch.setattr(sc, "_pid_alive", lambda pid: True)
+    monkeypatch.setattr(sc, "read_all_actions", lambda store: [])
+    deployment = SimpleNamespace(generation=9, git_head="head-current")
+    verdict, summary, healthy = sc._verify_restart_targets(
+        object(), deployment, ["web"], began.isoformat(), "svc-self"
+    )
+    assert verdict == "confirmed_fail", summary
+    assert "audit_write_unavailable:tool_execution_atomic_write:1" in summary
+    assert not healthy
