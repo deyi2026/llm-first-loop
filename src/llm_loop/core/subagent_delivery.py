@@ -537,6 +537,23 @@ class SubAgentDeliveryJournal:
         ]
         return max(rows, key=lambda row: row.seq) if rows else None
 
+    def result_id_for_display(self, child_id: str, generation: str) -> str | None:
+        """Resolve only the latest valid result identity; never return a compact body."""
+        store = self.event_store
+        if not self.enabled or store is None or not store.exists(child_id):
+            return None
+        reader = getattr(store, "read_topology_events_for_display", None)
+        if not callable(reader):
+            record = self.result(child_id, generation)
+            return record.result_id if record is not None else None
+        rows = [
+            row
+            for event in cast(list[Any], reader(child_id) or [])
+            if (row := self._result_from_event(event)) is not None and row.generation == generation
+        ]
+        latest = max(rows, key=lambda row: row.seq) if rows else None
+        return latest.result_id if latest is not None else None
+
     def cancel_state(self, child_id: str, generation: str) -> CancelRecord | None:
         rows = [
             row

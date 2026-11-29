@@ -1,0 +1,32 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261129-topology-result-display",
+  "summary": "Compact existing display-only result and settlement projections to remove repeated full child result replay and oversized receipt retention.",
+  "components": [
+    {
+      "component_id": "topology-result-display",
+      "paths": [
+        "src/llm_loop/core/subagent_delivery.py",
+        "src/llm_loop/event_log/usage_projection.py",
+        "src/llm_loop/subagent/runner.py",
+        "tests/unit/test_subagent_settlement.py",
+        "tests/unit/test_topology_display_projection.py",
+        "tests/unit/test_usage_event_projection.py",
+        "docs/governance/submissions/20261129-topology-result-display.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "Existing EventStore bounded source-stamped segment projections and SubAgentDeliveryJournal display fold",
+      "disposition": "Reuse existing topology projection for result identity and existing settlement projection for call and binding identity. Preserve canonical result validity and generation selection; retain no result body in display projection. Keep existing cache bounds, source stamps and fallback behavior. Authoritative result and settlement methods unchanged.",
+      "evidence": [
+        "Gen468 Web PID40696 registered SIGUSR1 samples at CPU86.9%,84.2%,85.3% locate settlement projection scan and full child result replay in topology display path.",
+        "27 focused pytest passed; Ruff passed; source Pyright zero errors. Tests cover compact 4MB receipt and result bodies, no parent/child full replay on supported display path, malformed result, generation fence, append and delete.",
+        "Read-only comparison of six terminal child histories totaling 34203449 bytes: canonical result IDs exactly equal cold/hot display IDs, source stamps unchanged, cold0.10829s, hot0.00010s, retained11565 bytes. Canonical topology plus result0.29350s is not an equivalent timing comparison; not live CPU/RSS acceptance.",
+        "Frozen code diff SHA256 56d5252917c05e0d0f76230aafe8bbbde14f32dca31fc97174c1e845214978dc, code commit bc5ee57a214eee9f90ec715ba59b7f6d024f4340. Prior clone full R9 failed at WebUI dependency preflight, no full pytest PASS."
+      ],
+      "verification_level": "Focused tests and static checks passed; formal independent merge review, original full R9, real GitHub CI, protected merge and deployment acceptance pending. Mandatory architecture manifest added only to cover the unchanged six-file code delta.",
+      "model_evidence_veto_recovery_exit": "Display-only identities cannot authorize result delivery, execution, collection or revival. Canonical result body and authority checks remain unchanged. No new control plane, permission, model routing, history deletion or audit mutation.",
+      "rollback_route": "Protected revert of this seven-path delivery; canonical result and settlement paths remain available."
+    }
+  ],
+  "declarations": []
+}

@@ -190,3 +190,26 @@ def test_display_binding_cache_uses_source_stamp_not_tail_seq(tmp_path, monkeypa
                     encoding="utf-8")
     assert not journal.settlement_committed_for_display(**binding)
     assert reads == [sid, sid]
+
+
+def test_display_settlement_compacts_large_receipt_body(tmp_path, monkeypatch):
+    from llm_loop.core.subagent_delivery import SubAgentDeliveryJournal
+
+    store = EventStore(tmp_path, enabled=True)
+    sid = "parent-large-settlement"
+    path = tmp_path / f"{sid}.jsonl"
+    binding = {"child_id": "child", "parent_id": sid, "generation": "g1", "result_id": "r1"}
+    receipt = {"tool_name": "subagent_result", "tool_call_id": "call",
+               "content": "x" * 3000000,
+               "metadata": {"subagent_settlement": binding, "other": "y" * 1000000}}
+    commit = {"tool_name": "subagent_result", "tool_call_id": "call"}
+    path.write_text(_row(sid, 1, "message.appended", receipt)
+                    + _row(sid, 2, "tool.execution.receipt_committed", commit), encoding="utf-8")
+    journal = SubAgentDeliveryJournal(store)
+    assert journal.settlement_committed(**binding)
+    assert journal.settlement_committed_for_display(**binding)
+    assert store._settlement_projection._bytes < 4096
+    assert "content" not in store.read_settlement_events_for_display(sid)[0].payload
+    monkeypatch.setattr(store._settlement_projection, "_scan",
+                        lambda *_: (_ for _ in ()).throw(AssertionError("rescan")))
+    assert journal.settlement_committed_for_display(**binding)

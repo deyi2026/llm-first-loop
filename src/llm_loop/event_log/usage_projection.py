@@ -18,6 +18,7 @@ from llm_loop.event_log.model import (
     EVENT_SUBAGENT_GENERATION_RELEASED,
     EVENT_SUBAGENT_GENERATION_STARTED,
     EVENT_SUBAGENT_LINKED,
+    EVENT_SUBAGENT_RESULT_AVAILABLE,
     EVENT_SUBAGENT_TERMINAL,
     Event,
     serialize_event,
@@ -142,6 +143,25 @@ class SettlementEventProjection(SegmentEventProjection):
         return (cls.includes(event.type) and isinstance(event.payload, dict)
                 and event.payload.get("tool_name") == "subagent_result")
 
+    @classmethod
+    def project(cls, event: Event) -> Event:
+        # The display settlement fold consumes only binding identity and call order.
+        payload = event.payload
+        compact = {key: payload[key] for key in ("tool_name", "tool_call_id") if key in payload}
+        if event.type == "message.appended":
+            metadata = payload.get("metadata")
+            binding = metadata.get("subagent_settlement") if isinstance(metadata, dict) else None
+            if isinstance(binding, dict):
+                compact["metadata"] = {"subagent_settlement": {
+                    key: binding[key] for key in ("child_id", "parent_id", "generation", "result_id")
+                    if key in binding
+                }}
+        return replace(event, payload=compact)
+
+    @classmethod
+    def retained_size(cls, event: Event, raw: str) -> int:
+        return len(serialize_event(event).encode("utf-8"))
+
 
 class ExternalExecutionEventProjection(SegmentEventProjection):
     """Only mechanical job lifecycle events, for owner-scoped Web display."""
@@ -162,8 +182,26 @@ class TopologyEventProjection(SegmentEventProjection):
         EVENT_SUBAGENT_GENERATION_STARTED,
         EVENT_SUBAGENT_GENERATION_RELEASED,
         EVENT_SUBAGENT_TERMINAL,
+        EVENT_SUBAGENT_RESULT_AVAILABLE,
     })
     _markers = tuple(sorted(_types))
+
+    @classmethod
+    def project(cls, event: Event) -> Event:
+        if event.type != EVENT_SUBAGENT_RESULT_AVAILABLE:
+            return event
+        payload = event.payload
+        compact = {key: payload[key] for key in
+                   ("child_id", "parent_id", "generation", "result_id") if key in payload}
+        # Preserve the canonical parser's validity check, not the result body.
+        compact["result"] = {} if isinstance(payload.get("result"), dict) else None
+        return replace(event, payload=compact)
+
+    @classmethod
+    def retained_size(cls, event: Event, raw: str) -> int:
+        if event.type == EVENT_SUBAGENT_RESULT_AVAILABLE:
+            return len(serialize_event(event).encode("utf-8"))
+        return super().retained_size(event, raw)
 
     def __init__(self) -> None:
         # A fleet may contain thousands of historical children. Keep the
