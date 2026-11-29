@@ -82,6 +82,7 @@ from llm_loop.desktop.models import (
     AX_NODE_LIMIT_DEFAULT,
     MAX_AX_DEPTH,
     DesktopErrorCode,
+    DispatchState,
     PermissionSnapshot,
     WindowInfo,
     derive_delivery_disposition,
@@ -2013,7 +2014,7 @@ class DesktopOperateTool:
                 return ActOutcome(
                     ok=False, error=DesktopErrorCode.BACKEND_ERROR,
                     detail="target 缺失（入口校验被绕过）",
-                    dispatch_state="not_dispatched",
+                    dispatch_state=DispatchState.NOT_DISPATCHED,
                     attempted=False,  # EVO-20261128 R1：未进入投递
                 )
         if do == "click":
@@ -2028,7 +2029,7 @@ class DesktopOperateTool:
             if not path or str(window.bundle_id or "").lower() != "com.apple.dt.xcode":
                 from llm_loop.desktop.models import ActOutcome
                 return ActOutcome(ok=False, error=DesktopErrorCode.APP_NOT_ALLOWED,
-                                  detail="缺少签名 Host 精确文档绑定", dispatch_state="not_dispatched",
+                                  detail="缺少签名 Host 精确文档绑定", dispatch_state=DispatchState.NOT_DISPATCHED,
                                   attempted=False)
             return backend.act_save_document(
                 window, str(target["ax_ref"]), path,
@@ -2041,7 +2042,7 @@ class DesktopOperateTool:
 
                 return ActOutcome(
             ok=False, error=DesktopErrorCode.KEY_NOT_ALLOWED, detail=canonical,
-            dispatch_state="not_dispatched",  # 键策略拒绝：零投递（RULE-AI-35）
+            dispatch_state=DispatchState.NOT_DISPATCHED,  # 键策略拒绝：零投递（RULE-AI-35）
             attempted=False,
         )
             from llm_loop.desktop.operate import KEY_KEYCODES
@@ -2055,6 +2056,6 @@ class DesktopOperateTool:
 
         return ActOutcome(
             ok=False, error=DesktopErrorCode.BACKEND_ERROR, detail=f"未知动作: {do}",
-            dispatch_state="not_dispatched",
+            dispatch_state=DispatchState.NOT_DISPATCHED,
             attempted=False,
         )
