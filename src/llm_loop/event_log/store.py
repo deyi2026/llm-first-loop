@@ -26,6 +26,7 @@ from typing import Any
 
 from llm_loop.event_log.model import EVENT_MESSAGE_RETRACTED, Event, serialize_event
 from llm_loop.event_log.usage_projection import (
+    ContinuityEventProjection,
     ExternalExecutionEventProjection,
     SegmentEventProjection,
     SettlementEventProjection,
@@ -121,6 +122,7 @@ class EventStore:
         self._usage_projection = UsageEventProjection()
         self._settlement_projection = SettlementEventProjection()
         self._external_execution_projection = ExternalExecutionEventProjection()
+        self._continuity_projection = ContinuityEventProjection()
 
     def set_rotate_manager(self, manager: Any | None) -> None:
         """接线滚动管理器（P1-1：append/run 末自动检查滚动；None 解除接线）."""
@@ -634,6 +636,7 @@ class EventStore:
         self._usage_projection.invalidate(session_id)
         self._settlement_projection.invalidate(session_id)
         self._external_execution_projection.invalidate(session_id)
+        self._continuity_projection.invalidate(session_id)
         with self._read_cache_lock:
             self._read_cache.pop(session_id, None)
             self._retraction_cache.pop(session_id, None)
@@ -730,6 +733,10 @@ class EventStore:
         """Read only job lifecycle events; never a launch, kill or reclaim proof."""
         return self._read_projected_events(session_id, self._external_execution_projection)
 
+    def read_continuity_events_for_display(self, session_id: str) -> list[Event]:
+        """Read compact continuity facts, not execution-recovery authority."""
+        return self._read_projected_events(session_id, self._continuity_projection)
+
     def _read_projected_events(
         self, session_id: str, projection: SegmentEventProjection,
     ) -> list[Event]:
@@ -749,8 +756,11 @@ class EventStore:
                         return events
                 except (OSError, ValueError):
                     continue
-            return [event for event in self.read(session_id)
-                    if projection.accepts(event)]
+            # read() itself delegates to _read_matching without a predicate;
+            # it does not apply message retractions or other presentation folds.
+            # Keep the same raw canonical semantics for every display projection,
+            # but transform matching rows before retaining them in memory.
+            return self._read_matching(session_id, projection.accepts, transform=projection.project)
 
     def read_message_retractions(self, session_id: str) -> list[Event]:
         """Read exact retraction declarations for Web pages without full replay.
@@ -1058,6 +1068,7 @@ class EventStore:
 
     def _read_matching(
         self, session_id: str, predicate: Callable[[Event], bool] | None,
+        *, transform: Callable[[Event], Event] | None = None,
     ) -> list[Event]:
         try:
             session_id = _validate_session_id(session_id)
@@ -1078,7 +1089,7 @@ class EventStore:
                             event = self._parse_line(line)
                             if event is not None:
                                 if predicate is None or predicate(event):
-                                    events.append(event)
+                                    events.append(transform(event) if transform is not None else event)
                             else:
                                 skipped += 1
                 except OSError as exc:
@@ -1101,7 +1112,7 @@ class EventStore:
                     event = self._parse_line(line)
                     if event is not None:
                         if predicate is None or predicate(event):
-                            events.append(event)
+                            events.append(transform(event) if transform is not None else event)
                     else:
                         skipped += 1  # 损坏行：如实跳过并计数（不伪造）
         except OSError as exc:
