@@ -1,0 +1,37 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261129-ctp-reader-v1-rectify",
+  "summary": "CTP reader B8 v1 矫正支路：被正对性门拒绝的未截断斜拍/低墨输入先做极值角点单应矫正再走既有 v0 判读；R2 分支审查 P1-1 修复——不确定度按路径来源声明（σ 与模型标签分支）。",
+  "components": [
+    {
+      "component_id": "ctp-reader-v1-rectify",
+      "paths": [
+        "ctp/docs/reader-v1-rectify.md",
+        "ctp/probe/b8_l3_v1.py",
+        "ctp/src/ctp_reader/pose.py",
+        "ctp/src/ctp_reader/reader.py",
+        "ctp/src/ctp_reader/rectify.py",
+        "ctp/tests/reader_testkit.py",
+        "ctp/tests/test_reader_rectify.py",
+        "ctp/tests/test_reader_observe.py",
+        "ctp/tests/test_integration_reader_conformance.py",
+        "docs/trace/trace.csv",
+        "docs/governance/submissions/20261129-ctp-reader-v1-rectify.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "CTP reader（36h11 读码器）：rectify.py 矫正定位支路 + reader.py 接线 + pose.py 不确定度声明",
+      "disposition": "v0 正对输入路径零回归（定位结果与 locate_tag 完全一致，测试断言）。矫正触发仅限被正对性门拒绝的未截断/截断类之外输入（fail-closed）：quad 合理性门（凸性、内角 50-130°、边比、最小边长）、退化角点/退化单应抛错、暗区重推导统一几何与采样基准、画布外采样强制 255 不引入暗像素；歧义带擦除（AMBIGUITY_MARGIN_GRAY）临界灰格判未知位，纠错预算只紧不松（拒读偏置，反假 ID）。R2 审查 P1-1 修复：Reader 构造新增必填 sigma_px_rectified（无默认，缺配置构造失败）；read() 按 LocatedTag.rectified 分支 σ 与不确定性模型标签（v0=reader-v0-pixel-first-order i.i.d. 像素量化噪声；矫正=reader-v1-rectified-pixel-first-order，真实四角 PnP 含 quad 拟合系统项）；declaration() 增加 model 关键字参数（默认 v0，向后兼容）。C-5 诚实性：不同误差来源不共用模型标签。",
+      "evidence": [
+        "lane-e4386d2c 双审查：merge_gate PASS（p0=0 p1=0，subagent_71bc61b5b0e7，base=7054d738383 head=a7f136490）+ full_test PASS（tree scope，candidate=3f032f8512e6）；verify_ref=lane-e4386d2c:7054d738 人工签发；S0 四检 pass（base_main_current/merge_tree_clean/paths_disjoint/verify_covers_base）。",
+        "R2 分支审查判 REVISE（P1-1 uncertainty provenance 属实：LocatedTag.rectified 零消费、σ 单值共用两路、pose docstring 自证要求 per-path σ）→修复 commit 8846bec9206f→full_test PASS 357 tests（Python 3.13）→git_push PASS（candidate=0cf7be089a09）。",
+        "trace 矩阵 170→183 测试函数、241 行、125 覆盖（+11 矫正、+2 解码诊断），19 行证据行号 AST 实测回填；QUAD_MIN_SIDE_PX 注释与实际检查对齐（P2-2）。",
+        "L3 真实生产照片 9 解码值 {2,8,10,11,14,15,17,20,23} 用户 2026-11-28 19:32 确认为真值（码族有效），见 GOAL-20261128-d5c4b041 checkpoint。"
+      ],
+      "verification_level": "本地全量 pytest 357 passed（Python 3.13）；CI 7 required checks 于本 PR 运行；merge_gate/push 闸独立 reviewer 已覆盖（审查链见 evidence）。",
+      "model_evidence_veto_recovery_exit": "读码器只输出 C-5 合规观测（parse_observation 自检，不合格抛错不返回半成品）；无控制平面、权限、模型路由、历史删除或审计变更；ambiguity 擦除与闸门不过即 below_min_readable 均为拒读偏置。",
+      "rollback_route": "保护分支 revert 本 PR 单链（merge commit 一步可逆）；v0 路径零回归，回滚后正对输入读码语义不变。"
+    }
+  ],
+  "declarations": []
+}
+
