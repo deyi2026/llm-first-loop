@@ -75,7 +75,8 @@
       "component_id": "sa-ci-terminal-observer",
       "paths": [
         "scripts/ci_terminal_wait.py",
-        "scripts/premerge_host.py"
+        "scripts/premerge_host.py",
+        "scripts/rule_presence_audit.py"
       ],
       "control_machinery": true,
       "owning_subsystem": "host-governance",
@@ -83,6 +84,7 @@
       "declaration_id": "sa-final-reuse",
       "evidence": [
         "Read-only exact PR/head/base and pinned workflow identity, bounded public API; terminal hint only; no scheduler lock I/O, no merge authority.",
+        "Existing rule_presence_audit.py change is only the final newline; no audit rule or executable behavior changed.",
         "Real subprocess + JobRegistry + production job_terminal predicate + existing authorized ScheduleTool: exit 0/1/3 each claimed exactly once; automatic CI registration remains pending.",
         "Automatic registration and existing fallback settlement wired; /ci-continue only checks registered facts. Worker receipt instructs end Run without polling. Public API access still subject to rate limit; observer exit is wake hint only."
       ],
