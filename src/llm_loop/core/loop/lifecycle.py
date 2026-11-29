@@ -16,7 +16,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from llm_loop.core.run_context import (
+    DispatchBinding,
     WaitBudget,
+    bind_dispatch_context,
     current_wait_budget,
     current_wait_cancel_check,
 )
@@ -244,7 +246,7 @@ class _RunEntrypointMixin:
         _task_execution: Any = None
         _event_step_scope: ExitStack | None = None
         inner = None
-
+        dispatch_binding: list[DispatchBinding] = []
         @contextmanager
         def _bound_run_context():
             nonlocal _event_step_scope
@@ -268,7 +270,7 @@ class _RunEntrypointMixin:
                 # can enter the same step scope to bind the newly admitted
                 # zero budget before any Provider/Tool dispatch. Subsequent
                 # generator resumptions bind that budget on entry as usual.
-                with ExitStack() as step_scope:
+                with ExitStack() as step_scope, bind_dispatch_context(dispatch_binding):
                     _event_step_scope = step_scope
                     try:
                         if _budget_execution is not None:

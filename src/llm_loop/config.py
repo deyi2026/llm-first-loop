@@ -728,7 +728,7 @@ class Settings:
     # 双字段均为空/缺省 = 端点整体 disabled（fail-closed，普通聊天与既有部署
     # 零影响）；orchestrator 角色与访问令牌必须服务端显式配置才启用。
     coordinator_light_role: str = ""
-    coordinator_light_token: str = ""
+    coordinator_light_token: str = field(default="", repr=False)
 
     # ── CodeArts 子 Agent 调度集成（design.md §2.1.2，缺省 fail-open 零装配）──
     # CODEARTS_ENABLED=false 或凭证缺失时本组件不注册调度工具，对现有运行时零影响。
@@ -1331,10 +1331,10 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         web_providers_module_path=env_values.get(
             "LFL_WEB_PROVIDERS_MODULE_PATH", ""
         ).strip(),
-        # 旧字段解析删除点（deepseek/chatgpt_web_* 18 项，2026-10-14 M3）
         # CodeArts 子 Agent 调度集成（design.md §2.1.2，缺省 fail-open 零装配）
         # 凭证类字段仅从注入的 secret/env mapping 读取，不落盘不日志（DFX-SEC-02）
-        # （R4 抽出至 _codearts_settings；键名/默认值不变）
+        coordinator_light_role=env_values.get("LFL_COORDINATOR_LIGHT_ROLE", "").strip(),
+        coordinator_light_token=env_values.get("LFL_COORDINATOR_LIGHT_TOKEN", "").strip(),
         codearts=_codearts_settings(env_values),
         invalid_fallbacks=tuple(_fallback_notes),
         auto_adaptive_keys=frozenset(_auto_adaptive_keys),

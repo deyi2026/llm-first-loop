@@ -8,6 +8,7 @@ import { Conversation } from "./components/conversation/Conversation";
 import { LearningPanel } from "./components/learning/LearningPanel";
 import { KnowledgePanel } from "./components/learning/KnowledgePanel";
 import { ServicesPanel } from "./components/services/ServicesPanel";
+import { TasksCenter } from "./components/tasks/TasksCenter";
 import { initEventStream } from "./core/events";
 import { probeSessionCapabilities } from "./core/capabilities";
 import { InteropNotice } from "./components/InteropNotice";
@@ -286,6 +287,14 @@ export function App() {
           <LearningPlane />
         ) : mainView === "services" ? (
           <ServicesPanel />
+        ) : mainView === "tasks" ? (
+          <TasksCenter
+            onNavigate={() => {
+              // review P2-5：导航后收起移动端抽屉（无 onNavigate 时
+              // openSession/openBoard 内调用为 no-op）
+              if (isMobile) setMobileSidebarOpen(false);
+            }}
+          />
         ) : (
           <Conversation />
         )}

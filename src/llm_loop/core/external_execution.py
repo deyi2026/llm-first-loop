@@ -36,6 +36,7 @@ class ExternalExecutionState:
     terminal_seq: int = 0
     cancel_seq: int = 0
     durable: bool = True
+    origin_operation_id: str = ""
 
 
 class ExternalExecutionJournal:
@@ -64,6 +65,7 @@ class ExternalExecutionJournal:
         executor: str,
         command_sha256: str,
         origin_run_generation: str = "",
+        origin_operation_id: str = "",
         pid: int = 0,
         pgid: int = 0,
     ) -> ExternalExecutionState | None:
@@ -73,6 +75,7 @@ class ExternalExecutionJournal:
                 job_id=job_id,
                 session_id=session_id,
                 origin_run_generation=str(origin_run_generation or ""),
+                origin_operation_id=str(origin_operation_id or ""),
                 workspace_root=workspace_root,
                 executor=executor,
                 command_sha256=command_sha256,
@@ -86,6 +89,7 @@ class ExternalExecutionJournal:
             if (
                 existing.workspace_root == workspace_root
                 and existing.origin_run_generation == str(origin_run_generation or "")
+                and existing.origin_operation_id == str(origin_operation_id or "")
                 and existing.executor == executor
                 and existing.command_sha256 == command_sha256
             ):
@@ -97,6 +101,7 @@ class ExternalExecutionJournal:
             {
                 "job_id": job_id,
                 "origin_run_generation": str(origin_run_generation or ""),
+                "origin_operation_id": str(origin_operation_id or ""),
                 "workspace_root": workspace_root,
                 "executor": executor,
                 "command_sha256": command_sha256,
@@ -111,6 +116,7 @@ class ExternalExecutionJournal:
             job_id=job_id,
             session_id=session_id,
             origin_run_generation=str(origin_run_generation or ""),
+            origin_operation_id=str(origin_operation_id or ""),
             workspace_root=workspace_root,
             executor=executor,
             command_sha256=command_sha256,
@@ -238,6 +244,7 @@ class ExternalExecutionJournal:
                     job_id=job_id,
                     session_id=session_id,
                     origin_run_generation=str(lp.get("origin_run_generation") or ""),
+                    origin_operation_id=str(lp.get("origin_operation_id") or ""),
                     workspace_root=str(lp.get("workspace_root") or ""),
                     executor=str(lp.get("executor") or ""),
                     command_sha256=str(lp.get("command_sha256") or ""),
@@ -286,6 +293,7 @@ class ExternalExecutionJournal:
             job_id=job_id,
             session_id=session_id,
             origin_run_generation=str(lp.get("origin_run_generation") or ""),
+            origin_operation_id=str(lp.get("origin_operation_id") or ""),
             workspace_root=str(lp.get("workspace_root") or ""),
             executor=str(lp.get("executor") or ""),
             command_sha256=str(lp.get("command_sha256") or ""),

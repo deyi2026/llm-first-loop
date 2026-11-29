@@ -10,10 +10,14 @@
 from __future__ import annotations
 
 import hashlib
+import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 
+import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from llm_loop.web import _build_hq, build_app
@@ -173,10 +177,10 @@ def test_live_access_fail_closed(tmp_path, build_test_engine) -> None:
                      headers={"X-Coordinator-Token": _TOKEN})
     assert r.status_code == 403
 
-    # CI 自动接续：明确未实现（501，不假造）
-    r = client.post("/api/v1/coordinator/light/ci-continue",
+    # No registered wait: no continuation and no caller-supplied result authority.
+    r = client.post("/api/v1/coordinator/light/ci-continue", json={"queue_id": "unknown"},
                     headers={"X-Coordinator-Token": _TOKEN})
-    assert r.status_code == 501 and r.json()["error"].startswith("not_implemented")
+    assert r.status_code == 200 and r.json()["state"] == "not_pending"
 
 
 def test_live_idempotent_duplicate_and_conflict(tmp_path, build_test_engine) -> None:
@@ -333,6 +337,7 @@ def test_live_resume_job_real_registry_authority(tmp_path, build_test_engine) ->
     )
     assert enq.status_code == 200 and enq.json()["accepted"] is True
     qid = enq.json()["queue_id"]
+    _accept_test_claim(client, sid, qid, "run-live-1")
 
     # 真实 Job：registry.create 真进程（wait 立即 0 → watcher 置 completed/exit0）；
     # origin_run_generation 以 contextvar 盖章=run-live-1（与派工卡声明匹配）
@@ -371,7 +376,7 @@ def test_live_resume_job_real_registry_authority(tmp_path, build_test_engine) ->
         if isinstance(snap, dict) and snap.get("state") in {"completed", "failed"}:
             break
         _time.sleep(0.02)
-    assert snap.get("state") == "completed" and snap.get("exit_code") == 0
+    assert snap is not None and snap.get("state") == "completed" and snap.get("exit_code") == 0
 
     # 未终态拒绝路径先证：伪造另一 job_id（registry 无此 id）→ 404 不唤醒
     miss = client.post(
@@ -461,6 +466,7 @@ def test_live_resume_job_rejects_stale_or_unbound_jobs(tmp_path, build_test_engi
     )
     assert enq.status_code == 200
     qid = enq.json()["queue_id"]
+    _accept_test_claim(client, sid, qid, "run-new")
 
     registry = JobRegistry.instance()
 
@@ -488,7 +494,7 @@ def test_live_resume_job_rejects_stale_or_unbound_jobs(tmp_path, build_test_engi
         if isinstance(snap, dict) and snap.get("state") in {"completed", "failed"}:
             break
         _time.sleep(0.02)
-    assert snap.get("state") == "completed"
+    assert snap is not None and snap.get("state") == "completed"
 
     # ① 同 owner/scope 旧代次 Job → 409 generation mismatch（不唤醒）
     stale = client.post(
@@ -607,10 +613,11 @@ def test_live_resume_job_real_subprocess_end_to_end(tmp_path, build_test_engine)
     )
     assert enq.status_code == 200
     qid = enq.json()["queue_id"]
+    _accept_test_claim(client, sid, qid, "run-sub")
 
     registry = JobRegistry.instance()
     real_proc = _sp.Popen(
-        [_sp.sys.executable, "-c", "import time; time.sleep(0.2)"],
+        [sys.executable, "-c", "import time; time.sleep(0.2)"],
         stdout=_sp.PIPE,
         stderr=_sp.PIPE,
     )
@@ -633,7 +640,7 @@ def test_live_resume_job_real_subprocess_end_to_end(tmp_path, build_test_engine)
         if isinstance(snap, dict) and snap.get("state") in {"completed", "failed"}:
             break
         _time.sleep(0.05)
-    assert snap.get("state") == "completed" and snap.get("exit_code") == 0
+    assert snap is not None and snap.get("state") == "completed" and snap.get("exit_code") == 0
 
     ok = client.post(
         "/api/v1/coordinator/light/resume-job",
@@ -701,7 +708,17 @@ def _atomic_resume_harness(tmp_path, build_test_engine, *, operation_id: str):
         headers={"X-Coordinator-Token": _TOKEN},
     )
     assert enq.status_code == 200 and enq.json()["accepted"] is True
+    _accept_test_claim(client, sid, enq.json()["queue_id"], "run-atomic")
     return client, engine, sid, sha, enq.json()["queue_id"], fb, ws
+
+
+def _accept_test_claim(client, sid, qid, generation):
+    """Unit fixture: mechanical queue claim and accepted-boundary fact, not payload."""
+    queue = next(iter(cast(FastAPI, client.app).state.human_turn_queues.values()))
+    claim = queue.dispatch_claim(sid, claimed_by="test-accepted-boundary")
+    assert claim and claim["queue_id"] == qid
+    assert queue.bind_claimed_run(claim, generation)
+    return queue
 
 
 def _completed_job(registry, sid: str, ws, *, operation_id: str, gen: str = "run-atomic") -> str:
@@ -731,7 +748,7 @@ def _completed_job(registry, sid: str, ws, *, operation_id: str, gen: str = "run
         if isinstance(snap, dict) and snap.get("state") in {"completed", "failed"}:
             break
         _time.sleep(0.02)
-    assert snap.get("state") == "completed" and snap.get("exit_code") == 0
+    assert snap is not None and snap.get("state") == "completed" and snap.get("exit_code") == 0
     return job_id
 
 
@@ -859,10 +876,8 @@ def test_p1_cards_write_failure_never_replays(tmp_path, build_test_engine) -> No
     assert m_other.get("conflict") is True and m_other.get("marked") is False
 
 
-def test_resume_rollback_after_refusal_allows_clean_retry(tmp_path, build_test_engine) -> None:
-    """独审 P1 回归：标记后 resume_on_job 拒绝（candidate 不匹配）→ unmark
-    回滚有效（响应不含误导性 duplicate），重试（正确 candidate）正常接续
-    （不卡死 duplicate；拒绝路径零唤醒）."""
+def test_resume_poke_refusal_preserves_durable_continuation(tmp_path, build_test_engine) -> None:
+    """Poke refusal cannot erase the already durable continuation or replay it."""
 
     from llm_loop.tools.builtin.job_registry import JobRegistry
 
@@ -871,13 +886,12 @@ def test_resume_rollback_after_refusal_allows_clean_retry(tmp_path, build_test_e
     )
     job_id = _completed_job(JobRegistry.instance(), sid, ws, operation_id="op-retry")
 
-    # post-mark 拒绝路径：poke 返回 False（唤醒失败）→ resume_on_job poked
-    # False → unmark 回滚（回滚后不得虚报 duplicate）
+    # A full/unavailable wake queue is not a failed durable enqueue.
     class _FailPoke:
         def poke_session(self, sid: str) -> bool:
             return False
 
-    app_state = client.app.state
+    app_state = cast(FastAPI, client.app).state
     app_state.queue_server_fallback = _FailPoke()
     wake_before_bad = len(fb.wake)  # dispatch 入队 poke 历史；拒绝请求零新增
     r_bad = client.post(
@@ -891,12 +905,288 @@ def test_resume_rollback_after_refusal_allows_clean_retry(tmp_path, build_test_e
     assert body_bad.get("duplicate") is not True  # 回滚后不得虚报 duplicate
     assert len(fb.wake) == wake_before_bad  # poke 失败：零新增唤醒
 
-    # 重试（恢复真实 fallback，正确 candidate）→ 正常接续（回滚有效，不卡死）
+    # Retry observes the same durable continuation, without duplicate execution.
     app_state.queue_server_fallback = fb
     r_ok = client.post(
         "/api/v1/coordinator/light/resume-job",
         json={"job_id": job_id, "queue_id": qid, "expected_sha256": sha},
         headers={"X-Coordinator-Token": _TOKEN},
     )
-    assert r_ok.status_code == 200 and r_ok.json().get("poked") is True
-    assert fb.wake.count(sid) == 2  # dispatch poke + 正确接续 poke，恰两次
+    assert r_ok.status_code == 200 and r_ok.json().get("duplicate") is True
+    assert fb.wake.count(sid) == 1  # no duplicate wake; fallback will claim durable item
+    assert body_bad["queued"] is True
+    queue = next(iter(cast(FastAPI, client.app).state.human_turn_queues.values()))
+    resumed = [row for row in queue.snapshot_items() if row.get("origin") == "coordinator_light_resume"]
+    assert len(resumed) == 1 and resumed[0]["queue_id"] == body_bad["continuation_queue_id"]
+    assert resumed[0]["workspace_scope"] == str(ws.resolve())
+    assert queue.mark_terminal(sid, qid, "completed")
+    restarted = HumanTurnQueue(str(engine.settings.data_dir), workspace_scope=str(ws))
+    claimed = restarted.dispatch_claim(sid, claimed_by="recovered-fallback")
+    assert claimed and claimed["queue_id"] == resumed[0]["queue_id"]
+
+
+def test_actual_runner_binds_real_execute_command_job(tmp_path, build_test_engine):
+    """Real queue fallback, lifecycle, tool dispatch and subprocess; only LLM is fake."""
+    import time
+
+    from llm_loop.core.loop.runner import BackgroundRunner
+    from llm_loop.core.message import ToolCall
+    from llm_loop.tools.builtin.job_registry import JobRegistry
+
+    ws = tmp_path / "ws_live"
+    ws.mkdir()
+    engine, _ = build_test_engine([
+        {"tool_calls": [ToolCall(id="ci-job", name="execute_command", arguments={
+            "command": "printf sa-bound-job", "run_in_background": True, "workdir": str(ws),
+        })]},
+        {"content": "background job submitted"},
+    ])
+    from llm_loop.event_log.store import EventStore
+
+    engine._event_store = EventStore(tmp_path / "events")
+    engine.session._event_store = engine._event_store
+    runner = BackgroundRunner(engine, enabled=True)
+    client, queue, fallback = _live_app(engine, runner, tmp_path)
+    sid = engine.session.create()
+    registry = JobRegistry.instance()
+    before = set(registry._jobs)
+    response = client.post(
+        "/api/v1/coordinator/light/dispatch",
+        json={"operation_id": "real-accepted-op", "target_session": sid,
+              "payload": {"candidate_sha256": "a" * 64,
+                          "bound_run_generation": "caller-forged-generation",
+                          "message": "start harmless job"}},
+        headers={"X-Coordinator-Token": _TOKEN},
+    )
+    assert response.status_code == 200, response.text
+    qid = response.json()["queue_id"]
+    assert fallback.tick_once() == 1
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        item = next(i for i in queue.snapshot_items() if i["queue_id"] == qid)
+        jobs = [registry.snapshot(j, session_id=sid) for j in set(registry._jobs) - before]
+        jobs = [j for j in jobs if j and j.get("session_id") == sid]
+        if item["status"] in {"completed", "failed"} and jobs and jobs[0]["state"] != "running":
+            break
+        time.sleep(0.05)
+    assert item["status"] == "completed", item
+    assert len(jobs) == 1, (jobs, item)
+    job = jobs[0]
+    assert job["state"] == "completed", job
+    assert job["origin_operation_id"] == "real-accepted-op"
+    assert job["origin_run_generation"] == item["accepted_run_generation"]
+    assert job["origin_run_generation"] != "caller-forged-generation"
+    assert job["workspace_root"] == str(ws.resolve())
+
+
+def test_claim_binding_rejects_stale_reclaim_and_survives_restart(tmp_path):
+    import pytest
+
+    queue = HumanTurnQueue(str(tmp_path), workspace_scope=str(tmp_path))
+    qid = queue.enqueue_once("worker", "card", origin="coordinator_light", origin_operation_id="op")["item"]["queue_id"]
+    first = queue.dispatch_claim("worker", claimed_by="first")
+    assert first is not None
+    assert queue.bind_claimed_run(first, "actual-1") == "op"
+    with pytest.raises(ValueError):
+        queue.bind_claimed_run(first, "caller-override")
+    assert queue.release("worker", qid)
+    second = queue.dispatch_claim("worker", claimed_by="second")
+    assert second is not None
+    with pytest.raises(ValueError):
+        queue.bind_claimed_run(first, "actual-1")
+    assert queue.bind_claimed_run(second, "actual-2") == "op"
+    reloaded = HumanTurnQueue(str(tmp_path), workspace_scope=str(tmp_path))
+    assert reloaded.snapshot_items()[0]["accepted_run_generation"] == "actual-2"
+
+
+def _run_ci_card(tmp_path, build_test_engine, monkeypatch, exit_code):
+    """Real accepted Worker and execute_command; isolated observer stands in for GitHub."""
+    import shlex
+    import time
+
+    from llm_loop.core.loop.runner import BackgroundRunner
+    from llm_loop.core.message import ToolCall
+    from llm_loop.event_log.store import EventStore
+    from llm_loop.tools.builtin.job_registry import JobRegistry
+    from llm_loop.web.coordinator_ci import ci_wait_spec
+
+    ws = tmp_path / "ws_live"
+    scripts = ws / "scripts"
+    scripts.mkdir(parents=True)
+    (scripts / "__init__.py").write_text("")
+    (scripts / "ci_terminal_wait.py").write_text(f"raise SystemExit({exit_code})\n")
+    identity = {"repo": "owner/repo", "pr": 17, "base": "a" * 40, "head": "b" * 40}
+    spec = ci_wait_spec({"ci_wait": identity})
+    assert spec is not None
+    engine, _ = build_test_engine([
+        {"tool_calls": [ToolCall(id="ci-job", name="execute_command", arguments={
+            "argv": shlex.split(spec["command"]), "run_in_background": True, "workdir": str(ws),
+        })]},
+        {"content": "observer submitted"}, {"content": "observed terminal hint"},
+    ])
+    events = EventStore(tmp_path / "events")
+    engine._event_store = events
+    engine.session._event_store = events
+    registry = JobRegistry(event_store=events)
+    monkeypatch.setattr(JobRegistry, "_instance", registry)
+    client, queue, fallback = _live_app(engine, BackgroundRunner(engine, enabled=True), tmp_path)
+    sid = engine.session.create()
+    response = client.post("/api/v1/coordinator/light/dispatch", json={
+        "operation_id": "real-ci-wait", "target_session": sid,
+        "payload": {"candidate_sha256": "c" * 64, "ci_wait": identity}},
+        headers={"X-Coordinator-Token": _TOKEN})
+    assert response.status_code == 200 and response.json()["ok"], response.text
+    qid = response.json()["queue_id"]
+    assert fallback.tick_once() == 1
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        item = next(i for i in queue.snapshot_items() if i["queue_id"] == qid)
+        wait = item.get("registered_ci_wait")
+        if wait and item["status"] == "completed":
+            snap = registry.snapshot(wait["job_id"], session_id=sid)
+            if snap and snap.get("state") in {"completed", "failed"}:
+                break
+        time.sleep(.03)
+    assert item["status"] == "completed" and wait, item
+    assert snap and snap["exit_code"] == exit_code and snap["state_durable"]
+    assert snap["origin_operation_id"] == "real-ci-wait"
+    assert snap["origin_run_generation"] == item["accepted_run_generation"]
+    assert snap["command_sha256"] == wait["command_sha256"]
+    return client, queue, fallback, engine, events, item
+
+
+def test_real_ci_auto_registration_terminal_restart_and_revocation(tmp_path, build_test_engine, monkeypatch):
+    import dataclasses
+    import json
+
+    from llm_loop.tools.builtin.job_registry import JobRegistry
+    from llm_loop.web.coordinator_ci import settle_pending_ci
+
+    client, queue, fallback, engine, events, item = _run_ci_card(tmp_path, build_test_engine, monkeypatch, 0)
+    # Drop all local handles. Only the persisted launch/terminal facts may be used.
+    restarted = JobRegistry(event_store=events)
+    monkeypatch.setattr(JobRegistry, "_instance", restarted)
+    reloaded = HumanTurnQueue(str(engine.settings.data_dir), workspace_scope=engine.workspace_root)
+    fallback = QueueServerFallback(engine, reloaded, min_age_s=0)
+    snap = restarted.snapshot(item["registered_ci_wait"]["job_id"], session_id=item["session_id"])
+    assert snap and not snap["local_handle"] and snap["origin_operation_id"] == "real-ci-wait"
+    assert settle_pending_ci(reloaded, restarted, str(tmp_path / "wrong")) == []
+    # Disabled role must not create an automatic continuation.
+    settings = engine.settings
+    engine.settings = dataclasses.replace(settings, coordinator_light_role="disabled")
+    assert fallback.tick_once() == 0
+    assert len(reloaded.snapshot_items()) == 1
+    engine.settings = settings
+    # Existing fallback owns delivery. No caller needs to POST ci-continue.
+    assert fallback.tick_once() == 1
+    rows = reloaded.snapshot_items()
+    resumed = [row for row in rows if row.get("origin") == "coordinator_light_resume"]
+    assert len(resumed) == 1
+    message = json.loads(resumed[0]["message"])
+    assert message["authority"] == "ci_wake_hint_only" and message["merge_authorized"] is False
+    assert message["head"] == "b" * 40 and message["exit_code"] == 0
+    assert fallback.tick_once() == 0
+    assert len(reloaded.snapshot_items()) == 2
+    assert client.post("/api/v1/coordinator/light/ci-continue", json={"queue_id": item["queue_id"]},
+                       headers={"X-Coordinator-Token": _TOKEN}).json()["state"] == "not_pending"
+
+
+@pytest.mark.parametrize("code", [1, 3])
+def test_real_ci_red_and_hold_resume_only_original_owner(tmp_path, build_test_engine, monkeypatch, code):
+    import json
+
+    from llm_loop.tools.builtin.job_registry import JobRegistry
+    from llm_loop.web.coordinator_ci import settle_pending_ci
+
+    _, queue, _, engine, events, item = _run_ci_card(tmp_path, build_test_engine, monkeypatch, code)
+    restarted = JobRegistry(event_store=events)
+    assert settle_pending_ci(queue, restarted, engine.workspace_root) == [item["session_id"]]
+    rows = [row for row in queue.snapshot_items() if row.get("origin") == "coordinator_light_resume"]
+    assert len(rows) == 1 and rows[0]["session_id"] == item["session_id"]
+    msg = json.loads(rows[0]["message"])
+    assert msg["exit_code"] == code and msg["merge_authorized"] is False
+    assert msg["observation"] == ("terminal_observation" if code == 1 else "hold")
+    assert settle_pending_ci(queue, restarted, engine.workspace_root) == []
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected", "calls"),
+    [("ordinary", "wait", 0), ("non_ci", "wait", 0),
+     ("stale", "hold", 0), ("declined", "hold", 1),
+     ("error", "hold", 1), ("registered", "registered", 1)],
+)
+def test_background_job_receipt_distinguishes_ci_binding(tmp_path, monkeypatch, caplog, mode, expected, calls):
+    from llm_loop.core.run_context import (
+        current_dispatch_binding,
+        current_run_generation,
+        current_session_id,
+    )
+    from llm_loop.tools.builtin.execute_command import ExecuteCommandTool
+    from llm_loop.tools.builtin.job_registry import JobRegistry
+
+    registry = JobRegistry()
+    monkeypatch.setattr(JobRegistry, "_instance", registry)
+    invoked = []
+
+    def register(job_id, command, workspace):
+        invoked.append((job_id, command, workspace))
+        if mode == "error":
+            raise RuntimeError("test registration failure")
+        return mode == "registered"
+
+    sid = "receipt-worker"
+    binding = None if mode == "ordinary" else [
+        (sid, "old" if mode == "stale" else "current", "op", None if mode == "non_ci" else register)
+    ]
+    st = current_session_id.set(sid)
+    gt = current_run_generation.set("current")
+    bt = current_dispatch_binding.set(binding)
+    try:
+        result = ExecuteCommandTool(timeout_s=15).execute(
+            command="echo receipt-test", workdir=str(tmp_path), run_in_background=True,
+        )
+        assert result.status.name == "SUCCESS", result.content
+        assert len(invoked) == calls
+        assert ("CI自动接续登记HOLD" in result.content) == (expected == "hold")
+        assert ("CI观察任务已登记自动接续" in result.content) == (expected == "registered")
+        assert ("wait(seconds=120" in result.content) == (expected == "wait")
+        assert ("job_output(job_id=" in result.content) == (expected == "wait")
+        assert ("CI continuation registration" in caplog.text) == (expected == "hold")
+    finally:
+        registry.cancel_session(sid)
+        current_dispatch_binding.reset(bt)
+        current_run_generation.reset(gt)
+        current_session_id.reset(st)
+
+
+def test_ci_registration_refuses_wrong_command_scope_and_duplicate(tmp_path):
+    from llm_loop.web.coordinator_ci import ci_wait_spec, registration_callback
+
+    scope = str(tmp_path)
+    spec = ci_wait_spec({"ci_wait": {"repo": "owner/repo", "pr": 1, "base": "a" * 40, "head": "b" * 40}})
+    assert spec is not None
+    import json
+
+    queue = HumanTurnQueue(scope, workspace_scope=scope)
+    qid = queue.enqueue_once("worker", json.dumps({"ci_wait": spec}), origin="coordinator_light",
+                             origin_operation_id="op")["item"]["queue_id"]
+    claim = queue.dispatch_claim("worker", claimed_by="test")
+    assert claim is not None
+    queue.bind_claimed_run(claim, "actual")
+    register = registration_callback(queue, claim, "actual")
+    assert register is not None
+    assert not register("wrong-command", "true", scope)
+    with pytest.raises(ValueError):
+        register("wrong-scope", spec["command"], str(tmp_path / "other"))
+    assert register("job-real", spec["command"], scope)
+    with pytest.raises(ValueError):
+        register("duplicate-job", spec["command"], scope)
+    assert queue.mark_terminal("worker", qid, "completed")
+    # Compaction cannot delete the live registration.
+    queue.enqueue("other", "another item")
+    queue.compact(keep_n=1)
+    assert len(queue.pending_ci_waits()) == 1
+    queue.hold_ci_wait(qid, "job-real", "actual", "job_cancelled")
+    assert queue.pending_ci_waits() == []
+    assert queue.mark_resumed_once(qid, "job-real", expected_generation="actual",
+                                   continuation_message="must not enqueue", require_ci_registration=True)["conflict"]

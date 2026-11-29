@@ -28,6 +28,7 @@ from typing import Any
 
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+REPO_ID = _REPO  # 公共门面（review P2：兄弟脚本用此名，不触下划线私有）
 _GATE_PATHS = (
     "scripts/premerge_gate.py",
     "scripts/premerge_host.py",
@@ -73,15 +74,31 @@ def _sha(value: Any) -> bool:
     return isinstance(value, str) and bool(_SHA.fullmatch(value))
 
 
+# 公共共享名（review P2-2：ci_terminal_wait 等兄弟脚本不应触下划线私有
+# 内部——公共门面见下方各定义；原私有名保留为兼容别名不删除）。
+
+
 def _blob_sha(data: bytes) -> str:
     return hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Never forward an operator Authorization header to a redirect target."""
+def sha256_hex(data: bytes) -> str:
+    """真 SHA-256 hex（review P1-1：原门面误名 sha256_file 实为 Git blob
+    SHA-1——命名即契约，未使用的错误门面删除，换语义正确的公共名）。"""
+    return hashlib.sha256(data).hexdigest()
+
+
+is_sha_hex = _sha  # 公共门面（review P2-2）
+
+
+class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """公共门面（review P2-2）：永不向重定向目标转发操作者 Authorization。"""
 
     def redirect_request(self, request, fp, code, msg, headers, newurl):
         return None
+
+
+_NoRedirect = NoRedirectHandler  # 兼容别名
 
 
 class GitHubReadOnly:
