@@ -1,0 +1,119 @@
+"""The pre-review probe must use the real managed Registry execution boundary."""
+from pathlib import Path
+from types import SimpleNamespace
+
+from llm_loop.core.message import ToolCall, ToolResultStatus
+from llm_loop.tools.registry import ToolRegistry
+from llm_loop.tools.review_host_admission import HostReviewAdmission, review_preflight_args
+
+
+def test_preflight_uses_pinned_probe_and_actual_workdir():
+    root = Path(__file__).resolve().parents[2]
+    args = review_preflight_args({"action": "start", "kind": "full_test", "workdir": str(root),
+                                  "command": "bash scripts/ci_gate.sh"})
+    assert args is not None
+    assert args["argv"] == ["node", str(root / "scripts/r9_webui_preflight.mjs"), "--cwd"]
+    assert args["workdir"] == str(root) and not args["run_in_background"] and not args["isolation"]
+    assert review_preflight_args({"action": "status", "kind": "full_test"}) is None
+
+
+def test_authority_without_probe_capability_is_blocked_fail_closed():
+    """注入对象没有 preflight_args：不得跳过探测直接放行 reviewer。"""
+    registry = ToolRegistry()
+    registry.set_review_admission(object())
+    call = ToolCall(id="review", name="review_admission", arguments={"action": "start"})
+    denied = registry._review_environment_precheck(call)
+    assert denied is not None and denied.status == ToolResultStatus.BLOCKED
+    assert "reviewer not started" in denied.content
+
+
+def test_probe_capability_only_gates_calls_that_need_the_probe():
+    """[应拦/应放实测] 缺失能力只拦 start/resume 的探针型 kind（P2-2）。
+
+    记录型动作（status/history）与非探针 kind（article_publish）既不启动
+    reviewer 也不跑探针：能力缺失不得把它们一并 BLOCKED，否则登记/查看入口
+    被误锁在 R9_WEBUI_ENV_UNAVAILABLE 上。
+    """
+    registry = ToolRegistry()
+    registry.set_review_admission(object())
+    for arguments in (
+        {"action": "status"},
+        {"action": "history"},
+        {"action": "status", "kind": "full_test"},
+        {"action": "start", "kind": "article_publish"},
+        {"action": "resume", "kind": "article_publish"},
+    ):
+        call = ToolCall(id="review-skip", name="review_admission", arguments=arguments)
+        assert registry._review_environment_precheck(call) is None, arguments
+    for arguments in (
+        {"action": "start", "kind": "full_test"},
+        {"action": "start", "kind": "git_push"},
+        {"action": "resume", "kind": "full_test"},
+        {"action": "resume", "kind": "git_push"},
+    ):
+        call = ToolCall(id="review-block", name="review_admission", arguments=arguments)
+        denied = registry._review_environment_precheck(call)
+        assert denied is not None and denied.status == ToolResultStatus.BLOCKED, arguments
+
+
+def test_registry_probe_scope_mirrors_selector_scope():
+    """registry 的镜像门槛不得与选择器漂移（漂移=探针被静默跳过）。"""
+    import llm_loop.tools.registry as registry_module
+    import llm_loop.tools.review_host_admission as admission
+
+    assert registry_module._R9_PROBE_ACTIONS == admission.PREFLIGHT_PROBE_ACTIONS
+    assert registry_module._R9_PROBE_KINDS == admission.PREFLIGHT_PROBE_KINDS
+
+
+def test_registry_preflight_dispatch_and_fail_closed(monkeypatch):
+    import llm_loop.tools.review_host_admission as admission
+    registry = ToolRegistry()
+    registry.set_review_admission(HostReviewAdmission())
+    args = {"argv": ["node", "/trusted/probe.mjs", "--cwd"], "workdir": "/candidate",
+            "run_in_background": False, "isolation": False}
+    monkeypatch.setattr(admission, "review_preflight_args", lambda _: args)
+    calls = []
+    status = ToolResultStatus.FAILURE
+    content = "EPERM"
+    def execute(call):
+        calls.append(call)
+        return SimpleNamespace(status=status, content=content)
+    monkeypatch.setattr(registry, "execute", execute)
+    call = ToolCall(id="review", name="review_admission", arguments={"action": "start"})
+    denied = registry._review_environment_precheck(call)
+    assert denied is not None and denied.status == ToolResultStatus.BLOCKED
+    assert "reviewer not started" in denied.content
+    assert calls[0].name == "execute_command" and calls[0].arguments == args
+    status = ToolResultStatus.SUCCESS
+    assert registry._review_environment_precheck(call) is not None  # missing actual probe marker
+    content = "[R9_WEBUI_PREFLIGHT_OK]"
+    assert registry._review_environment_precheck(call) is None
+
+
+def test_real_registry_blocks_review_dispatch_until_probe_passes(monkeypatch):
+    import llm_loop.tools.review_host_admission as admission
+    from llm_loop.core.message import ToolResult
+    from llm_loop.tools.review_host_admission import HostReviewAdmission
+
+    registry = ToolRegistry()
+    registry.set_review_admission(HostReviewAdmission())
+    args = {"argv": ["node", "/trusted/probe.mjs", "--cwd"], "workdir": "/candidate",
+            "run_in_background": False, "isolation": False}
+    monkeypatch.setattr(admission, "review_preflight_args", lambda _: args)
+    calls = []
+    success = False
+    def probe(**kwargs):
+        calls.append("probe")
+        return ToolResult(ToolResultStatus.SUCCESS if success else ToolResultStatus.FAILURE,
+                          "[R9_WEBUI_PREFLIGHT_OK]" if success else "EPERM", "", "execute_command")
+    def review(**kwargs):
+        calls.append("review")
+        return ToolResult(ToolResultStatus.SUCCESS, "review launched", "", "review_admission")
+    registry._tools["execute_command"] = SimpleNamespace(name="execute_command", execute=probe)
+    registry._tools["review_admission"] = SimpleNamespace(name="review_admission", execute=review)
+    call = ToolCall(id="review-real", name="review_admission", arguments={"action": "start"})
+    denied = registry.execute(call)
+    assert denied.status == ToolResultStatus.BLOCKED and calls == ["probe"], denied.content
+    success = True
+    accepted = registry.execute(call)
+    assert accepted.status == ToolResultStatus.SUCCESS and calls == ["probe", "probe", "review"], accepted.content

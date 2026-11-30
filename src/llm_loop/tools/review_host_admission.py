@@ -2,8 +2,11 @@
 
 No JSON, event-log text, subagent_result response, model claim, or on-disk receipt can
 mint a permit. Only a child started by this process with a Host-authored frozen task,
-and then independently observed as completed via SubAgentRunner, can do so. Permits
-are session/target/artifact-bound, single-dispatch and volatile on process restart.
+and then independently observed as completed via SubAgentRunner, can do so. A
+separately operator-signed recovery fact may support merge review reuse only.
+An explicit fresh operator reauthorization may re-attest an exact whole-tree PASS
+for this process nonce. Permits remain session/target/artifact-bound, single-dispatch
+and volatile on process restart; ordinary audit history never restores authority.
 
 The shell classifier is deliberately bounded (not a complete shell interpreter).
 Non-transparent wrappers are not misrepresented as fully covered by this layer.
@@ -11,13 +14,16 @@ Non-transparent wrappers are not misrepresented as fully covered by this layer.
 
 from __future__ import annotations
 
+import base64
 import difflib
 import hashlib
 import json
 import marshal
 import os
 import re
+import secrets
 import shlex
+import stat
 import subprocess
 import threading
 import time
@@ -136,6 +142,10 @@ class _Frozen:
     # 相对其被接纳时的策略漂移。是否仍允许重试由 policy_digest 与当前策略的比对决定
     # （撤销/漂移 ⇒ fail closed，见 _reserve_respawn）。
     reviewer_models: tuple[str, ...] = ()
+    # Exact request identity for in-flight deduplication only; never a grant.
+    request_digest: str = ""
+    resume_nonce: str = ""
+    resume_expires_at: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -1835,6 +1845,37 @@ def _section_path(label: object) -> str:
     raise ValueError(f"section_label_malformed:{text[:80]}")
 
 
+# Initial conservative single-stream budget, not the outer review deadline.
+# The client default is 120s * 5; measured model-specific tuning is separate.
+_STREAM_REVIEW_TASK_CHARS = 42_000
+_STREAM_REVIEW_BODY_CHARS = 36_000  # reserve 6K for actual task/header overhead
+
+
+def _stream_push_plan(sections: Sequence[tuple[str, int]]) -> list[dict[str, Any]]:
+    """Complete, deterministic plan; never advertise a truncated fast plan.
+
+    Oversized paths retain the existing legacy path pending hunk-level support.
+    This helper does not grant any qualification.
+    """
+    from llm_loop.tools.review_batch_plan import plan_review_batches
+
+    try:
+        batches = plan_review_batches(
+            [(_section_path(label), size) for label, size in sections],
+            ceiling_chars=_STREAM_REVIEW_BODY_CHARS,
+            max_batches=_SPLIT_PLAN_MAX_BATCHES,
+        )
+    except ValueError:
+        return []
+    if len(batches) < 2:
+        return []
+    return [
+        {"batch": i, "paths": list(batch.paths), "est_chars": batch.material_chars,
+         "oversized": False}
+        for i, batch in enumerate(batches, 1)
+    ]
+
+
 def _split_plan(
     sections: Sequence[tuple[str, int]],
     ceiling_chars: int = _SPLIT_PLAN_TARGET_CHARS,
@@ -2077,6 +2118,38 @@ def _full_test_snapshot_sections(
         workdir, committed_projection="test_surface", **kwargs
     )
     return sha, material, sections
+
+
+def _full_test_joint_snapshot(
+    workdir: str, base: str, ref: str, paths: Sequence[str],
+    tier_counts: tuple[int, int] | None,
+) -> tuple[str, str, list[tuple[str, int]], dict[str, Any]]:
+    from llm_loop.tools.review_batch_plan import plan_full_test_pairs
+
+    kwargs = {"push_base": base or None, "first_push_ref": ref,
+              "require_material": _FULL_TEST_NO_DELTA, "committed_projection": "full"}
+    full_sha, full_text, sections, _, _ = _source_snapshot_sections(workdir, **kwargs)
+    if len(full_text) <= _STREAM_REVIEW_TASK_CHARS:
+        raise ValueError("full_test_joint_not_required: use scope=tree")
+    pairs = plan_full_test_pairs([(_section_path(label), size) for label, size in sections],
+                                 ceiling_chars=_STREAM_REVIEW_BODY_CHARS)
+    plan = [{"batch": i, "paths": list(pair.paths), "est_chars": pair.material_chars}
+            for i, pair in enumerate(pairs, 1)]
+    plan_id = _digest(_canonical({"full_sha": full_sha, "plan": plan}))
+    if not paths:
+        return full_sha, full_text, sections, {"full_test_joint_plan": plan,
+                                                "full_test_joint_id": plan_id}
+    index = next((i for i, pair in enumerate(pairs) if tuple(sorted(paths)) == pair.paths), -1)
+    if index < 0:
+        raise ValueError("full_test_joint_pair_not_in_plan")
+    header = (("full_test_joint", "1"), ("full_test_joint_id", plan_id),
+              ("full_test_joint_pair", f"{index + 1}/{len(pairs)}"),
+              ("full_test_joint_full_sha", full_sha))
+    sha, text, sliced, _, _ = _source_snapshot_sections(
+        workdir, scope_paths=paths, tier_counts=tier_counts, extra_scope_header=header, **kwargs,
+    )
+    return sha, text, sliced, {"full_test_batch": {"plan_id": plan_id, "index": index,
+                    "total": len(pairs), "paths": tuple(sorted(paths))}}
 
 
 def _source_snapshot(
@@ -3012,7 +3085,7 @@ _REVIEWER_RETRY_MIN_REMAINING_S = 60.0  # do not re-spawn into a nearly-dead bud
 # E1: what gets frozen. "patch" narrows the material to caller-declared paths;
 # "tree" keeps the historical whole-worktree freeze. The CONTENT BINDING is
 # identical either way: the SHA is computed over exactly what the reviewer saw.
-_REVIEW_SCOPES = ("patch", "tree")
+_REVIEW_SCOPES = ("patch", "tree", "joint")
 _REVIEW_SCOPE_PATH_LIMIT = 40
 _REVIEW_SCOPE_HEADER_PATHS = 8
 # E5: replay identical PASS verdicts instead of paying for a second review.
@@ -3186,6 +3259,11 @@ def _consumable_scope(frozen: _Frozen) -> dict[str, Any]:
     这里如实说明三点：执行面是整树；切片之外只被**绑定**未审；签发后切片外
     任何改动（含新提交）都会让资格失效。
     """
+    if frozen.batch_plan_id:
+        return {"kind": frozen.kind, "scope": "joint_batch", "paths": list(frozen.batch_paths),
+                "plan_id": frozen.batch_plan_id, "batch_index": frozen.batch_index,
+                "authorizes": "none individually; only complete joint coverage may authorize",
+                "revalidated_on_use": "exact current batch and complete joint plan"}
     if frozen.scope_paths:
         return {
             "kind": frozen.kind,
@@ -3222,6 +3300,25 @@ def _granted_receipt(frozen: _Frozen) -> dict[str, Any]:
         "reviewer_model": frozen.reviewer_model,
         "consumable_scope": _consumable_scope(frozen),
     }
+
+
+def _granted_poll_receipt(
+    frozen: _Frozen, consume_block_reason: Callable[[_Frozen], str]
+) -> dict[str, Any]:
+    """PASS 回执的轮询视图：resume 消耗复检 + cached-pass 透传。
+
+    锁纪律不变：调用方在 ``self._guard`` 内调用，本函数只读冻结行、不改记录。
+    """
+    granted: dict[str, Any] = _granted_receipt(frozen)
+    if frozen.resume_nonce:
+        if frozen.consumed or consume_block_reason(frozen):
+            return {"qualification": "DENIED", "reason": "review_resume_spent_or_expired"}
+        granted["operator_resumed"] = True
+        granted["source_child_id"] = frozen.reused_from
+    if frozen.cached_pass:
+        granted["cached_pass"] = True
+        granted["reused_from_child_id"] = frozen.reused_from
+    return granted
 
 
 _MD_PREFIX_RE = re.compile(r"^(?:#{1,6}\s+|>+\s*|[-*+]\s+|\d+[.)、]\s*|\*\*|__)+")
@@ -3344,6 +3441,41 @@ def _full_test_target_for_command(workdir: str, command: str) -> tuple[str, str]
 _OFFICIAL_R9_GATE_SHA256 = "0b5d2b55ecb680071852e651b476c751e1795001e1e20cce14174f02c0f625f7"
 
 
+_R9_WEBUI_PREFLIGHT_SHA256 = "a607f8070769ff1d8885b8fba8a512b3dd955dceca99e346df1c026719bdbdfc"
+
+# Which review_admission calls this selector can ever serve. ToolRegistry mirrors
+# these two sets (it cannot import this module: that would close the runtime
+# cycle registry → here → runner → registry), and a unit test pins both sides.
+PREFLIGHT_PROBE_ACTIONS = frozenset({"start", "resume"})
+PREFLIGHT_PROBE_KINDS = frozenset({"full_test", "git_push"})
+
+
+def review_preflight_args(arguments: dict[str, Any]) -> dict[str, Any] | None:
+    """Select a hash-pinned deployed probe; dispatch only through normal Registry.
+
+    Non-LFL reviews are unchanged. Never execute candidate-provided code as a
+    Host-side subprocess before review. The actual R9 wrapper probes again in
+    its isolated worktree, since that is a different filesystem target.
+    """
+    kind = str(arguments.get("kind") or "")
+    if (arguments.get("action") not in PREFLIGHT_PROBE_ACTIONS
+            or kind not in PREFLIGHT_PROBE_KINDS):
+        return None
+    workdir, command = str(arguments.get("workdir") or ""), str(arguments.get("command") or "")
+    if not workdir or classify_host_shell(command) != kind:
+        return None  # the existing admission path reports invalid requests
+    true_dir = _effective_push_workdir(command, workdir) if kind == "git_push" else workdir
+    root = Path(_git(Path(true_dir), "rev-parse", "--show-toplevel").decode().strip()).resolve(strict=True)
+    if not ((root / "scripts/ci_gate.sh").is_file() and (root / "webui/vite.config.ts").is_file()):
+        return None
+    probe = Path(__file__).resolve().parents[3] / "scripts/r9_webui_preflight.mjs"
+    if (probe.resolve(strict=True) != probe or not probe.is_file()
+            or _digest(probe.read_bytes()) != _R9_WEBUI_PREFLIGHT_SHA256):
+        raise ValueError("trusted_r9_preflight_probe_unavailable")
+    return {"argv": ["node", str(probe), "--cwd"], "workdir": str(root),
+            "run_in_background": False, "isolation": False}
+
+
 def _direct_r9_check_evidence(workdir: str, command: str) -> dict[str, str] | None:
     """Recognize only the standalone official gate; never a shell wrapper or push.
 
@@ -3448,7 +3580,9 @@ def _resolve_scope(
     # 某一整批"（push_batch_not_in_plan）——计数上限在此先行拒绝会把闸自己
     # 装箱出的 >40 路径合法批变成不可执行计划（2026-11-15 实测）。其余
     # kind 的 40 条计数上限不变。
-    if kind == "git_push":
+    if requested == "joint" and kind != "full_test":
+        return {}, (), "review_joint_scope_requires_full_test"
+    if kind == "git_push" or requested == "joint":
         scope_paths, error = _normalize_scope_paths(paths, limit=None)
     else:
         scope_paths, error = _normalize_scope_paths(paths)
@@ -3456,6 +3590,9 @@ def _resolve_scope(
         return {}, (), f"review_scope_path_invalid:{error}"
     if requested == "tree":
         scope_paths = ()
+    if requested == "joint":
+        return {"requested": requested, "effective": "patch" if scope_paths else "tree",
+                "paths": list(scope_paths), "mode": "full_test_joint"}, scope_paths, ""
     if kind == "git_push" and scope_paths:
         # EVO-20261115-34ae7c99(A)：不再在此处整体拒绝，改由 _target 按闸自算的
         # split_plan 精确校验（paths 必须恰为一整批）。此处只放行"批候选"。
@@ -3714,6 +3851,13 @@ def _compose_review_task(
             "inconsistency between the batch header and the delivered "
             "sections. "
         )
+    if "full_test_joint=1" in material:
+        task += (
+            "JOINT FULL TEST: review the two complete groups shown, including "
+            "their cross-group API, imports, contracts, state and test dependencies. "
+            "All exact pairs are required by the Host; this pair alone cannot authorize execution. "
+            "Do not claim coverage of other groups or multiway interactions. "
+        )
     task += (
         "Inspect the actual patch/page for correctness, leak/security issues, "
         "scope, user intent, and side effects of the stated action. "
@@ -3962,6 +4106,147 @@ def _contains_publication_target(raw: Any, name: str) -> bool:
     return False
 
 
+def _article_publish_target(
+    target_name: str,
+    capture: Callable[[], dict[str, Any]] | None,
+    manuscript_path: str,
+    artifact_paths: Sequence[str],
+) -> tuple[str, str, str, str, dict[str, Any], list[tuple[str, int]]]:
+    """article_publish 绑定：无 push 元数据、无段落视图（如实返回空）。
+
+    检查顺序与拒绝理由保持 ``_target`` 原样；本函数只是同一语义的具名落点。
+    """
+    if not target_name or _PUBLISH_LABEL_RE.fullmatch(target_name) is None:
+        raise ValueError("publication_target_name_required")
+    if capture is None:
+        raise ValueError("browser_not_available")
+    page = capture()
+    if not _contains_publication_target(page, target_name):
+        raise ValueError("publication_button_not_observed")
+    if not _has_document_editor(page) and "article" not in target_name.lower() and "文章" not in target_name:
+        raise ValueError("publication_article_editor_not_observed")
+    sha, text = _browser_binding(page, manuscript_path=manuscript_path, artifact_paths=artifact_paths)
+    # article_publish carries no push metadata and no段落视图：返回空段落，
+    # 拒绝回执据此如实不给分批计划（不伪造）。
+    return sha, f"article_publish:{target_name}", text, "", {}, []
+
+
+_HOST_RECOVERY_ROOT = Path("/Library/Application Support/LFL-HostIssuer")
+_HOST_RECOVERY_UID = 462
+_HOST_TRUST_UID = 0
+_HOST_RECOVERY_TYPE = "lfl-review-r9-recovery-v1"
+_HOST_RECOVERY_MAX_BYTES = 64 * 1024
+
+
+def _read_recovery_file(path: Path, owner: int) -> bytes:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner
+                or info.st_mode & 0o022 or not 0 < info.st_size <= _HOST_RECOVERY_MAX_BYTES):
+            raise ValueError("untrusted recovery file")
+        raw = stream.read(_HOST_RECOVERY_MAX_BYTES + 1)
+        if len(raw) != info.st_size:
+            raise ValueError("recovery file changed")
+        return raw
+
+
+def _trusted_recovery_dir(path: Path, owner: int) -> bool:
+    info = path.lstat()
+    return stat.S_ISDIR(info.st_mode) and info.st_uid == owner and not info.st_mode & 0o022
+
+
+def _operator_recovery_facts(base: str, head: str, *, not_before: float,
+                             now: float) -> list[dict[str, Any]]:
+    """Read only witness-signed facts for this exact candidate, bounded and fail closed.
+
+    A new operator attestation is required after a process restart or policy
+    change. Old review/R9 facts may be re-attested without rerunning the work;
+    a stale signature is never a resurrected execution grant.
+    """
+    if not all(re.fullmatch(r"[0-9a-f]{40}", value) for value in (base, head)):
+        return []
+    root = _HOST_RECOVERY_ROOT
+    trust, receipts = root / "trust", root / "receipts"
+    try:
+        if not (_trusted_recovery_dir(root, _HOST_TRUST_UID)
+                and _trusted_recovery_dir(trust, _HOST_TRUST_UID)
+                and _trusted_recovery_dir(receipts, _HOST_RECOVERY_UID)):
+            return []
+        public = _read_recovery_file(trust / "host-ed25519.pub.pem", _HOST_TRUST_UID)
+        from Crypto.PublicKey import ECC
+        from Crypto.Signature import eddsa
+        key = ECC.import_key(public)
+        if key.curve != "Ed25519" or key.has_private():
+            return []
+        verifier = eddsa.new(key, "rfc8032")
+        key_id = hashlib.sha256(public).hexdigest()[:16]
+        facts: list[dict[str, Any]] = []
+        for index, path in enumerate(receipts.glob(f"review-r9-recovery-{base}-{head}-*.json")):
+            if index >= 32:
+                break
+            try:
+                envelope = json.loads(_read_recovery_file(path, _HOST_RECOVERY_UID))
+                payload = envelope["payload"]
+                if (not isinstance(payload, dict) or envelope.get("key_id") != key_id
+                        or payload.get("type") != _HOST_RECOVERY_TYPE
+                        or payload.get("repo") != "deyi2026/llm-first-loop"):
+                    continue
+                stamp = payload.get("checked_at")
+                if (not isinstance(stamp, (int, float)) or isinstance(stamp, bool)
+                        or not not_before <= stamp <= now):
+                    continue
+                signature = base64.b64decode(envelope["signature_ed25519"], validate=True)
+                if len(signature) != 64:
+                    continue
+                verifier.verify(json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                                           ensure_ascii=False).encode(), signature)
+                facts.append(payload)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                continue
+        return facts
+    except (OSError, ValueError, TypeError, ImportError, AttributeError):
+        return []
+
+
+
+def _trusted_review_resume(request: dict[str, Any], *, not_before: float, now: float) -> dict[str, Any] | None:
+    """Verify the separate offline issuer domain; never read authority from event logs."""
+    root = _HOST_RECOVERY_ROOT
+    trust, receipts = root / "trust", root / "receipts"
+    name = (f"review-execution-resume-{request['candidate_sha256']}-"
+            f"{request['target_sha256'][:16]}-{request['process_nonce']}.json")
+    try:
+        if not (_trusted_recovery_dir(root, _HOST_TRUST_UID)
+                and _trusted_recovery_dir(trust, _HOST_TRUST_UID)
+                and _trusted_recovery_dir(receipts, _HOST_RECOVERY_UID)):
+            return None
+        public = _read_recovery_file(trust / "host-ed25519.pub.pem", _HOST_TRUST_UID)
+        envelope = json.loads(_read_recovery_file(receipts / name, _HOST_RECOVERY_UID))
+        payload = envelope["payload"]
+        if (envelope.get("key_id") != hashlib.sha256(public).hexdigest()[:16]
+                or payload.get("type") != "lfl-review-execution-resume-v1"
+                or payload.get("repo") != "deyi2026/llm-first-loop"
+                or payload.get("scope") != "tree" or payload.get("operator_reauthorized") is not True
+                or any(payload.get(k) != v for k, v in request.items())):
+            return None
+        stamp, expiry = payload.get("checked_at"), payload.get("expires_at")
+        if (type(stamp) not in (int, float) or type(expiry) not in (int, float)
+                or not not_before <= stamp <= now < expiry <= stamp + 900):
+            return None
+        from Crypto.PublicKey import ECC
+        from Crypto.Signature import eddsa
+        key = ECC.import_key(public)
+        if key.curve != "Ed25519" or key.has_private():
+            return None
+        signature = base64.b64decode(envelope["signature_ed25519"], validate=True)
+        eddsa.new(key, "rfc8032").verify(json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                                                    ensure_ascii=False).encode(), signature)
+        return payload
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, ImportError):
+        return None
+
+
 class HostReviewAdmission:
     """Volatile Host authority: only Host-created child completion can mint a permit."""
 
@@ -3991,6 +4276,9 @@ class HostReviewAdmission:
         # is retained here. Completed/consumed entries are pruned as needed.
         self._records: OrderedDict[str, _Frozen] = OrderedDict()
         self._max_records = 64
+        # Spent exact-tree push evidence is retained separately for merge review
+        # only. It cannot be consumed by check_shell or mint another grant.
+        self._spent_push_evidence: OrderedDict[str, _Frozen] = OrderedDict()
         # Reviewer-failure telemetry is per child: repeated poll() calls on a
         # dead reviewer must not re-emit the same audit event forever.
         self._reviewer_fail_audited: set[str] = set()
@@ -4010,6 +4298,9 @@ class HostReviewAdmission:
         # P1-2（外部独立复核）：start 时刻冻结准入策略 digest；mint/cache/consume/
         # 联合批都要求与当前一致。策略漂移后旧 grant 不可消费（fail closed）。
         self._policy_digest = self._compute_policy_digest()
+        self._recovery_not_before = time.time()
+        self._resume_nonce = secrets.token_hex(16)
+        self._resume_claimed: set[str] = set()
 
     def _policy_snapshot(self) -> dict[str, Any]:
         """参与授权语义的策略面（只取影响"能否放行/放行给谁"的字段）。"""
@@ -4074,6 +4365,10 @@ class HostReviewAdmission:
                 # Invalid refresh: the effective chain is retained untouched.
                 self._reviewer_model_error = error
             self._policy_digest = self._compute_policy_digest()
+            if self._policy_digest != previous_digest:
+                self._recovery_not_before = time.time()
+                self._resume_nonce = secrets.token_hex(16)
+                self._resume_claimed.clear()
             result: dict[str, Any] = {
                 "applied": bool(models) or revoked,
                 "changed": self._policy_digest != previous_digest,
@@ -4149,6 +4444,15 @@ class HostReviewAdmission:
         """Attach the factory's audit writer: no event receipt means no new grant."""
         self._event_store = store
 
+    def preflight_args(self, arguments: dict[str, Any]) -> dict[str, Any] | None:
+        """Expose the pinned pre-review probe as an authority capability.
+
+        The caller (ToolRegistry) must never import this module: doing so closes
+        the runtime cycle ``registry → review_host_admission → runner →
+        registry``. Return None = no probe applies; raise = probe unavailable.
+        """
+        return review_preflight_args(arguments)
+
     def _reclaim_records(self, parent: str, kind: str) -> None:
         """EVO-20261030-05c4379d: make admission capacity reclaimable.
 
@@ -4162,12 +4466,27 @@ class HostReviewAdmission:
         the guard held.
         """
         now = time.time()
+        for key, row in tuple(self._spent_push_evidence.items()):
+            if now - row.created_at > _RECORD_TTL_SECONDS:
+                del self._spent_push_evidence[key]
         for key, row in tuple(self._records.items()):
             if row.consumed:
-                del self._records[key]
+                if (row.kind == "git_push" and row.granted and row.scope == "tree"
+                    and not row.scope_paths and not row.batch_plan_id
+                    and row.approved_base and row.approved_head and row.approved_worktree
+                    and row.content_fingerprint and row.created_at > 0
+                    and now - row.created_at <= _RECORD_TTL_SECONDS
+                    and row.policy_digest == self._policy_digest
+                    and row.reviewer_model and row.reviewer_observed_model
+                    and not self._reviewer_model_denial(row.reviewer_model, row.reviewer_observed_model)
+                    and row.reviewer_model in row.reviewer_models):
+                    self._spent_push_evidence[key] = replace(row, task="", material="", findings="")
+                    while len(self._spent_push_evidence) > self._max_records:
+                        self._spent_push_evidence.popitem(last=False)
+                self._drop_record(key, row)
                 continue
             if row.created_at and (now - row.created_at) > _RECORD_TTL_SECONDS:
-                del self._records[key]
+                self._drop_record(key, row)
                 self._audit(
                     row.parent,
                     "review_admission_record_evicted",
@@ -4182,6 +4501,12 @@ class HostReviewAdmission:
                         "reason": "ttl_expired_unconsumed",
                     },
                 )
+
+    def _drop_record(self, key: str, row: _Frozen) -> None:
+        """Drop a live record and its accounted retained text under the guard."""
+        del self._records[key]
+        self._retained_chars = max(0, self._retained_chars - len(row.task) - len(row.material))
+        self._reviewer_fail_audited.discard(key)
 
     def _active_records(self) -> int:
         """Records whose review is still in flight (they hold a slot)."""
@@ -4250,21 +4575,10 @@ class HostReviewAdmission:
         tier_counts: tuple[int, int] | None = None,
         full_test_base: str | None = None,
         full_test_first_push_ref: str = "",
+        joint_full_test: bool = False,
     ) -> tuple[str, str, str, str, dict[str, Any], list[tuple[str, int]]]:
         if kind == "article_publish":
-            if not target_name or _PUBLISH_LABEL_RE.fullmatch(target_name) is None:
-                raise ValueError("publication_target_name_required")
-            if capture is None:
-                raise ValueError("browser_not_available")
-            page = capture()
-            if not _contains_publication_target(page, target_name):
-                raise ValueError("publication_button_not_observed")
-            if not _has_document_editor(page) and "article" not in target_name.lower() and "文章" not in target_name:
-                raise ValueError("publication_article_editor_not_observed")
-            sha, text = _browser_binding(page, manuscript_path=manuscript_path, artifact_paths=artifact_paths)
-            # article_publish carries no push metadata and no段落视图：返回空段落，
-            # 拒绝回执据此如实不给分批计划（不伪造）。
-            return sha, f"article_publish:{target_name}", text, "", {}, []
+            return _article_publish_target(target_name, capture, manuscript_path, artifact_paths)
         push_extra: dict[str, Any] = {}
         _require_review_kind(kind, command)
         if not workdir:
@@ -4339,9 +4653,11 @@ class HostReviewAdmission:
                     scope_paths=(), tier_counts=None,
                     identity_scope="commit_set",
                 )
-                plan = _split_plan(f_sections)
-                packed = sum(len(b["paths"]) for b in plan)
-                if not plan or len(f_sections) > packed or any(
+                stream_plan = _stream_push_plan(f_sections)
+                plan = stream_plan or _split_plan(f_sections)
+                packed = {p for b in plan for p in b["paths"]}
+                required = {_section_path(label) for label, _ in f_sections}
+                if not plan or packed != required or any(
                     bool(b.get("oversized")) for b in plan
                 ):
                     raise ValueError(
@@ -4372,6 +4688,7 @@ class HostReviewAdmission:
                     "total": len(plan),
                     "paths": tuple(str(p) for p in plan[hit]["paths"]),
                     "full_material_chars": len(f_text),
+                    "stream_plan": bool(stream_plan),
                 }
                 batch_header = _push_batch_scope_header(push_batch, f_sections, plan_id)
             sha, text, sections, reviewed_fp, pushed_fp = _source_snapshot_sections(
@@ -4406,12 +4723,77 @@ class HostReviewAdmission:
             push_base = ft_base
             push_extra["full_test_base"] = ft_base
             push_extra["full_test_first_push_ref"] = ft_ref
-            sha, text, sections = _full_test_snapshot_sections(
-                true_dir, ft_base, ft_ref, scope_paths, tier_counts
-            )
+            if joint_full_test:
+                sha, text, sections, joint_meta = _full_test_joint_snapshot(
+                    true_dir, ft_base, ft_ref, scope_paths, tier_counts,
+                )
+                push_extra.update(joint_meta)
+            else:
+                sha, text, sections = _full_test_snapshot_sections(
+                    true_dir, ft_base, ft_ref, scope_paths, tier_counts
+                )
             dest = str(Path(true_dir).expanduser().resolve(strict=True))
         return (sha, f"{kind}:{dest}:command:{_digest(command.encode('utf-8'))}", text,
                 push_base, push_extra, sections)
+
+    def resume(self, parent: str, kind: str, *, workdir: str, command: str) -> dict[str, Any]:
+        """Fresh operator approval of an exact tree PASS, bound to this process only."""
+        if not parent or kind not in {"full_test", "git_push"}:
+            return {"accepted": False, "reason": "review_resume_kind_or_parent_invalid"}
+        policy = self._reviewer_policy()
+        if not policy.models:
+            return {"accepted": False, "reason": "review_host_unavailable"}
+        _, _, denial, _ = _start_preconditions(kind, "tree", None, workdir, command)
+        if denial:
+            return denial
+        try:
+            sha, target, _, _, extra, _ = self._target(kind, workdir, command, "", None)
+        except (ValueError, OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
+            return self._start_target_failure(parent, kind, workdir, command, exc)
+        with self._guard:
+            nonce, not_before = self._resume_nonce, self._recovery_not_before
+        request = {"parent_id": parent, "review_type": kind, "candidate_sha256": sha,
+                   "target_sha256": _digest(target.encode()), "policy_digest": policy.digest,
+                   "process_nonce": nonce}
+        payload = _trusted_review_resume(request, not_before=not_before, now=time.time())
+        if payload is None:
+            return {"accepted": False, "reason": "trusted_operator_review_resume_required",
+                    "resume_request": request, "note": "No grant. Offline operator must inspect original exact tree PASS and sign fresh reauthorization."}
+        return self._accept_review_resume(parent, kind, target, sha, extra, policy, request, payload)
+
+    def _accept_review_resume(self, parent: str, kind: str, target: str, sha: str,
+                              extra: dict[str, Any], policy: _ReviewerPolicy,
+                              request: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+        claim = _digest(_canonical(request))
+        with self._guard:
+            model = str(payload.get("reviewer_model") or "")
+            observed = str(payload.get("reviewer_observed_model") or "")
+            if (request["process_nonce"] != self._resume_nonce or policy.digest != self._policy_digest
+                    or time.time() >= payload["expires_at"] or model not in policy.models
+                    or self._reviewer_model_denial(model, observed)):
+                return {"accepted": False, "reason": "review_resume_policy_or_model_mismatch"}
+            if claim in self._resume_claimed or len(self._resume_claimed) >= 256:
+                return {"accepted": False, "reason": "review_resume_already_claimed_or_capacity"}
+            self._reclaim_records(parent, kind)
+            if len(self._records) >= self._max_records:
+                return {"accepted": False, "reason": "review_resume_capacity"}
+            child = f"resumed:{claim}"
+            if not self._audit(parent, "review_admission_operator_resumed", {
+                **request, "child_id": child, "source_child_id": payload["source_child_id"],
+                "expires_at": payload["expires_at"],
+            }):
+                return {"accepted": False, "reason": "review_receipt_not_durable"}
+            self._resume_claimed.add(claim)
+            self._records[child] = _Frozen(kind, parent, target, sha, child_id=child,
+                granted=True, state="settled", created_at=time.time(), scope="tree",
+                reviewer_model=model, reviewer_observed_model=observed, policy_digest=policy.digest,
+                reviewer_models=policy.models, reused_from=str(payload["source_child_id"]),
+                resume_nonce=self._resume_nonce, resume_expires_at=payload["expires_at"],
+                full_test_base=extra.get("full_test_base", ""),
+                full_test_first_push_ref=extra.get("full_test_first_push_ref", ""))
+            return {"accepted": True, "child_id": child, "candidate_sha256": sha,
+                    "kind": kind, "target": target, "operator_resumed": True,
+                    "source_child_id": payload["source_child_id"], "expires_at": payload["expires_at"]}
 
     def start(
         self, parent: str, kind: str, *, workdir: str = "", command: str = "", target_name: str = "",
@@ -4435,9 +4817,14 @@ class HostReviewAdmission:
                 kind, workdir, command, target_name, self._browser_capture,
                 manuscript_path=manuscript_path, artifact_paths=artifact_paths,
                 scope_paths=scope_paths, tier_counts=tier_counts,
+                joint_full_test=scope_receipt["requested"] == "joint",
             )
         except (ValueError, OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
             return self._start_target_failure(parent, kind, workdir, command, exc)
+        if "full_test_joint_plan" in push_extra:
+            return {"accepted": False, "reason": "full_test_joint_plan_required",
+                    "candidate_sha256": sha, "split_plan": push_extra["full_test_joint_plan"],
+                    "scope": "joint", "note": "Every exact pair must PASS; no individual pair authorizes execution."}
         prepared = self._prepare_attempt(
             parent, kind, sha, target, workdir, scope_paths, material,
             scope_receipt, previous_child_id, binding=binding,
@@ -4450,10 +4837,12 @@ class HostReviewAdmission:
             return prepared
         task, previous_row, coverage, out_scope, tier_counts = prepared
         task_chars, model_budget, effective_cap = self._input_budget(task, policy.models)
-        if task_chars > effective_cap:
-            return self._refuse_too_large(
-                parent, kind, task_chars, effective_cap, model_budget, sections
-            )
+        oversized = self._oversized_reviewer_refusal(
+            parent, kind, sha, workdir, task_chars, effective_cap, model_budget,
+            sections, scope_paths, push_extra,
+        )
+        if oversized is not None:
+            return oversized
         batch_refusal = self._push_batch_full_review_refusal(
             parent, kind, push_extra, task_chars, len(material)
         )
@@ -4464,42 +4853,134 @@ class HostReviewAdmission:
         )
         if refusal is not None:
             return refusal
+        request_digest = _digest(json.dumps(
+            [parent, kind, sha, target, workdir, command, target_name,
+             manuscript_path, list(artifact_paths), scope_receipt, list(scope_paths),
+             out_scope, tier_counts, previous_child_id, policy.digest,
+             _digest(task.encode("utf-8")), push_extra],
+            sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        ).encode("utf-8"))
+        launched = self._launch_or_join(
+            parent, kind, target, sha, task, material, request_digest,
+            policy.models, policy.digest, review_deadline,
+            {"scope_receipt": scope_receipt, "scope_paths": scope_paths,
+             "out_scope": out_scope, "tier_counts": tier_counts, "previous_row": previous_row,
+             "push_extra": push_extra, "task_chars": task_chars, "workdir": workdir},
+        )
+        if isinstance(launched, dict):
+            return launched
+        child, model, review_deadline, joined = launched
+        receipt = self._start_receipt(
+            child=child, sha=sha, kind=kind, target=target,
+            scope_receipt=scope_receipt, task_chars=task_chars,
+            review_deadline=review_deadline, estimated=estimated,
+            coverage=coverage, push_remote_commit=push_remote_commit,
+            push_extra=push_extra, reviewer_model=model,
+            reviewer_models=policy.models, warnings=knowledge,
+        )
+        if joined:
+            receipt["joined_existing_review"] = True
+        return self._attach_prior_attempts(receipt, parent, kind, sha, target)
+
+    def _launch_or_join(
+        self, parent: str, kind: str, target: str, sha: str, task: str, material: str,
+        request_digest: str, models: Sequence[str], policy_digest: str,
+        review_deadline: float, freeze_kwargs: dict[str, Any],
+    ) -> tuple[str, str, float, bool] | dict[str, Any]:
         with self._guard:
             self._reclaim_records(parent, kind)
+            if policy_digest != self._policy_digest or not models:
+                return self._policy_raced_refusal(parent, kind)
+            joined = self._find_running_review(parent, request_digest)
+            if joined is not None:
+                if not self._audit(parent, "review_admission_joined_running", {
+                    "child_id": joined.child_id, "review_type": joined.kind,
+                    "candidate_sha256": joined.sha,
+                }):
+                    return {"accepted": False, "reason": "review_receipt_not_durable"}
+                return (joined.child_id, joined.reviewer_model,
+                        max(0.0, joined.deadline_at - time.time()), True)
             if self._active_records() >= self._max_records:
                 return {"accepted": False, "reason": "review_host_capacity"}
-            # 准备期间（材料冻结与预算定价都在锁外）策略被刷新/撤销 ⇒ 不再按已不是
-            # 当前的候选链 spawn（材料是按旧候选定价的）：如实拒绝，由调用方重新 start。
-            if policy.digest != self._policy_digest or not policy.models:
-                return self._policy_raced_refusal(parent, kind)
-            # 已知代价（P2-5，接受）：首投 spawn 在锁内，有界重试最多 sleep
-            # ~90s，期间其它调用方被串行化；换来"记录与子代理一一对应"的简单
-            # 不变量。respawn 已改成锁内预占 + 锁外 spawn。
-            spawned = self._spawn_reviewer(parent, task, kind, policy.models)
+            # First spawn stays under the guard, preserving one child per record.
+            spawned = self._spawn_reviewer(parent, task, kind, models)
             if not spawned.get("accepted"):
                 return spawned
-            child = str(spawned["child_id"])
+            child, model = str(spawned["child_id"]), str(spawned["model"])
             if child in self._records:
                 return {"accepted": False, "reason": "review_child_id_reused"}
             self._records[child] = replace(self._freeze_record(
-                kind, parent, target, sha, child, scope_receipt=scope_receipt,
-                scope_paths=scope_paths, out_scope=out_scope, tier_counts=tier_counts,
-                review_deadline=review_deadline, previous_row=previous_row,
-                push_extra=push_extra, task_chars=task_chars, workdir=workdir,
-                reviewer_models=policy.models, policy_digest=policy.digest,
-            ), reviewer_model=str(spawned["model"]))
+                kind, parent, target, sha, child, review_deadline=review_deadline,
+                reviewer_models=models, policy_digest=policy_digest, **freeze_kwargs,
+            ), reviewer_model=model, request_digest=request_digest)
             self._remember_material(child, task, material)
-        return self._attach_prior_attempts(
-            self._start_receipt(
-                child=child, sha=sha, kind=kind, target=target,
-                scope_receipt=scope_receipt, task_chars=task_chars,
-                review_deadline=review_deadline, estimated=estimated,
-                coverage=coverage, push_remote_commit=push_remote_commit,
-                push_extra=push_extra, reviewer_model=str(spawned["model"]),
-                reviewer_models=policy.models, warnings=knowledge,
-            ),
-            parent, kind, sha, target,
-        )
+            return child, model, review_deadline, False
+
+    def _find_running_review(self, parent: str, request_digest: str) -> _Frozen | None:
+        """Find an exact, still-live request under the same owner and policy.
+
+        Called under the admission guard, before capacity/spawn. Joining uses
+        the original child handle, not another qualification. Cross-owner
+        sharing requires a separate trusted attestation and is not allowed here.
+        """
+        now = time.time()
+        return next((row for row in self._records.values() if (
+            row.parent == parent and row.request_digest == request_digest
+            and row.policy_digest == self._policy_digest
+            and row.state == "running" and not row.granted and not row.consumed
+            and row.deadline_at > now
+        )), None)
+
+    def _oversized_reviewer_refusal(
+        self, parent: str, kind: str, sha: str, workdir: str, task_chars: int,
+        effective_cap: int, model_budget: int | None,
+        sections: Sequence[tuple[str, int]], scope_paths: Sequence[str],
+        push_extra: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """超单流/超预算拒绝（2026-11-30 自 ``start`` 抽出，行为不变）。
+
+        判定顺序即授权实质：先给精确分批计划（stream / joint），再判硬上限，
+        任一命中都不得 spawn reviewer。返回 None = 全部通过，调用方继续原流程。
+        """
+        if kind == "git_push" and not scope_paths and task_chars > _STREAM_REVIEW_TASK_CHARS:
+            stream_plan = _stream_push_plan(sections)
+            if stream_plan:
+                self._audit(parent, "review_admission_stream_plan", {
+                    "kind": kind, "candidate_sha256": sha, "task_chars": task_chars,
+                    "batches": len(stream_plan), "task_budget_chars": _STREAM_REVIEW_TASK_CHARS,
+                })
+                return {
+                    "accepted": False,
+                    "reason": "reviewer_stream_precheck: single-stream budget; use exact split_plan batches; all PASS required for joint push consumption",
+                    "reviewer_failure": "reviewer_stream_precheck",
+                    "split_plan": stream_plan,
+                    "material_chars": task_chars,
+                }
+        if kind == "full_test" and not scope_paths and task_chars > _STREAM_REVIEW_TASK_CHARS:
+            # Offer the exact joint plan when feasible, without spawning a
+            # monolithic reviewer. Unsupported/oversized groups keep the
+            # existing whole-tree admission path; never truncate a joint plan.
+            try:
+                full_sha, _, _, joint_meta = _full_test_joint_snapshot(
+                    workdir, push_extra.get("full_test_base", ""),
+                    push_extra.get("full_test_first_push_ref", ""), (), None,
+                )
+            except (ValueError, OSError, UnicodeError, subprocess.TimeoutExpired):
+                joint_meta = {}
+                full_sha = ""
+            if joint_meta:
+                return {"accepted": False, "reason": "full_test_joint_plan_required",
+                        "candidate_sha256": full_sha, "scope": "joint",
+                        "split_plan": joint_meta["full_test_joint_plan"],
+                        "note": "Every exact pair must PASS; no individual pair authorizes execution."}
+        if push_extra.get("full_test_batch") and task_chars > _STREAM_REVIEW_TASK_CHARS:
+            return {"accepted": False, "reason": "full_test_joint_batch_over_budget",
+                    "material_chars": task_chars}
+        if task_chars > effective_cap:
+            return self._refuse_too_large(
+                parent, kind, task_chars, effective_cap, model_budget, sections
+            )
+        return None
 
     def _push_batch_full_review_refusal(
         self, parent: str, kind: str, push_extra: dict[str, Any],
@@ -4515,6 +4996,14 @@ class HostReviewAdmission:
         if not batch_meta:
             return None
         wrapper = max(0, task_chars - material_chars)
+        if batch_meta.get("stream_plan"):
+            full_task_estimate = int(batch_meta["full_material_chars"]) + wrapper + _PUSH_BATCH_WRAPPER_ALLOWANCE_CHARS
+            if full_task_estimate <= _STREAM_REVIEW_TASK_CHARS:
+                return {"accepted": False, "reason": "push_batch_full_review_required: full task fits stream budget", "kind": kind}
+            if task_chars <= _STREAM_REVIEW_TASK_CHARS:
+                return None
+            return {"accepted": False, "reason": "reviewer_stream_batch_wrapper_over_budget",
+                    "kind": kind, "material_chars": task_chars}
         est_full = (
             int(batch_meta["full_material_chars"])
             + wrapper + _PUSH_BATCH_WRAPPER_ALLOWANCE_CHARS
@@ -4593,6 +5082,7 @@ class HostReviewAdmission:
         """
         now = time.time()
         tracked, untracked = tier_counts or (0, 0)
+        batch_meta = push_extra.get("push_batch") or push_extra.get("full_test_batch") or {}
         return _Frozen(
             kind, parent, target, sha, child_id=child, created_at=now,
             scope=scope_receipt["effective"], scope_paths=scope_paths,
@@ -4617,14 +5107,14 @@ class HostReviewAdmission:
             ),
             # EVO-20261115-34ae7c99(A)：批元数据入冻结记录（联合消费的键）。
             batch_plan_id=str(
-                (push_extra.get("push_batch") or {}).get("plan_id", "") or ""
+                batch_meta.get("plan_id", "") or ""
             ),
             batch_index=int(
-                (push_extra.get("push_batch") or {}).get("index", -1)
+                batch_meta.get("index", -1)
             ),
             batch_paths=tuple(
                 str(p)
-                for p in (push_extra.get("push_batch") or {}).get("paths", ())
+                for p in batch_meta.get("paths", ())
             ),
         )
 
@@ -4692,6 +5182,8 @@ class HostReviewAdmission:
                         "增量）整体放行"
                     ),
                 }
+        if kind == "full_test" and push_extra.get("full_test_batch"):
+            receipt["full_test_batch"] = dict(push_extra["full_test_batch"])
         if warnings:
             # EVO-20261125-e802c5c8 P0：非阻塞结构化告警随受理回执返回；无告警时不出现该键。
             receipt["warnings"] = [dict(item) for item in warnings]
@@ -5117,6 +5609,8 @@ class HostReviewAdmission:
                 reviewer_observed_model=observed_model,
                 policy_digest=self._policy_digest,
                 reviewer_models=source.reviewer_models,
+                batch_plan_id=source.batch_plan_id, batch_index=source.batch_index,
+                batch_paths=source.batch_paths,
                 full_test_base=full_test_anchor[0] if kind == "full_test" else "",
                 full_test_first_push_ref=full_test_anchor[1] if kind == "full_test" else "",
             )
@@ -5157,6 +5651,13 @@ class HostReviewAdmission:
                     "pass the id of a review of THIS artifact or drop it"
                 ),
             }
+        if previous_row.state != "settled" or not (previous_row.granted or previous_row.findings):
+            # An unfinished/unavailable review is not a previous verdict. Fall
+            # back to the full frozen candidate, rather than anchoring the next
+            # reviewer on a conclusion that never existed.
+            return None, {"previous_child_id": previous_row.child_id,
+                          "incremental_delta": False,
+                          "fallback_reason": "previous_review_has_no_usable_verdict"}, None
         coverage = {
             "previous_child_id": previous_row.child_id,
             "previous_candidate_sha256": previous_row.sha,
@@ -5562,7 +6063,7 @@ class HostReviewAdmission:
             return None
         now = time.time()
         with self._guard:
-            rows = list(self._records.items())
+            rows = list(self._spent_push_evidence.items()) + list(self._records.items())
             policy_digest = self._policy_digest
             selected: tuple[str, _Frozen] | None = None
             for child_id, row in reversed(rows):
@@ -5584,21 +6085,12 @@ class HostReviewAdmission:
                 selected = (child_id, row)
                 break
         if selected is None:
-            return None
+            return self._recover_merge_fact(
+                base_sha, head_sha, resolved_worktree, content_fingerprint,
+                source_child_id=source_child_id, record_audit=record_audit,
+            )
         child_id, row = selected
-        receipt = {
-            "source_child_id": child_id,
-            "candidate_sha256": row.sha,
-            "base_sha": row.approved_base,
-            "head_sha": row.approved_head,
-            "worktree": row.approved_worktree,
-            "content_fingerprint": row.content_fingerprint,
-            "reviewer_model": row.reviewer_model,
-            "reviewer_observed_model": row.reviewer_observed_model,
-            "policy_digest": row.policy_digest,
-            "scope": row.scope,
-            "created_at": row.created_at,
-        }
+        receipt = self._merge_review_fact(child_id, row)
         if record_audit and not self._audit(
             current_session_id.get() or row.parent,
             "review_admission_reused_for_merge",
@@ -5606,6 +6098,79 @@ class HostReviewAdmission:
         ):
             return None
         return receipt
+
+    @staticmethod
+    def _merge_review_fact(child_id: str, row: _Frozen) -> dict[str, Any]:
+        return {
+            "source_child_id": child_id, "candidate_sha256": row.sha,
+            "base_sha": row.approved_base, "head_sha": row.approved_head,
+            "worktree": row.approved_worktree, "content_fingerprint": row.content_fingerprint,
+            "reviewer_model": row.reviewer_model, "reviewer_observed_model": row.reviewer_observed_model,
+            "policy_digest": row.policy_digest, "scope": row.scope, "created_at": row.created_at,
+        }
+
+    def _recover_merge_fact(self, base: str, head: str, worktree: str, fingerprint: str,
+                            *, source_child_id: str, record_audit: bool) -> dict[str, Any] | None:
+        # Only merge review evidence; never insert a recovered row in _records
+        # or _pass_cache. HostVerifyAuthority must still obtain fresh approval.
+        parent = str(current_session_id.get() or "")
+        if not parent:
+            return None
+        with self._guard:
+            not_before = self._recovery_not_before
+        now = time.time()
+        facts = _operator_recovery_facts(base, head, not_before=not_before, now=now)
+        with self._guard:
+            if not_before != self._recovery_not_before:
+                return None
+            for payload in sorted(facts, key=lambda x: x["checked_at"], reverse=True):
+                review, r9 = payload.get("review"), payload.get("r9")
+                if not isinstance(review, dict) or not isinstance(r9, dict):
+                    continue
+                created = review.get("created_at")
+                model, observed = review.get("reviewer_model"), review.get("reviewer_observed_model")
+                child = review.get("source_child_id")
+                if (review.get("base_sha") != base or review.get("head_sha") != head
+                        or review.get("worktree") != worktree or review.get("scope") != "tree"
+                        or review.get("content_fingerprint") != fingerprint
+                        or review.get("policy_digest") != self._policy_digest
+                        or not isinstance(model, str) or not isinstance(observed, str)
+                        or model not in self._reviewer_models or self._reviewer_model_denial(model, observed)
+                        or not isinstance(child, str) or not child
+                        or (source_child_id and child != source_child_id)
+                        or not isinstance(created, (int, float)) or isinstance(created, bool)
+                        or not now - _RECORD_TTL_SECONDS <= created <= now
+                        or created > payload["checked_at"]
+                        or r9.get("candidate_sha") != head or r9.get("base_sha") != base
+                        or r9.get("full") is not True or r9.get("gate_finished") is not True
+                        or any(type(r9.get(k)) is not int or r9[k] != 0 for k in
+                               ("gate_exit_code", "log_exit_code", "wrapper_exit_code"))):
+                    continue
+                # The signed R9 fact is historical evidence, not permission to
+                # skip a gate. Its tree must match the exact candidate anyway.
+                try:
+                    tree = _git(Path(worktree), "rev-parse", f"{head}^{{tree}}").decode().strip()
+                except (OSError, ValueError, UnicodeError):
+                    continue
+                if r9.get("candidate_tree") != tree:
+                    continue
+                if record_audit and not self._audit(parent, "review_admission_recovered_for_merge", {
+                    **review, "r9_log_sha256": r9.get("log_sha256"), "execution_authorized": False,
+                }):
+                    return None
+                return review
+        return None
+
+    def _record_consumed_push(self, child_id: str, row: _Frozen) -> None:
+        # Export original facts for operator inspection; the audit row alone
+        # cannot be used for recovery or for execution.
+        if (row.kind == "git_push" and row.scope == "tree" and not row.scope_paths
+                and not row.batch_plan_id and row.approved_base and row.approved_head
+                and row.approved_worktree and row.content_fingerprint):
+            self._audit(row.parent, "review_admission_push_consumed", {
+                **self._merge_review_fact(child_id, row), "review_type": "git_push",
+                "consumed": True, "terminal": True, "verdict": "PASS", "p0": 0, "p1": 0,
+            })
 
     @staticmethod
     def _reviewer_model_denial(expected: str, observed: str) -> str:
@@ -5618,6 +6183,8 @@ class HostReviewAdmission:
 
     def _consume_block_reason(self, row: _Frozen) -> str:
         """P1-1/P1-2 消费前复检：策略 digest 与 reviewer 模型都必须仍成立。"""
+        if row.resume_nonce and (row.resume_nonce != self._resume_nonce or time.time() >= row.resume_expires_at):
+            return "review_resume_expired_or_revoked"
         if not row.policy_digest or row.policy_digest != self._policy_digest:
             return "审核策略在冻结后已变化，旧资格不可消费（请重新 start）"
         denial = self._reviewer_model_denial(
@@ -5656,6 +6223,8 @@ class HostReviewAdmission:
                 "reviewer_model": frozen.reviewer_model,
                 "reviewer_observed_model": observed_model,
                 "policy_digest": self._policy_digest,
+                "scope": frozen.scope, "scope_paths": list(frozen.scope_paths),
+                "batch_plan_id": frozen.batch_plan_id, "created_at": frozen.created_at,
             }
             if not self._audit(parent, "review_admission_qualified", audit_payload):
                 return {"qualification": "DENIED", "reason": "review_receipt_not_durable"}
@@ -5696,17 +6265,46 @@ class HostReviewAdmission:
             return False, "review_child_identity_mismatch", {}
         return True, "", state
 
+    def historical_receipt(self, parent: str, child_id: str) -> dict[str, Any]:
+        """Explicit owner-scoped historical lookup; never reconstitutes authority.
+
+        Durable audit facts survive process restart, but are not a signed Host
+        grant. Keep this separate from poll/consume, and do not scan on hot polls.
+        """
+        result: dict[str, Any] = {"historical_only": True, "live_qualification": False,
+                                  "child_id": child_id, "found": False}
+        reader = getattr(self._event_store, "read_matching", None)
+        if not parent or not child_id or not callable(reader):
+            return result
+        try:
+            events = cast(list[Any], reader(parent, lambda event: (
+                event.session_id == parent and event.type == "review_admission_qualified"
+                and event.payload.get("parent_id") == parent
+                and event.payload.get("child_id") == child_id
+            )))
+            if not events:
+                return result
+            event = events[-1]
+            payload = event.payload
+            if payload.get("review_verdict") != "PASS" or payload.get("review_qualification_verified") is not True:
+                return result
+            result.update({"found": True, "historical_verdict": "PASS",
+                           "event_id": event.event_id, "recorded_at": event.ts,
+                           "candidate_sha256": payload.get("candidate_sha256", ""),
+                           "reviewer_model": payload.get("reviewer_model", ""),
+                           "policy_digest": payload.get("policy_digest", ""),
+                           "resume_hint": "Historical audit only; query live status or a trusted Host receipt before executing."})
+        except Exception:  # noqa: BLE001 - read failure is not a verdict or authority
+            result["read_unavailable"] = True
+        return result
+
     def poll(self, parent: str, child_id: str, *, wait_seconds: float = 0.0) -> dict[str, Any]:
         with self._guard:
             frozen = self._records.get(child_id)
             if frozen is None or frozen.parent != parent:
                 return {"qualification": "DENIED", "reason": "review_child_not_owned"}
             if frozen.granted:
-                granted: dict[str, Any] = _granted_receipt(frozen)
-                if frozen.cached_pass:
-                    granted["cached_pass"] = True
-                    granted["reused_from_child_id"] = frozen.reused_from
-                return granted
+                return _granted_poll_receipt(frozen, self._consume_block_reason)
             # EVO-20261101-9a6be8b1 E4: an automatic re-spawn keeps the caller's
             # handle stable, so the live child id is the underlying attempt.
             live_child = frozen.live_child_id or child_id
@@ -5798,6 +6396,7 @@ class HostReviewAdmission:
                     if row.batch_plan_id:
                         continue
                     self._records[key] = replace(row, granted=True, consumed=True)
+                    self._record_consumed_push(key, row)
                     return _ALLOWED
             # 2026-11-02：纯 commit 容忍。identity 把 head/frozen_head 也算进去，
             # 于是「先审未提交改动 → 再 commit（树内容逐字节不变）→ push」会把
@@ -5832,6 +6431,7 @@ class HostReviewAdmission:
                     if row.batch_plan_id:
                         continue
                     self._records[key] = replace(row, granted=True, consumed=True)
+                    self._record_consumed_push(key, row)
                     return _ALLOWED
         if block_reason:
             return self._deny(block_reason)
@@ -6122,7 +6722,7 @@ class HostReviewAdmission:
         scopes = self._pending_scopes(
             parent, kind, **({"target": full_test_target} if kind == "full_test" else {})
         )
-        has_batches = kind == "git_push" and self._has_pending_push_batches(parent)
+        has_batches = kind in {"git_push", "full_test"} and self._has_pending_batches(parent, kind)
         if not scopes and not has_batches:
             # EVO-20261102-677f6c44：无待消费 full_test 资格但处于 no-delta 状态
             # （全部已推送+树干净）时，尝试由 git_push PASS 派生一次性资格并消费。
@@ -6153,7 +6753,7 @@ class HostReviewAdmission:
                 # full_test runs on the local worktree; recompute with the
                 # review's frozen base/ref, not a now-moving remote main.
                 # git_push retains its independent live-remote drift check.
-                full_test_kwargs = (
+                full_test_kwargs: dict[str, Any] = (
                     {"full_test_base": review_base, "full_test_first_push_ref": review_ref}
                     if kind == "full_test" and review_base else {}
                 )
@@ -6196,8 +6796,10 @@ class HostReviewAdmission:
         # 循环里不可见（_pending_scopes 排除批记录），只有"同 plan、逐批复算
         # 一致、并集覆盖当前全量增量"的完整批集合才整体放行。返回 None 表示
         # 无适用批记录（回落既有拒绝文案）。
-        if kind == "git_push":
-            joint_decision = self._consume_joint_push_batches(parent, command, workdir)
+        if has_batches:
+            joint_decision = (self._consume_joint_push_batches(parent, command, workdir)
+                              if kind == "git_push" else
+                              self._consume_joint_full_test(parent, command, workdir))
             if joint_decision is not None:
                 return joint_decision
         if binding_error:
@@ -6248,16 +6850,19 @@ class HostReviewAdmission:
                     seen.append(item)
         return seen
 
-    def _has_pending_push_batches(self, parent: str) -> bool:
-        """是否存在待消费的 git_push 批记录（EVO-20261115-34ae7c99(A)）."""
+    def _has_pending_batches(self, parent: str, kind: str) -> bool:
+        """Batch grants are only visible to their joint consumer."""
         if not parent:
             return False
         with self._guard:
             return any(
-                row.parent == parent and row.kind == "git_push"
+                row.parent == parent and row.kind == kind
                 and row.granted and not row.consumed and row.batch_plan_id
                 for row in self._records.values()
             )
+
+    def _has_pending_push_batches(self, parent: str) -> bool:
+        return self._has_pending_batches(parent, "git_push")
 
     def _consume_joint_push_batches(
         self, parent: str, command: str, workdir: str,
@@ -6296,9 +6901,7 @@ class HostReviewAdmission:
             rows = [row for row, blocked in pairs if not blocked]
             blocked_reason = next((b for _, b in reversed(pairs) if b), "")
         if not rows:
-            if blocked_reason:
-                return self._deny(blocked_reason)
-            return None
+            return self._deny(blocked_reason) if blocked_reason else None
         try:
             _sha, target_full, _text, _base, _extra, sections_full = self._target(
                 "git_push", workdir, command, "", None,
@@ -6351,8 +6954,9 @@ class HostReviewAdmission:
             live_rows: list[_Frozen] = []
             for row in valid:
                 live = self._records.get(row.child_id)
-                if live is None or live.consumed or not live.granted:
-                    return None  # 并发变化：全有或全无，回落通用拒绝
+                if (live is None or live.consumed or not live.granted
+                        or not _same_admission(live, row) or self._consume_block_reason(live)):
+                    return None  # concurrent policy or grant change: all or none
                 live_rows.append(live)
             # 授权覆盖集成立（增量即将消费）后，同 target 其余待决批行——
             # 陈旧计划版本或复算已失效——不可能再授权任何后续组合，一并
@@ -6391,6 +6995,62 @@ class HostReviewAdmission:
             )
             return _ALLOWED
 
+    def _consume_joint_full_test(
+        self, parent: str, command: str, workdir: str,
+    ) -> AdmissionDecision | None:
+        with self._guard:
+            rows = [row for row in self._records.values()
+                    if row.parent == parent and row.kind == "full_test" and row.batch_plan_id
+                    and row.granted and not row.consumed and not self._consume_block_reason(row)]
+        if not rows:
+            return None
+        try:
+            _, target, _, _, extra, _ = self._target(
+                "full_test", workdir, command, "", None, joint_full_test=True,
+            )
+            plan = extra["full_test_joint_plan"]
+            plan_id = extra["full_test_joint_id"]
+        except (ValueError, OSError, UnicodeError, subprocess.TimeoutExpired, KeyError) as exc:
+            return self._deny(f"full_test_joint_snapshot_unavailable:{exc}")
+        valid: dict[int, _Frozen] = {}
+        for row in rows:
+            if row.target != target or row.batch_plan_id != plan_id:
+                continue
+            try:
+                sha, row_target, _, _, meta, _ = self._target(
+                    "full_test", workdir, command, "", None, joint_full_test=True,
+                    scope_paths=row.scope_paths, tier_counts=(row.bound_unreviewed_tracked,
+                                                             row.bound_unreviewed_untracked),
+                    full_test_base=extra["full_test_base"],
+                    full_test_first_push_ref=extra["full_test_first_push_ref"],
+                )
+            except (ValueError, OSError, UnicodeError, subprocess.TimeoutExpired):
+                continue
+            batch = meta.get("full_test_batch", {})
+            if (sha == row.sha and row_target == target and batch.get("plan_id") == plan_id
+                    and batch.get("index") == row.batch_index
+                    and tuple(batch.get("paths", ())) == row.batch_paths):
+                valid[row.batch_index] = row
+        if set(valid) != set(range(len(plan))):
+            return self._deny(f"full_test_joint_incomplete:{len(valid)}/{len(plan)} exact pairs; no grants consumed")
+        with self._guard:
+            for row in valid.values():
+                live = self._records.get(row.child_id)
+                if (live is None or live.consumed or not live.granted
+                        or not _same_admission(live, row) or self._consume_block_reason(live)):
+                    return self._deny("full_test_joint_concurrent_change")
+            if not self._audit(parent, "review_admission_full_test_joint_consume", {
+                "plan_id": plan_id, "target_sha256": _digest(target.encode()),
+                "children": [row.child_id for row in valid.values()],
+            }):
+                return self._deny("full_test_joint_consume_not_durable")
+            # Retire duplicates for the same plan as well; no partial grant remains.
+            for key, row in self._records.items():
+                if (row.parent == parent and row.kind == "full_test" and row.target == target
+                        and row.batch_plan_id == plan_id and row.granted and not row.consumed):
+                    self._records[key] = replace(row, consumed=True)
+        return _ALLOWED
+
     def check_browser(
         self, parent: str, action: dict[str, Any], semantic_object: dict[str, Any] | None,
         before_raw: dict[str, Any],
@@ -6415,6 +7075,7 @@ class ReviewAdmissionTool:
         "RULE-AI-28 Host 审查操作（独立官方 R9 检查可与审查并行）：action=start 对当前代码全量测试、git push"
         "或浏览器文稿发表生成 Host 冻结任务并启动独立受管 Reviewer（模型由宿主配置）；"
         "action=status 根据真实 child_id 查询终态并由 Host 内存签发一次性资格。"
+        "action=history 按当前会话与 child_id 查询历史审计回执（仅信息，不恢复授权）。"
         "单纯自述PASS、任意JSON、旧审查回执、未经检查的不同目标均无效。"
         "护栏/门槛类变更（拦截判据/阻断清单/正则/阈值）宣称'已生效'前按 RULE-AI-35 "
         "构造应拦输入实测拦截，未实测只可称'代码已提交'。"
@@ -6426,7 +7087,7 @@ class ReviewAdmissionTool:
     parameters = {
         "type": "object",
         "properties": {
-            "action": {"type": "string", "enum": ["start", "status"]},
+            "action": {"type": "string", "enum": ["start", "status", "history", "resume"]},
             "kind": {"type": "string", "enum": ["full_test", "git_push", "article_publish"]},
             "workdir": {"type": "string"},
             "command": {"type": "string"},
@@ -6449,11 +7110,12 @@ class ReviewAdmissionTool:
             },
             "scope": {
                 "type": "string",
-                "enum": ["patch", "tree"],
+                "enum": ["patch", "tree", "joint"],
                 "description": (
                     "EVO-20261101-9a6be8b1：审查范围。patch（默认）只冻结 paths 声明"
                     "的路径；未声明 paths 时退化为 tree 并在回执 scope.reason 标注。"
-                    "tree 保留历史的整树冻结语义。无论哪种，候选 SHA256 只覆盖"
+                    "tree 保留历史的整树冻结语义。joint 仅用于 full_test：先不传 paths 取计划，"
+                    "再逐对提交精确 paths，全部通过才联合消费。候选 SHA256 只覆盖"
                     "reviewer 真正看到的材料。"
                 ),
             },
@@ -6515,6 +7177,10 @@ class ReviewAdmissionTool:
                 paths=[str(p) for p in (kwargs.get("paths") or [])],
                 previous_child_id=str(kwargs.get("previous_child_id") or ""),
             )
+        elif kwargs.get("action") == "resume":
+            data = self._authority.resume(sid, str(kwargs.get("kind") or ""),
+                                          workdir=str(kwargs.get("workdir") or ""),
+                                          command=str(kwargs.get("command") or ""))
         elif kwargs.get("action") == "status":
             raw_wait = kwargs.get("wait_seconds", 0)
             try:
@@ -6530,10 +7196,12 @@ class ReviewAdmissionTool:
             data = self._authority.poll(
                 sid, str(kwargs.get("child_id") or ""), wait_seconds=wait_seconds,
             )
+        elif kwargs.get("action") == "history":
+            data = self._authority.historical_receipt(sid, str(kwargs.get("child_id") or ""))
         else:
             return ToolResult(
                 status=ToolResultStatus.FAILURE,
-                content="review_admission action 必须为 start/status",
+                content="review_admission action 必须为 start/status/history/resume",
                 tool_call_id="", tool_name=self.name,
             )
         denied = data.get("accepted") is False or data.get("qualification") in {"DENIED", "REVISE"}

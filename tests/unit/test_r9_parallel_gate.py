@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import json
 import os
 import select
 import shutil
@@ -28,7 +30,7 @@ def checkouts(tmp_path: Path):
     _git(repo, "config", "user.email", "test@example.invalid")
     scripts = repo / "scripts"
     scripts.mkdir()
-    for name in ("r9_commit.sh", "r9_probe_cleanup.sh"):
+    for name in ("r9_commit.sh", "r9_probe_cleanup.sh", "r9_webui_preflight.mjs"):
         shutil.copy2(ROOT / "scripts" / name, scripts / name)
     for name in ("r9_commit_check.sh", "git_security_scan.sh"):
         (scripts / name).write_text("#!/bin/bash\nexit 0\n")
@@ -94,6 +96,28 @@ def test_two_worktrees_gate_concurrently_then_commit(checkouts, tmp_path):
         assert _git(second, "rev-list", "--count", "HEAD") == "2"
         assert "gate-live-a" in (tmp_path / "a.receipt").read_text()
         assert "gate-live-b" in (tmp_path / "b.receipt").read_text()
+        for checkout, case in ((first, "a"), (second, "b")):
+            metadata = json.loads((Path(_git(checkout, "rev-parse", "--absolute-git-dir")) /
+                                   "r9_gate_last.json").read_text())
+            assert metadata["authority"] == "local_observation_only"
+            assert metadata["candidate_sha"] == _git(checkout, "rev-parse", "HEAD")
+            assert metadata["candidate_tree"] == _git(checkout, "rev-parse", "HEAD^{tree}")
+            assert metadata["base_sha"] == _git(checkout, "rev-parse", "HEAD^")
+            assert metadata["gate_finished"] and metadata["gate_exit_code"] == 0
+            assert metadata["wrapper_exit_code"] == 0
+            assert metadata["log_sha256"] == hashlib.sha256((tmp_path / f"{case}.receipt").read_bytes()).hexdigest()
+            exact_log = Path(metadata["log_path"])
+            assert exact_log.read_bytes() == (tmp_path / f"{case}.receipt").read_bytes()
+            assert exact_log.parent.parent.name == metadata["candidate_sha"]
+            assert json.loads(Path(metadata["receipt_path"]).read_text()) == metadata
+            command = ["bash", "scripts/r9_commit.sh", "--receipt-status", metadata["candidate_sha"]]
+            status = json.loads(subprocess.check_output(command, cwd=checkout, text=True))
+            assert status["status"] == "recorded_complete" and not status["live_authorization"]
+            assert status["log_sha256"] == metadata["log_sha256"]
+            exact_log.write_bytes(b"tampered log")
+            rejected = json.loads(subprocess.check_output(command, cwd=checkout, text=True))
+            assert rejected["status"] == "no_matching_complete_evidence"
+            assert not rejected["live_authorization"]
     finally:
         (tmp_path / "release").touch()
         for proc in procs:
@@ -114,6 +138,11 @@ def test_index_drift_during_gate_is_refused(checkouts, tmp_path):
         assert "R9_CANDIDATE_STALE" in output.read_text()
         assert _git(first, "rev-parse", "HEAD") == head
         assert _git(first, "show", ":seed") == "changed during gate"
+        metadata = json.loads((Path(_git(first, "rev-parse", "--absolute-git-dir")) /
+                               "r9_gate_last.json").read_text())
+        assert metadata["gate_finished"] and metadata["gate_exit_code"] == 0
+        assert metadata["wrapper_exit_code"] != 0
+        assert metadata["candidate_sha"] is None
     finally:
         (tmp_path / "release").touch()
         if proc.poll() is None:
@@ -422,7 +451,7 @@ def _start_ci_holder(mode, paths, *, sandbox=False):
     return subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
 
-def _holder_ready(proc, timeout=5):
+def _holder_ready(proc, timeout: float = 5):
     assert proc.stdout is not None
     return bool(select.select([proc.stdout], [], [], timeout)[0])
 
@@ -438,6 +467,7 @@ def test_ci_holder_creates_missing_lock_without_replacing_inode(tmp_path):
     proc = _start_ci_holder("exclusive", [lock])
     try:
         assert _holder_ready(proc)
+        assert proc.stdout is not None
         assert proc.stdout.readline().strip() == "ACQUIRED"
         identity = lock.stat()
         assert identity.st_nlink == 1 and identity.st_size == 0
@@ -446,6 +476,7 @@ def test_ci_holder_creates_missing_lock_without_replacing_inode(tmp_path):
     proc = _start_ci_holder("exclusive", [lock])
     try:
         assert _holder_ready(proc)
+        assert proc.stdout is not None
         assert proc.stdout.readline().strip() == "ACQUIRED"
         assert lock.stat().st_ino == identity.st_ino
     finally:
@@ -501,6 +532,7 @@ def test_ci_holder_parallel_slots_and_phases_under_readonly_seatbelt(tmp_path):
         holders.append(proc)
         if ready:
             assert _holder_ready(proc)
+            assert proc.stdout is not None
             assert proc.stdout.readline().strip() == "ACQUIRED"
         else:
             assert not _holder_ready(proc, timeout=0.5)
@@ -515,6 +547,7 @@ def test_ci_holder_parallel_slots_and_phases_under_readonly_seatbelt(tmp_path):
         third = start("exclusive", paths[:2], ready=False)
         _stop_holder(first)
         assert _holder_ready(third)
+        assert third.stdout is not None
         assert third.stdout.readline().strip() == "ACQUIRED"
         assert second.poll() is None and third.poll() is None
         shared1 = start("shared", paths[2:])
@@ -524,6 +557,7 @@ def test_ci_holder_parallel_slots_and_phases_under_readonly_seatbelt(tmp_path):
         assert not _holder_ready(exclusive, timeout=0.5)
         _stop_holder(shared2)
         assert _holder_ready(exclusive)
+        assert exclusive.stdout is not None
         assert exclusive.stdout.readline().strip() == "ACQUIRED"
     finally:
         for proc in holders:

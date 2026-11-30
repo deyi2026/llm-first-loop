@@ -34,6 +34,23 @@ describe("Lane Board scroll surface", () => {
     expect(scroll).toHaveAttribute("aria-label", "协同看板内容");
     expect(screen.getAllByTestId("lane-row")).toHaveLength(35);
   });
+  it("shows verification references and exact mainline binding without claiming a PASS", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+      generated_at: "2026-11-29T00:00:00Z", main_head: "a".repeat(40),
+      deployment: { in_sync: true, deployed_sha: "a".repeat(40) },
+      lanes: [
+        { lane_id: "lane-a", goal_id: "GOAL-a", branch: "feature-a", status: "active", base_main_sha: "a".repeat(40), verify_ref: "verify-1" },
+        { lane_id: "lane-b", goal_id: "GOAL-b", branch: "feature-b", status: "open", base_main_sha: "b".repeat(40) },
+      ], overlaps: [], degraded: [],
+    }), { status: 200 })));
+    render(<LaneBoard />);
+    const verification = await screen.findAllByTestId("lane-verify-state");
+    expect(verification[0]).toHaveTextContent("已登记验证引用（待核验）");
+    expect(verification[1]).toHaveTextContent("未登记验证引用");
+    const bases = screen.getAllByTestId("lane-base-state");
+    expect(bases[0]).toHaveTextContent("基线与主线一致");
+    expect(bases[1]).toHaveTextContent("基线与主线不同，需核验");
+  });
   it("opens each Goal's exact Lane session and never guesses missing or mismatched owners", async () => {
     const onNavigate = vi.fn();
     const fetchMock = vi.fn(async () => new Response(JSON.stringify({

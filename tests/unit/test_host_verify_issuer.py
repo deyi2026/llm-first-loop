@@ -26,7 +26,7 @@ from llm_loop.introspection.host_verify_issuer import (
     _parse_review,
 )
 from llm_loop.introspection.lane import LaneStore
-from llm_loop.introspection.merge_queue import load_receipts
+from llm_loop.introspection.merge_queue import check_verify_covers_base, load_receipts
 from llm_loop.timekeeping import system_local_now
 from llm_loop.tools.escalation import EscalationStore
 from llm_loop.web import build_app
@@ -885,6 +885,7 @@ def test_merge_reuses_existing_exact_code_review_and_revalidates_it(host):
     assert "复用同一精确候选" in request["justification"]
     assert existing.calls[-1]["source_child_id"] == "push-review-1"
     pending = reuse_authority.escalation_store.get(request["id"])
+    assert pending is not None
     receipt_id = reuse_authority.issue(pending, approver="web:session:12345678")
     receipts = load_receipts(authority.audit_dir / "verify_receipts.jsonl")
     issued = receipts[receipt_id]
@@ -893,3 +894,39 @@ def test_merge_reuses_existing_exact_code_review_and_revalidates_it(host):
     existing.valid = False
     with pytest.raises(HostVerifyError, match="reused_code_review_no_longer_valid"):
         reuse_authority._attest(started["child_id"], "owner-session")
+
+
+
+def test_terminal_merge_review_retry_does_not_spawn_or_extend_deadline(host, monkeypatch):
+    authority, runner, _, lane_id, *_ = host
+    first = authority.start_review(lane_id)
+    monkeypatch.setattr(runner, "start", lambda **kwargs: pytest.fail("duplicate Reviewer"))
+    resumed = authority.start_review(lane_id)
+    assert resumed["resumed_terminal"] is True
+    assert resumed["child_id"] == first["child_id"]
+    assert resumed["review_expires_at"] == first["review_expires_at"]
+    assert authority.request(lane_id=lane_id, child_id=resumed["child_id"])["request_kind"] == "verify_receipt"
+
+
+def test_terminal_merge_review_does_not_recover_authority_from_disk(host):
+    authority, runner, store, lane_id, repo, audit = host
+    first = authority.start_review(lane_id)
+    restarted = HostVerifyAuthority(audit_dir=audit, repo_root=repo, runner=runner,
+                                    escalation_store=store, reviewer_models_raw="glm/glm-5.3-flash")
+    lane, _, diff = restarted._lane(lane_id)
+    assert restarted._resume_terminal_review(lane, "owner-session", diff) is None
+    with pytest.raises(HostVerifyError, match="review_not_host_owned_or_expired"):
+        restarted.request(lane_id=lane_id, child_id=first["child_id"])
+
+
+def test_host_verify_receipt_cannot_resume_on_different_head(host):
+    authority, runner, store, lane_id, *_ = host
+    rec = requested(host)
+    receipt_id = authority.issue(store.get(rec["id"]), approver="web:session:12345678")
+    receipts = load_receipts(authority.audit_dir / "verify_receipts.jsonl")
+    entry = {"lane_id": lane_id, "verify_ref": receipt_id,
+             "base_main_sha": runner.facts["base_sha"], "head_sha": runner.facts["head_sha"]}
+    assert check_verify_covers_base(entry, receipts)["verdict"] == "pass"
+    assert check_verify_covers_base({**entry, "head_sha": "f" * 40}, receipts)["reason_code"] == "verify_stale"
+    receipts[receipt_id]["head_sha"] = ""
+    assert check_verify_covers_base(entry, receipts)["reason_code"] == "verify_stale"

@@ -34,6 +34,66 @@ fi
 cd "$(git rev-parse --show-toplevel)"
 source scripts/r9_probe_cleanup.sh
 
+# Read-only recovery lookup. Local logs never grant execution or merge rights.
+# This path exits before the commit workflow and cannot skip any gate.
+if [[ "${1:-}" == --receipt-status ]]; then
+  [[ "$#" -eq 2 && "$2" =~ ^[0-9a-f]{40}$ ]] || { echo "usage: r9_commit.sh --receipt-status <candidate-sha>" >&2; exit 2; }
+  candidate="$2"
+  candidate_tree="$(git rev-parse --verify "$candidate^{tree}")"
+  candidate_base="$(git rev-parse --verify "$candidate^1")"
+  common_dir="$(git rev-parse --path-format=absolute --git-common-dir)"
+  /usr/bin/python3 -I -S - "$common_dir" "$candidate" "$candidate_tree" "$candidate_base" <<'R9_STATUS_PY'
+import hashlib, json, os, stat, sys
+from pathlib import Path
+common, candidate, tree, base = sys.argv[1:]
+root = Path(common) / "r9_receipts" / candidate
+result = {"candidate_sha": candidate, "authority": "local_observation_only",
+          "live_authorization": False, "status": "not_found"}
+def safe_chunks(path, limit):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise ValueError("invalid receipt file")
+        total = 0
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            total += len(chunk)
+            if total > limit:
+                raise ValueError("receipt too large")
+            yield chunk
+if root.is_dir() and not root.is_symlink() and not root.parent.is_symlink():
+    for index, attempt in enumerate(root.glob("attempt-*")):
+        if index >= 64:
+            result["status"] = "lookup_limit_reached"
+            break
+        if attempt.is_symlink() or not attempt.is_dir():
+            continue
+        try:
+            row = json.loads(b"".join(safe_chunks(attempt / "receipt.json", 65536)))
+            if (not isinstance(row, dict) or row.get("schema") != 1
+                    or row.get("authority") != "local_observation_only"
+                    or row.get("candidate_sha") != candidate or row.get("candidate_tree") != tree
+                    or row.get("base_sha") != base or row.get("gate_finished") is not True
+                    or any(type(row.get(k)) is not int or row[k] != 0 for k in
+                           ("gate_exit_code", "log_exit_code", "wrapper_exit_code"))):
+                continue
+            digest = hashlib.sha256()
+            for chunk in safe_chunks(attempt / "gate.log", 64 * 1024 * 1024):
+                digest.update(chunk)
+            if digest.hexdigest() != row.get("log_sha256"):
+                continue
+            result.update(status="recorded_complete", log_sha256=row["log_sha256"],
+                          receipt_path=str(attempt / "receipt.json"))
+            break
+        except (OSError, ValueError, TypeError):
+            continue
+    if result["status"] == "not_found":
+        result["status"] = "no_matching_complete_evidence"
+print(json.dumps(result, sort_keys=True))
+R9_STATUS_PY
+  exit $?
+fi
+
 # REQ-FLOW-004: no env var can enable --dev. The installed independent Host
 # authority is root-owned, separately activated and one-use; absent => deny.
 DEV_MODE=0
@@ -148,6 +208,9 @@ done
 # 兜底链（沿 1f0c6e7 PY 回落链设计语言）：flock 二进制（Linux/CI）→ python fcntl
 # （macOS 无 flock；coproc 持锁 holder，EOF/kill/父亡孤儿自释三路释放）
 GATE_LOG=""
+R9_PUBLISHED_HEAD=""
+GATE_FINISHED=0
+GATE_LOG_EXIT=""
 HEARTBEAT_PID=""
 DEV_RECEIPT=""
 COMMIT_HOOKS=""
@@ -325,6 +388,58 @@ r9_archive_receipt() {
     return 1
   fi
 }
+# Local recovery evidence only: never a Host signature or permission to skip R9.
+# Bind the observed process result and exact frozen tree to the archived bytes.
+r9_archive_metadata() {
+  local receipt="$1" result="$2" destination common_dir
+  destination="$(git rev-parse --absolute-git-dir)/r9_gate_last.json"
+  common_dir="$(git rev-parse --path-format=absolute --git-common-dir)"
+  /usr/bin/python3 -I -S - "$destination" "$common_dir" "$receipt" "$GATE_LOG" \
+    "$HEAD_NOW" "$TREE" "$PROBE" "${GATE_FINISHED:-0}" "${GATE_EXIT:-}" \
+    "${GATE_LOG_EXIT:-}" "$result" "${R9_PUBLISHED_HEAD:-}" <<'R9_METADATA_PY'
+import hashlib, json, os, sys, tempfile, time
+from pathlib import Path
+(dest, common_dir, receipt, log, base, tree, probe, finished, gate_exit, log_exit,
+ result, published) = sys.argv[1:]
+# Each attempt has its own immutable source and metadata. The last pointer is
+# only a convenience; a later attempt cannot overwrite the earlier evidence.
+root = Path(common_dir) / "r9_receipts" / (published or probe)
+root.mkdir(parents=True, exist_ok=True)
+attempt = Path(tempfile.mkdtemp(prefix="attempt-", dir=root))
+exact_log = attempt / "gate.log"
+digest = hashlib.sha256()
+with open(log, "rb") as source, exact_log.open("xb") as output:
+    for chunk in iter(lambda: source.read(1024 * 1024), b""):
+        digest.update(chunk)
+        output.write(chunk)
+    output.flush()
+    os.fsync(output.fileno())
+record = {
+    "schema": 1, "authority": "local_observation_only", "recorded_at": time.time(),
+    "base_sha": base, "candidate_tree": tree, "probe_sha": probe,
+    "candidate_sha": published or None, "gate_finished": finished == "1",
+    "gate_exit_code": int(gate_exit) if finished == "1" else None,
+    "log_exit_code": int(log_exit) if finished == "1" else None,
+    "wrapper_exit_code": int(result), "log_path": str(exact_log),
+    "archive_path": os.path.abspath(receipt), "log_sha256": digest.hexdigest(),
+    "receipt_path": str(attempt / "receipt.json"),
+}
+def write_record(path):
+    fd, temp = tempfile.mkstemp(prefix=".receipt.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            json.dump(record, output, sort_keys=True)
+            output.write("\n")
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temp, path)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+write_record(attempt / "receipt.json")
+write_record(Path(dest))
+R9_METADATA_PY
+}
 r9_cleanup_exit() {
   local result="$1"
   r9_stop_heartbeat
@@ -353,6 +468,9 @@ r9_cleanup_exit() {
       if [ "$result" -eq 0 ]; then result=1; fi
     else
       echo "R9 gate receipt: $receipt"
+      if ! r9_archive_metadata "$receipt" "$result"; then
+        echo "R9 local recovery metadata unavailable; archived log is not candidate-bound metadata" >&2
+      fi
       if [ -z "${R9_GATE_RECEIPT_FILE:-}" ]; then
         r9_archive_receipt /tmp/r9_gate_last.log || echo "R9 legacy receipt alias unavailable" >&2
       fi
@@ -498,6 +616,7 @@ fi
 
 GATE_LOG="$(mktemp /tmp/r9_gate.XXXXXX)"
 GATE_EXIT=0
+GATE_FINISHED=0
 # Low-frequency heartbeat on the job stream, separate from the parsed gate
 # receipt. Only sample descendants of this wrapper; no extra Web polling.
 python3 -u - "$$" "$GATE_LOG" <<'R9_HEARTBEAT' &
@@ -536,11 +655,13 @@ HEARTBEAT_PID=$!
 # Stream the same bytes to the JobRegistry and the durable receipt. Preserve
 # both exit statuses: a failed log writer is an infrastructure failure.
 set +e
-(cd "$PROBE_WT" && bash scripts/ci_gate.sh) 2>&1 | tee "$GATE_LOG"
+(cd "$PROBE_WT" && node scripts/r9_webui_preflight.mjs && bash scripts/ci_gate.sh) 2>&1 | tee "$GATE_LOG"
 GATE_STATUS=("${PIPESTATUS[@]}")
 set -e
 r9_stop_heartbeat
 GATE_EXIT="${GATE_STATUS[0]}"
+GATE_LOG_EXIT="${GATE_STATUS[1]}"
+GATE_FINISHED=1
 if [ "${GATE_STATUS[1]}" -ne 0 ] || [ "$GATE_EXIT" -eq 125 ]; then
   echo "R9 gate logging infrastructure failed" >&2
   exit 125
@@ -590,4 +711,5 @@ r9_acquire_global_lock
 r9_assert_candidate
 bash scripts/git_security_scan.sh --staged
 r9_publish_checked_commit
+R9_PUBLISHED_HEAD="$(git rev-parse HEAD)"
 echo "✅ R9 提交完成（机检 + 门禁 + 提交三步全绿）"
