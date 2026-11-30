@@ -854,14 +854,18 @@ class ScheduleStore:
             accept_visible_match=True,
         )
 
-    def defer_wake_retry(self, sid: str, *, owner: str = "", reason: str = "") -> WakeDefer:
+    def defer_wake_retry(
+        self, sid: str, *, owner: str = "", reason: str = "", release_owner: bool = False
+    ) -> WakeDefer:
         """EVO-20260919-f119847d: wake 交付瞬态失败 → 有界指数退避。
 
         推迟：retry_count+1、trigger_at=now+退避间隔、释放 lease（条目保留，
         下次到点重新 claim）。exhausted=True：重试预算耗尽（WAKE_MAX_RETRIES 次
         或首败+WAKE_RETRY_WINDOW_S 窗口任一到达）——保留 lease 供调用方降级
         通知后 mark_triggered 消费。present=False：条目已被他方消费/接管，
-        调用方无需处理。
+        调用方无需处理。release_owner=True（EVO-20261130-a9b72cf9）：让位场景
+        同时清空 wake_owner_pid，否则其他「能兑现该工作区」的进程会被 claim_due
+        的 live_other_owner 检查永久挡在门外（退避至降级仍无人接手）。
         """
         now = time.time()
         result: list[WakeDefer] = [WakeDefer(False, False, 0, 0.0)]
@@ -872,6 +876,10 @@ class ScheduleStore:
                 return
             if owner and e.lease_owner and e.lease_owner != owner:
                 return
+            if release_owner:
+                # 让位不是失败：清空属主，让能兑现 wake_workdir 的其他进程可重新 claim。
+                # lease 仍按退避释放；retry 预算照常计数，防「无人能兑现」时无限重试。
+                e.wake_owner_pid = 0
             deadline = e.retry_deadline_at
             if deadline <= 0.0:
                 deadline = now + WAKE_RETRY_WINDOW_S
@@ -1477,12 +1485,14 @@ class SchedulerThread:
         data_dir: str | Path | None = None,
         wake_degraded_reason: str | None = None,
         wake_degraded_payload: dict[str, object] | None = None,
-    ) -> None:
+    ) -> str:
         """默认通知：写 interop LFL inbox（lfl_to_dsh/pending/，topic=notify）.
 
         LFL 下轮 run 读到并回显 [外部协调·from DSH] 或 [定时提醒]——web/飞书可见。
         wake_degraded_reason（EVO-20260920-213965a1 案2）：wake 降级为通知时
         携带结构化原因，供下一会话 pending 投影列出（sid/时间/原因）。
+        返回落盘文件路径（EVO-20261130-a9b72cf9：降级需把载荷路径写进 durable
+        记录，prompt_chars=0 的降级必须可追溯到原任务载荷）。
         """
         from llm_loop.timekeeping import system_local_now as _local_now
 
@@ -1520,4 +1530,6 @@ class SchedulerThread:
             # 直接 re-issue schedule 而非丢失原计划。
             if wake_degraded_payload is not None:
                 payload["wake_degraded_payload"] = dict(wake_degraded_payload)
-        (inbox / fname).write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        target = inbox / fname
+        target.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        return str(target)
