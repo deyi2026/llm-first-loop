@@ -454,12 +454,19 @@ def _web_ready_budget_block() -> str:
 
 
 def test_web_readiness_budget_env_override_and_fallback():
-    """预算来自 LFL_WEB_READY_TIMEOUT_S，非法/越界回落 90（防 set -e 下静默退出）。"""
+    """受管预算固定 180；直连覆盖非法/越界回落 90。"""
     # 片段来自函数体；bash -c 顶层不接受 local，脱掉前缀后语义等价。
-    block = _web_ready_budget_block().replace("local ready_budget=", "ready_budget=")
+    src = _src()
+    authority_start = src.index('LFL_RESTART_ACTION_ID="${LFL_RESTART_ACTION_ID:-}"')
+    authority_end = src.index('export LFL_RESTART_AUTHORITY="$RESTART_AUTHORITY"', authority_start)
+    authority_end = src.index("\n", authority_end)
+    block = src[authority_start:authority_end] + "\n" + _web_ready_budget_block().replace(
+        "local ready_budget=", "ready_budget="
+    )
 
-    def resolve(env_value=None):
+    def resolve(env_value=None, *, action_id=""):
         env = {k: v for k, v in os.environ.items() if k != "LFL_WEB_READY_TIMEOUT_S"}
+        env["LFL_RESTART_ACTION_ID"] = action_id
         if env_value is not None:
             env["LFL_WEB_READY_TIMEOUT_S"] = env_value
         r = subprocess.run(
@@ -480,4 +487,9 @@ def test_web_readiness_budget_env_override_and_fallback():
     # 前导零（08/09）会触发 bash 八进制解析，必须被正则挡回默认值
     assert resolve("08") == "90"
     assert resolve("09") == "90"
+    # The desired script receives the existing managed authority marker even
+    # when the old controller strips caller environment variables. A managed
+    # restart always uses the bounded 180s budget, not ambient overrides.
+    for value in (None, "90", "150", "600", "abc", "08", "900"):
+        assert resolve(value, action_id="svc-test-managed") == "180"
 

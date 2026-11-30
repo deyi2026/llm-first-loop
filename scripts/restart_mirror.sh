@@ -62,7 +62,7 @@
 #       及 index 引用资源；启动后同时验 /auth/status 与 /ui/v2，禁止后端绿但页面404假成功。
 #   修7 就绪预算 30s→90s、语义改为墙钟秒（2026-10-20 实证：gen292 部署冷启动
 #       30.7s 判负 → 控制面自动回滚 gen293）；成功/失败均记录 elapsed，
-#       LFL_WEB_READY_TIMEOUT_S 可覆盖。
+#       gen470 后受管动作固定 180s；直连应急可用 LFL_WEB_READY_TIMEOUT_S 覆盖。
 
 set -euo pipefail
 
@@ -995,13 +995,16 @@ _start_web() {
   local pid=$! auth_code="000" ui_code="000"
   # 就绪预算（2026-10-20 实证）：冷启动含 700 个 legacy evidence sidecar 的
   # quarantine 扫描，实测 29~31s 波动；原 30s 预算在 gen292 部署时以 30.7s
-  # 判负 → 控制面自动回滚到旧 release（gen293）。预算须留 legroom，默认 90s；
-  # LFL_WEB_READY_TIMEOUT_S 可覆盖（测试/应急），非法或越界回落默认值。
+  # 判负 → 控制面自动回滚到旧 release（gen293）。gen470 实测 90s 超时，
+  # 回滚 gen471 旧版亦耗时 89s。受管动作固定 180s，避免旧控制器清理环境
+  # 导致预算失效；直连应急仍默认 90s，保留原有有界环境覆盖。
   # 语义是墙钟秒而非迭代次数：单次探测最坏 2×curl --max-time 2 + sleep 1 ≈ 5s，
   # 所以 deadline 是软边界，elapsed 可能略超 budget，日志两者都打以便定位。
   # 判定条件不变（auth/status=200 且 ui/v2 可路由），只放宽等待并记录实测耗时。
   local ready_budget="${LFL_WEB_READY_TIMEOUT_S:-90}"
-  if [[ ! "$ready_budget" =~ ^[1-9][0-9]*$ ]] || (( 10#$ready_budget < 5 || 10#$ready_budget > 600 )); then
+  if [[ "$RESTART_AUTHORITY" == "service_control" ]]; then
+    ready_budget=180
+  elif [[ ! "$ready_budget" =~ ^[1-9][0-9]*$ ]] || (( 10#$ready_budget < 5 || 10#$ready_budget > 600 )); then
     ready_budget=90
   fi
   local started_at deadline elapsed

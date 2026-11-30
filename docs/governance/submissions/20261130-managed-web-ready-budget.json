@@ -1,0 +1,27 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261130-managed-web-ready-budget",
+  "summary": "Give the existing managed Web restart readiness probe a bounded 180-second cold-start budget without inheriting caller environment or weakening readiness checks.",
+  "components": [
+    {
+      "component_id": "managed-web-ready-budget",
+      "paths": [
+        "scripts/restart_mirror.sh",
+        "tests/scripts/test_restart_mirror_hardening.py",
+        "docs/governance/submissions/20261130-managed-web-ready-budget.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "Existing restart_mirror.sh managed service-control action and Web readiness loop",
+      "disposition": "Use the existing script-local RESTART_AUTHORITY classification; managed actions use 180 seconds, direct emergency restarts retain the existing 90-second default and validated 5–600 second override. No new configuration, authority, gate or retry mechanism.",
+      "evidence": [
+        "Gen470 action svc-4a7a300dbf2145a0a94ad7fcd5b2468c failed Web readiness at 90 seconds; automatic rollback gen471 action svc-cf3cb4532aa44323b1a1989992dddd82 reached Web readiness at 89 seconds and succeeded. The controller reconstructs a clean subprocess environment, so a caller environment override cannot solve this managed deployment.",
+        "Regression covers managed budget regardless of ambient values and preserves direct emergency budget validation. Existing readiness predicate and timeout failure remain unchanged.",
+        "92 focused tests passed, 2 skipped; Ruff, bash syntax and diff checks passed. The regression executes the actual script authority classification and budget block; managed 180 seconds is invariant to caller values, direct behavior is unchanged."
+      ],
+      "verification_level": "Focused regression and static checks passed; formal review, R9, CI, protected merge and real deployment acceptance pending.",
+      "model_evidence_veto_recovery_exit": "No change to authority derivation, service identity, active Run lock, health predicates, rollback, or receipt qualification. A managed timeout still fails closed.",
+      "rollback_route": "Protected revert of this three-path change; prior managed 90-second budget restored."
+    }
+  ],
+  "declarations": []
+}
