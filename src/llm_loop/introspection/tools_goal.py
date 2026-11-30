@@ -341,6 +341,8 @@ def _write_permission_gate(
     """
     if goal is None:
         return None, ""
+    if GoalStore.is_dispatch_plan(goal):
+        return "[拒绝] 总体计划由已确认任务图的真实验收证据自动收口，不是会话 Goal。", ""
     from llm_loop.introspection.goal_coordination import (
         resolve_write_permission,
         write_refusal_text,

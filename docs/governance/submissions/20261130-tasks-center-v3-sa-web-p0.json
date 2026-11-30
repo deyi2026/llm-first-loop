@@ -1,0 +1,244 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261130-tasks-center-v3-sa-web-p0",
+  "summary": "SA-WEB-P0 交付（GOAL-20261126-a8d8e33b / lane-327abc12，用户批准按顺序推进）：任务中心 v3——Goal 规划器（plan_dispatch/plan_goal_gate：plan 型任务的受控分发与门禁）、任务中心投影与路由（task_center_projection/task_center_routes：任务中心只读投影与受控操作回执 API）、真实短 Router（short_router：路由决策显式化，不把普通 chat 冒充 Router）、Goal 门禁与 introspection 工具强化（goal/goal_gates/tools_goal/tools_task/lane_board）、运行时后台收敛（engine/runner/human_turn_queue/queue_recovery）、Web 前端任务中心（TasksCenter/GoalPlanner/GoalProgress/CoordinationAction 收敛）。测试：后端定向 94 passed（7 文件），webui vitest 全量 77 文件 777 passed（沙盒内 EXIT=0），CoordinationChannel mock 幂等修复后宿主终端复核 7/7。独审与 R9 状态见 g3/g4（如实记录完成与未完成项）。",
+  "components": [
+    {
+      "component_id": "runtime-plan-dispatch",
+      "paths": [
+        "src/llm_loop/core/loop/engine.py",
+        "src/llm_loop/core/loop/runner.py",
+        "src/llm_loop/web/plan_dispatch.py",
+        "src/llm_loop/introspection/plan_goal_gate.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "core-runtime",
+      "disposition": "modify",
+      "declaration_id": "decl-plan-dispatch",
+      "evidence": [
+        "定向测试 tests/unit/test_plan_dispatch.py + tests/unit/test_runner_background.py + tests/unit/test_lane_board.py：94 passed 内（本机 venv，PYTHONPATH=worktree src，2026-11-30 16:5x）。",
+        "宿主 R9 首跑（cc5c2f24e）发现 runtime 环 goal<->plan_goal_gate<->task_store：已修复——finalize_dispatch_plan 依赖反转（verified/task_store 参数化，聚合预检移调用方 plan_dispatch），goal.py 不再反向引用门禁与 task_store；arch_guards 52/52 通过（含环检测）。"
+      ],
+      "verification_level": "targeted-tests-local-plus-full-gate-pending",
+      "model_evidence_veto_recovery_exit": "任一审查发现否决即 revert 对应提交并重走闸链。",
+      "rollback_route": "git revert 恢复 engine/runner 原行为；plan_dispatch 为新增文件，删除即回到无 plan 分发路径。"
+    },
+    {
+      "component_id": "task-center-routes",
+      "paths": [
+        "src/llm_loop/web/task_center_routes.py",
+        "src/llm_loop/web/human_turn_queue.py",
+        "src/llm_loop/web/queue_recovery.py",
+        "src/llm_loop/web/__init__.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "web-api",
+      "disposition": "modify",
+      "declaration_id": "decl-task-center-routes",
+      "evidence": [
+        "定向测试 tests/unit/test_task_center_routes.py + test_task_center_operation_receipts.py + test_task_center_projection.py：94 passed 内。",
+        "plan_dispatch.py 已在 runtime-plan-dispatch 组件登记（A.5 唯一覆盖约束，此处不重复登记）；其路由分发行为与本组件的路由面同属一次交付。"
+      ],
+      "verification_level": "targeted-tests-local-plus-full-gate-pending",
+      "model_evidence_veto_recovery_exit": "任一审查发现否决即 revert 对应提交并重走闸链。",
+      "rollback_route": "git revert 恢复路由与队列原行为；task_center_routes/task_center_projection 为新增文件，删除即回退到无任务中心 API 路径。"
+    },
+    {
+      "component_id": "short-router",
+      "paths": [
+        "src/llm_loop/web/short_router.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "web-api",
+      "disposition": "add",
+      "declaration_id": "decl-short-router",
+      "evidence": [
+        "定向测试 tests/unit/test_short_router.py：94 passed 内。路由决策显式化：只有满足真实 Router 条件的输入才走 Router 路径，普通 chat 不冒充 Router。"
+      ],
+      "verification_level": "targeted-tests-local-plus-full-gate-pending",
+      "model_evidence_veto_recovery_exit": "任一审查发现否决即 revert 并重走闸链。",
+      "rollback_route": "删除 short_router.py 即回到无短 Router 路径（调用点在 task_center_routes/web __init__ 内受同一 revert 覆盖）。"
+    },
+    {
+      "component_id": "introspection-goal-tools",
+      "paths": [
+        "src/llm_loop/introspection/goal.py",
+        "src/llm_loop/introspection/goal_gates.py",
+        "src/llm_loop/introspection/tools_goal.py",
+        "src/llm_loop/introspection/tools_task.py",
+        "src/llm_loop/introspection/lane_board.py",
+        "src/llm_loop/introspection/task_center_projection.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "introspection",
+      "disposition": "modify",
+      "declaration_id": "decl-goal-gates-introspection",
+      "evidence": [
+        "定向测试 tests/unit/test_lane_board.py + test_task_center_projection.py：94 passed 内。goal_gates 判定口径变更以测试断言为准（fixtures 覆盖通过/拒绝两侧）。"
+      ],
+      "verification_level": "targeted-tests-local-plus-full-gate-pending",
+      "model_evidence_veto_recovery_exit": "任一审查发现否决即 revert 对应提交并重走闸链。",
+      "rollback_route": "git revert 恢复 introspection 原判定口径；task_center_projection 为新增文件。"
+    },
+    {
+      "component_id": "webui-tasks-center",
+      "paths": [
+        "webui/src/components/tasks/TasksCenter.tsx",
+        "webui/src/components/tasks/GoalPlanner.tsx",
+        "webui/src/components/tasks/GoalProgress.tsx",
+        "webui/src/components/sidebar/CoordinationAction.tsx",
+        "webui/src/components/sidebar/CoordinationChannel.test.tsx",
+        "webui/src/sa-tasks-center.test.tsx"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "webui-frontend",
+      "disposition": "modify",
+      "evidence": [
+        "webui vitest 全量 77 文件 777 passed（本会话沙盒 EXIT=0，2026-11-30 16:5x，TMPDIR=webui/.tmp-tmp）；CoordinationChannel mock 幂等修复（回显客户端 case_id）后宿主终端复核 7/7（16:52）。"
+      ],
+      "verification_level": "full-vitest-suite-local-plus-host-spotcheck",
+      "model_evidence_veto_recovery_exit": "任一审查发现否决即 revert 对应提交并重走闸链。",
+      "rollback_route": "git revert 恢复前端原状；GoalPlanner/GoalProgress 为新增文件。"
+    },
+    {
+      "component_id": "backend-tests-and-docs",
+      "paths": [
+        "tests/unit/test_plan_dispatch.py",
+        "tests/unit/test_short_router.py",
+        "tests/unit/test_task_center_operation_receipts.py",
+        "tests/unit/test_task_center_projection.py",
+        "tests/unit/test_task_center_routes.py",
+        "tests/unit/test_lane_board.py",
+        "tests/unit/test_runner_background.py",
+        "tests/guards/function_size_baseline.json",
+        "docs/design/DESIGN-20261126-super-agent-web-product-v2.0.md"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "quality-and-docs",
+      "disposition": "modify",
+      "evidence": [
+        "测试文件与设计文档随组件交付更新；测试执行证据登记于对应控制组件的 g3。",
+        "function_size_baseline.json 随宿主 R9 首跑的三项守卫修复更新：goal.py 解环后函数边界变化与 build_app/_run_stream_inner 拆行回基线内（144/2207 不变，零抬高）。"
+      ],
+      "verification_level": "executed-alongside-controlled-components",
+      "model_evidence_veto_recovery_exit": "随控制组件一同回退。",
+      "rollback_route": "随控制组件 revert。"
+    },
+    {
+      "component_id": "architecture-submission-manifest",
+      "paths": [
+        "docs/governance/submissions/20261130-tasks-center-v3-sa-web-p0.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "host-governance",
+      "disposition": "add",
+      "evidence": [
+        "本清单即本提交的架构声明文档；加入后以 python scripts/check_architecture_submission.py 复核（结果记入 PR 描述）。"
+      ],
+      "verification_level": "mechanical-presence-coverage-check-local",
+      "model_evidence_veto_recovery_exit": "校验器机械失败即修正清单或 revert；清单只改文档不触碰被测代码。",
+      "rollback_route": "revert 包含本清单的提交即可移除，无其他影响面。"
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "decl-plan-dispatch",
+      "g1": {
+        "necessity": "SA-WEB P0 要求 plan 型任务（规划类交付）不再与普通执行任务混走同一分发路径：plan_dispatch 提供 plan 任务的受控分发入口，plan_goal_gate 在 plan 交付进入合并链前做结构化门禁；engine/runner 的改动是承接该分发与后台收敛的最小增量。没有这条路径，任务中心无法区分规划与执行两类交付，正是 scope 混走事故的根源之一。"
+      },
+      "g2": {
+        "authority_owner": "core-runtime 子系统（engine/runner 归属主循环权威，已由既有 lane 账本 paths 声明接管）；本 lane lane-327abc12 为 SA-WEB-P0 唯一 writer（用户 2026-11-26 批准）。",
+        "relationship": "reuse",
+        "non_duplication": "复用既有 engine/runner 后台收敛机制与 lane 主写门，不新建并行执行器；与 PR#176（managed web ready budget）、PR#175（L3 证据入库）零路径重叠。plan 分发不复制 short_router 的路由逻辑（两者入口与判定条件不同，见 decl-short-router）。"
+      },
+      "g3": {
+        "model_evidence": [
+          "tests/unit/test_plan_dispatch.py + test_runner_background.py + test_lane_board.py：94 passed / 0 failed（本机 .venv，PYTHONPATH 指本 worktree src，2026-11-30）。",
+          "webui vitest 全量 77 文件 777 passed / 0 failed（沙盒内 EXIT=0）。",
+          "如实记录：本清单撰写时原版完整 R9（scripts/ci_gate.sh）尚未在本候选最终 SHA 上执行——历史尝试在旧 worktree 上因沙盒 Vitest results.json EPERM 未完成；最终 SHA 的 R9 计划走正式受管入口，结果以回执为准，不在本清单声称通过。独立 Reviewer 状态同样以最终 SHA 上的回执为准。"
+        ],
+        "recovery_or_reason": "plan 分发错误的最坏后果是 plan 任务走错路径，由 task_center_projection 只读投影暴露、人工可见；门禁拒判失败 fail-closed 为不进入合并链。任一审查否决即 revert，不影响已合并 main 的行为。"
+      },
+      "g4": {
+        "rollback": "git revert 本分支对应提交即恢复 engine/runner 原行为并移除 plan_dispatch/plan_goal_gate 两个新增文件；无状态迁移、无数据格式变更。",
+        "verification": [
+          "本机定向 94 passed（详见 g3）。",
+          "最终 SHA 的原版 ci_gate.sh 全量门禁与远端 CI：待执行，结果以回执为准（不在本清单声称通过）。"
+        ]
+      }
+    },
+    {
+      "declaration_id": "decl-task-center-routes",
+      "g1": {
+        "necessity": "任务中心需要受控 API 面：task_center_routes 提供任务中心只读投影与受控操作（操作必须产出可审计回执——operation_receipts 测试锁定该契约），human_turn_queue/queue_recovery 的改动承接队列状态与恢复语义。没有受控回执，任务中心操作不可审计，等于绕开既有审计面。"
+      },
+      "g2": {
+        "authority_owner": "web-api 子系统（routes 归属 web 服务权威）；lane-327abc12 唯一 writer。",
+        "relationship": "reuse",
+        "non_duplication": "复用既有 web 路由注册与回执审计机制（web/__init__ 仅注册新路由），不另起服务；与既有 coordination board API 无路径重叠。"
+      },
+      "g3": {
+        "model_evidence": [
+          "tests/unit/test_task_center_routes.py + test_task_center_operation_receipts.py + test_task_center_projection.py：94 passed 内。",
+          "操作回执契约：每个受控操作必须产出含操作 id 与结果的回执（测试断言锁定）。"
+        ],
+        "recovery_or_reason": "路由错误最坏后果为操作被拒或投影缺失（fail-closed 可见），不产生静默副作用；回执缺失即测试失败。"
+      },
+      "g4": {
+        "rollback": "git revert 恢复路由与队列原行为并移除新增路由文件；web/__init__ 的注册行随 revert 还原。",
+        "verification": [
+          "本机定向 94 passed。",
+          "最终 SHA 的完整门禁与远端 CI：待执行，以回执为准。"
+        ]
+      }
+    },
+    {
+      "declaration_id": "decl-short-router",
+      "g1": {
+        "necessity": "SA 专项用户要求（2026-11-26）：不把普通 chat 冒充 Router——短 Router 必须显式判定路由条件，只有真实满足 Router 输入特征的请求才进入 Router 路径。short_router.py 将该判定从隐式分支提取为独立可测模块。"
+      },
+      "g2": {
+        "authority_owner": "web-api 子系统；lane-327abc12 唯一 writer；scope owner（90c63e89）的独立修复与本组件无路径重叠（其修复面为 runtime scope 判定，见 coordination 状态）。",
+        "relationship": "new_authority",
+        "non_duplication": "不复制既有主路由逻辑：short_router 只承接满足显式条件的短请求路由，其余请求维持原 chat 路径；与 plan_dispatch（plan 任务分发）判定条件不同、入口不同。"
+      },
+      "g3": {
+        "model_evidence": [
+          "tests/unit/test_short_router.py：94 passed 内；用例覆盖『满足条件走 Router』与『普通 chat 不走 Router』两侧（不冒充契约的负例锁定）。"
+        ],
+        "recovery_or_reason": "误判最坏后果为请求走错路径，由回执与日志可见；普通 chat 不走 Router 的负例测试失败即阻止合并。"
+      },
+      "g4": {
+        "rollback": "删除 short_router.py 并还原调用点（随同分支 revert）即回到无短 Router 路径。",
+        "verification": [
+          "本机定向通过（94 passed 内）。",
+          "最终 SHA 完整门禁与远端 CI：待执行，以回执为准。"
+        ]
+      }
+    },
+    {
+      "declaration_id": "decl-goal-gates-introspection",
+      "g1": {
+        "necessity": "Goal 终局门禁需要与任务中心投影一致：goal_gates 判定口径更新、tools_goal/tools_task/lane_board 视图字段扩充、task_center_projection 提供任务中心只读投影——没有这组变更，任务中心展示与真实 Goal/Task 状态脱节，用户看到的完成态不可信。"
+      },
+      "g2": {
+        "authority_owner": "introspection 子系统（goal_gates 判定权威，既有 Goal/Task 账本机制不变）；lane-327abc12 唯一 writer。",
+        "relationship": "reuse",
+        "non_duplication": "复用既有 durable Goal/Task 账本与 useSyncExternalStore 订阅模式，不新建状态源；投影只读，不写账本。"
+      },
+      "g3": {
+        "model_evidence": [
+          "tests/unit/test_lane_board.py + test_task_center_projection.py：94 passed 内；fixtures 覆盖门禁通过与拒绝两侧。"
+        ],
+        "recovery_or_reason": "判定口径错误最坏后果为 Goal 终局被拒（fail-closed 不放行）或投影缺失（可见空态），不存在静默放行路径。"
+      },
+      "g4": {
+        "rollback": "git revert 恢复 introspection 原判定口径与视图字段；task_center_projection 新增文件随之移除。",
+        "verification": [
+          "本机定向通过（94 passed 内）。",
+          "最终 SHA 完整门禁与远端 CI：待执行，以回执为准。"
+        ]
+      }
+    }
+  ]
+}

@@ -1003,7 +1003,18 @@ class BackgroundRunner:
             result = ctx.run(_run_in_scope)
             # The run itself owns terminal side effects. Subscribers may disconnect at any
             # point and therefore cannot be the sole owner of durable terminal callbacks.
-            self._notify_terminal(terminal_callback, "completed", None)
+            # A generator can return normally after a handled provider error,
+            # cancellation or guard stop. Do not conflate transport delivery
+            # with successful Run completion in the durable queue receipt.
+            if getattr(result, "run_incomplete", False):
+                reason = str(getattr(result, "run_end_reason", "") or "incomplete")
+                if reason == "completed":
+                    reason = "provider_output_truncated"
+                if not reason.isascii() or not reason.replace("_", "").isalnum() or len(reason) > 64:
+                    reason = "incomplete"
+                self._notify_terminal(terminal_callback, "failed", "run_incomplete:" + reason)
+            else:
+                self._notify_terminal(terminal_callback, "completed", None)
             bus.emit({"type": "done", "result": result})
             with self._guard:
                 handle.status = "done"

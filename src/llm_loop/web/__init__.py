@@ -388,6 +388,15 @@ def _build_realtime_commit_sink(app: FastAPI):
     return _sink
 
 
+def _include_api_routers(app: FastAPI, router) -> None:
+    # 鉴权是请求级策略：同一进程允许 direct-loopback 无登录访问，同时要求
+    # 公网域名/隧道请求使用浏览器 session 或 Bearer。
+    app.include_router(router, dependencies=[Depends(require_api_key)])
+    from llm_loop.web.task_center_routes import router as task_center_router
+
+    app.include_router(task_center_router, dependencies=[Depends(require_api_key)])
+
+
 def build_app(settings=None, engine=None) -> FastAPI:
     """装配 FastAPI 应用（薄壳）。
 
@@ -437,7 +446,7 @@ def build_app(settings=None, engine=None) -> FastAPI:
 
     # 鉴权是请求级策略：同一进程允许 direct-loopback 无登录访问，同时要求
     # 公网域名/隧道请求使用浏览器 session 或 Bearer。
-    app.include_router(router, dependencies=[Depends(require_api_key)])
+    _include_api_routers(app, router)
 
     # 实时多模态（realtime_multimodal，M1 服务端骨架）：媒体会话登记 + REST 生命周期 +
     # 控制通道 WS。WS 握手在 accept 前显式鉴权（复用 auth），失败即拒绝且不建副作用。

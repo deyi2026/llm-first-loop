@@ -148,3 +148,39 @@ P1 期间 P0 表现：能力未就绪占位，不伪造。
 - 复用 ExternalExecutionJournal 持久化 operation_id 与 command_sha256，重启仅采信同owner持久事实。复用 QueueServerFallback 既有tick（默认15s）有界读取已登记Job，无额外网络轮询/线程/模型。终态0/1/3及可证实孤儿HOLD通过同一队列事务创建一次性后续任务；取消或绑定不可证实不唤醒，过期记HOLD；disabled/无token暂停未来接续。已入队通知按既有队列取消规则处理。
 - `/ci-continue` 是既有token保护下的已登记事实查询/补触发入口，不接受调用方CI结果。自动接续只通知原owner重新核验真实CI/Goal/候选，不授予review/merge/Host权限；不伪造真人Schedule wake grant。
 - 验收使用真实Runner、EventStore、execute_command子进程、重启后的JobRegistry与真实队列，隔离观察器模拟0/1/3，真实GitHub网络结果尚需远端验收。
+
+### 2026-11-30 V3 短 Router 规划阶段（候选，未部署）
+
+- 复用 `ModelClientPool.role_client_snapshot("router")`，仅 operator 明确配置候选才启用；不继承 execution/reviewer、不写死模型。生产现有 execution 角色不等于 router。真实探针仅在隔离进程显式映射现有候选，不修改生产配置。
+- 任务中心 `planner/status`、`planner/preview` 复用 Web 鉴权与当前工作区会话边界；只接收用户明确选择的 1–8 个 active Web/Feishu 会话。模型只见目标和会话别名/短标题，不见 session ID、历史、Host token、工具。工作区 epoch 变化或目标失效拒绝返回计划。
+- 单规划槽，最多两次 operator 候选尝试、2048 输出 token 上限、15s 接受预算；共享客户端不变更，独立 transport，禁用内部重试。429/1305/网络/超时按剩余预算尝试替补；权限/格式/越界错误拒绝，不重放工具。流读取超时为 transport 约束，不能宣称严格硬实时；迟到结果不采信。
+- JSON DAG 1–8 项，顺序 ID，依赖只能指向已出现任务，目标必须是白名单别名，未知字段/循环/重复键/截断/工具调用拒绝。UI 按需加载，最多渲染30个候选并支持搜索，不新增轮询。
+- **当前只生成计划草案**，没有创建 Goal、Task、派工或授权。已知目标仍走原直接派工。后续将计划确认绑定到既有 Goal owner/TaskClaim 与队列 operation_id，依赖必须以权威任务验收证据为准，不能以 Run completed/模型自报成功代替；复用既有恢复 tick，不建第二套账本。`task_store.py` 由其他 Lane 占用，避免并行抢写。
+- 隔离真实模型探针：GLM-5.3-flash，12.048s，240 prompt / 620 completion tokens，T1/T2 独立、T3 依赖两者；未执行工具或派工。尚未正式启用、独审/R9/CI 或部署。
+
+### 2026-11-30 V3 正式计划与自动调度（历史候选，已由下节纠偏取代）
+
+- 用户确认草案后才登记 `GOAL-PLAN-<operation_id>`。明确选择一个独立主统筹会话；1–8 项任务由当前工作区允许的 Web/Feishu 会话承担。主统筹不得同时是本计划执行会话；同一 Worker 可顺序执行多项，但不能覆盖已有活跃 Goal、在途 Run 或旧队列。使用现有跨进程 `management_lease`，不伪造会话身份。
+- 计划与子 Goal 绑定只存既有 GoalStore，稳定 ID + 严格 flock（锁不可用拒绝），同操作同载荷复用、异载荷拒绝；最多四个活跃计划。HTTP 返回持久登记回执并唤醒既有 QueueServerFallback，不在请求线程执行派工或模型调用。恢复 tick 每计划一次 Goal 快照，非持久缓存；无新轮询线程、无第二套任务账本。
+- 子 Goal 按 DAG 就绪创建，Worker owner 使用原 `task_create` / `task_update` / TaskClaim / `update_goal`，调度器不代写任务状态或签发 claim。队列使用稳定 `origin_operation_id`，复用终态压缩回执；取消/失败/未知不自动重放。队列领取再次核对父子 Goal/代次/会话/工作区/依赖；父 Goal 阻塞后未领取的计划项 HOLD，已接受 Run 不强杀。
+- 依赖释放要求子 Goal 正式 complete、精确 title/acceptance、所有任务 done、evidence_required、verified 时间及引用摘要一致、无 stale/revised；任务账本坏行或并发变化拒绝。不能以队列终态、Run 完成或模型文字替代证据。总体 Goal 额外要求全部子 Goal 证据通过，之后仅唤醒 owner 做总体验收，原证据/REQ/spec 门不降级；不直接调用 GoalStore.update 宣称成功。
+- Goal 详情展示子目标验收进度，范围外任务隐藏细节。用户确认网络回执未知时复用同一 operation_id，不重复创建计划。模型 role 仍需 operator 正式配置；计划确认不是 Host/Reviewer/合并授权。
+- 已隔离验收真实 Goal/Task/Evidence/队列持久化、DAG、重启去重、取消不重放、父阻塞领取拒绝、错误验收/损坏账本拒绝、1/4/8 队列领取（非真实模型 Run 压测）、owner 正常证据收口。剩余：真实 Worker 运行中 claim/审批/429/重启端到端、桌面/手机操作及性能实测、最终独审/R9/CI/统一部署。阻塞任务保留真实状态，不自动重新授权；取消后的重新派工需人工明确处置。
+
+### 2026-11-30 V3.1 自主协作、无强制主统筹（用户批准，候选）
+
+拷问结论：协调能力不等于常驻协调 Agent；明确依赖由程序处理，已验收任务不重复验收，真正的集成/交付/独审/R9/实机验收作为显式任务。取消强制独立 owner、owner 活跃/空闲前提、owner/worker 互斥、四个活跃计划上限及最后一次模型 Run。
+
+- 人工确认完整验收任务图后，在原 GoalStore 登记无会话 owner 的 aggregate plan（`acceptance_mode=confirmed_graph`）。不是会话 Goal，不占 Run、不参与隐式 Goal 选择、不授予 claim、不允许普通模型 Goal/Task 写入。当前工作区与会话根严格绑定，普通会话 Goal/TaskClaim/REQ/spec/审批/独审/发布门不变。
+- 手动编排无需 Router 或 coordinator role/token；智能规划仍由 operator 配置的 Router 角色可选提供，单次短模型草案最多八项，可编辑和继续追加。正式确认按序列化任务图 256 KiB 安全请求边界验证，不再设置八项业务上限。所有目标验收条件必须在确认图内表达；未列入的集成/交付不能凭子任务通过自动宣称完成。
+- 复用既有 QueueServerFallback；每轮最多检查八个计划、最多新增八个队列意图，游标轮转公平推进，重启不依赖游标持久化。真实会话 lease、旧队列、工作区范围、依赖、准入屏障与终态去重保留。单个 Worker 忙/归档不阻塞其他独立任务；已验收 Worker 归档不抹去有效证据。
+- 自动收口只针对 aggregate plan：精确冻结图、子 Goal 正常完成、任务验收及证据摘要校验。生成子 Goal generation/version、任务账本 SHA256、图摘要回执；证据读取与哈希在 Goal 写锁外，锁内重新对账父子快照及账本文件身份/修改戳后原子落账。拒绝额外 parent REQ/spec/Task 图，不绕过普通会话终局门；无额外模型验收或重复独审。收口回执是当时证据快照，不代表未来代码变化仍有效。
+- 当前验证为隔离账本/队列/HTTP/组件交互回归，不等同真实模型并发或生产部署。后续必须完成真实 Run、429/审批/重启恢复、桌面/手机实机及性能验收，再按原独审/R9/CI/受管部署流程交付。
+- 实际 Chrome 隔离验收：无 coordinator/Router 的单会话手动计划确认成功，真实 BackgroundRunner 领取队列并产生 `run.end`；使用 FakeLLM 故意不提交证据，父子 Goal 均保持 active。真实证据齐备自动收口另由真实 Goal/Task/Evidence 账本回归覆盖。目标详情显示 Run 已结束但证据待补齐、失败/取消、队列 HOLD；包含压缩终态回执，刷新复用现有协调看板节奏，无新增定时器。最终 335 Python + 22 Vitest 通过，tsc/build/diff-check PASS；真实 provider 1/4/8 并发、审批/429/重启及手机验收仍待完成。生产 Generation 472 未变更。
+- 2026-11-30 真实模型并行验收（隔离 workspace/data，实际 BackgroundRunner/QueueServerFallback、真实 provider transport）：1/4 路峰值 1/4、全部完成，耗时 18.20/19.74s，平均进程 CPU 2.1/5.1%，峰值 RSS 133.5/137.2 MiB。首轮 8 路峰值 8、7 完成、1 GLM HTTP429，测试夹具遗漏实际 execution role 配置；修正后 8 路全部 HTTP200、全部正常终态，启动约108ms，整组37.55s，平均 CPU5.0%，峰值 RSS141.4 MiB。无主统筹，无验收证据故 Goal 保持 active。上述为小型隔离负载，非生产性能基准或真实业务目标完成率。
+- 首轮暴露真实缺陷：handled llm_error 的 generator 正常返回使 queue terminal 被标 completed。最小修复 LoopResult.run_end_reason 与 BackgroundRunner callback，保留 SSE done 契约；不完整 Run 记 failed，安全机器原因随队列压缩回执保留，任务中心显示异常待处置，不自动重放。136 定向回归通过；审批/重启屏障/模型替补专项77通过（7依赖弃用警告）。另单次受控注入主模型429（非真实HTTP请求），实际 MiniMax-M3.1-Flash HTTP200、Run正常结束34.94s，证明配置替补链可用；未声称自然429在正式配置下已重现。生产 gen472 未变更，测试进程均退出。真实手机及正式 Lane/独审/R9/CI/部署仍待完成。
+
+### V3.1 协调闭环增量（2026-11-30）
+- 协调事项与消息/模型/业务结果分层。沿用 HumanTurnQueue 原子持久化，case_id+target+scope+attempt，初始入队与事项登记同一写事务；现有 QueueServerFallback tick 有界巡查（每批8），不增加调度线程或主统筹 Run。队列压缩保留终态回执；模型证据仅按精确 queue_id 的有界事件窗口提取，缺证据不伪造。普通协调默认走闭环，紧急插入仍为当前 Run 的显式旧入口。程序追问仅服务端领取，使用既有 delegated ingress，不能冒充新真人授权；原始范围仅供对账，不重放原指令。默认60s检查、120s起退避、WAITING 600s低频状态巡查、3次自动跟进预算，显式继续可增加一次。真实结果可用既有Goal证据门验收；通用协调事项不能仅凭模型DONE自动关闭，需实际结果确认。当前通用协调接线已完成，确认任务图的终态追问复用仍需补齐。
+- 真实协调冲突 lane-cbd95165：初次模型5次HTTP200最终事件34557/run.end34559；第二次11次HTTP200最终34949/run.end34951，正式lane v6→v7 contract_changes优先顺序回执（非强制路径释放）。本专项正式lane-e5b528df v1 open，28声明路径。
+- 隔离真实模型：case66de6fdd...双轮HTTP200、自动跟进后人工核验关闭24.26s（初版）；实际Chrome caseee7d2743...点击任务中心→闭环协调，首轮正常，第二轮真实 delegated ingress、2次HTTP200但测试max_iterations=2终止，正确HOLD，未完成浏览器恢复/关闭验收。随后补齐原范围对账上下文及等待巡查。最终隔离真实模型 case1c823cc5...：首轮user2/HTTP200 seq19/final23/run.end24 IN_PROGRESS，自动跟进user25 delegated=true/HTTP200 seq42/final46/run.end47 DONE，40.31s，两轮真实终态，核验后关闭。隔离测试缩短巡查/退避至1s，不代表生产延迟。测试进程及自建浏览器页清理，生产gen472未变。后端108定向回归、WebUI类型检查与23项组件测试通过（act警告）；最终构建与正式独审/R9/CI/部署、真实浏览器恢复关闭、手机及多事项并行验收待完成。

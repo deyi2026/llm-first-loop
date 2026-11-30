@@ -375,6 +375,8 @@ def _read_help_pending(help_dir: Path) -> tuple[dict[str, int], list[dict], str]
     pending = 0
     blocking = 0
     items: list[dict] = []
+    terminal_unconfirmed = False
+    done_dir = help_dir.parent / "done"
     try:
         for path in help_dir.glob("*.json"):
             try:
@@ -388,6 +390,23 @@ def _read_help_pending(help_dir: Path) -> tuple[dict[str, int], list[dict], str]
                 continue
             if str(row.get("state") or "pending") != "pending":
                 continue
+            # HelpInbox.resolve commits done first, then unlinks pending. A
+            # crash or unlink failure must not resurrect a resolved request.
+            # Only the same filename/id and valid terminal state are evidence.
+            receipt_unconfirmed = False
+            try:
+                terminal = json.loads((done_dir / path.name).read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                pass
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                receipt_unconfirmed = True
+            else:
+                if (isinstance(terminal, dict) and row.get("id")
+                        and terminal.get("id") == row.get("id")
+                        and terminal.get("state") in ("resolved", "declined")):
+                    continue
+                receipt_unconfirmed = True
+            terminal_unconfirmed = terminal_unconfirmed or receipt_unconfirmed
             pending += 1
             need = str(row.get("need") or "")
             if need == "block":
@@ -401,12 +420,17 @@ def _read_help_pending(help_dir: Path) -> tuple[dict[str, int], list[dict], str]
                     "from_session": str(row.get("from_session") or ""),
                     "to_session": str(row.get("to_session") or ""),
                     "lane_id": str(row.get("lane_id") or ""),
+                    "goal_id": str(row.get("goal_id") or ""),
+                    "deadline": str(row.get("deadline") or ""),
+                    "terminal_unconfirmed": receipt_unconfirmed,
                     "since": str(row.get("ts") or ""),
                 }
             )
     except OSError:
         return {}, [], "help_inbox_unreadable"
-    return {"pending_help": pending, "blocking_help": blocking}, items, ""
+    return {"pending_help": pending, "blocking_help": blocking}, items, (
+        "help_terminal_unconfirmed" if terminal_unconfirmed else ""
+    )
 
 
 def _build_channel(

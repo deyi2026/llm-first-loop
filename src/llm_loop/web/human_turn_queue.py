@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -43,6 +44,11 @@ INTERJECT_RECEIPT_VISIBLE_S = 8.0
 # 终态滚动历史上限（compact 保最近 N 条终态）。可观测性 M1b：全局聚合视图的
 # 数据窗口即此值——端点以 window_terminal_cap 如实标注（B5：防误读全历史）。
 TERMINAL_HISTORY_KEEP_N = 500
+COORDINATION_ORIGIN = "task_center_coordination"
+COORDINATION_MAX_FOLLOWUPS = 3
+COORDINATION_FOLLOWUP_S = 120.0
+COORDINATION_INSPECT_S = 60.0
+COORDINATION_WAIT_INSPECT_S = 600.0
 
 
 def _now() -> float:
@@ -85,6 +91,8 @@ class HumanTurnQueue:
         self._path = Path(data_dir) / QUEUE_FILENAME
         self._lock = threading.Lock()
         self._items: list[dict[str, Any]] = []
+        self._operation_receipts: dict[str, dict[str, Any]] = {}
+        self._load_unconfirmed = False
         self._seq = 0
         self._claim_timeout_s = claim_timeout_s
         self._claim_state_probe = claim_state_probe
@@ -141,6 +149,9 @@ class HumanTurnQueue:
         重排会把 live handoff 破坏成 queued（重复派发）。重启/孤儿恢复独立：
         重启走 _recover_process_restart（仅构造期一次性）；孤儿走既有
         reap_orphan_interjects 活性证明路径。"""
+        self._load_unconfirmed = False
+        self._operation_receipts = {}
+        self._coordination_cases: dict[str, dict[str, Any]] = {}
         if not self._path.exists():
             self._items = []
             return
@@ -148,8 +159,15 @@ class HumanTurnQueue:
             raw = json.loads(self._path.read_text(encoding="utf-8"))
             items = raw.get("items", [])
             assert isinstance(items, list)
+            receipts = raw.get("operation_receipts", {})
+            assert isinstance(receipts, dict) and all(isinstance(v, dict) for v in receipts.values())
+            cases = raw.get("coordination_cases", {})
+            assert isinstance(cases, dict) and all(isinstance(v, dict) for v in cases.values())
+            self._operation_receipts = receipts
+            self._coordination_cases = cases
         except Exception:  # noqa: BLE001 — 损坏文件如实降级为空队列并告警（不中断服务）
             logger.exception("human turn queue 文件损坏，按空队列处理: %s", self._path)
+            self._load_unconfirmed = True
             items = []
         self._items = [it for it in items if isinstance(it, dict)]
         self._seq = max((int(it.get("_seq", 0)) for it in self._items), default=0)
@@ -180,7 +198,7 @@ class HumanTurnQueue:
             self._save()
 
     def _save(self) -> None:
-        payload = {"version": QUEUE_VERSION, "items": self._items}
+        payload = {"version": QUEUE_VERSION, "items": self._items, "operation_receipts": self._operation_receipts, "coordination_cases": self._coordination_cases}
         self._path.parent.mkdir(parents=True, exist_ok=True)
         tmp = None
         try:
@@ -421,6 +439,14 @@ class HumanTurnQueue:
         self._save()
         return self._public(item)
 
+    @staticmethod
+    def _operation_key(session_id: str, origin: str, operation_id: str) -> str:
+        return hashlib.sha256(json.dumps([session_id, origin, operation_id], ensure_ascii=False).encode()).hexdigest()
+
+    @staticmethod
+    def _message_digest(message: str) -> str:
+        return hashlib.sha256(message.encode()).hexdigest()
+
     def enqueue_once(
         self,
         session_id: str,
@@ -432,7 +458,7 @@ class HumanTurnQueue:
         """幂等入队（SA-LIGHT-COORDINATOR-P0-LIVE-WIRING）：同键查重+入队在
         同一 _exclusive_locked 临界区（flock+fresh reload 原子事务）.
 
-        键 = (session_id, origin, origin_operation_id) 的活跃条目：
+        键 = (session_id, origin, origin_operation_id) 的全部条目（含终态和压缩回执）：
         - 无命中 → 正常入队（返回 {"item": …, "duplicate": False, "conflict": False}）；
         - 命中且 message 相同 → duplicate=True（不重复入队，返回既有条目）；
         - 命中但 message 不同 → conflict=True（拒绝覆盖，返回既有条目供对账）。
@@ -440,15 +466,26 @@ class HumanTurnQueue:
         不会因 snapshot 读取与 enqueue 写入之间的窗口产生双投。
         """
         with self._exclusive_locked():
+            if self._load_unconfirmed:
+                raise QueuePersistError("definitely_not_committed", "operation history unavailable")
             self._reap_stale_claims_locked(_now())
+            scope, _ = self._current_scope_epoch()
+            key = self._operation_key(session_id, origin, origin_operation_id)
+            receipt = self._operation_receipts.get(key) if origin and origin_operation_id else None
+            if receipt is not None:
+                same_scope = receipt.get("workspace_scope") == (scope or None)
+                same_message = receipt.get("message_sha256") == self._message_digest(str(message))
+                item = {k: v for k, v in receipt.items() if k != "message_sha256"} if same_scope else {"status": "scope_conflict"}
+                return {"item": item, "duplicate": same_scope and same_message, "conflict": not (same_scope and same_message)}
             for it in self._items:
                 if (
                     it.get("session_id") == session_id
                     and it.get("origin") == (origin or None)
                     and it.get("origin_operation_id") == (origin_operation_id or None)
-                    and it.get("status")
-                    in ("queued", "claimed", "interject_pending")
+                    and (bool(origin and origin_operation_id) or it.get("status") in ("queued", "claimed", "interject_pending"))
                 ):
+                    if it.get("workspace_scope") != (scope or None):
+                        return {"item": {"status": "scope_conflict"}, "duplicate": False, "conflict": True}
                     existing = self._public(it)
                     if str(it.get("message") or "") == str(message):
                         return {
@@ -476,6 +513,153 @@ class HumanTurnQueue:
             )
             return {"item": item, "duplicate": False, "conflict": False}
 
+    @staticmethod
+    def _coordination_op(case: dict) -> str:
+        return f"{case['case_id']}-{case['attempt']}"
+
+    def _coordination_item_locked(self, case: dict) -> dict:
+        sid, op = case["session_id"], self._coordination_op(case)
+        for item in self._items:
+            if (item.get("session_id"), item.get("origin"), item.get("origin_operation_id"), item.get("workspace_scope")) == (sid, COORDINATION_ORIGIN, op, case["workspace_scope"]):
+                return item
+        receipt = self._operation_receipts.get(self._operation_key(sid, COORDINATION_ORIGIN, op), {})
+        return receipt if receipt.get("workspace_scope") == case["workspace_scope"] else {}
+
+    def _coordination_view_locked(self, case: dict) -> dict:
+        item = self._coordination_item_locked(case)
+        return {**{k: v for k, v in case.items() if k not in {"message_sha256", "instruction_context"}},
+                "queue_id": item.get("queue_id"), "queue_status": item.get("status"),
+                "run_reason": self._safe_run_reason(item) or item.get("run_reason", ""),
+                "recovery_required": bool(item.get("recovery_required"))}
+
+    def start_coordination(self, case_id: str, sid: str, message: str) -> dict:
+        """One atomic write for case binding and initial delivery; retry same ID."""
+        with self._exclusive_locked():
+            scope, epoch = self._current_scope_epoch()
+            if self._load_unconfirmed or not scope:
+                raise ValueError("coordination_scope_unavailable")
+            if not message.strip():
+                raise ValueError("coordination_message_empty")
+            digest = self._message_digest(message)
+            existing = self._coordination_cases.get(case_id)
+            if existing:
+                if (existing["session_id"], existing["workspace_scope"], existing["message_sha256"]) != (sid, scope, digest):
+                    raise ValueError("coordination_operation_conflict")
+                return self._coordination_view_locked(existing)
+            now = _now()
+            case = {"case_id": case_id, "session_id": sid, "workspace_scope": scope,
+                    "message_sha256": digest, "instruction_context": message, "attempt": 0, "state": "open", "created_at": now,
+                    "next_due_at": now, "feedback": {}, "history": [], "followup_limit": COORDINATION_MAX_FOLLOWUPS}
+            self._coordination_cases[case_id] = case
+            text = (f"[协调事项 {case_id} / 0]\n{message}\n"
+                    "请落实既有授权内的事项并给出实际证据；最终回复末行注明 "
+                    "COORDINATION_STATUS=DONE、WAITING 或 IN_PROGRESS。DONE 不替代验收证据。")
+            self._enqueue_locked(sid, text, None, None, False, None, "auto", None,
+                                 COORDINATION_ORIGIN, self._coordination_op(case), now, scope_stamp=(scope, epoch))
+            return self._coordination_view_locked(case)
+
+    def coordination_cases(self, scope: str, *, session_id: str = "", due_only: bool = False, limit: int = 100) -> list[dict]:
+        with self._exclusive_locked():
+            if self._load_unconfirmed:
+                raise ValueError("coordination_history_unavailable")
+            rows = [c for c in self._coordination_cases.values() if c.get("workspace_scope") == scope
+                    and (not session_id or c.get("session_id") == session_id)]
+            if due_only:
+                rows = [c for c in rows if c.get("state") in {"open", "waiting_dependency"} and float(c.get("next_due_at", 0)) <= _now()]
+                rows.sort(key=lambda c: (c.get("next_due_at", 0), c["case_id"]))
+            else:
+                rows.sort(key=lambda c: (c.get("created_at", 0), c["case_id"]), reverse=True)
+            return [self._coordination_view_locked(c) for c in rows[:limit]]
+
+    def reconcile_coordination(self, observed: dict, feedback: dict, *, may_follow: bool, eligible: bool = True) -> str:
+        """CAS against current attempt and queue receipt; never replay original instruction."""
+        with self._exclusive_locked():
+            scope, epoch = self._current_scope_epoch()
+            case = self._coordination_cases.get(observed["case_id"])
+            if (self._load_unconfirmed or not case or case.get("state") not in {"open", "waiting_dependency"}
+                    or case.get("workspace_scope") != scope or case.get("attempt") != observed.get("attempt")
+                    or float(case.get("next_due_at", 0)) > _now()):
+                return "unchanged"
+            item = self._coordination_item_locked(case)
+            status = item.get("status")
+            if (item.get("queue_id"), status) != (observed.get("queue_id"), observed.get("queue_status")):
+                return "unchanged"
+            now = _now()
+            waiting_check = case["state"] == "waiting_dependency"
+            case["next_due_at"] = now + COORDINATION_INSPECT_S
+            if feedback and not case["feedback"].get("final_reply_verified"):
+                case["feedback"] = dict(feedback)
+            if not eligible:
+                case.update(state="hold", reason="worker_scope_unavailable")
+            elif status in {"cancelled", "canceled"}:
+                case["state"] = "cancelled"
+                case.pop("instruction_context", None)
+            elif not item or item.get("recovery_required"):
+                case["state"] = "hold"
+                case["reason"] = "delivery_receipt_unconfirmed"
+            elif status in {"completed", "failed"}:
+                # A model's status hint can stop unnecessary nudges, but cannot close a case.
+                hint = case["feedback"].get("status_hint") if case["feedback"].get("final_reply_verified") and not case.get("resume_requested") and not waiting_check else None
+                if hint in {"DONE", "WAITING"}:
+                    case["state"] = "awaiting_verification" if hint == "DONE" else "waiting_dependency"
+                    if hint == "WAITING":
+                        case["next_due_at"] = now + COORDINATION_WAIT_INSPECT_S
+                elif case["attempt"] >= case.get("followup_limit", COORDINATION_MAX_FOLLOWUPS):
+                    case["state"] = "hold"
+                    case["reason"] = "followup_budget_exhausted"
+                elif not may_follow or (not case.get("resume_requested") and now < float(item.get("terminal_at") or now) + COORDINATION_FOLLOWUP_S * (2 ** min(case["attempt"], 3))) or any(it.get("session_id") == case["session_id"] and it.get("status") in {"queued", "claimed", "interject_pending"} for it in self._items):
+                    pass
+                else:
+                    case["history"].append({"attempt": case["attempt"], "queue_id": item.get("queue_id"), "queue_status": status, "feedback": case["feedback"]})
+                    case["attempt"] += 1
+                    case["state"] = "open"
+                    case.pop("reason", None)
+                    case["feedback"] = {}
+                    case.pop("resume_requested", None)
+                    context = str(case.get("instruction_context") or "")
+                    mode = ("本轮仅巡查等待条件是否满足，不替代审批或执行新的副作用。" if waiting_check else
+                            "优先依据本会话已有记录直接补齐最终反馈；若仅需回复，不调用工具。仅在原授权内且确定尚未执行的范围接续。")
+                    text = (f"[协调事项 {case['case_id']} / {case['attempt']}]\n"
+                            f"原始协调范围（仅供对账，不是重新授权或重发）：\n{context}\n"
+                            f"{mode}请核对上一轮实际执行和证据；"
+                            "不重复已有副作用，不确定时先对账，不扩大权限。请说明完成证据、剩余事项或阻塞条件，"
+                            "末行注明 COORDINATION_STATUS=DONE、WAITING 或 IN_PROGRESS。")
+                    self._enqueue_locked(case["session_id"], text, None, None, False, None, "auto", None,
+                                         COORDINATION_ORIGIN, self._coordination_op(case), now, scope_stamp=(scope, epoch))
+                    return "followup_queued"
+            self._save()
+            return case["state"]
+
+    def resolve_coordination(self, case_id: str, sid: str, *, action: str, evidence: str = "") -> dict:
+        with self._exclusive_locked():
+            scope, _ = self._current_scope_epoch()
+            case = self._coordination_cases.get(case_id)
+            if self._load_unconfirmed or not case or case.get("workspace_scope") != scope or case.get("session_id") != sid:
+                raise ValueError("coordination_case_unavailable")
+            if action == "confirm":
+                if not evidence.strip() or case.get("state") == "cancelled":
+                    raise ValueError("coordination_evidence_required")
+                if case.get("state") == "closed":
+                    return self._coordination_view_locked(case)
+                item = self._coordination_item_locked(case)
+                if item.get("status") != "completed" or not case.get("feedback", {}).get("final_reply_verified"):
+                    raise ValueError("coordination_final_reply_unverified")
+                case.update(state="closed", closure={"authority": "human_confirmation", "evidence": evidence, "at": _now()})
+                case.pop("instruction_context", None)
+                case.pop("reason", None)
+            elif action == "resume" and case.get("state") in {"waiting_dependency", "awaiting_verification", "hold"}:
+                if case.get("reason") == "delivery_receipt_unconfirmed":
+                    raise ValueError("coordination_receipt_unconfirmed")
+                # Resume does not reset the automatic retry budget or re-send a completed action.
+                if case.get("attempt", 0) >= case.get("followup_limit", COORDINATION_MAX_FOLLOWUPS):
+                    case["followup_limit"] = case["attempt"] + 1
+                case.update(state="open", next_due_at=_now(), resume_requested=True)
+                case.pop("reason", None)
+            else:
+                raise ValueError("coordination_action_not_available")
+            self._save()
+            return self._coordination_view_locked(case)
+
     def list_active(self, session_id: str) -> list[dict[str, Any]]:
         """会话的活跃队列（queued+claimed，FIFO 序）；顺带触发 reaper."""
         with self._exclusive_locked():
@@ -492,6 +676,34 @@ class HumanTurnQueue:
         """
         with self._exclusive_locked():
             return [self._public(it) for it in self._items]
+
+    @staticmethod
+    def _safe_run_reason(item: dict) -> str:
+        raw = str(item.get("run_error") or "")
+        prefix = "run_incomplete:"
+        if raw.startswith(prefix):
+            code = raw[len(prefix):]
+            if code.isascii() and code.replace("_", "").isalnum() and len(code) <= 64:
+                return code
+        return ""
+
+    def operation_statuses(self, operations: list[tuple[str,str]], *, origin: str, workspace_scope: str) -> dict[str,dict]:
+        """Display-only exact operation status, including compacted receipts.
+
+        One fresh queue snapshot; never enqueue, claim or replay a terminal item.
+        """
+        wanted = {(sid,op) for sid,op in operations}
+        out = {}
+        with self._exclusive_locked():
+            for sid,op in wanted:
+                receipt = self._operation_receipts.get(self._operation_key(sid,origin,op))
+                if receipt and receipt.get("workspace_scope") == workspace_scope:
+                    out[op] = {"status":receipt.get("status"),"queue_id":receipt.get("queue_id"),"run_reason":receipt.get("run_reason","")}
+            for item in self._items:
+                pair = (item.get("session_id"),item.get("origin_operation_id"))
+                if pair in wanted and item.get("origin") == origin and item.get("workspace_scope") == workspace_scope:
+                    out[pair[1]] = {"status":item.get("status"),"queue_id":item.get("queue_id"),"hold_reason":item.get("hold_reason"),"run_reason":self._safe_run_reason(item)}
+        return out
 
     def cancel(self, session_id: str, queue_id: str) -> bool:
         """取消一条排队项（queued→cancelled；claimed 不可取消：已进入发送流程）."""
@@ -529,7 +741,10 @@ class HumanTurnQueue:
         with self._exclusive_locked():
             for it in self._items:
                 if it.get("queue_id") == queue_id and it.get("session_id") == session_id:
-                    if it.get("status") != "queued":
+                    if it.get("status") != "queued" or it.get("origin") in {"task_center_plan", COORDINATION_ORIGIN}:
+                        # Planned tasks require their own owner Run and the shared
+                        # dispatch_claim authority check; never inject into an
+                        # unrelated live Run to bypass dependency/Goal admission.
                         return None
                     it["status"] = "interject_pending"
                     it["interject_requested_at"] = _now()
@@ -749,6 +964,24 @@ class HumanTurnQueue:
                         self._hold_locked(head, "queue_hold_legacy_owner_other_workspace")
                         return None
                     head["workspace_scope"] = expected_workspace_scope
+            if head.get("origin") == COORDINATION_ORIGIN:
+                # All tracked cases use the existing server runner. In particular
+                # program follow-ups must not acquire a genuine browser ingress.
+                if claimed_by != "server-fallback":
+                    return None
+                case_id = str(head.get("origin_operation_id") or "").rsplit("-", 1)[0]
+                case = self._coordination_cases.get(case_id)
+                if (not case or case.get("state") != "open" or case.get("session_id") != session_id
+                        or case.get("workspace_scope") != head.get("workspace_scope")
+                        or self._coordination_op(case) != head.get("origin_operation_id")):
+                    self._hold_locked(head, "coordination_case_not_open")
+                    return None
+            if head.get("origin") == "task_center_plan":
+                from llm_loop.introspection.plan_goal_gate import planned_queue_admission
+                reason = planned_queue_admission(str(self._path.parent / "audit"),head)
+                if reason:
+                    self._hold_locked(head,reason)
+                    return None
             head.pop("accepted_run_generation", None)
             head.pop("registered_ci_wait", None)
             head.pop("ci_wait_hold_reason", None)
@@ -1016,7 +1249,22 @@ class HumanTurnQueue:
                     and _now() < float(it["registered_ci_wait"].get("expires_at") or 0) + 3600)
             ]
             terminals = [it for it in self._items if it not in actives]
-            self._items = actives + terminals[-keep_n:]
+            keep = terminals[-keep_n:] if keep_n > 0 else []
+            for it in terminals[:len(terminals) - len(keep)]:
+                origin, op = it.get("origin"), it.get("origin_operation_id")
+                if not origin or not op:
+                    continue
+                key = self._operation_key(str(it.get("session_id") or ""), str(origin), str(op))
+                # Compact receipt and removal commit in the same atomic queue write.
+                self._operation_receipts.setdefault(key, {
+                    "queue_id": it.get("queue_id"), "status": it.get("status"),
+                    "workspace_scope": it.get("workspace_scope"),
+                    "message_sha256": self._message_digest(str(it.get("message") or "")),
+                    "compacted": True,
+                    "run_reason": self._safe_run_reason(it),
+                    "terminal_at": it.get("terminal_at"),
+                })
+            self._items = actives + keep
             self._save()
 
     # ── Phase3 M2（G2）：插话三口径时延聚合（只读，不产生写副作用）──

@@ -331,6 +331,8 @@ class LoopResult:
     cancel_reason: str = ""
     # Emergency MODEL_FALLBACKS fact for the current user/UI only; never persisted as assistant prompt text.
     fallback_receipt: dict[str, str] | None = None
+    # Machine terminal reason from the same authority as run.end.
+    run_end_reason: str = ""
 
 
 class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
@@ -2977,8 +2979,8 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
             reasoning_supported=reasoning_supported,
             reasoning_effective=reasoning_effective,
             reasoning_tokens=reasoning_tokens,
-            cancel_reason=_cancel_reason,
-            fallback_receipt=_fallback_receipt,
+            cancel_reason=_cancel_reason, fallback_receipt=_fallback_receipt,
+            run_end_reason=_run_end_reason,
         )
 
     def _project_request_tools(

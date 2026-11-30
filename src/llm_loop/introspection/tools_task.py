@@ -205,6 +205,8 @@ def _require_active_goal(ctx: Any, host: Any, goal_id: str) -> tuple[str | None,
     if str(g.get("status", "")) != "active":
         return None, f"[goal 非 active] {goal_id} status={g.get('status')}（重开 goal 任务请人工/新建 goal）", ""
     # DESIGN-20261101 §4.3: 任务图写侧同源归属校验——goal 归属其他会话时拒绝改其任务图
+    if (g.get("dispatch_binding") or {}).get("kind") == "plan":
+        return None, "总体计划不是执行会话 Goal；请在对应子 Goal 下操作任务。", ""
     from llm_loop.introspection.goal_coordination import (
         resolve_write_permission,
         write_refusal_text,

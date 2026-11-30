@@ -16,8 +16,12 @@ def complete_gate(host: Any, gid: str, args: dict) -> ToolResult | None:
     if not getattr(host, "audit_dir", None):
         return None
     try:
+        from llm_loop.introspection.plan_goal_gate import dispatch_completion_reason
         from llm_loop.introspection.task_store import TaskStore
 
+        plan_reason = dispatch_completion_reason(str(host.audit_dir), gid)
+        if plan_reason:
+            return ToolResult(ToolResultStatus.BLOCKED, f"[计划验收门] reason_code={plan_reason}", "", "update_goal")
         _ts = TaskStore(str(host.audit_dir))
         _ok, _detail = _ts.goal_completion_ready(gid)
         if not _ok:

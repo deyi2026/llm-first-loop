@@ -1,0 +1,318 @@
+"""Human-confirmed DAG dispatch using GoalStore, owner task tools and HumanTurnQueue.
+
+No task writes, claim grants, model calls, new scheduler thread or second ledger.
+The existing recovery tick reconciles durable intent with durable queue receipts.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+from pathlib import Path
+from typing import Any
+
+from llm_loop.core.session import SessionMutationBusyError
+from llm_loop.introspection import plan_goal_gate as _plan_goal_gate
+from llm_loop.introspection.goal import GoalStore
+from llm_loop.introspection.plan_goal_gate import child_binding, child_matches, child_verified
+from llm_loop.introspection.task_store import TaskStore
+from llm_loop.web.short_router import RouterError, validate_plan
+
+ORIGIN = "task_center_plan"
+MAX_CONFIRMED_BYTES = 256 * 1024
+DISPATCH_BATCH = 8
+logger = logging.getLogger(__name__)
+
+
+def scope_binding(engine: Any) -> dict[str, str]:
+    root = str(getattr(engine, "workspace_root", "") or "")
+    session_root = str(getattr(engine.session, "root", "") or "")
+    if not root or not session_root:
+        raise ValueError("workspace_unbound")
+    return {"workspace": str(Path(root).resolve()), "session_root": str(Path(session_root).resolve())}
+
+
+def scope_token(engine: Any) -> str:
+    return hashlib.sha256(json.dumps([scope_binding(engine), getattr(engine, "_workspace_epoch", None)], sort_keys=True).encode()).hexdigest()
+
+
+def eligible_session(meta: Any) -> bool:
+    if meta is None or getattr(meta, "status", "") != "active":
+        return False
+    origin = str(getattr(meta, "origin_channel", "") or "").strip()
+    channel = str(getattr(meta, "channel", "") or "").strip()
+    return origin in {"web", "feishu"} if origin else channel == "web" or channel.startswith("feishu:")
+
+
+def enabled(engine: Any) -> bool:
+    # Human-authenticated plan confirmation is independent of the optional
+    # token-protected LLM coordinator role. No new privilege is granted.
+    return callable(getattr(engine,"workspace_snapshot",None)) and bool(getattr(engine,"workspace_root",None))
+
+
+def _allowed(engine: Any) -> set[str]:
+    return {m.session_id for m in engine.session.list_sessions(include_archived=False, display_only=True) if eligible_session(m)}
+
+
+def normalize_tasks(tasks: list[dict], allowed: set[str]) -> list[dict]:
+    # A confirmed plan is human input, not model authority. Revalidate the full
+    # graph and exact current session allowlist even if it came from our preview.
+    try:
+        if any(set(t) != {"id", "title", "instruction", "acceptance", "depends_on", "target_session"} for t in tasks):
+            raise ValueError("invalid_plan")
+        targets = {t["target_session"] for t in tasks}
+        if not targets <= allowed:
+            raise ValueError("invalid_worker_scope")
+        raw = json.dumps({"tasks": [{**{k:v for k,v in t.items() if k != "target_session"}, "target":t["target_session"]} for t in tasks]}, ensure_ascii=False)
+        return validate_plan(raw, {sid:sid for sid in targets}, max_tasks=None,max_bytes=MAX_CONFIRMED_BYTES)
+    except (RouterError, TypeError, KeyError) as exc:
+        raise ValueError("invalid_plan") from exc
+
+
+def confirm_plan(engine: Any, operation_id: str, objective: str, tasks: list[dict], expected_scope: str) -> dict:
+    """Authenticated human confirmation of the complete acceptance graph.
+
+    The aggregate has no owner session and cannot claim work or hold a Run.
+    Only actual worker Goal creation needs a session management lease.
+    """
+    if not enabled(engine):
+        raise ValueError("dispatch_disabled")
+    if scope_token(engine) != expected_scope:
+        raise ValueError("workspace_changed_retry")
+    if not objective.strip() or len(objective) > 4000:
+        raise ValueError("invalid_objective")
+    store = GoalStore(Path(engine.settings.data_dir)/"audit")
+    gid = "GOAL-PLAN-"+operation_id
+    existing = store.get(gid)
+    # An uncertain receipt remains recoverable even after a worker archives.
+    # New plans still require every target in the current allowlist.
+    allowed = _allowed(engine) if existing is None else {t["target_session"] for t in (existing.get("dispatch_binding") or {}).get("tasks",[])}
+    normalized = normalize_tasks(tasks, allowed)
+    binding = {"kind":"plan", "scope":scope_binding(engine), "tasks":normalized,"acceptance_mode":"confirmed_graph"}
+    return store.create_dispatch_goal(gid,objective.strip(),"",binding=binding)
+
+
+def _child_id(parent: dict, task: dict) -> str:
+    return parent["id"]+"-"+task["id"]
+
+
+def _message(parent: dict, child: dict, task: dict) -> str:
+    return json.dumps({"kind":"confirmed_plan_task", "parent_goal_id":parent["id"], "goal_id":child["id"],
+        "goal_generation":GoalStore.generation_of(child), "task":task,
+        "dependency_goals":[parent["id"]+"-"+d for d in task["depends_on"]],
+        "instructions":"本会话是该 Goal 的 owner。使用现有 task_create 创建精确 title/acceptance 且 evidence_required=true 的任务；已有任务先核对复用。按既有 claim、审批、独审、测试与证据门执行。仅在真实验收后 task_update 并通过 update_goal 完成该 Goal；阻塞如实记录。不得凭此派工提升权限或跨会话代写。"}, ensure_ascii=False, sort_keys=True)
+
+
+def _enqueue(queue: Any, sid: str, operation_id: str, message: str, poke: Any) -> dict:
+    outcome = queue.enqueue_once(sid, message, origin=ORIGIN, origin_operation_id=operation_id)
+    if outcome["conflict"]:
+        return {"state":"hold", "reason":"queue_operation_conflict"}
+    item = outcome["item"]
+    if not outcome["duplicate"]:
+        poke(sid)
+    state = "queued" if item.get("status") in {"queued","claimed","interject_pending"} else "delivered_unverified"
+    if item.get("status") in {"failed","cancelled","canceled"}:
+        state = "hold"
+    return {"state":state,
+            "queue_id":item.get("queue_id"), "queue_status":item.get("status"), "duplicate":outcome["duplicate"]}
+
+
+def settle_plan(engine: Any, queue: Any, parent: dict, poke: Any, *, budget: int = DISPATCH_BATCH) -> dict:
+    """Caller holds workspace_snapshot and has checked the existing admission barrier."""
+    binding = parent.get("dispatch_binding") or {}
+    if not enabled(engine) or binding.get("kind") != "plan" or binding.get("scope") != scope_binding(engine) or binding.get("acceptance_mode") != "confirmed_graph" or parent.get("session_id"):
+        return {"state":"hold", "reason":"plan_scope_or_binding_changed"}
+    store = GoalStore(Path(engine.settings.data_dir)/"audit")
+    tasks = TaskStore(Path(engine.settings.data_dir)/"audit")
+    snapshot = store.dispatch_snapshot()
+    active = {r.get("session_id"):r for r in snapshot.values() if r.get("status") == "active"}
+    current = snapshot.get(parent["id"])
+    if not current or current.get("status") != "active" or current.get("dispatch_binding") != binding:
+        return {"state":"hold", "reason":"parent_inactive"}
+    allowed = _allowed(engine)
+    # Revalidate the frozen graph separately from current eligibility. A single
+    # archived/foreign worker must not stop unrelated in-scope tasks.
+    plan = normalize_tasks(binding["tasks"], {t["target_session"] for t in binding["tasks"]})
+    result: dict[str, dict] = {}
+    new_dispatches = 0
+    for task in plan:
+        tid, sid = task["id"], task["target_session"]
+        gid = _child_id(parent, task)
+        row = {"task_id":tid,"goal_id":gid,"target_session":sid}
+        result[tid] = row
+        if any(result[d]["state"] != "verified" for d in task["depends_on"]):
+            row.update(state="waiting_dependencies")
+            continue
+        child = snapshot.get(gid)
+        expected = child_binding(parent, task)
+        # A completed worker can go offline/archive without invalidating its
+        # already verified receipt. Eligibility only gates new execution.
+        if child and child_verified(tasks,parent,child,task):
+            row.update(state="verified")
+            continue
+        if sid not in allowed:
+            row.update(state="hold",reason="worker_scope_unavailable")
+            continue
+        if new_dispatches >= budget:
+            row.update(state="waiting_batch")
+            continue
+        if child is None:
+            try:
+                # Never change a session's active Goal while an unrelated Run
+                # or an older queue item is still in flight. Reuse the actual
+                # cross-process whole-Run management lease, not a local flag.
+                with engine.session.management_lease(sid):
+                    if queue.list_active(sid):
+                        row.update(state="hold",reason="session_has_pending_queue")
+                        continue
+                    child = store.create_dispatch_goal(gid, task["instruction"], sid, binding=expected)
+                snapshot[gid] = child
+                if child.get("status") == "active":
+                    active[sid] = child
+            except SessionMutationBusyError:
+                row.update(state="hold",reason="session_has_active_run")
+                continue
+            except ValueError as exc:
+                row.update(state="hold",reason=str(exc))
+                continue
+        if not child_matches(parent,child,task):
+            row.update(state="hold",reason="child_binding_conflict")
+            continue
+        if child.get("status") != "active" or active.get(sid,{}).get("id") != gid:
+            row.update(state="hold",reason="child_not_active_or_unverified")
+            continue
+        # Do not start a second run or retry a terminal operation. Queue authority
+        # preserves terminal receipts even after compaction/restart.
+        row.update(_enqueue(queue,sid,gid,_message(parent,child,task),poke))
+        if row.get("duplicate") is False:
+            new_dispatches += 1
+    state = "active"
+    if result and all(r["state"] == "verified" for r in result.values()):
+        # Evidence aggregation lives here (caller side) — dependency inversion
+        # breaks the former goal<->plan_goal_gate<->task_store runtime cycle.
+        # Attribute access keeps monkeypatching in tests effective.
+        audit_dir = Path(engine.settings.data_dir) / "audit"
+        task_store = TaskStore(audit_dir)
+        verified = _plan_goal_gate.aggregate_receipt(task_store, parent, snapshot)
+        if verified is not None:
+            closed = store.finalize_dispatch_plan(parent["id"],scope=binding["scope"],generation=GoalStore.generation_of(parent),verified=verified,task_store=task_store)
+            state = "complete" if closed else "hold"
+    return {"state":state,"goal_id":parent["id"],"tasks":list(result.values()),"new_dispatches":new_dispatches}
+
+
+def settle_pending_plans(engine: Any, queue: Any, poke: Any, *, cursor: str = "") -> str:
+    if not enabled(engine):
+        return cursor
+    # Rotate a bounded batch, not an admission quota. A large or blocked plan
+    # cannot monopolize all later plans. Cursor is only a scheduling hint;
+    # durable Goal and queue receipts remain authoritative after restart.
+    store = GoalStore(Path(engine.settings.data_dir)/"audit")
+    plans = sorted(store.active_dispatch_plans(),key=lambda r:r["id"])
+    plans = [r for r in plans if r["id"] > cursor]+[r for r in plans if r["id"] <= cursor]
+    remaining = DISPATCH_BATCH
+    for parent in plans[:DISPATCH_BATCH]:
+        cursor = parent["id"]
+        try:
+            with engine.workspace_snapshot():
+                if parent["dispatch_binding"].get("scope") == scope_binding(engine):
+                    result = settle_plan(engine,queue,parent,poke,budget=remaining)
+                    remaining -= result.get("new_dispatches",0)
+        except (OSError,RuntimeError,ValueError):
+            logger.exception("confirmed plan held: %s",parent.get("id"))
+        if remaining <= 0:
+            break
+    return cursor
+
+
+def coordination_feedback(event_store: Any, sid: str, queue_id: str) -> dict:
+    """Bounded exact ingress -> provider -> final reply -> terminal projection.
+
+    Missing/rotated/corrupt evidence stays unconfirmed. Never use an unrelated
+    assistant reply or infer business completion from a model's status hint.
+    """
+    if not event_store or not getattr(event_store, "enabled", False) or not queue_id:
+        return {}
+    try:
+        paths = event_store._all_segment_paths(sid) if event_store._is_multi_segment(sid) else [event_store._path(sid)]
+        remaining = 2 * 1024 * 1024
+        chunks = []
+        for name in reversed(paths[-2:]):
+            with open(name, "rb") as stream:
+                size = stream.seek(0, 2)
+                start = max(0, size - remaining)
+                stream.seek(start)
+                raw = stream.read(remaining)
+                remaining -= len(raw)
+                if start:
+                    raw = raw.partition(b"\n")[2]
+                # A concurrently appended partial last line is not a receipt.
+                chunks.append(raw[:raw.rfind(b"\n") + 1])
+            if remaining <= 0:
+                break
+        proof: dict = {}
+        final = None
+        last_seq = 0
+        for raw in reversed(chunks):
+            for line in raw.splitlines():
+                try:
+                    event = json.loads(line)
+                    seq = int(event["seq"])
+                    payload = event.get("payload") or {}
+                    typ = event.get("type")
+                    if event.get("session_id") != sid or seq <= last_seq or not isinstance(payload, dict):
+                        return {}
+                    last_seq = seq
+                except (ValueError, TypeError, KeyError, AttributeError):
+                    # Corruption inside the matched turn makes its receipt uncertain.
+                    if proof:
+                        return {}
+                    continue
+                if typ == "message.appended" and payload.get("role") == "user":
+                    if proof:
+                        return proof  # never attribute a later user's response
+                    if (payload.get("metadata") or {}).get("human_turn_queue_id") == queue_id:
+                        proof = {"user_event_seq": seq}
+                elif proof and typ == "provider.transport.opened":
+                    proof["model_request_seq"] = seq
+                elif proof and typ == "provider.transport.settled" and payload.get("outcome") == "success" and payload.get("status_code") == 200:
+                    proof.update(model_feedback_seq=seq, model=str(payload.get("model_id") or "")[:128])
+                elif proof and typ == "message.appended" and payload.get("role") == "assistant" and payload.get("content") and not payload.get("tool_calls"):
+                    lines = str(payload["content"]).strip().splitlines()
+                    if lines:
+                        final = (seq, lines[-1].strip())
+                elif proof and typ == "run.end":
+                    proof.update(run_end_seq=seq, run_end_reason=str(payload.get("reason") or "")[:64])
+                    if final and proof.get("model_feedback_seq") and final[0] > proof["model_feedback_seq"] and payload.get("reason") == "completed":
+                        proof.update(final_reply_seq=final[0], final_reply_verified=True)
+                        if final[1] in {"COORDINATION_STATUS=DONE", "COORDINATION_STATUS=WAITING", "COORDINATION_STATUS=IN_PROGRESS"}:
+                            proof["status_hint"] = final[1].split("=")[1]
+                    return proof
+        return proof
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
+
+
+def settle_coordination_cases(engine: Any, queue: Any, poke: Any) -> None:
+    """Reuse existing recovery tick; no coordinator model or new polling thread."""
+    if not callable(getattr(engine, "workspace_snapshot", None)):
+        return
+    with engine.workspace_snapshot():
+        scope = scope_binding(engine)["workspace"]
+        cases = queue.coordination_cases(scope, due_only=True, limit=DISPATCH_BATCH)
+        if not cases:
+            return
+        allowed = _allowed(engine)
+        for case in cases:
+            sid = case["session_id"]
+            if sid not in allowed:
+                queue.reconcile_coordination(case, {}, may_follow=False, eligible=False)
+                continue
+            try:
+                proof = coordination_feedback(getattr(engine, "_event_store", None), sid, case.get("queue_id") or "") if case.get("queue_status") != "queued" else {}
+                runner = getattr(engine, "runner", None)
+                may_follow = runner is not None and not runner.is_running(sid) and not runner.is_sync_active(sid)
+                result = queue.reconcile_coordination(case, proof, may_follow=may_follow)
+                if result == "followup_queued":
+                    poke(sid)
+            except (OSError, RuntimeError, ValueError):
+                logger.exception("coordination case held: %s", case.get("case_id"))
