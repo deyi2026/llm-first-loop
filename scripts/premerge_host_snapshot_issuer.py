@@ -372,9 +372,198 @@ def issue(*, pr: int, run_id: int, lane_id: str, worktree: Path,
             "candidate_sha": candidate, "snapshot_path": str(target)}
 
 
+# Recovery facts are a different signed domain from post-CI merge snapshots.
+# They never carry a queue slot, shell permit or authorization to skip R9.
+_RECOVERY_TYPE = "lfl-review-r9-recovery-v1"
+_RECOVERY_TTL = 24 * 3600
+_REVIEW_FACT_KEYS = ("source_child_id", "candidate_sha256", "base_sha", "head_sha",
+                     "worktree", "content_fingerprint", "reviewer_model",
+                     "reviewer_observed_model", "policy_digest", "scope", "created_at")
+
+
+def check_recovery_receipts(review: dict, r9: dict, *, main: str,
+                            candidate: str, now: float) -> tuple[dict, dict]:
+    """Validate operator-inspected original facts, not model-written grants."""
+    require(bool(_SHA.fullmatch(main)) and bool(_SHA.fullmatch(candidate)),
+            "operator_sha_missing")
+    require(review.get("base_sha") == main and review.get("head_sha") == candidate
+            and review.get("review_type") == "git_push" and review.get("scope") == "tree"
+            and review.get("consumed") is True and review.get("terminal") is True
+            and review.get("verdict") == "PASS"
+            and type(review.get("p0")) is int and type(review.get("p1")) is int
+            and review["p0"] == review["p1"] == 0,
+            "recovery_review_not_exact_consumed_pass")
+    require(all(isinstance(review.get(k), str) and _HEX256.fullmatch(review[k])
+                for k in ("candidate_sha256", "content_fingerprint", "policy_digest")),
+            "recovery_review_digest_invalid")
+    require(all(isinstance(review.get(k), str) and _MODEL_LABEL.fullmatch(review[k])
+                for k in ("reviewer_model", "reviewer_observed_model")),
+            "recovery_reviewer_invalid")
+    child = review.get("source_child_id")
+    worktree = review.get("worktree")
+    stamp = review.get("created_at")
+    require(isinstance(child, str) and bool(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", child))
+            and isinstance(worktree, str) and Path(worktree).is_absolute()
+            and isinstance(stamp, (int, float)) and not isinstance(stamp, bool)
+            and now - _RECOVERY_TTL <= stamp <= now, "recovery_review_identity_or_age_invalid")
+    require(r9.get("candidate_sha") == candidate and r9.get("base_sha") == main
+            and r9.get("full") is True and r9.get("gate_finished") is True
+            and all(type(r9.get(k)) is int and r9[k] == 0 for k in
+                    ("gate_exit_code", "log_exit_code", "wrapper_exit_code"))
+            and isinstance(r9.get("candidate_tree"), str) and bool(_SHA.fullmatch(r9["candidate_tree"]))
+            and all(isinstance(r9.get(k), str) and _HEX256.fullmatch(r9[k])
+                    for k in ("log_sha256", "environment_sha256")), "recovery_r9_untrusted")
+    return ({k: review[k] for k in _REVIEW_FACT_KEYS},
+            {k: r9[k] for k in ("candidate_sha", "base_sha", "candidate_tree", "full",
+                                "gate_finished", "gate_exit_code", "log_exit_code",
+                                "wrapper_exit_code", "log_sha256", "environment_sha256")})
+
+
+def issue_recovery(*, review_path: Path, r9_path: Path, private_dir: Path,
+                   output_dir: Path, expected_main: str, expected_candidate: str,
+                   expected_uid: int = _ISSUER_UID, web_uid: int = _WEB_UID,
+                   web_group_gid: int = 20) -> dict:
+    """Operator-only re-attestation after inspecting the original review/R9.
+
+    No remote mutation, no arbitrary payload signing, no old grant recovery.
+    A new recovery envelope may be issued after restart without a new model call.
+    The consumer still rechecks current policy, exact candidate and fresh approval.
+    """
+    require(os.geteuid() == expected_uid and expected_uid not in (0, web_uid),
+            "issuer_uid_invalid")
+    st = output_dir.lstat()
+    require(stat.S_ISDIR(st.st_mode) and st.st_uid == expected_uid
+            and st.st_gid == web_group_gid and st.st_mode & 0o027 == 0,
+            "output_dir_not_isolated")
+    private_st = private_dir.lstat()
+    require(stat.S_ISDIR(private_st.st_mode) and private_st.st_uid == expected_uid
+            and private_st.st_mode & 0o077 == 0, "private_dir_not_isolated")
+    for path in (review_path, r9_path):
+        require(path.resolve().is_relative_to(private_dir.resolve()), "receipt_outside_operator_dir")
+    review = read_json(secure_bytes(review_path, expected_uid), "recovery_review")
+    r9 = read_json(secure_bytes(r9_path, expected_uid), "recovery_r9")
+    now = time.time()
+    review_fact, r9_fact = check_recovery_receipts(review, r9, main=expected_main,
+                                                  candidate=expected_candidate, now=now)
+    log_path = Path(str(r9.get("log_path") or ""))
+    require(log_path.is_absolute(), "r9_log_path_invalid")
+    raw_log = public_bytes(log_path, web_uid, max_bytes=64 * 1024 * 1024)
+    require(hashlib.sha256(raw_log).hexdigest() == r9_fact["log_sha256"],
+            "r9_log_digest_mismatch")
+    # Only CLEAN is eligible; FLAKY-PASS and pyright=UNKNOWN are explicitly
+    # not release/merge PASS even if the wrapper exited zero.
+    require(any(line.startswith("✅ ci_gate 全链路通过（".encode())
+                for line in raw_log.splitlines()), "r9_clean_verdict_missing")
+    payload = {"type": _RECOVERY_TYPE, "checked_at": now, "repo": _REPO,
+               "review": review_fact, "r9": r9_fact}
+    envelope = sign_payload(payload, secure_bytes(private_dir / "host-ed25519.pem", expected_uid))
+    filename = f"review-r9-recovery-{expected_main}-{expected_candidate}-{secrets.token_hex(8)}.json"
+    target = output_dir / filename
+    staging = private_dir / (".recovery-pending-" + secrets.token_hex(12))
+    fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o640)
+    try:
+        write_all(fd, (json.dumps(envelope, sort_keys=True, ensure_ascii=False) + "\n").encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    try:
+        audit = {"ts": now, "event": "review_r9_recovery_publish_intent", "name": filename,
+                 "base_sha": expected_main, "candidate_sha": expected_candidate,
+                 "key_id": envelope["key_id"], "source_child_id": review_fact["source_child_id"]}
+        afd = os.open(private_dir / "issuer-audit.jsonl", os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                      | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            write_all(afd, (json.dumps(audit, sort_keys=True) + "\n").encode())
+            os.fsync(afd)
+        finally:
+            os.close(afd)
+        os.link(staging, target, follow_symlinks=False)
+    finally:
+        staging.unlink(missing_ok=True)
+    return {"decision": "SIGNED_RECOVERY_FACTS", "receipt_path": str(target),
+            "key_id": envelope["key_id"], "candidate_sha": expected_candidate,
+            "execution_authorized": False, "r9_skip_authorized": False}
+
+
+_RESUME_TYPE = "lfl-review-execution-resume-v1"
+_RESUME_KEYS = ("parent_id", "review_type", "target_sha256", "candidate_sha256", "policy_digest")
+
+
+def check_review_resume(review: dict, request: dict, *, now: float) -> dict:
+    """Only an operator-inspected exact whole-tree independent PASS may be re-attested."""
+    require(request.get("review_type") in {"full_test", "git_push"}
+            and all(isinstance(request.get(k), str) and request[k] == review.get(k)
+                    for k in _RESUME_KEYS), "resume_identity_mismatch")
+    require(all(_HEX256.fullmatch(request[k]) for k in _RESUME_KEYS[2:])
+            and bool(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", request["parent_id"]))
+            and isinstance(request.get("process_nonce"), str)
+            and bool(re.fullmatch(r"[0-9a-f]{32}", request["process_nonce"])), "resume_request_invalid")
+    require(review.get("review_qualification_verified") is True
+            and review.get("review_verdict") == "PASS" and review.get("scope") == "tree"
+            and review.get("batch_plan_id") == "" and review.get("scope_paths") == []
+            and all(type(review.get(k)) is int and review[k] == 0 for k in ("p0", "p1")),
+            "resume_review_not_exact_tree_pass")
+    stamp = review.get("created_at")
+    require(isinstance(stamp, (int, float)) and not isinstance(stamp, bool)
+            and now - _RECOVERY_TTL <= stamp <= now, "resume_review_age_invalid")
+    require(all(isinstance(review.get(k), str) and _MODEL_LABEL.fullmatch(review[k])
+                for k in ("reviewer_model", "reviewer_observed_model"))
+            and isinstance(review.get("child_id"), str)
+            and bool(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", review["child_id"]))
+            and isinstance(review.get("review_text_sha256"), str)
+            and bool(_HEX256.fullmatch(review["review_text_sha256"])), "resume_review_evidence_invalid")
+    return {"type": _RESUME_TYPE, "repo": _REPO, "checked_at": now, "expires_at": now + 900,
+            **{k: request[k] for k in _RESUME_KEYS}, "process_nonce": request["process_nonce"],
+            "source_child_id": review["child_id"], "review_text_sha256": review["review_text_sha256"],
+            "reviewer_model": review["reviewer_model"], "reviewer_observed_model": review["reviewer_observed_model"],
+            "scope": "tree", "operator_reauthorized": True}
+
+
+def issue_review_resume(*, review_path: Path, request_path: Path, private_dir: Path,
+                        output_dir: Path, expected_uid: int = _ISSUER_UID,
+                        web_uid: int = _WEB_UID, web_group_gid: int = 20) -> dict:
+    """Explicit offline operator reauthorization, not automatic resurrection of old grants."""
+    require(os.geteuid() == expected_uid and expected_uid not in (0, web_uid), "issuer_uid_invalid")
+    st, private_st = output_dir.lstat(), private_dir.lstat()
+    require(stat.S_ISDIR(st.st_mode) and st.st_uid == expected_uid and st.st_gid == web_group_gid
+            and st.st_mode & 0o027 == 0, "output_dir_not_isolated")
+    require(stat.S_ISDIR(private_st.st_mode) and private_st.st_uid == expected_uid
+            and private_st.st_mode & 0o077 == 0, "private_dir_not_isolated")
+    for path in (review_path, request_path):
+        require(path.resolve().is_relative_to(private_dir.resolve()), "receipt_outside_operator_dir")
+    review = read_json(secure_bytes(review_path, expected_uid), "resume_review")
+    request = read_json(secure_bytes(request_path, expected_uid), "resume_request")
+    payload = check_review_resume(review, request, now=time.time())
+    envelope = sign_payload(payload, secure_bytes(private_dir / "host-ed25519.pem", expected_uid))
+    name = (f"review-execution-resume-{payload['candidate_sha256']}-"
+            f"{payload['target_sha256'][:16]}-{payload['process_nonce']}.json")
+    target = output_dir / name
+    staging = private_dir / (".resume-pending-" + secrets.token_hex(12))
+    fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640)
+    try:
+        write_all(fd, (json.dumps(envelope, sort_keys=True) + "\n").encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    try:
+        audit = {"ts": payload["checked_at"], "event": "review_execution_resume_publish_intent",
+                 "name": name, "source_child_id": payload["source_child_id"], "key_id": envelope["key_id"]}
+        afd = os.open(private_dir / "issuer-audit.jsonl", os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        try:
+            write_all(afd, (json.dumps(audit, sort_keys=True) + "\n").encode())
+            os.fsync(afd)
+        finally:
+            os.close(afd)
+        os.link(staging, target, follow_symlinks=False)
+    finally:
+        staging.unlink(missing_ok=True)
+    return {"decision": "SIGNED_REVIEW_RESUME", "receipt_path": str(target),
+            "candidate_sha256": payload["candidate_sha256"], "expires_at": payload["expires_at"]}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=("keygen", "issue"), required=True)
+    parser.add_argument("--mode", choices=("keygen", "issue", "issue-recovery", "issue-review-resume"), required=True)
     parser.add_argument("--pr", type=int)
     parser.add_argument("--run-id", type=int)
     parser.add_argument("--lane-id")
@@ -383,6 +572,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--worktree")
     parser.add_argument("--audit-dir")
     parser.add_argument("--review-receipt")
+    parser.add_argument("--resume-request")
     parser.add_argument("--r9-receipt")
     parser.add_argument("--integration-receipt")
     args = parser.parse_args(argv)
@@ -394,6 +584,17 @@ def main(argv: list[str] | None = None) -> int:
                     "issuer_python_not_isolated")
         if args.mode == "keygen":
             result = keygen(_BASE / "private")
+        elif args.mode == "issue-review-resume":
+            require(bool(args.review_receipt and args.resume_request), "required_argument_missing")
+            result = issue_review_resume(review_path=Path(args.review_receipt), request_path=Path(args.resume_request),
+                                         private_dir=_BASE / "private", output_dir=_BASE / "receipts")
+        elif args.mode == "issue-recovery":
+            require(all((args.expected_main_sha, args.expected_candidate_sha,
+                         args.review_receipt, args.r9_receipt)), "required_argument_missing")
+            result = issue_recovery(review_path=Path(args.review_receipt),
+                                    r9_path=Path(args.r9_receipt), private_dir=_BASE / "private",
+                                    output_dir=_BASE / "receipts", expected_main=args.expected_main_sha,
+                                    expected_candidate=args.expected_candidate_sha)
         else:
             require(all((args.pr, args.run_id, args.lane_id,
                          args.expected_main_sha, args.expected_candidate_sha,

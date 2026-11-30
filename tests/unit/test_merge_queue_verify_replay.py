@@ -259,6 +259,75 @@ class TestReaderSemanticsUnchanged:
         assert result["reason_code"] == "verify_stale"
 
 
+class TestVerifyHeadBindingMatrix:
+    """读侧 head 绑定矩阵：Host 回执必须完整绑定 candidate，legacy 行只守 base 契约。"""
+
+    BASE = "a" * 40
+    HOST_EVIDENCE = "host-review:child-1:digest:request:req-1:approver:operator"
+
+    @staticmethod
+    def _issue(tmp_path, *, head_sha: str, evidence: str) -> tuple[Path, str]:
+        path = tmp_path / "receipts.jsonl"
+        row = issue_verify_receipt(
+            path,
+            lane_id="lane-h",
+            base_sha=TestVerifyHeadBindingMatrix.BASE,
+            head_sha=head_sha,
+            evidence=evidence,
+        )
+        return path, row["receipt_id"]
+
+    @staticmethod
+    def _entry(receipt_id: str, *, head: str) -> dict:
+        entry = {
+            "lane_id": "lane-h",
+            "base_main_sha": TestVerifyHeadBindingMatrix.BASE,
+            "verify_ref": receipt_id,
+        }
+        if head:
+            entry["head_sha"] = head
+        return entry
+
+    @pytest.mark.parametrize(
+        "receipt_head,entry_head,verdict,reason",
+        [
+            ("b" * 40, "b" * 40, "pass", ""),
+            ("b" * 40, "", "fail", "verify_stale"),
+            ("", "b" * 40, "fail", "verify_stale"),
+            ("", "", "fail", "verify_stale"),
+            ("b" * 40, "c" * 40, "fail", "verify_stale"),
+        ],
+    )
+    def test_host_receipt_requires_matching_head(
+        self, tmp_path, receipt_head, entry_head, verdict, reason
+    ):
+        """Host 回执缺 rhead / entry 缺 head / 双方不一致 一律 verify_stale。"""
+        path, rid = self._issue(tmp_path, head_sha=receipt_head, evidence=self.HOST_EVIDENCE)
+        result = check_verify_covers_base(self._entry(rid, head=entry_head), load_receipts(path))
+        assert result["verdict"] == verdict
+        if reason:
+            assert result["reason_code"] == reason
+
+    @pytest.mark.parametrize(
+        "receipt_head,entry_head,verdict,reason",
+        [
+            ("b" * 40, "", "pass", ""),
+            ("", "b" * 40, "pass", ""),
+            ("b" * 40, "b" * 40, "pass", ""),
+            ("b" * 40, "c" * 40, "fail", "verify_stale"),
+        ],
+    )
+    def test_legacy_receipt_keeps_base_only_contract(
+        self, tmp_path, receipt_head, entry_head, verdict, reason
+    ):
+        """非 Host 行不追加 head 要求（carryover 旧契约），但双方有值不匹配仍拒。"""
+        path, rid = self._issue(tmp_path, head_sha=receipt_head, evidence="")
+        result = check_verify_covers_base(self._entry(rid, head=entry_head), load_receipts(path))
+        assert result["verdict"] == verdict
+        if reason:
+            assert result["reason_code"] == reason
+
+
 class TestCliCarryoverSmoke:
     """CLI 参数粘合层冒烟：正常 carryover + 两个应拦分支。"""
 

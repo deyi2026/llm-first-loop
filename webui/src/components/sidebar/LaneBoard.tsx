@@ -238,7 +238,14 @@ export function LaneBoard({ onNavigate }: { onNavigate?: () => void } = {}) {
                       </code>
                     </td>
                     <td style={{ padding: "4px 6px" }}>
-                      {lane.verify_ref ? <code>{lane.verify_ref}</code> : "—"}
+                      <div data-testid="lane-verify-state" title="仅展示账本引用，不代表当前 Host 授权">
+                        {lane.verify_ref ? "已登记验证引用（待核验）" : "未登记验证引用"}
+                      </div>
+                      {lane.verify_ref ? <code>{lane.verify_ref}</code> : null}
+                      <div data-testid="lane-base-state" style={{ opacity: 0.7 }}>
+                        {!lane.base_main_sha || !data.main_head ? "基线待确认" :
+                          lane.base_main_sha === data.main_head ? "基线与主线一致" : "基线与主线不同，需核验"}
+                      </div>
                     </td>
                     <td style={{ padding: "4px 6px" }}>
                       {laneOverlaps.length > 0 ? (

@@ -3,7 +3,9 @@
 An AI may request an independent, read-only review and queue a human decision.
 Only the Web Host, after a real browser-session approval, can append the
 receipt. The review attestation lives in this process, not in agent-writable
-files or replayable tool text. A restart fails closed.
+files or replayable tool text. A restart fails closed unless the independent
+operator re-attests exact consumed push-review facts through the trusted Host
+recovery issuer; fresh browser approval remains mandatory.
 """
 
 from __future__ import annotations
@@ -211,6 +213,33 @@ class HostVerifyAuthority:
             raise HostVerifyError("review_diff_unavailable_or_sensitive")
         return lane, changed, diff
 
+    def _resume_terminal_review(self, lane: dict, parent: str, diff: str) -> dict | None:
+        """Reuse a live, independently attested terminal PASS, never disk text.
+
+        The original deadline and all current lane/model checks still apply.
+        In particular, this is not a new approval or a new receipt signature.
+        """
+        lane_id = str(lane["lane_id"])
+        identity = (lane_id, parent, lane["base_main_sha"], lane["head_sha"],
+                    lane["branch"], lane["worktree"], hashlib.sha256(diff.encode()).hexdigest())
+        with self._lock:
+            children = [child for child, row in reversed(tuple(self._reviews.items()))
+                        if (row.lane_id, row.parent, row.base, row.head, row.branch,
+                            row.worktree, row.diff_sha256) == identity
+                        and time.monotonic() - row.created <= _REVIEW_TTL_S]
+        for child in children:
+            try:
+                frozen, _ = self._attest(child, parent)
+            except (HostVerifyError, OSError, ValueError):
+                continue
+            if not frozen.reused_from and frozen.model not in self._reviewer_models:
+                continue
+            return {"accepted": True, "child_id": child, "model": frozen.model,
+                    "lane_id": lane_id, "resumed_terminal": True,
+                    "review_expires_at": frozen.expires_at,
+                    "detail": "原独立审查终态仍有效；未启动新 Reviewer，仍需 Host 核验和人工批准"}
+        return None
+
     def start_review(self, lane_id: str) -> dict:
         parent = str(current_session_id.get() or "")
         if not parent:
@@ -219,6 +248,9 @@ class HostVerifyAuthority:
         if len(changed) > 12_000:
             raise HostVerifyError("review_scope_too_large")
         base, head = str(lane["base_main_sha"]), str(lane["head_sha"])
+        resumed = self._resume_terminal_review(lane, parent, diff)
+        if resumed is not None:
+            return resumed
         reuse = None
         if self.code_review_authority is not None:
             reuse = self.code_review_authority.reusable_push_pass_for_merge(
@@ -447,7 +479,9 @@ class MergeReviewStartTool:
             return _result(self.name, f"[拒绝] {exc}", False)
         return _result(
             self.name,
-            f"[已启动独立审查] child_id={out['child_id']} model={out['model']} "
+            ("[已接续原独立审查] " if out.get("resumed_terminal") else
+             "[已复用独立审查] " if out.get("reused") else "[已启动独立审查] ")
+            + f"child_id={out['child_id']} model={out['model']} "
             "（read_file/search_files 只读；无 shell；需真实终态 PASS；"
             "REVISE 时每条 P0/P1 的位置与依据在该子代理结论 JSON 的 findings 数组里）"
             f"；审查冻结记录有效期至 {out['review_expires_at']}（自发起起 60 分钟），"

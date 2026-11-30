@@ -19,7 +19,7 @@ import traceback
 from collections.abc import Callable
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from llm_loop.browser.method_card import SEMANTIC_OPERATION_METHOD_CARD
 from llm_loop.core.message import (
@@ -60,6 +60,15 @@ _NORMAL_FINAL_PRESERVE_HOST_REVIEW: ContextVar[bool] = ContextVar(
 # a new validator keyword needs a provider-compatibility/prefix audit instead
 # of silently widening the stable lazy prefix.
 _LAZY_SCHEMA_VALIDATION_KEYS = ("minimum", "maximum", "maxLength")
+
+# Which review_admission calls can need the pinned R9 probe. This mirrors the
+# selector precondition in ``review_host_admission.review_preflight_args`` and
+# is duplicated on purpose: importing that module here would close the runtime
+# cycle ``registry → review_host_admission → runner → registry``. A unit test
+# pins both sides together, so widening one without the other fails CI instead
+# of silently skipping the probe.
+_R9_PROBE_ACTIONS = frozenset({"start", "resume"})
+_R9_PROBE_KINDS = frozenset({"full_test", "git_push"})
 
 
 # Provider-facing compact descriptions for the current built-in tool surface.
@@ -1021,6 +1030,45 @@ class ToolRegistry:
         self._notify_result_observers(call.name, result)
         return result
 
+    def _review_environment_precheck(self, call: ToolCall) -> ToolResult | None:
+        """Run the pinned probe through the normal managed execution boundary.
+
+        The probe selector is a capability of the injected Host authority, not a
+        module imported here: ``registry → review_host_admission → runner →
+        registry`` would otherwise close a new runtime import cycle.
+
+        Only ``start``/``resume`` of a probe-backed ``kind`` can need it:
+        ``status``/``history`` and non-host kinds are answered from records and
+        must not be blocked by a missing or misconfigured probe. A missing
+        ``kind`` stays on the strict side (malformed calls fail anyway).
+        """
+        if call.name != "review_admission" or self._review_admission is None:
+            return None
+        action = str(call.arguments.get("action") or "")
+        kind = str(call.arguments.get("kind") or "")
+        if action not in _R9_PROBE_ACTIONS or (kind and kind not in _R9_PROBE_KINDS):
+            return None
+        preflight = getattr(self._review_admission, "preflight_args", None)
+        if not callable(preflight):
+            return self._result(ToolResultStatus.BLOCKED, call,
+                                "[R9_WEBUI_ENV_UNAVAILABLE] Host review authority exposes no pinned "
+                                "probe; reviewer not started", duration_ms=0.0)
+        typed = cast(Callable[[dict[str, Any]], dict[str, Any] | None], preflight)
+        try:
+            args = typed(call.arguments)
+        except Exception as exc:  # noqa: BLE001 - a failed probe must not start a reviewer
+            return self._result(ToolResultStatus.BLOCKED, call,
+                                f"[R9_WEBUI_ENV_UNAVAILABLE] {exc}; reviewer not started", duration_ms=0.0)
+        if args is None:
+            return None
+        result = self.execute(ToolCall(id=f"{call.id}:r9-preflight", name="execute_command", arguments=args))
+        if (result.status != ToolResultStatus.SUCCESS
+                or "[R9_WEBUI_PREFLIGHT_OK]" not in (result.content or "")):
+            return self._result(ToolResultStatus.BLOCKED, call,
+                                "[R9_WEBUI_ENV_UNAVAILABLE] managed preflight did not pass; reviewer not started. "
+                                + str(result.content or "")[:2000], duration_ms=0.0)
+        return None
+
     def execute(self, call: ToolCall) -> ToolResult:
         """统一执行包裹: 校验 → 安全 → 执行 → 五态如实构造.
 
@@ -1376,6 +1424,10 @@ class ToolRegistry:
                     f"[单调守卫] 工具 '{call.name}' 被拒绝: {reason}",
                     duration_ms=(time.perf_counter() - start) * 1000,
                 )
+
+        preflight_block = self._review_environment_precheck(call)
+        if preflight_block is not None:
+            return self._preblock(call, preflight_block)
 
         # 3. 执行前钩子（架构自省动作轨迹）
         for hook in self._pre_execute_hooks:

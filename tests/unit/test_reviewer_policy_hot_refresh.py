@@ -591,23 +591,42 @@ def test_real_engine_refresh_config_hot_updates_reviewer_without_restart(tmp_pat
     assert issued["accepted"] is True
     assert issued["reviewer_model"] == "minimax/MiniMax-M3.1-Flash"
 
-    # 2) 非法配置：不应用、保留有效链、不阻断新审查（诊断与阻断分离）。
+    # 2) 非法配置：不应用、保留有效链（策略摘要不变 → 同一 request 合并到在途审查）。
     dotenv.write_text("LFL_REVIEWER_MODELS=bad/model,,other/model\n", encoding="utf-8")
     assert "审查员候选配置无效，未应用" in refresh()
     assert authority._reviewer_model_error == "reviewer_models_invalid"
     assert authority._reviewer_models == ("minimax/MiniMax-M3.1-Flash", "deepseek/deepseek-v4-flash")
     again = authority.start("operator", "full_test", workdir=str(repo), command="pytest -q")
     assert again["accepted"] is True
+    # 无效配置不改变有效策略：request digest 与在途审查一致 → 复用同一 child，
+    # 不 spawn 第二个 reviewer（runner.models 只有 1 条）。
+    assert again["child_id"] == issued["child_id"]
+    assert again["joined_existing_review"] is True
     assert again["reviewer_model"] == "minimax/MiniMax-M3.1-Flash"
-    runner.settle_pass(issued["child_id"], issued)
-    assert authority.poll("operator", issued["child_id"])["qualification"] == "PASS"
+    assert runner.models == ["minimax/MiniMax-M3.1-Flash"]
 
-    # 3) 明确撤销：新审查拒绝，不回退任何模型。
+    # 2b) 有效策略变化：request digest 变化 → 必须新 child，不得复用旧审查。
+    dotenv.write_text("LFL_REVIEWER_MODELS=deepseek/deepseek-v4-flash\n", encoding="utf-8")
+    assert "审查员候选已热更新" in refresh()
+    assert authority._reviewer_models == ("deepseek/deepseek-v4-flash",)
+    fresh = authority.start("operator", "full_test", workdir=str(repo), command="pytest -q")
+    assert fresh["accepted"] is True, fresh
+    assert fresh["child_id"] != issued["child_id"]
+    assert not fresh.get("joined_existing_review")
+    assert fresh["reviewer_model"] == "deepseek/deepseek-v4-flash"
+    assert runner.models == ["minimax/MiniMax-M3.1-Flash", "deepseek/deepseek-v4-flash"]
+    # 旧策略下接纳的审查即使跑完也不得出资格：策略漂移 → DENIED（fail closed）。
+    runner.settle_pass(issued["child_id"], issued)
+    assert authority.poll("operator", issued["child_id"])["reason"] == "review_policy_changed"
+    runner.settle_pass(fresh["child_id"], fresh)
+    assert authority.poll("operator", fresh["child_id"])["qualification"] == "PASS"
+
+    # 3) 明确撤销：新审查拒绝，不回退任何模型（fail closed）。
     dotenv.write_text("LFL_REVIEWER_MODELS=\n", encoding="utf-8")
     assert "审查员候选已被运营者撤销" in refresh()
     refused = authority.start("operator", "full_test", workdir=str(repo), command="pytest -q")
     assert refused == {"accepted": False, "reason": "reviewer_models_unconfigured"}
-    assert runner.models == ["minimax/MiniMax-M3.1-Flash", "minimax/MiniMax-M3.1-Flash"]
+    assert runner.models == ["minimax/MiniMax-M3.1-Flash", "deepseek/deepseek-v4-flash"]
 
 
 def test_refresh_config_execution_role_change_leaves_reviewer_policy_untouched(tmp_path, monkeypatch) -> None:  # noqa: ANN001

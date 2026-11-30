@@ -629,7 +629,8 @@ def check_verify_covers_base(
             {"verify_ref": ref, "detail": "ttl_s 缺失（有效期不可判定，按无效处理）"},
         )
     try:
-        if system_local_now() > created + timedelta(seconds=int(ttl)):
+        now = system_local_now()
+        if created > now or now > created + timedelta(seconds=int(ttl)):
             return _check(CHECK_VERIFY, False, "verify_expired", {"verify_ref": ref})
     except (TypeError, ValueError, OverflowError):
         return _check(
@@ -644,6 +645,19 @@ def check_verify_covers_base(
             "verify_stale",
             {"verify_ref": ref, "receipt_base": rbase, "entry_base": base},
         )
+    # New Host-issued receipts bind the exact candidate as well as its base.
+    # Preserve legacy non-Host receipt semantics; never reuse a Host receipt
+    # with a missing or changed candidate head.
+    rhead = str(receipt.get("head_sha") or "").strip()
+    head = str(entry.get("head_sha") or "").strip()
+    host_issued = str(receipt.get("evidence") or "").startswith(("host-review:", "host-code-review-reuse:"))
+    # Host 回执必须绑定完整 candidate：缺 rhead 或 entry 缺 head 都判 stale，
+    # 不留「回执带 head、entry 空 head」的静默放行窗口。legacy（非 Host）行只有
+    # base 契约，entry 不带 head 照旧通过；但双方都有值时不一致仍判 stale。
+    if ((host_issued and (not rhead or not head or rhead != head))
+            or (rhead and head and rhead != head)):
+        return _check(CHECK_VERIFY, False, "verify_stale",
+                      {"verify_ref": ref, "receipt_head": rhead, "entry_head": head})
     return _check(
         CHECK_VERIFY, True, "", {"verify_ref": ref, "base_sha": rbase, "scope": receipt.get("scope", "")}
     )

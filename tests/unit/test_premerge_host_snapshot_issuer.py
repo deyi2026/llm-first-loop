@@ -377,3 +377,122 @@ def test_operator_issuer_rejects_permissive_output_dir(tmp_path):
                       web_group_gid=actual_gid)
         with pytest.raises(IssuerHoldError, match="output_dir_not_isolated"):
             issue(**params)
+
+
+
+def recovery_inputs(now):
+    review = {"source_child_id": "child-review-1", "candidate_sha256": "c" * 64,
+              "base_sha": MAIN, "head_sha": CANDIDATE, "worktree": "/tmp/repo",
+              "content_fingerprint": "d" * 64, "policy_digest": "e" * 64,
+              "reviewer_model": "glm/glm-5.3-flash", "reviewer_observed_model": "glm-5.3-flash",
+              "scope": "tree", "created_at": now - 1, "review_type": "git_push",
+              "consumed": True, "terminal": True, "verdict": "PASS", "p0": 0, "p1": 0}
+    r9 = {"candidate_sha": CANDIDATE, "base_sha": MAIN, "candidate_tree": "f" * 40,
+          "full": True, "gate_finished": True, "gate_exit_code": 0, "log_exit_code": 0,
+          "wrapper_exit_code": 0, "log_sha256": "1" * 64, "environment_sha256": "2" * 64}
+    return review, r9
+
+
+def test_recovery_facts_require_exact_consumed_review_and_full_r9():
+    from premerge_host_snapshot_issuer import check_recovery_receipts
+    now = time.time()
+    review, r9 = recovery_inputs(now)
+    a, b = check_recovery_receipts(review, r9, main=MAIN, candidate=CANDIDATE, now=now)
+    assert a["source_child_id"] == "child-review-1" and b["full"] is True
+    for which, key, value in (
+        (0, "consumed", False), (0, "scope", "patch"), (0, "verdict", "REVISE"),
+        (0, "p1", 1), (0, "p0", False), (0, "created_at", now + 1),
+        (0, "created_at", now - 86401), (0, "policy_digest", ""),
+        (0, "reviewer_observed_model", ""), (1, "candidate_sha", MAIN),
+        (1, "full", False), (1, "gate_exit_code", False), (1, "log_exit_code", 1),
+        (1, "environment_sha256", ""), (1, "candidate_tree", "bad"),
+    ):
+        inputs = [dict(review), dict(r9)]
+        inputs[which][key] = value
+        with pytest.raises(IssuerHoldError):
+            check_recovery_receipts(*inputs, main=MAIN, candidate=CANDIDATE, now=now)
+
+
+def test_recovery_issuer_keeps_operator_boundary_and_signature(tmp_path, crypto_for_unit_tests, monkeypatch):
+    import hashlib
+
+    import premerge_host_snapshot_issuer as issuer
+    uid = os.geteuid()
+    if uid == 0:
+        pytest.skip("operator UID must be non-root")
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700)
+    output = tmp_path / "receipts"
+    output.mkdir(mode=0o750)
+    keygen(private, expected_uid=uid)
+    review, r9 = recovery_inputs(time.time())
+    log = tmp_path / "gate.log"
+    log.write_bytes("✅ ci_gate 全链路通过（clean）\n".encode())
+    r9.update(log_path=str(log), log_sha256=hashlib.sha256(log.read_bytes()).hexdigest())
+    rp, gp = private / "review.json", private / "r9.json"
+    for path, row in ((rp, review), (gp, r9)):
+        path.write_text(json.dumps(row))
+        path.chmod(0o600)
+    args = dict(review_path=rp, r9_path=gp, private_dir=private, output_dir=output,
+                expected_main=MAIN, expected_candidate=CANDIDATE, expected_uid=uid,
+                web_uid=uid + 1, web_group_gid=output.stat().st_gid)
+    with pytest.raises(IssuerHoldError, match="issuer_uid_invalid"):
+        issuer.issue_recovery(**{**args, "web_uid": uid})
+    # Production reads a Web-owned log. Emulate that owner check only here.
+    original = issuer.public_bytes
+    monkeypatch.setattr(issuer, "public_bytes", lambda p, owner, **kw: original(p, uid, **kw))
+    result = issuer.issue_recovery(**args)
+    assert result["decision"] == "SIGNED_RECOVERY_FACTS"
+    assert not result["execution_authorized"] and not result["r9_skip_authorized"]
+    envelope = json.loads(Path(result["receipt_path"]).read_text())
+    ecc, eddsa = crypto_for_unit_tests
+    key = ecc.import_key((private / "host-ed25519.pem").read_bytes()).public_key()
+    import base64
+    eddsa.new(key, "rfc8032").verify(json.dumps(envelope["payload"], sort_keys=True,
+        separators=(",", ":"), ensure_ascii=False).encode(), base64.b64decode(envelope["signature_ed25519"]))
+    assert envelope["payload"]["type"] == "lfl-review-r9-recovery-v1"
+    assert "review_r9_recovery_publish_intent" in (private / "issuer-audit.jsonl").read_text()
+    log.write_bytes(b"tampered")
+    with pytest.raises(IssuerHoldError, match="r9_log_digest_mismatch"):
+        issuer.issue_recovery(**args)
+    log.write_bytes("⚠️ ci_gate 全链路完成：FLAKY-PASS\n".encode())
+    r9["log_sha256"] = hashlib.sha256(log.read_bytes()).hexdigest()
+    gp.write_text(json.dumps(r9))
+    with pytest.raises(IssuerHoldError, match="r9_clean_verdict_missing"):
+        issuer.issue_recovery(**args)
+
+
+def test_review_resume_issuer_requires_exact_tree_pass_and_separate_operator(tmp_path, crypto_for_unit_tests):
+    import premerge_host_snapshot_issuer as issuer
+    uid = os.geteuid()
+    if uid == 0:
+        pytest.skip("operator UID must be non-root")
+    private, output = tmp_path / "private", tmp_path / "receipts"
+    private.mkdir(mode=0o700)
+    output.mkdir(mode=0o750)
+    keygen(private, expected_uid=uid)
+    request = {"parent_id": "author-1", "review_type": "full_test", "target_sha256": "a" * 64,
+               "candidate_sha256": "b" * 64, "policy_digest": "c" * 64, "process_nonce": "d" * 32}
+    review = {**request, "review_qualification_verified": True, "review_verdict": "PASS", "scope": "tree",
+              "scope_paths": [], "batch_plan_id": "", "p0": 0, "p1": 0, "created_at": time.time() - 5,
+              "reviewer_model": "glm/glm-5.3-flash", "reviewer_observed_model": "glm-5.3-flash",
+              "child_id": "original-child", "review_text_sha256": "e" * 64}
+    for invalid in ({**review, "scope": "patch"}, {**review, "batch_plan_id": "batch"},
+                    {**review, "p1": 1}, {**review, "candidate_sha256": "f" * 64}):
+        with pytest.raises(IssuerHoldError):
+            issuer.check_review_resume(invalid, request, now=time.time())
+    rp, qp = private / "review.json", private / "request.json"
+    for path, row in ((rp, review), (qp, request)):
+        path.write_text(json.dumps(row))
+        path.chmod(0o600)
+    args = dict(review_path=rp, request_path=qp, private_dir=private, output_dir=output,
+                expected_uid=uid, web_uid=uid + 1, web_group_gid=output.stat().st_gid)
+    with pytest.raises(IssuerHoldError, match="issuer_uid_invalid"):
+        issuer.issue_review_resume(**{**args, "web_uid": uid})
+    result = issuer.issue_review_resume(**args)
+    assert result["decision"] == "SIGNED_REVIEW_RESUME"
+    envelope = json.loads(Path(result["receipt_path"]).read_text())
+    assert envelope["payload"]["process_nonce"] == request["process_nonce"]
+    assert envelope["payload"]["operator_reauthorized"] is True
+    with pytest.raises(FileExistsError):
+        issuer.issue_review_resume(**args)

@@ -61,6 +61,12 @@ def flow(tmp_path: Path):
         scripts / "ci_gate.sh",
         '#!/usr/bin/env bash\necho CI_CALLED >> "$FAKE_LOG"\nexit 99\n',
     )
+    # The real R9 preflight, byte-identical to production: it only probes
+    # ``<root>/data`` inside the PROBE checkout, so the fixture keeps the real
+    # precondition instead of a stub that would silently weaken the chain.
+    (scripts / "r9_webui_preflight.mjs").write_bytes(
+        (ROOT / "scripts" / "r9_webui_preflight.mjs").read_bytes()
+    )
     _write(
         scripts / "dev_gate.sh",
         '''#!/usr/bin/env bash
@@ -119,6 +125,9 @@ def _run(flow, *, options=None, allowlist="feature.py", extra_env=None):
         args = options
     env = {
         **os.environ, "R9_STAGED_ALLOW": allowlist,
+        # Keep the PROBE checkout next to the fixture repo (hermetic tmp_path)
+        # instead of the operator's ~/.cache; the chain under test is identical.
+        "R9_PROBE_ROOT": str(log.parent / "r9probe"),
         "FAKE_LOG": str(log), **(extra_env or {}),
     }
     result = subprocess.run(
@@ -187,9 +196,33 @@ def test_default_path_does_not_use_dev_shortcut(flow):
     repo, _, _ = flow
     result, events = _run(flow, options=["feat(r9): normal full gate"])
     assert result.returncode != 0
+    # Normal path: the real preflight passes first, then ci_gate runs (and its
+    # non-zero exit is what stops the commit). Both markers must be present.
+    assert "[R9_WEBUI_PREFLIGHT_OK]" in result.stdout + result.stderr
     assert "CI_CALLED" in events
     assert "HOST" not in events and "DEV_GATE" not in events
     assert _git(repo, "rev-list", "--count", "HEAD") == "1"
+
+
+def test_preflight_failure_blocks_ci_and_commit(flow):
+    """预检失败必须让 ci_gate 一步都不执行（生产链是 ``&&``，不许降级）。"""
+    repo, _, _ = flow
+    # ``data`` 被普通文件占位 → 真实 preflight 的目录探针判 UNSAFE_PATH(78)。
+    _write(repo / "data", "not a directory\n")
+    _git(repo, "add", "data")
+    result, events = _run(flow, options=["feat(r9): preflight must fail"],
+                          allowlist="feature.py\ndata")
+    assert result.returncode != 0
+    assert "[R9_WEBUI_ENV_UNAVAILABLE]" in result.stdout + result.stderr
+    assert "CI_CALLED" not in events
+    assert _git(repo, "rev-list", "--count", "HEAD") == "1"
+
+
+def test_production_gate_chain_keeps_preflight_as_hard_precondition():
+    """派生 fixture 的上游：生产脚本里 preflight 与 ci_gate 必须是同一条 && 链。"""
+    source = (ROOT / "scripts" / "r9_commit.sh").read_text()
+    assert source.count("node scripts/r9_webui_preflight.mjs && bash scripts/ci_gate.sh") == 1
+    assert "node scripts/r9_webui_preflight.mjs ||" not in source
 
 
 def test_model_controlled_python_and_pytest_flags_cannot_skip_dev_gate(flow):
