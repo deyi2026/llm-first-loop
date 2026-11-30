@@ -117,6 +117,14 @@ describe("Coordination delivery", () => {
         })),
       } });
       if (url.includes("/chat/stream/status")) return reply({ running, run_generation: running ? "gen-A" : undefined });
+      if (url.includes("/task-center/coordination")) {
+        if (init?.method === "POST") {
+          // Server echoes the client-generated case_id (idempotent receipt contract).
+          const body = JSON.parse(String(init.body)) as { case_id?: string; session_id?: string };
+          return reply({ case_id: body.case_id ?? "case-1", session_id: body.session_id ?? "", state: "registered" }, 200);
+        }
+        return reply({ cases: [] }, 200);
+      }
       if (url.includes("/chat/queue/interject")) return reply(
         insertStatus === 202 ? { state: "interject_pending" } : { detail: "当前任务已变化；消息仍保留在普通排队中" }, insertStatus);
       if (url === "/api/v1/chat/queue" && init?.method === "POST") return reply({ queue_id: "q-1", position: 1 }, 202);
@@ -124,7 +132,7 @@ describe("Coordination delivery", () => {
     });
   }
 
-  it("queues an idle requester's reply without switching the current session or hiding later requests", async () => {
+  it("registers a closed-loop coordination case without switching the current session or hiding later requests", async () => {
     const fetchMock = installDelivery(false);
     vi.stubGlobal("fetch", fetchMock);
     sessionStore.setCurrentSession("source");
@@ -132,11 +140,11 @@ describe("Coordination delivery", () => {
     fireEvent.click(await screen.findByTestId("coordination-channel-row"));
     expect(screen.getAllByTestId("coordination-channel-help-item")).toHaveLength(9);
     fireEvent.click(screen.getAllByRole("button", { name: "回复请求方" })[8]);
-    const wake = await screen.findByRole("button", { name: "唤醒执行（排队）" });
+    const register = await screen.findByRole("button", { name: "闭环协调（自动跟进）" });
     fireEvent.change(screen.getByRole("textbox", { name: "协助指令" }), { target: { value: "请继续核验" } });
-    fireEvent.click(wake);
-    await screen.findByText(/已加入目标会话队列/);
-    const post = fetchMock.mock.calls.find(([url, init]) => url === "/api/v1/chat/queue" && init?.method === "POST");
+    fireEvent.click(register);
+    await screen.findByText(/已登记闭环协调事项/);
+    const post = fetchMock.mock.calls.find(([url, init]) => String(url).includes("/task-center/coordination") && init?.method === "POST");
     expect(JSON.parse(String(post?.[1]?.body))).toMatchObject({ session_id: "requester-8", message: "请继续核验" });
     expect(sessionStore.getState().currentSessionId).toBe("source");
     expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/interject"))).toBe(false);
@@ -150,7 +158,7 @@ describe("Coordination delivery", () => {
     fireEvent.click(screen.getByRole("button", { name: "协助 Goal GOAL-target" }));
     await screen.findByText("当前 Run 运行中");
     fireEvent.change(screen.getByRole("textbox", { name: "协助指令" }), { target: { value: "暂停下一步" } });
-    fireEvent.click(screen.getByRole("button", { name: "紧急插入" }));
+    fireEvent.click(screen.getByRole("button", { name: "紧急插入（仅当前 Run）" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("消息仍保留在普通排队中");
     const post = fetchMock.mock.calls.find(([url]) => String(url).includes("/chat/queue/interject"));
     expect(JSON.parse(String(post?.[1]?.body))).toEqual({ session_id: "target", queue_id: "q-1", run_generation: "gen-A" });
@@ -166,7 +174,7 @@ describe("Coordination delivery", () => {
     fireEvent.click(screen.getByRole("button", { name: "协助 Goal GOAL-target" }));
     await screen.findByText("当前 Run 运行中");
     fireEvent.change(screen.getByRole("textbox", { name: "协助指令" }), { target: { value: "核对证据" } });
-    fireEvent.click(screen.getByRole("button", { name: "紧急插入" }));
+    fireEvent.click(screen.getByRole("button", { name: "紧急插入（仅当前 Run）" }));
     expect(await screen.findByText(/插入请求已受理，等待当前 Run 安全接收/)).toHaveTextContent("q-1");
   });
 

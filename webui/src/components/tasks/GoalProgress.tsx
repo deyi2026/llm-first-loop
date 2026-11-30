@@ -1,0 +1,69 @@
+import { useEffect, useState } from "react";
+import { fetchRead } from "../../core/api";
+
+interface GoalSummary {
+  goal_id: string; objective: string; status: string; owner_session_id: string; aggregate_plan?: boolean;
+  blocked_reason?: string; updated_at?: string; last_checkpoint?: { what?: string; next?: string };
+}
+interface GoalPage { available: boolean; goals: GoalSummary[]; visible_count: number; has_more: boolean; window_truncated: boolean; degraded: string[] }
+interface GoalTask { task_id: string; title: string; status: string; frontier_state: string; blocked_reason?: string; evidence_verification_status?: string; acceptance?: string[]; dependencies?: string[] }
+interface PlanTask {id:string;title?:string;state:string;target_session?:string;child_goal_id?:string;depends_on?:string[];queue_status?:string;blocked_reason?:string}
+interface GoalDetail extends GoalSummary { dispatch_plan?:PlanTask[]; plan_completion_receipt?:boolean; task_data_available: boolean; task_count?: number; done_count?: number; open_count?: number; ready_count?: number; tasks: GoalTask[]; tasks_truncated?: boolean; degraded: string[] }
+const labels: Record<string,string> = {active:"进行中",blocked:"阻塞",complete:"已完成",ready:"可执行",pending:"待执行",in_progress:"执行中",done:"已完成",waiting_cross_goal:"等待其他目标",blocked_upstream:"上游阻塞",unreachable:"不可达",verified:"验收证据已核验",waiting_dependencies:"等待前置任务",awaiting_dispatch:"等待后台调度",goal_active:"子目标进行中（不等于 Run 已启动）",goal_blocked:"子目标阻塞",goal_complete:"子目标已关闭，验收仍待核对",scope_unavailable:"会话不在当前范围",binding_conflict:"任务绑定冲突",queued:"已排队",run_ended_unverified:"Run 已结束，验收证据待补齐",dispatch_terminal_unverified:"派工已失败或取消，待处置",dispatch_hold:"派工阻塞"};
+const label = (s: string) => labels[s] ?? s;
+export function GoalProgress({openSession, knownSessionIds, canAssist, onAssist, refreshKey}: {openSession: (id:string)=>void; knownSessionIds: ReadonlySet<string>; canAssist:(id:string)=>boolean; onAssist:(id:string,label:string)=>void; refreshKey?:object|null}) {
+  const [status,setStatus] = useState("active");
+  const [offset,setOffset] = useState(0);
+  const [refresh,setRefresh] = useState(0);
+  const [page,setPage] = useState<GoalPage|null>(null);
+  const [selected,setSelected] = useState<string|null>(null);
+  const [detail,setDetail] = useState<GoalDetail|null>(null);
+  const [error,setError] = useState("");
+  const [detailError,setDetailError] = useState("");
+  useEffect(()=>{
+    const controller = new AbortController();
+    setError("");
+    void fetchRead<GoalPage>(`/api/v1/task-center/goals?status=${status}&offset=${offset}`,{signal:controller.signal}).then(r=>{
+      if(controller.signal.aborted)return;
+      if(r.status===200 && r.data.available && Array.isArray(r.data.goals))setPage(r.data);
+      else setError(r.status===401?"请重新登录":"目标数据暂不可用，请重试");
+    });
+    return ()=>controller.abort();
+  },[status,offset,refresh,refreshKey]);
+  useEffect(()=>{
+    setDetailError("");
+    if(!selected)return;
+    const controller=new AbortController();
+    void fetchRead<GoalDetail>(`/api/v1/task-center/goals/${encodeURIComponent(selected)}`,{signal:controller.signal}).then(r=>{
+      if(controller.signal.aborted)return;
+      if(r.status===200 && r.data.goal_id===selected)setDetail(r.data);
+      else setDetailError("目标详情不可用，请刷新核对");
+    });
+    return ()=>controller.abort();
+  },[selected,refresh,refreshKey]);
+  return <section aria-label="目标进度" data-testid="tasks-goals" style={{padding:8}}>
+    <div className="v2-task-actions">
+      {[["active","进行中"],["blocked","阻塞"],["complete","已完成"],["all","全部"]].map(([key,text])=><button key={key} type="button" className="v2-btn ghost" aria-pressed={status===key} style={{minHeight:44}} onClick={()=>{setPage(null);setStatus(key);setOffset(0);setSelected(null);}}>{text}</button>)}
+      <button type="button" className="v2-btn ghost" style={{minHeight:44}} onClick={()=>setRefresh(n=>n+1)}>刷新目标</button>
+    </div>
+    {error?<p role="alert">{error}</p>:!page?<p role="status">读取目标中…</p>:<>
+      <p>当前工作区可见 {page.visible_count} 个目标{page.window_truncated?" · 历史窗口已截断":""}</p>
+      {page.goals.length===0?<p>当前快照没有匹配目标</p>:null}
+      {page.goals.map(g=><div key={g.goal_id} className="v2-task-row" data-testid="goal-row" style={{flexWrap:"wrap"}}>
+        <div className="v2-task-main"><button type="button" className="v2-btn ghost" style={{minHeight:44,whiteSpace:"normal",textAlign:"left"}} aria-expanded={selected===g.goal_id} onClick={()=>{setDetail(null);setSelected(selected===g.goal_id?null:g.goal_id);}}>{g.objective||g.goal_id}</button><span className="v2-task-meta">{g.goal_id} · {label(g.status)}</span>{g.blocked_reason?<span className="v2-task-blocked">{g.blocked_reason}</span>:null}</div>
+        {g.aggregate_plan?<span className="v2-task-meta">自主协作计划</span>:<button type="button" className="v2-btn ghost" style={{minHeight:44}} disabled={!knownSessionIds.has(g.owner_session_id)} onClick={()=>openSession(g.owner_session_id)}>打开会话</button>}
+        {!g.aggregate_plan&&canAssist(g.owner_session_id)?<button type="button" className="v2-btn ghost" style={{minHeight:44}} onClick={()=>onAssist(g.owner_session_id,`${g.goal_id} · ${g.objective.slice(0,80)}`)}>协调目标</button>:null}
+        {selected===g.goal_id?<div style={{width:"100%",overflowWrap:"anywhere"}} data-testid="goal-detail">
+          {detailError?<p role="alert">{detailError}</p>:(!detail||detail.goal_id!==g.goal_id)?<p role="status">读取任务详情…</p>:<>
+            <p>{detail.last_checkpoint?.what||"暂无检查点"}</p>{detail.last_checkpoint?.next?<p>下一步：{detail.last_checkpoint.next}</p>:null}
+            {detail.dispatch_plan?.length?<section aria-label="计划任务进度" data-testid="dispatch-plan-progress"><p>计划验收 {detail.dispatch_plan.filter(t=>t.state==="verified").length} / {detail.dispatch_plan.length} · {detail.plan_completion_receipt?"已登记自动收口回执":"待全部确认条件满足"}</p>{detail.dispatch_plan.map(t=><div key={t.id} style={{padding:"6px 0"}}><strong>{t.id} {t.title||""}</strong> · {label(t.state)}{t.depends_on?.length?<p>依赖：{t.depends_on.join(", ")}</p>:null}{t.blocked_reason?<p>{t.blocked_reason}</p>:null}{t.child_goal_id?<p>{t.child_goal_id}</p>:null}{t.target_session&&knownSessionIds.has(t.target_session)?<button type="button" className="v2-btn ghost" style={{minHeight:44}} onClick={()=>openSession(t.target_session!)}>打开执行会话</button>:null}</div>)}</section>:null}
+            {detail.aggregate_plan?null:detail.task_data_available?<><p>已完成 {detail.done_count??"未知"} / {detail.task_count??"未知"} · 可执行 {detail.ready_count??"未知"} · 未收口 {detail.open_count??"未知"}</p>{detail.tasks.map(t=><div key={t.task_id} data-testid="goal-task" style={{padding:"8px 0",borderTop:"1px solid var(--v2-border, #8884)"}}><strong>{t.title}</strong> · {label(t.frontier_state)}{t.blocked_reason?<p>{t.blocked_reason}</p>:null}{t.evidence_verification_status?<p>证据：{t.evidence_verification_status}</p>:null}{t.dependencies?.length?<p>依赖：{t.dependencies.join(", ")}</p>:null}{t.acceptance?.map((a,i)=><div key={i}>验收：{a}</div>)}</div>)}{detail.tasks_truncated?<p>任务列表已截断，不能据此判断完成。</p>:null}</>:<p role="status">任务账本不可用，不能确认任务完成。</p>}
+            {detail.degraded?.length?<p role="status">部分证据待核对</p>:null}
+          </>}
+        </div>:null}
+      </div>)}
+      {offset>0?<button type="button" className="v2-btn ghost" onClick={()=>{setPage(null);setOffset(n=>Math.max(0,n-30));setSelected(null);}}>上一页</button>:null}
+      {page.has_more?<button type="button" className="v2-btn ghost" onClick={()=>{setPage(null);setOffset(n=>n+30);setSelected(null);}}>下一页</button>:null}
+    </>}
+  </section>;
+}

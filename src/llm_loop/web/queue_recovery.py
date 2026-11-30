@@ -119,6 +119,7 @@ class QueueServerFallback:
         # 只保留为兜底（不再作为正常路径）。有界队列：满则丢弃（tick 兜底），
         # 不放大生产者。
         self._wake: _queue.Queue[str] = _queue.Queue(maxsize=_WAKE_MAX)
+        self._plan_cursor = ""
         # A05 单目标失败隔离：连续启动失败 → 有界指数退避（不阻塞其他目标）；
         # 派发成功即解除；工作区切换竞态不计入失败（见 _execute_claimed）。
         self._fail_streak: dict[str, int] = {}
@@ -175,7 +176,13 @@ class QueueServerFallback:
                 break
             due_full_scan = time.monotonic() >= next_full_scan_deadline
             try:
-                if sid is not None:
+                if sid == "":
+                    # Human-confirmed plan intent is durable; wake the existing
+                    # tick, never perform scheduling in the HTTP request.
+                    self.tick_once()
+                    next_full_scan_deadline = time.monotonic() + self._tick_s
+                    due_full_scan = False
+                elif sid is not None:
                     # M1 事件路径：已知目标确定性直达（R02/R08），不等 tick
                     # 与 min_age。
                     self._dispatch_session_now(sid)
@@ -184,6 +191,14 @@ class QueueServerFallback:
                     next_full_scan_deadline = time.monotonic() + self._tick_s
             except Exception:  # noqa: BLE001 - 单次循环失败不退出
                 logger.exception("queue server fallback cycle failed")
+
+    def poke_plan(self) -> bool:
+        """Best-effort wake; the durable Goal intent survives a full wake queue."""
+        try:
+            self._wake.put_nowait("")
+            return True
+        except _queue.Full:
+            return False
 
     def poke_session(self, sid: str) -> bool:
         """M1 事件唤醒（R08 最小有界）：入队/run 终态等事件到达时请求立即
@@ -280,6 +295,17 @@ class QueueServerFallback:
             return 0
 
         self._settle_ci_waits(settings)
+        # Reuse this bounded tick; no new planner loop or model call.
+        from llm_loop.web.plan_dispatch import settle_pending_plans
+        try:
+            self._plan_cursor = settle_pending_plans(self._engine,self._hq,self.poke_session,cursor=self._plan_cursor)
+        except (OSError,RuntimeError,ValueError):
+            logger.exception("confirmed plan recovery held")
+        from llm_loop.web.plan_dispatch import settle_coordination_cases
+        try:
+            settle_coordination_cases(self._engine, self._hq, self.poke_session)
+        except (OSError, RuntimeError, ValueError):
+            logger.exception("coordination case inspection held")
         now = time.time()
         # M1（SA-M1M3-20261125-1236）：tick 与事件路径共用 _dispatch_session_now
         # ——同一原子裁决（屏障/liveness/A05 退避/epoch 守卫/scope 队首阻断，
@@ -383,7 +409,12 @@ class QueueServerFallback:
                 user_metadata["attachments"] = frozen_facts
 
         try:
-            from llm_loop.core.trace_leak.ingress_token import issue_ingress
+            from llm_loop.core.trace_leak.ingress_token import delegate_ingress, issue_ingress
+            from llm_loop.web.human_turn_queue import COORDINATION_ORIGIN
+
+            ingress = issue_ingress("web")
+            if claimed.get("origin") == COORDINATION_ORIGIN and not str(claimed.get("origin_operation_id") or "").endswith("-0"):
+                ingress = delegate_ingress(ingress, entry="coordination_followup")
 
             # expected_workspace_epoch（M0 绑定）：None 时 runner 既有守卫缺省
             # 跳过（测试注入/无代次概念的引擎不受影响）。
@@ -396,7 +427,7 @@ class QueueServerFallback:
                 model=claimed.get("model"),
                 reasoning_effort=claimed.get("reasoning_effort"),
                 reasoning_mode=str(claimed.get("reasoning_mode") or "auto"),
-                ingress=issue_ingress("web"),
+                ingress=ingress,
                 terminal_callback=_terminal,
                 **({"before_start": claim_callback} if claim_callback is not None else {}),
                 user_metadata=user_metadata,

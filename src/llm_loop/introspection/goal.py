@@ -21,8 +21,12 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from llm_loop.timekeeping import system_local_now
+
+if TYPE_CHECKING:
+    from llm_loop.introspection.task_store import TaskStore
 
 logger = logging.getLogger(__name__)
 
@@ -122,6 +126,118 @@ class GoalStore:
             self._atomic_rewrite(lines)
         return goal
 
+    def create_dispatch_goal(self, goal_id: str, objective: str, session_id: str, *, binding: dict) -> dict:
+        """Explicit human-confirmed plan only; idempotent creation under the existing Goal lock.
+
+        Never replace or adopt an existing goal. A worker can have only one active
+        planned goal at a time; unrelated active goals remain authoritative.
+        """
+        if not re.fullmatch(r"GOAL-PLAN-[0-9a-f]{32}(?:-T[1-9][0-9]{0,5})?", goal_id) or not objective:
+            raise ValueError("invalid_dispatch_goal")
+        kind = binding.get("kind")
+        if kind not in {"plan", "task"} or (kind == "plan" and (session_id or binding.get("acceptance_mode") != "confirmed_graph" or not binding.get("tasks") or "-T" in goal_id)) or (kind == "task" and (not session_id or "-T" not in goal_id)):
+            raise ValueError("invalid_dispatch_binding")
+        with self._file_lock(required=True):
+            lines = self._read_lines()
+            rows = list(self._dispatch_rows(lines).values())
+            existing = next((r for r in rows if r.get("id") == goal_id), None)
+            if existing is not None:
+                if existing.get("session_id") != session_id or existing.get("objective") != objective or existing.get("dispatch_binding") != binding:
+                    raise ValueError("dispatch_operation_conflict")
+                return existing
+            if session_id and any(r.get("session_id") == session_id and r.get("status") == "active" for r in rows):
+                raise ValueError("session_has_active_goal")
+            if kind == "task":
+                parent = next((r for r in rows if r.get("id") == binding.get("parent_goal_id")), None)
+                if not parent or parent.get("status") != "active" or self.generation_of(parent) != binding.get("parent_generation"):
+                    raise ValueError("dispatch_parent_inactive")
+            now = system_local_now().isoformat()
+            row = Goal(id=goal_id, objective=objective, session_id=session_id,
+                       generation=f"gen-{uuid.uuid4().hex}", created_at=now, updated_at=now).to_dict()
+            row["dispatch_binding"] = binding
+            lines.append(json.dumps(row, ensure_ascii=False))
+            self._atomic_rewrite(lines)
+            return row
+
+    def _dispatch_rows(self, lines: list[str]) -> dict[str, dict]:
+        rows = {}
+        for i, line in enumerate(lines, 1):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+                if not isinstance(row, dict) or not row.get("id") or row["id"] in rows:
+                    raise ValueError("invalid or duplicate goal")
+                if "dispatch_binding" in row and not isinstance(row["dispatch_binding"],dict):
+                    raise ValueError("invalid dispatch binding")
+            except (ValueError,TypeError) as exc:
+                raise self._corruption_error([i], "dispatch goal read") from exc
+            rows[row["id"]] = row
+        return rows
+
+    def dispatch_snapshot(self) -> dict[str, dict]:
+        """One strict read per reconciliation, not a persistent cache."""
+        return self._dispatch_rows(self._read_lines())
+
+    @staticmethod
+    def is_dispatch_plan(row: dict) -> bool:
+        return (row.get("dispatch_binding") or {}).get("kind") == "plan"
+
+    def active_dispatch_plans(self) -> list[dict]:
+        """No global admission cap; the recovery tick bounds work, not plans."""
+        return [r for r in self.dispatch_snapshot().values()
+                if r.get("status") == "active" and self.is_dispatch_plan(r)]
+
+    def finalize_dispatch_plan(
+        self, goal_id: str, *, scope: dict, generation: str,
+        verified: tuple[dict, list], task_store: TaskStore,
+    ) -> dict | None:
+        """Close only a human-confirmed aggregate, never a session-owned Goal.
+
+        Evidence aggregation (aggregate_receipt) runs in the caller before
+        this method; `verified` is its (receipt, stamps) result and
+        `task_store` is the caller-built store. Dependency inversion keeps
+        goal.py free of plan_goal_gate/task_store runtime imports (the
+        former goal<->plan_goal_gate<->task_store cycle). Inside, CAS the
+        exact parent/child snapshots and file stamps. No caller completion
+        assertion.
+        """
+        snapshot = self.dispatch_snapshot()
+        parent = snapshot.get(goal_id)
+        if not parent or not self.is_dispatch_plan(parent) or parent.get("session_id") or self.generation_of(parent) != generation:
+            return None
+        binding = parent["dispatch_binding"]
+        if binding.get("scope") != scope or binding.get("acceptance_mode") != "confirmed_graph":
+            return None
+        if parent.get("status") == "complete":
+            return parent if parent.get("plan_completion_receipt") else None
+        if parent.get("status") != "active" or parent.get("requirements_scope") or parent.get("spec_change_ref"):
+            return None
+        if task_store._path(goal_id).exists():
+            return None  # no second independent task graph
+        receipt, stamps = verified
+        with self._file_lock(required=True):
+            rows = self._dispatch_rows(self._read_lines())
+            current = rows.get(goal_id)
+            if current is None:
+                return None
+            if current != parent:
+                return current if current and current.get("status") == "complete" and current.get("plan_completion_receipt") and self.generation_of(current) == generation and current.get("dispatch_binding") == binding else None
+            if task_store._path(goal_id).exists() or any(rows.get(c["goal_id"]) != snapshot.get(c["goal_id"]) for c in receipt["children"]):
+                return None
+            try:
+                for path, stamp in stamps:
+                    st = path.stat()
+                    if stamp != (st.st_ino,st.st_size,st.st_mtime_ns):
+                        return None
+            except OSError:
+                return None
+            now = system_local_now().isoformat()
+            current.update(status="complete",completed_at=now,updated_at=now,
+                           version=self.version_of(current)+1,plan_completion_receipt=receipt)
+            self._atomic_rewrite([json.dumps(r,ensure_ascii=False) for r in rows.values()])
+            return current
+
     @staticmethod
     def version_of(goal: dict) -> int:
         """Record version（缺字段的旧记录按 1 起算，兼容读取不重写）."""
@@ -200,6 +316,8 @@ class GoalStore:
                     continue
                 if entry.get("id") == goal_id:
                     matched = True
+                    if self.is_dispatch_plan(entry):
+                        raise ValueError("aggregate_plan_not_session_goal")
                     if entry.get("status") != "active":
                         out.append(json.dumps(entry, ensure_ascii=False))
                         continue  # 非active明确拒绝：返回None，工具层不得误报已记录
@@ -268,6 +386,8 @@ class GoalStore:
                     continue
                 if entry.get("id") == goal_id:
                     matched = True
+                    if self.is_dispatch_plan(entry) and status == "complete":
+                        raise ValueError("aggregate_plan_requires_verified_graph")
                     current = str(entry.get("status", "active"))
                     if current != "active":
                         if current == status:
@@ -339,12 +459,14 @@ class GoalStore:
                 except json.JSONDecodeError:
                     malformed_lines.append(line_no)
                     continue
+                if goal_id is not None and entry.get("id") == goal_id:
+                    return entry
+                if self.is_dispatch_plan(entry):
+                    continue  # aggregate never becomes an implicit session Goal
                 item = (line_no, entry)
                 latest = item
                 if prefer_session_id and entry.get("session_id") == prefer_session_id:
                     latest_preferred = item
-                if goal_id is not None and entry.get("id") == goal_id:
-                    return entry
                 if entry.get("status") == "active":
                     active = item
                     if prefer_session_id and entry.get("session_id") == prefer_session_id:
@@ -381,7 +503,7 @@ class GoalStore:
             f"Goal 存储损坏: {self._path} 存在不可解析 JSONL 行 {shown}{suffix}（{reason}）"
         )
 
-    def list(self, status: str | None = None, limit: int = 20) -> list[dict]:
+    def list(self, status: str | None = None, limit: int = 20, *, include_dispatch_plans: bool = False) -> list[dict]:
         """列出目标（可按状态过滤，最近优先）."""
         if not self._path.exists():
             return []
@@ -394,6 +516,8 @@ class GoalStore:
                 try:
                     entry = json.loads(line)
                 except json.JSONDecodeError:
+                    continue
+                if not include_dispatch_plans and self.is_dispatch_plan(entry):
                     continue
                 if status and entry.get("status") != status:
                     continue
@@ -414,10 +538,11 @@ class GoalStore:
                 if not line.strip():
                     continue
                 try:
-                    json.loads(line)
+                    entry = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                n += 1
+                if not self.is_dispatch_plan(entry):
+                    n += 1
         return n
 
     def _read_lines(self) -> list[str]:
@@ -453,12 +578,14 @@ class GoalStore:
                 logger.debug("Goal 临时文件清理失败: %s", tmp, exc_info=True)
 
     @contextmanager
-    def _file_lock(self) -> Iterator[None]:
+    def _file_lock(self, *, required: bool = False) -> Iterator[None]:
         """goals.jsonl 跨进程写锁；仅锁获取失败时fail-open，业务I/O异常原样传播。"""
         lock_path = self._path.with_suffix(self._path.suffix + ".lock")
         try:
             import fcntl
-        except ImportError:
+        except ImportError as exc:
+            if required:
+                raise OSError("dispatch_goal_lock_unavailable") from exc
             with _FALLBACK_LOCK:
                 yield
             return
@@ -470,6 +597,8 @@ class GoalStore:
         except OSError as exc:
             if lock_file is not None:
                 lock_file.close()
+            if required:
+                raise
             logger.warning("Goal 存储锁不可用（fail-open，并发保护降级）: %s: %s", lock_path, exc)
             yield
             return

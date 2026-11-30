@@ -227,3 +227,24 @@ def test_channel_splits_needs_decision_into_three_counts(tmp_path: Path) -> None
     assert ch["needs_decision"] == 3 == (
         ch["merging_pending"] + ch["baseline_stale"] + ch["blocking_help"]
     )
+
+
+def test_help_done_receipt_wins_over_pending_residue(tmp_path: Path) -> None:
+    audit = tmp_path / "audit"
+    audit.mkdir()
+    pending = tmp_path / "interop" / "session" / "pending"
+    done = pending.parent / "done"
+    pending.mkdir(parents=True)
+    done.mkdir()
+    for mid in ("resolved", "unknown", "live"):
+        (pending / f"{mid}.json").write_text(json.dumps({"id": mid, "state": "pending", "need": "block", "goal_id": "G1"}), "utf-8")
+    (done / "resolved.json").write_text(json.dumps({"id": "resolved", "state": "resolved"}), "utf-8")
+    (done / "unknown.json").write_text("{broken", "utf-8")
+    board = build_board(audit, main_head="a" * 40)
+    channel = board["channel"]
+    assert channel["blocking_help"] == 2
+    assert {h["id"] for h in channel["help_items"]} == {"unknown", "live"}
+    assert all(h["goal_id"] == "G1" for h in channel["help_items"])
+    assert {h["id"]: h["terminal_unconfirmed"] for h in channel["help_items"]} == {"unknown": True, "live": False}
+    assert "help_terminal_unconfirmed" in board["degraded"]
+    assert (pending / "resolved.json").exists()  # read-only projection

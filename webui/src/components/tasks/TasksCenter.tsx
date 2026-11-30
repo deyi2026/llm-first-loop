@@ -10,8 +10,10 @@ import {
   refreshCoordinationBoard,
   subscribeCoordinationBoard,
 } from "../../core/coordinationBoard";
+import { GoalProgress } from "./GoalProgress";
+import { GoalPlanner } from "./GoalPlanner";
 import { isAuthRequired } from "../../core/authSession";
-import { CoordinationAction, type CoordinationTarget } from "../sidebar/CoordinationAction";
+import { CoordinationAction, CoordinationCases, type CoordinationTarget } from "../sidebar/CoordinationAction";
 
 interface LaneRow {
   lane_id: string;
@@ -35,6 +37,9 @@ interface HelpItem {
   from_session: string;
   to_session: string;
   lane_id: string;
+  goal_id?: string;
+  deadline?: string;
+  terminal_unconfirmed?: boolean;
   since: string;
 }
 
@@ -44,6 +49,9 @@ interface ChannelBlock {
   blocking_help?: number;
   needs_decision?: number;
   merging_pending?: number;
+  baseline_stale?: number;
+  help_available?: boolean;
+  lanes_available?: boolean;
   sessions?: Array<{ lane_id: string; goal_id: string; session_id: string }>;
   help_items?: HelpItem[];
 }
@@ -57,6 +65,8 @@ interface BoardResp {
 }
 
 type FilterKey = "all" | "mine" | "current";
+type DetailView = "lanes" | "help" | "blocking" | "merging" | "baseline" | "decision" | "goals" | "planner" | "coordination";
+const PAGE_SIZE = 25;
 
 const FILTERS: Array<{ key: FilterKey; label: string }> = [
   { key: "all", label: "全部" },
@@ -87,6 +97,8 @@ export function TasksCenter({ onNavigate }: { onNavigate?: () => void } = {}) {
   const [loadErr, setLoadErr] = useState(false);
   const [authRequired, setAuthRequired] = useState(() => isAuthRequired());
   const [filter, setFilter] = useState<FilterKey>("all");
+  const [detail, setDetail] = useState<DetailView>("lanes");
+  const [helpLimit, setHelpLimit] = useState(PAGE_SIZE);
   const [target, setTarget] = useState<CoordinationTarget | null>(null);
   const currentId = useCurrentSessionId();
   const sessions = useSessions();
@@ -176,8 +188,25 @@ export function TasksCenter({ onNavigate }: { onNavigate?: () => void } = {}) {
         return bound !== undefined && bound.session_id === currentId;
       });
     }
+    if (detail === "merging") return lanes.filter((l) => l.status === "merging");
+    if (detail === "baseline") return lanes.filter((l) => Boolean(data?.main_head && l.base_main_sha && l.base_main_sha !== data.main_head));
     return lanes;
-  }, [lanes, filter, isMine, sessionByLane, currentId]);
+  }, [lanes, filter, detail, isMine, sessionByLane, currentId, data?.main_head]);
+
+  const laneIds = useMemo(() => new Set(lanes.map((l) => l.lane_id)), [lanes]);
+  const visibleHelp = useMemo(() => {
+    const items = data?.channel?.help_items;
+    if (!Array.isArray(items)) return [];
+    return items.filter((h) => h && (detail !== "blocking" || h.need === "block"));
+  }, [data, detail]);
+  const selectDetail = (next: DetailView) => {
+    setDetail(next);
+    setFilter("all");
+    setHelpLimit(PAGE_SIZE);
+    setTarget(null);
+  };
+  const helpView = detail === "help" || detail === "blocking";
+  const canAssist = (sid: string) => !loadErr && !authRequired && sessions.some((s) => s.session_id === sid && s.web_reusable !== false);
 
   const openSession = (sessionId: string) => {
     mainViewStore.setView("chat");
@@ -192,34 +221,20 @@ export function TasksCenter({ onNavigate }: { onNavigate?: () => void } = {}) {
     onNavigate?.();
   };
 
-  // 五类计数：仅渲染有真实字段来源的项（undefined = 后端未提供，不显示 0）。
+  // Count labels and drill-downs use the same authoritative snapshot. Zero is
+  // a real count, not missing data. Decisions are not approval requests.
   const channel = data?.channel ?? null;
-  const counts: Array<{ key: string; label: string; value: number; action?: () => void; title?: string }> = [];
-  if (typeof channel?.active_lanes === "number" && channel.active_lanes > 0) {
-    counts.push({ key: "active", label: "活跃", value: channel.active_lanes });
-  }
-  if (typeof channel?.pending_help === "number" && channel.pending_help > 0) {
-    counts.push({ key: "help", label: "待协助", value: channel.pending_help });
-  }
-  if (typeof channel?.blocking_help === "number" && channel.blocking_help > 0) {
-    counts.push({
-      key: "blocking",
-      label: "阻塞",
-      value: channel.blocking_help,
-      title: "需要人工答复的协助请求",
-    });
-  }
-  if (typeof channel?.merging_pending === "number" && channel.merging_pending > 0) {
-    counts.push({ key: "merging", label: "合并队列", value: channel.merging_pending });
-  }
-  if (typeof channel?.needs_decision === "number" && channel.needs_decision > 0) {
-    counts.push({
-      key: "decision",
-      label: "待审批",
-      value: channel.needs_decision,
-      action: openBoard,
-      title: "打开协同看板查看待决策项",
-    });
+  const counts: Array<{ key: string; label: string; value: number; action: () => void; title?: string; selected?: boolean }> = [];
+  const addCount = (key: string, label: string, value: number | undefined, next: DetailView, title?: string) => {
+    if (typeof value === "number") counts.push({ key, label, value, action: () => selectDetail(next), title, selected: detail === next });
+  };
+  addCount("active", "活跃", channel?.lanes_available === false ? undefined : channel?.active_lanes, "lanes");
+  addCount("help", "待协助", channel?.help_available === false ? undefined : channel?.pending_help, "help");
+  addCount("blocking", "阻塞", channel?.help_available === false ? undefined : channel?.blocking_help, "blocking", "查看全部阻塞请求（含未关联在途 Lane）");
+  addCount("merging", "合并队列", channel?.lanes_available === false ? undefined : channel?.merging_pending, "merging");
+  addCount("baseline", "基线待核对", channel?.lanes_available === false ? undefined : channel?.baseline_stale, "baseline");
+  if (channel?.help_available !== false && channel?.lanes_available !== false && typeof channel?.needs_decision === "number") {
+    addCount("decision", "待决策", channel.needs_decision, "decision", "合并、基线及阻塞事项，不是提权审批数量");
   }
 
   return (
@@ -242,11 +257,17 @@ export function TasksCenter({ onNavigate }: { onNavigate?: () => void } = {}) {
         ) : null}
 
         <div className="v2-tasks-p1-placeholder" data-testid="tasks-p1-placeholder">
-          <span>智能派单（短 Router）能力未就绪</span>
+          <span>自主派工无需主统筹；智能规划需要可用 Router 模型</span>
           <small title="依赖：跨工作区 scope 热修复部署验证；服务端角色白名单与有限预算（docs/design/DESIGN-20261126-super-agent-web-product-v2.0.md §5）">
-            依赖 scope 热修复部署 + 服务端角色白名单；总体任务请先在对应会话直接布置
+            确认任务图后后台按依赖派工；明确任务可手动编排或直接派工
           </small>
         </div>
+
+          {currentId && canAssist(currentId) ? <button type="button" className="v2-btn ghost" data-testid="tasks-direct-dispatch" style={{minHeight:44}} onClick={()=>setTarget({sessionId:currentId,label:"向当前会话布置总体目标（直接派工）"})}>向当前会话布置目标</button> : null}
+
+        <button type="button" className="v2-btn ghost" data-testid="tasks-planner-entry" style={{minHeight:44}} aria-pressed={detail === "planner"} onClick={()=>selectDetail("planner")}>智能目标规划</button>
+        <button type="button" className="v2-btn ghost" data-testid="tasks-coordination-entry" style={{minHeight:44}} aria-pressed={detail === "coordination"} onClick={()=>selectDetail("coordination")}>协调闭环</button>
+        <button type="button" className="v2-btn ghost" data-testid="tasks-goal-entry" style={{minHeight:44}} aria-pressed={detail === "goals"} onClick={() => selectDetail("goals")}>目标进度</button>
 
         {counts.length > 0 ? (
           <div className="v2-tasks-counts" data-testid="tasks-counts">
@@ -258,7 +279,9 @@ export function TasksCenter({ onNavigate }: { onNavigate?: () => void } = {}) {
                 data-testid={`tasks-count-${c.key}`}
                 title={c.title}
                 onClick={c.action}
-                disabled={!c.action}
+                aria-pressed={c.selected}
+                aria-label={`${c.label} ${c.value}`}
+                style={{ minHeight: 44, fontWeight: c.selected ? 600 : undefined }}
               >
                 <strong>{c.value}</strong> {c.label}
               </button>
@@ -293,20 +316,57 @@ export function TasksCenter({ onNavigate }: { onNavigate?: () => void } = {}) {
               key={f.key}
               type="button"
               role="tab"
-              aria-selected={filter === f.key}
-              className={`v2-tab ${filter === f.key ? "active" : ""}`}
+              aria-selected={!helpView && detail === "lanes" && filter === f.key}
+              className={`v2-tab ${!helpView && detail === "lanes" && filter === f.key ? "active" : ""}`}
               data-testid={`tasks-filter-${f.key}`}
-              onClick={() => setFilter(f.key)}
+              onClick={() => { selectDetail("lanes"); setFilter(f.key); }}
             >
               {f.label}
             </button>
           ))}
         </div>
 
-        {target ? <CoordinationAction target={target} onClose={() => setTarget(null)} /> : null}
-        {visibleLanes.length === 0 ? (
+        {target && canAssist(target.sessionId) ? <CoordinationAction target={target} onClose={() => setTarget(null)} /> : target ? <div role="status">协调入口暂不可用，请刷新确认会话与权限。</div> : null}
+        {detail === "coordination" ? (authRequired ? <p>请重新登录</p> : <CoordinationCases refreshKey={data} openSession={openSession} />) : detail === "planner" ? (authRequired ? <p>请重新登录</p> : <GoalPlanner candidates={loadErr||authRequired?[]:sessions.filter(s=>s.web_reusable!==false)} openSession={openSession} />) : detail === "goals" ? (authRequired ? <p>请重新登录</p> : <GoalProgress refreshKey={data} openSession={openSession} knownSessionIds={knownSessionIds} canAssist={canAssist} onAssist={(sessionId,label)=>setTarget({sessionId,label})} />) : detail === "decision" ? (
+          <section aria-label="待决策详情" data-testid="tasks-decision-list" style={{ padding: 8 }}>
+            <p>待决策由合并队列、基线差异和阻塞请求组成，不是提权审批。</p>
+            {counts.filter((c) => ["merging", "baseline", "blocking"].includes(c.key)).map((c) => (
+              <button key={c.key} type="button" className="v2-btn ghost" style={{ minHeight: 44, margin: 4 }} onClick={c.action}>{c.label} {c.value} · 查看详情</button>
+            ))}
+          </section>
+        ) : helpView ? (
+          <section aria-label={detail === "blocking" ? "阻塞请求列表" : "待协助列表"} data-testid="tasks-help-list">
+            <div className="v2-task-meta" style={{ padding: 8, whiteSpace: "normal" }}>
+              {detail === "blocking" ? "阻塞请求" : "待协助请求"} · 快照可见 {visibleHelp.length} 条
+              {visibleHelp.length !== (detail === "blocking" ? channel?.blocking_help : channel?.pending_help) ? " · 列表与计数尚未对齐，请刷新核对" : ""}
+            </div>
+            {channel?.help_available === false || !Array.isArray(channel?.help_items) ? <div role="status">协助详情未提供，不能确认无请求。</div> : null}
+            {channel?.help_available !== false && Array.isArray(channel?.help_items) && visibleHelp.length === 0 ? <div data-testid="tasks-help-empty">当前快照没有匹配的请求</div> : null}
+            {helpLimit < visibleHelp.length ? <button type="button" className="v2-ws-session-toggle" data-testid="tasks-help-more" style={{ minHeight: 44 }} onClick={() => setHelpLimit((n) => n + PAGE_SIZE)}>加载更多（剩余 {visibleHelp.length - helpLimit}）</button> : null}
+            {visibleHelp.slice(0, helpLimit).map((h) => (
+              <div key={h.id} className="v2-task-row" data-testid="task-help-row">
+                <div className="v2-task-main">
+                  <span className="v2-task-title" style={{ whiteSpace: "normal", overflowWrap: "anywhere" }}>{h.topic || h.id}</span>
+                  <span className="v2-task-blocked">{h.need === "block" ? "阻塞" : "待协助"}{!laneIds.has(h.lane_id) ? " · 未关联在途 Lane" : ""}{h.terminal_unconfirmed ? " · 终态待核对" : ""}</span>
+                  <span className="v2-task-meta" style={{ whiteSpace: "normal", overflowWrap: "anywhere" }}>来源：{h.from_session || "未提供"} · 目标：{h.to_session || "未指定（广播）"}</span>
+                  {h.goal_id ? <span className="v2-task-meta">目标 {h.goal_id}</span> : null}
+                  {h.deadline ? <span className="v2-task-meta">期限 {h.deadline}</span> : null}
+                  {h.since ? <span className="v2-task-meta">发起 {h.since}</span> : null}
+                </div>
+                <div className="v2-task-actions">
+                  {([ ["来源", h.from_session], ["目标", h.to_session] ] as const).map(([label, sid]) => sid ? (
+                    <button key={label} type="button" className="v2-btn ghost" style={{ minHeight: 44 }} disabled={!knownSessionIds.has(sid)} title={knownSessionIds.has(sid) ? `打开${label}会话` : "当前会话列表未确认该会话"} onClick={() => openSession(sid)}>打开{label}会话</button>
+                  ) : null)}
+                  {!h.terminal_unconfirmed && h.to_session && canAssist(h.to_session) ? <button type="button" className="v2-btn ghost" style={{ minHeight: 44 }} onClick={() => setTarget({ sessionId: h.to_session, label: h.topic || h.id })}>协调目标</button> : null}
+                  {!h.terminal_unconfirmed && h.from_session && h.from_session !== h.to_session && canAssist(h.from_session) ? <button type="button" className="v2-btn ghost" style={{ minHeight: 44 }} onClick={() => setTarget({ sessionId: h.from_session, label: h.topic || h.id })}>协调来源</button> : null}
+                </div>
+              </div>
+            ))}
+
+          </section>
+        ) : visibleLanes.length === 0 ? (
           <div style={{ padding: 12, fontSize: 12, opacity: 0.65 }} data-testid="tasks-empty">
-            {lanes.length === 0 ? "暂无活跃任务（快照无证据）" : "当前筛选下没有任务"}
+            {detail === "merging" ? "当前快照没有合并中的 Lane" : detail === "baseline" ? "当前快照没有可确认的基线差异" : lanes.length === 0 ? "暂无活跃任务（快照无证据）" : "当前筛选下没有任务"}
           </div>
         ) : (
           visibleLanes.map((lane) => {
@@ -368,7 +428,7 @@ export function TasksCenter({ onNavigate }: { onNavigate?: () => void } = {}) {
                   >
                     打开会话
                   </button>
-                  {bound && boundAndKnown ? (
+                  {bound && boundAndKnown && canAssist(bound.session_id) ? (
                     <button
                       type="button"
                       className="v2-btn ghost"

@@ -818,3 +818,15 @@ def test_submission_correlation_is_bound_to_actual_run_registration():
         time.sleep(0.01)
     assert runner.get_submission_handle(token) is None
     assert engine.called == 1
+
+
+def test_handled_incomplete_run_is_not_successful_queue_terminal():
+    class HandledErrorEngine(FakeEngine):
+        def run_stream(self,*args,**kwargs):
+            yield SimpleNamespace(text="",reasoning="",tool_round=None)
+            return SimpleNamespace(final_answer="provider failed",run_incomplete=True,run_end_reason="llm_error")
+    r=BackgroundRunner(HandledErrorEngine())
+    terminals=[]
+    handle,q=r.start("s-handled-error","hi",terminal_callback=lambda status,detail:terminals.append((status,detail)))
+    assert _drain(q,2)[-1]["type"]=="done"  # keep existing SSE result contract
+    assert terminals==[("failed","run_incomplete:llm_error")]

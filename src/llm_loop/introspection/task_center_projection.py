@@ -1,0 +1,177 @@
+"""Bounded, read-only Goal-first task center projection.
+
+The HTTP adapter must supply the server-verified workspace session allowlist.
+A caller-provided session ID is never an authorization source. This module
+neither claims tasks nor dispatches runs; existing Goal/Task stores own facts.
+"""
+from __future__ import annotations
+
+import re
+from collections.abc import Collection
+from pathlib import Path
+from typing import Any
+
+from llm_loop.introspection.goal import GoalStore
+from llm_loop.introspection.plan_goal_gate import child_matches, child_verified
+from llm_loop.introspection.task_store import TaskStore
+from llm_loop.timekeeping import system_local_now
+
+_GOAL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
+_WINDOW = 500
+_PAGE = 50
+
+
+def _summary(row: dict[str, Any]) -> dict[str, Any]:
+    cps = row.get("checkpoints") or []
+    cp = cps[-1] if isinstance(cps, list) and cps and isinstance(cps[-1], dict) else {}
+    return {
+        "goal_id": str(row.get("id") or ""),
+        "aggregate_plan": GoalStore.is_dispatch_plan(row),
+        "objective": str(row.get("objective") or "")[:500],
+        "status": str(row.get("status") or "unknown"),
+        "owner_session_id": str(row.get("session_id") or ""),
+        "version": GoalStore.version_of(row),
+        "updated_at": str(row.get("updated_at") or ""),
+        "blocked_reason": str(row.get("blocked_reason") or "")[:500],
+        "last_checkpoint": {"ts": str(cp.get("ts") or ""), "what": str(cp.get("what") or "")[:500], "next": str(cp.get("next") or "")[:500]},
+        "completed_at": str(row.get("completed_at") or ""),
+    }
+
+
+def _visible(row: dict, allowed: Collection[str], plan_scope: dict | None) -> bool:
+    if GoalStore.is_dispatch_plan(row):
+        return bool(plan_scope and row["dispatch_binding"].get("scope") == plan_scope)
+    return bool(row.get("session_id") and row["session_id"] in allowed)
+
+
+def list_task_center_goals(audit_dir: str | Path, *, allowed_session_ids: Collection[str],
+                           offset: int = 0, limit: int = 30, status: str = "all", plan_scope: dict | None = None) -> dict[str, Any]:
+    """One GoalStore list read; bound returned window, no per-goal task replay."""
+    if offset < 0 or not 1 <= limit <= _PAGE or status not in {"all", "active", "blocked", "complete", "aborted", "paused"}:
+        raise ValueError("invalid goal page")
+    audit = Path(audit_dir)
+    base = {"generated_at": system_local_now().isoformat(), "offset": offset, "limit": limit}
+    if not (audit / "goals.jsonl").is_file():
+        return {**base, "available": False, "goals": [], "degraded": ["goal_ledger_unavailable"]}
+    allowed = set(allowed_session_ids) - {""}
+    try:
+        rows = GoalStore(audit).list(limit=_WINDOW + 1,include_dispatch_plans=True)
+        truncated = len(rows) > _WINDOW
+        visible = [_summary(row) for row in rows[:_WINDOW]
+                   if isinstance(row, dict) and _visible(row,allowed,plan_scope)
+                   and (status == "all" or row.get("status") == status)]
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {**base, "available": False, "goals": [], "degraded": ["goal_ledger_unreadable"]}
+    return {**base, "available": True, "goals": visible[offset:offset + limit],
+            "visible_count": len(visible), "has_more": offset + limit < len(visible),
+            "window_truncated": truncated, "window_limit": _WINDOW,
+            "authority": "display_only_valid_goal_rows",
+            "degraded": ["goal_window_truncated"] if truncated else []}
+
+
+def task_center_goal_detail(audit_dir: str | Path, goal_id: str, *,
+                            allowed_session_ids: Collection[str], plan_scope: dict | None = None, queue: Any = None) -> dict[str, Any] | None:
+    """Exact goal detail. Missing and unauthorized use the same not-found result."""
+    if not _GOAL_ID.fullmatch(goal_id):
+        raise ValueError("invalid goal id")
+    audit = Path(audit_dir)
+    if not (audit / "goals.jsonl").is_file():
+        return None
+    row = GoalStore(audit).get(goal_id)
+    if not row or not _visible(row,allowed_session_ids,plan_scope):
+        return None
+    result = {**_summary(row), "generated_at": system_local_now().isoformat(),
+              "task_data_available": False, "tasks": [], "degraded": [],
+              "authority": "display_only_not_completion_or_dispatch_authority"}
+    binding = row.get("dispatch_binding") or {}
+    if binding.get("kind") == "plan":
+        # A bounded read-only view of the existing child Goal/Task ledgers.
+        # Never expose a child outside the current session allowlist.
+        plan_rows = []
+        task_store = TaskStore(audit) if (audit / "tasks").is_dir() else None
+        states = {}
+        snapshot = GoalStore(audit).dispatch_snapshot()
+        queue_states = {}
+        if queue is not None and plan_scope:
+            try:
+                queue_states = queue.operation_statuses([(t["target_session"],goal_id+"-"+t["id"]) for t in binding.get("tasks",[]) if t["target_session"] in allowed_session_ids],origin="task_center_plan",workspace_scope=plan_scope["workspace"])
+            except (OSError,RuntimeError,ValueError):
+                result["degraded"].append("queue_status_unavailable")
+        for planned in binding.get("tasks", []):
+            tid = planned["id"]
+            sid = planned["target_session"]
+            if sid not in allowed_session_ids:
+                states[tid] = "scope_unavailable"
+                plan_rows.append({"id":tid,"state":"scope_unavailable"})
+                continue
+            child_id = goal_id+"-"+tid
+            child = snapshot.get(child_id)
+            state = "waiting_dependencies" if any(states.get(d) != "verified" for d in planned["depends_on"]) else "awaiting_dispatch"
+            if child:
+                if not child_matches(row,child,planned):
+                    state = "binding_conflict"
+                elif task_store is not None and child_verified(task_store,row,child,planned):
+                    state = "verified"
+                else:
+                    state = "goal_"+str(child.get("status") or "unknown")
+            receipt = queue_states.get(child_id,{})
+            reason = str((child or {}).get("blocked_reason") or receipt.get("hold_reason") or receipt.get("run_reason") or "")[:500]
+            if state == "goal_active":
+                if receipt.get("status") == "completed":
+                    state = "run_ended_unverified"
+                elif receipt.get("status") in {"failed","cancelled","canceled"}:
+                    state = "dispatch_terminal_unverified"
+                elif receipt.get("hold_reason"):
+                    state = "dispatch_hold"
+                elif receipt.get("status") == "queued":
+                    state = "queued"
+            states[tid] = state
+            plan_rows.append({"id":tid,"title":planned["title"],"state":state,"target_session":sid,
+                              "child_goal_id":child_id if child else None,"depends_on":planned["depends_on"],
+                              "queue_status":receipt.get("status"),"blocked_reason":reason})
+        result["dispatch_plan"] = plan_rows
+        result["plan_completion_receipt"] = bool(row.get("plan_completion_receipt"))
+        result["plan_verified_count"] = sum(t["state"] == "verified" for t in plan_rows)
+        return result  # aggregate has no separate owner task ledger
+    if not (audit / "tasks").is_dir():
+        result["degraded"] = ["task_ledger_unavailable"]
+        return result
+    store = TaskStore(audit)
+    try:
+        frontier = store.compute_frontier(goal_id, now_ts=result["generated_at"])
+        tasks = store.list_for_goal(goal_id)
+    except (OSError, ValueError, TypeError, RuntimeError):
+        result["degraded"] = ["task_ledger_unreadable"]
+        return result
+    ready = {t.task_id for t in frontier["ready"]}
+    unreachable = {t.task_id for t in frontier["unreachable"]}
+    waiting = {e["task"].task_id: e for e in frontier["waiting_cross_goal"]}
+    upstream = {e["task"].task_id: e for e in frontier["blocked_upstream"]}
+    stalled = {e["task"].task_id for e in frontier["in_progress"] if e["stalled"]}
+    def project(t):
+        state = t.status
+        if t.task_id in unreachable:
+            state = "unreachable"
+        elif t.task_id in upstream:
+            state = "blocked_upstream"
+        elif t.task_id in waiting:
+            state = "waiting_cross_goal"
+        elif t.task_id in ready:
+            state = "ready"
+        dep = upstream.get(t.task_id) or waiting.get(t.task_id) or {}
+        return {"task_id": t.task_id, "title": t.title[:500], "status": t.status,
+                "frontier_state": state, "stalled_hint": t.task_id in stalled,
+                "blocked_reason": str(t.blocked_reason or dep.get("detail") or "")[:500],
+                "dependencies": t.dependencies, "blocked_by_goals": t.blocked_by_goals,
+                "acceptance": [str(x)[:500] for x in t.acceptance[:20]], "acceptance_truncated": len(t.acceptance) > 20,
+                "evidence_verification_status": t.evidence_verification_status,
+                "evidence_required": t.evidence_required, "evidence_ref_count": len(t.evidence_refs),
+                "premise_stale": t.premise_stale, "updated_at": t.updated_at}
+    # The full graph is needed for authoritative dependency evaluation, but only
+    # a bounded page of task rows is returned. Never infer completion from count.
+    result.update(task_data_available=True, tasks=[project(t) for t in tasks[:100]],
+                  task_count=len(tasks), tasks_truncated=len(tasks) > 100,
+                  ready_count=len(ready), done_count=len(frontier["completed"]),
+                  open_count=frontier["open_count"], unreachable_count=len(unreachable),
+                  degraded=list(frontier.get("cross_goal_degraded") or []))
+    return result
