@@ -1,10 +1,12 @@
 """Deliver one-shot wakes at the actual run admission boundary."""
 from __future__ import annotations
 
+import json
 import logging
 import os
 import threading
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from llm_loop.core import schedule_task_grant as task_grant
@@ -15,6 +17,7 @@ from llm_loop.core.scheduler import (
     ScheduleStore,
     wake_goal_binding_state,
 )
+from llm_loop.timekeeping import system_local_now
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +56,9 @@ class ScheduleWakeDelivery:
         # EVO-20261007-8057c39a 案2: 降级通知携带再锚定 payload——sid/原因之外
         # 补齐原始调度规格（触发时刻/重复参数/max_count），下一会话可据此
         # re-issue schedule，原计划不再随降级丢失。
+        # EVO-20261130-a9b72cf9：降级必须留下 durable 槽位记录 + 载荷路径；
+        # notify 投递失败不得当作「已通知」成功（fail-closed，返回 False 让
+        # SchedulerThread 保留条目并 retry_later）。
         reanchor = {
             "sid": entry.sid,
             "session_id": entry.session_id,
@@ -62,21 +68,80 @@ class ScheduleWakeDelivery:
             "repeat_interval": getattr(entry, "repeat_interval", None),
             "max_count": getattr(entry, "max_count", None),
         }
-        SchedulerThread._notify_via_interop(
-            entry,
-            data_dir=self.data_dir,
-            wake_degraded_reason=reason,
-            wake_degraded_payload=reanchor,
-        )
+        try:
+            payload_path = str(
+                SchedulerThread._notify_via_interop(
+                    entry,
+                    data_dir=self.data_dir,
+                    wake_degraded_reason=reason,
+                    wake_degraded_payload=reanchor,
+                )
+                or ""
+            )
+        except Exception:  # noqa: BLE001 - 投递失败必须显式，不能静默消费授权
+            logger.warning(
+                "wake degrade notify failed sid=%s reason=%s",
+                entry.sid, reason, exc_info=True,
+            )
+            self.record_action(
+                "schedule.wake", "degraded_notify_failed",
+                f"sid={entry.sid};reason={reason};prompt_chars=0;reanchor=1",
+            )
+            return False
+        slot_record = self._record_degraded_slot(entry, reason, payload_path)
         self.record_action(
             "schedule.wake", "degraded_to_notify",
             f"sid={entry.sid};reason={reason};notify_chars={len(entry.message) + 7}"
-            ";prompt_chars=0;reanchor=1",
+            f";prompt_chars=0;reanchor=1;payload_path={payload_path or '-'}"
+            f";slot_record={slot_record or '-'}",
         )
         return True
 
-    def _defer(self, entry: ScheduleEntry, reason: str) -> object:
-        result = self.store.defer_wake_retry(entry.sid, owner=entry.lease_owner, reason=reason)
+    def _record_degraded_slot(
+        self, entry: ScheduleEntry, reason: str, payload_path: str
+    ) -> str:
+        """EVO-20261130-a9b72cf9 建议2：被降级的排程 effect 落 durable 槽位记录.
+
+        下一班/用户可据此看到「哪个槽位未执行」，而不是靠人发现「没发」。
+        写入失败不阻断降级主路径，但必须留审计 action（不得静默）。
+        """
+        record = {
+            "ts": system_local_now().isoformat(),
+            "sid": entry.sid,
+            "session_id": entry.session_id,
+            "effect_occurrence": max(0, int(getattr(entry, "count", 0) or 0)),
+            "wake_fires_used": int(getattr(entry, "wake_fires_used", 0) or 0),
+            "reason": reason,
+            "trigger_at": getattr(entry, "trigger_at", None),
+            "message_chars": len(entry.message or ""),
+            "payload_path": payload_path,
+            "executed": False,
+        }
+        path = Path(self.data_dir).expanduser().resolve() / "schedule_wake_degraded.jsonl"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+            return str(path)
+        except OSError:
+            logger.warning(
+                "write degraded slot record failed sid=%s", entry.sid, exc_info=True
+            )
+            self.record_action(
+                "schedule.wake", "degraded_slot_record_failed",
+                f"sid={entry.sid};reason={reason}",
+            )
+            return ""
+
+    def _defer(
+        self, entry: ScheduleEntry, reason: str, *, release_owner: bool = False
+    ) -> object:
+        result = self.store.defer_wake_retry(
+            entry.sid,
+            owner=entry.lease_owner,
+            reason=reason,
+            release_owner=release_owner,
+        )
         if not result.present:
             return WAKE_DEFERRED
         if result.exhausted:
@@ -159,7 +224,20 @@ class ScheduleWakeDelivery:
             # claim」变成随机故障——授权被消费掉、排程静默不执行（11-10~11-11
             # 连续三班次空跑）。改为退避让位：释放 lease、不消耗额度、不发通知，
             # 让同区能兑现该目录的进程接管；让位预算耗尽仍无人兑现才降级通知。
-            return self._defer(entry, "workdir_not_eligible_owner")
+            # EVO-20261130-a9b72cf9：让位必须同时释放 wake_owner_pid，否则
+            # claim_due 的 live_other_owner 检查会把能兑现的进程永久挡在门外
+            # （2026-11-30 午班 6 次退避 23 分钟后 prompt_chars=0 降级即此因）。
+            # 班位类任务首次 mismatch 即留可见告警，不等 23 分钟。
+            if int(getattr(entry, "retry_count", 0) or 0) == 0:
+                self.record_action(
+                    "schedule.wake", "workdir_mismatch_alert",
+                    f"sid={entry.sid};wake_workdir={entry.wake_workdir}"
+                    f";runtime_workspace_root={self.workspace_root}"
+                    ";action=yield_to_capable_owner",
+                )
+            return self._defer(
+                entry, "workdir_not_eligible_owner", release_owner=True
+            )
         if standing:
             previous = str(entry.wake_child_session_id or "")
             if previous:
