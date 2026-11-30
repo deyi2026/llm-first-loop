@@ -1,0 +1,61 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261201-schedule-wake-release",
+  "summary": "EVO-20261130-a9b72cf9 的独立提交声明：schedule wake 让位释放 wake_owner_pid、降级落 durable 槽位、班位类首次 mismatch 告警，以及 R9 守卫修复（函数拆分 + durability surface 登记）。本清单只覆盖本次相对 origin/main 的实际改动 5 个路径。",
+  "components": [
+    {
+      "component_id": "runtime-schedule-wake-release",
+      "paths": [
+        "docs/governance/submissions/20261201-schedule-wake-release.json",
+        "src/llm_loop/core/schedule_delivery.py",
+        "src/llm_loop/core/scheduler.py",
+        "tests/guards/function_size_baseline.json",
+        "tests/unit/test_schedule_standing_grant.py"
+      ],
+      "control_machinery": true,
+      "declaration_id": "decl-schedule-wake-release",
+      "owning_subsystem": "core-scheduler",
+      "disposition": "modify",
+      "evidence": [
+        "src/llm_loop/core/schedule_delivery.py: _defer(release_owner=True) 同时释放 wake_owner_pid；_degrade 落 schedule_wake_degraded.jsonl；首次 workdir mismatch 记 workdir_mismatch_alert。",
+        "src/llm_loop/core/scheduler.py: claim_due 的 live_other_owner 判定与让位释放配合。",
+        "tests/unit/test_schedule_standing_grant.py: 让位释放与降级槽位的回归用例。",
+        "tests/guards/function_size_baseline.json: 新增 schedule_degraded_ledger（T1 observe）。"
+      ],
+      "verification_level": "targeted_tests_plus_full_ci_gate",
+      "model_evidence_veto_recovery_exit": "定向调度测试 119 passed；arch guards 2 passed；scripts/ci_gate.sh 全链路 CLEAN 绿；独立 git_push 审查 PASS。若上述回执与当前 SHA 不符则以回执为准并阻断。",
+      "rollback_route": "git revert 本提交即可回到 92537b151 行为；降级账本为新增文件，revert 后不再写入，历史文件可保留归档。"
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "decl-schedule-wake-release",
+      "g1": {
+        "necessity": "2026-11-30 午班实测：workdir mismatch 让位路径 6 次退避约 23 分钟后以 prompt_chars=0 降级，根因是让位只释放 lease 而未释放 wake_owner_pid，claim_due 的 live_other_owner 检查把能兑现该目录的进程永久挡在门外。必须修，否则排程静默不执行且消耗额度。"
+      },
+      "g2": {
+        "authority_owner": "core-scheduler / SchedulerThread 现有准入与存储链路（ScheduleStore + runner），不新增执行器或第二套调度权威。",
+        "relationship": "reuse",
+        "non_duplication": "复用既有 claim/defer/degrade 与 schedule_store 持久化；新增仅是一个降级账本文件与一个告警 action，不复制 runner 或事件路由逻辑。"
+      },
+      "g3": {
+        "model_evidence": [
+          "scripts/ci_gate.sh 全链路 CLEAN 绿（Ruff + env-pin + Pyright + tier0 + 全量门禁）于 7670f841f/其后继提交。",
+          "定向：tests/unit/test_schedule_durability.py + test_schedule_standing_grant.py + test_schedule_wake.py + test_scheduler.py 等 119 passed。",
+          "arch guards：test_function_lines_ratchet_within_baseline、test_durability_write_candidates_registered 2 passed。",
+          "独立审查：review_admission(kind=git_push, tree scope) PASS。"
+        ],
+        "recovery_or_reason": "降级账本写失败（OSError）不静默：记 degraded_slot_record_failed action 并返回空路径，降级主路径继续；让位预算耗尽仍无人兑现时按原逻辑降级通知。"
+      },
+      "g4": {
+        "rollback": "git revert 本提交；无 schema 迁移、无数据格式破坏（降级账本为 append-only 新文件）。",
+        "verification": [
+          "bash scripts/ci_gate.sh（全量门禁 CLEAN）",
+          "pytest tests/unit/test_schedule_standing_grant.py tests/unit/test_schedule_durability.py -q",
+          "pytest tests/unit/test_arch_guards.py -q",
+          "合并后行为实测：构造 wake_owner_pid 不匹配持有者，验证 claim_due 放行并归零（待执行，以回执为准）。"
+        ]
+      }
+    }
+  ]
+}
