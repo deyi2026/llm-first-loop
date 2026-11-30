@@ -784,6 +784,15 @@
         "status": "observe",
         "tier": "T1"
       },
+      "schedule_degraded_ledger": {
+        "owner": "core",
+        "paths": [
+          "src/llm_loop/core/schedule_delivery.py"
+        ],
+        "rationale": "EVO-20261130-a9b72cf9 建议2：被降级的排程 effect 追加写入 `<data_dir>/schedule_wake_degraded.jsonl`（每行一条 {ts,sid,session_id,effect_occurrence,wake_fires_used,reason,trigger_at,message_chars,payload_path,executed:false}），供下一班次/用户看到「哪个槽位未执行」。实现为 O_APPEND 文本追加，无 flock 单写者、无 fsync、无 torn-tail 恢复；写失败（OSError）不静默：记 degraded_slot_record_failed action 并返回空路径，不影响降级主路径。按 T1 observe 登记，不声称 T2 durable SoT 合规。",
+        "status": "observe",
+        "tier": "T1"
+      },
       "schedule_store": {
         "owner": "core",
         "paths": [

@@ -173,44 +173,45 @@ class ScheduleWakeDelivery:
             logger.warning("note_wake_child failed sid=%s child=%s", entry.sid, sid, exc_info=True)
         return sid
 
-    def __call__(self, entry: ScheduleEntry) -> object:
+    def _admission_preflight(self, entry: ScheduleEntry) -> tuple[object | None, object, bool]:
+        """准入前置检查；短路时返回 (结果, None, False)，放行时 (None, grant, standing)。"""
         if not entry.wake:
             SchedulerThread._notify_via_interop(entry, data_dir=self.data_dir)
-            return True
+            return True, None, False
         binding = wake_goal_binding_state(entry, self.goal_binding_resolver)
         if binding == "stale":
             self.store.cancel(entry.sid)
             self.record_action("schedule.wake", "goal_stale_noop", f"sid={entry.sid};prompt_chars=0")
-            return WAKE_DEFERRED
+            return WAKE_DEFERRED, None, False
         if binding == "unknown":
-            return self._defer(entry, "goal_binding_unknown")
+            return self._defer(entry, "goal_binding_unknown"), None, False
         grant = self.store.wake_grant(entry.sid)
         authority_state = self.store.authority_state(entry.sid)
         if task_grant.is_standing(entry) and authority_state in {
             "consumed", "expired", "invalid", "missing", "revoked",
         }:
             # 额度/有效期/签名任一失效：确定性降级为通知，不再退避重试（设计 §5.6）。
-            return self._degrade(entry, task_grant.degrade_reason(authority_state))
+            return self._degrade(entry, task_grant.degrade_reason(authority_state)), None, False
         if grant is None and entry.wake_started_at <= 0:
             grant = self.store.recover_wake_grant(entry.sid)
         if grant is None or not entry.session_id:
             if entry.wake_started_at > 0 or authority_state in {"started", "revoked"} or (
                 entry.wake_owner_pid == os.getpid() and authority_state != "pending"
             ):
-                return self._degrade(entry, "grant_consumed_stale")
+                return self._degrade(entry, "grant_consumed_stale"), None, False
             # EVO-20261007-8057c39a 案1: grant 丢失且 ledger 恢复失败是确定性终态
             # (2026-10-07 双 sid 实证: 6 次退避 ~30 分钟无一自愈)。立即降级为
             # 通知并携带再锚定 payload,不再走瞬态退避路径。
-            return self._degrade(entry, "grant_lost_owner_dead")
+            return self._degrade(entry, "grant_lost_owner_dead"), None, False
         if self.restart_barrier is not None:
             try:
                 barrier = self.restart_barrier()
             except Exception:  # noqa: BLE001 - unreadable admission boundary cannot authorize a run
-                return self._defer(entry, "restart_barrier_unavailable")
+                return self._defer(entry, "restart_barrier_unavailable"), None, False
             if barrier is not None:
-                return self._defer(entry, "service_restart_barrier")
+                return self._defer(entry, "service_restart_barrier"), None, False
         if not self.runner.enabled:
-            return self._degrade(entry, "runner_disabled")
+            return self._degrade(entry, "runner_disabled"), None, False
         standing = task_grant.is_standing(entry)
         if (
             standing
@@ -235,8 +236,10 @@ class ScheduleWakeDelivery:
                     f";runtime_workspace_root={self.workspace_root}"
                     ";action=yield_to_capable_owner",
                 )
-            return self._defer(
-                entry, "workdir_not_eligible_owner", release_owner=True
+            return (
+                self._defer(entry, "workdir_not_eligible_owner", release_owner=True),
+                None,
+                False,
             )
         if standing:
             previous = str(entry.wake_child_session_id or "")
@@ -246,10 +249,16 @@ class ScheduleWakeDelivery:
                         self.runner.is_sync_active(previous)
                     )
                 except Exception:  # noqa: BLE001 - uncertainty must not start a concurrent fire
-                    return self._defer(entry, "previous_fire_state_unknown")
+                    return self._defer(entry, "previous_fire_state_unknown"), None, False
                 if busy:
                     # 上一轮还没跑完（RSI 迭代可能超过间隔）：不并发跑同一任务。
-                    return self._defer(entry, "previous_fire_running")
+                    return self._defer(entry, "previous_fire_running"), None, False
+        return None, grant, standing
+
+    def __call__(self, entry: ScheduleEntry) -> object:
+        short_circuit, grant, standing = self._admission_preflight(entry)
+        if short_circuit is not None:
+            return short_circuit
         target_session = entry.session_id
         if standing and task_grant.dispatch(entry) == task_grant.DISPATCH_NEW_SESSION:
             target_session = self._spawn_session(entry)
