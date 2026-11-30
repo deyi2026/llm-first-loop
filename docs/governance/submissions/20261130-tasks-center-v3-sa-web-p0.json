@@ -1,7 +1,7 @@
 {
   "schema": "lfl.architecture_submission.v0.1",
   "submission_id": "20261130-tasks-center-v3-sa-web-p0",
-  "summary": "SA-WEB-P0 交付（GOAL-20261126-a8d8e33b / lane-327abc12，用户批准按顺序推进）：任务中心 v3——Goal 规划器（plan_dispatch/plan_goal_gate：plan 型任务的受控分发与门禁）、任务中心投影与路由（task_center_projection/task_center_routes：任务中心只读投影与受控操作回执 API）、真实短 Router（short_router：路由决策显式化，不把普通 chat 冒充 Router）、Goal 门禁与 introspection 工具强化（goal/goal_gates/tools_goal/tools_task/lane_board）、运行时后台收敛（engine/runner/human_turn_queue/queue_recovery）、Web 前端任务中心（TasksCenter/GoalPlanner/GoalProgress/CoordinationAction 收敛）。测试：后端定向 94 passed（7 文件），webui vitest 全量 77 文件 777 passed（沙盒内 EXIT=0），CoordinationChannel mock 幂等修复后宿主终端复核 7/7。独审与 R9 状态见 g3/g4（如实记录完成与未完成项）。",
+  "summary": "SA-WEB-P0 交付（GOAL-20261126-a8d8e33b / lane-327abc12，用户批准按顺序推进）：任务中心 v3——Goal 规划器（plan_dispatch/plan_goal_gate：plan 型任务的受控分发与门禁）、任务中心投影与路由（task_center_projection/task_center_routes：任务中心只读投影与受控操作回执 API）、真实短 Router（short_router：路由决策显式化，不把普通 chat 冒充 Router）、Goal 门禁与 introspection 工具强化（goal/goal_gates/tools_goal/tools_task/lane_board）、运行时后台收敛（engine/runner/human_turn_queue/queue_recovery）、Web 前端任务中心（TasksCenter/GoalPlanner/GoalProgress/CoordinationAction 收敛）。测试：后端定向 94 passed（7 文件），webui vitest 全量 77 文件 777 passed（沙盒内 EXIT=0），CoordinationChannel mock 幂等修复后宿主终端复核 7/7。另含 lane-53c5cfff 的调度让位修复（EVO-20261130-a9b72cf9：scheduler/schedule_delivery 及对应测试），该部分在合并（92537b151）之后按 A.5「diff 内恰一份清单」约束补登记于本清单，见 decl-schedule-wake-release；其治理归属按 lane-53c5cfff 记录，不并入 tasks-center v3 的验收。独审与 R9 状态见 g3/g4（如实记录完成与未完成项）。",
   "components": [
     {
       "component_id": "runtime-plan-dispatch",
@@ -138,6 +138,25 @@
       "verification_level": "mechanical-presence-coverage-check-local",
       "model_evidence_veto_recovery_exit": "校验器机械失败即修正清单或 revert；清单只改文档不触碰被测代码。",
       "rollback_route": "revert 包含本清单的提交即可移除，无其他影响面。"
+    },
+    {
+      "component_id": "runtime-schedule-wake-release",
+      "paths": [
+        "src/llm_loop/core/scheduler.py",
+        "src/llm_loop/core/schedule_delivery.py",
+        "tests/unit/test_schedule_standing_grant.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "core-runtime",
+      "disposition": "modify",
+      "declaration_id": "decl-schedule-wake-release",
+      "evidence": [
+        "tests/unit/test_schedule_standing_grant.py：18 passed / 0 failed（本机 .venv，PYTHONPATH 指本 worktree src，2026-12-01 00:1x）。",
+        "本组件为 lane-53c5cfff 合并（92537b151）后的补登记：A.5 机检在该 SHA 上原报 3 条 coverage missing，恰为本组件的 3 个路径；补登记后以同一机检复核 PASS 作为本清单自检证据（结果记入回执，不以文字代替）。"
+      ],
+      "verification_level": "targeted-tests-local-plus-a5-check-local",
+      "model_evidence_veto_recovery_exit": "任一审查发现否决即 revert 93dbe7719 与本次补登记提交，调度回到保留 wake_owner_pid 的旧行为。",
+      "rollback_route": "git revert 93dbe7719 即恢复旧行为；本清单补登记为文档改动，可随该 revert 或独立 revert 移除。"
     }
   ],
   "declarations": [
@@ -237,6 +256,33 @@
         "verification": [
           "本机定向通过（94 passed 内）。",
           "最终 SHA 完整门禁与远端 CI：待执行，以回执为准。"
+        ]
+      }
+    },
+    {
+      "declaration_id": "decl-schedule-wake-release",
+      "g1": {
+        "necessity": "EVO-20261130-a9b72cf9：workdir 不匹配的持有者（实际为 cwd 与任务 workdir 不同的服务进程）领取 wake 后永不兑现，而让位路径仍保留 wake_owner_pid，导致能兑现的进程无法 claim；退避 6 次耗尽后静默降级为 prompt_chars=0，班位任务实际未执行且无记录。修复为：①defer 让位时释放 wake_owner_pid 让能力兑现者接管；②降级保留载荷并落 durable 槽位记录（schedule_wake_degraded.jsonl）；③降级通知 fail-closed 返回 False，班位类首次 mismatch 即留可观测告警。没有这条改动，定时班位会静默丢班。"
+      },
+      "g2": {
+        "authority_owner": "core-runtime 子系统（scheduler/schedule_delivery 为既有调度权威，本改动不新建调度器）；lane-53c5cfff 为 EVO-20261130-a9b72cf9 的唯一 writer。",
+        "relationship": "reuse",
+        "non_duplication": "复用既有 defer/backoff 与 durable 槽位机制，只修正让位语义与降级留痕；不引入第二套定时器、不改 Goal/Task 账本。与本清单其他组件零路径重叠（tasks-center v3 的七个组件均未触碰 scheduler.py / schedule_delivery.py / test_schedule_standing_grant.py）。"
+      },
+      "g3": {
+        "model_evidence": [
+          "tests/unit/test_schedule_standing_grant.py：18 passed / 0 failed（2026-12-01 00:1x，本机 .venv）。",
+          "独立 Reviewer（tree scope，frozen_head=92537b151，GLM-5.3）：P0=0；对调度改动的代码层核验未提出 P0/P1（其正面结论含 fail-closed 降级通知、durable 槽位账本、defer 释放 wake_owner_pid），唯一 P1 为「这 3 个路径未在本清单声明」，即本次补登记所覆盖的缺口；P2 建议（降级账本无上限、引擎级回归测试）未计入阻塞，未在本清单声称已修。",
+          "现场事实（非测试）：sched-a6287020 当前 wake_owner_pid=43015（web 服务，cwd=主仓库）、retry_count=0、state=scheduled——该班次现由能兑现的进程持有，与根因范围（不匹配持有者才走坏路径）一致。"
+        ],
+        "recovery_or_reason": "最坏后果是该班次被错误让位后重复触发一次（幂等由 durable 槽位与班次键约束），或降级时通知返回 False 使上游显式失败而非静默丢班；不存在无记录的静默丢失路径。回退即恢复旧行为（含已知死锁）。"
+      },
+      "g4": {
+        "rollback": "git revert 93dbe7719：恢复保留 wake_owner_pid 的旧让位语义，移除 schedule_wake_degraded.jsonl 写入与 mismatch 告警。",
+        "verification": [
+          "定向 18 passed（见 g3）。",
+          "本清单自检：python scripts/check_architecture_submission.py 在 d11df14f1 到本提交的区间上复核，结果以回执为准。",
+          "完整 R9（scripts/ci_gate.sh）、远端 CI、以及合并后行为实测（构造不匹配持有者，验证退避后 wake_owner_pid 归零且匹配进程可接管）：待执行，以回执为准，不在本清单声称通过。"
         ]
       }
     }
