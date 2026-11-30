@@ -1,0 +1,86 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261130-review-batch-resume-p0-r9-minfix",
+  "summary": "Minimal action-layer repair of three unregistered R9 regressions on the review-batch resume candidate, plus a WebUI environment preflight and read-only lane-board plan display, without widening any review, merge or release authority.",
+  "components": [
+    {
+      "component_id": "review-batch-admission-and-r9-gate",
+      "paths": [
+        "scripts/r9_commit.sh",
+        "scripts/r9_webui_preflight.mjs",
+        "scripts/premerge_host_snapshot_issuer.py",
+        "src/llm_loop/introspection/host_verify_issuer.py",
+        "src/llm_loop/introspection/merge_queue.py",
+        "src/llm_loop/tools/registry.py",
+        "src/llm_loop/tools/review_batch_plan.py",
+        "src/llm_loop/tools/review_host_admission.py",
+        "docs/governance/submissions/20261130-review-batch-resume-p0-r9-minfix.json"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "Existing host review admission and joint consumption, merge-queue verify read-side binding, verify issuer, and the R9 commit gate chain (r9_commit.sh plus its environment preflight)",
+      "disposition": "Reuse the existing admission, consumption and R9 gate authority. Batch planning stays a pure planning/coverage function with no qualification; a single batch PASS never enters the ordinary pending-scope consumption path; joint full_test and git_push consumption remain atomic and one-shot; the merge-queue read side now requires a complete Host receipt head binding; the WebUI environment preflight can only block R9 and never grants R9 evidence.",
+      "evidence": [
+        "Full R9 on candidate v6 stopped at tier0 with three unregistered NEW-REDs (four functions above the frozen line ratchet, plus a new runtime import cycle registry-review_host_admission-runner); the same three tests pass on a clean export tree of origin/main, so they were lane-introduced regressions.",
+        "Focused local re-runs after the fix: test_arch_guards 52 passed (including both failing guards), test_review_host_admission with test_review_host_wiring 364 passed, test_r9_webui_preflight with test_r9_parallel_gate 22 passed and 1 skipped, test_review_preflight_registry 4 passed, ruff clean on changed files. These are local focused runs only, not a review qualification and not an R9 pass."
+      ],
+      "verification_level": "Focused local regression only; independent whole-tree review, the original full R9, remote CI, protected merge and unified deploy remain required before any completion claim.",
+      "model_evidence_veto_recovery_exit": "Fail-closed behaviour kept: an injected authority without the preflight capability returns R9_WEBUI_ENV_UNAVAILABLE and does not start a reviewer; one batch PASS does not authorize the tree; candidate, command and policy drift are re-checked before joint consumption; merge-queue rows without a complete Host head binding stay verify_stale; legacy non-Host rows still require the base contract. No new lock, ledger, permission exception, permission widening or release authority.",
+      "rollback_route": "Protected corrective revert of the changed script and source paths; no migration, no persisted-state change.",
+      "declaration_id": "reuse-review-admission-and-r9-gate"
+    },
+    {
+      "component_id": "review-batch-tests-webui-docs",
+      "paths": [
+        "docs/design/DESIGN-20261130-review-batch-resume-p0.md",
+        "tests/unit/test_dev_commit_flow.py",
+        "tests/unit/test_host_verify_issuer.py",
+        "tests/unit/test_merge_queue_verify_replay.py",
+        "tests/unit/test_premerge_host_snapshot_issuer.py",
+        "tests/unit/test_r9_parallel_gate.py",
+        "tests/unit/test_r9_webui_preflight.py",
+        "tests/unit/test_review_batch_plan.py",
+        "tests/unit/test_review_host_admission.py",
+        "tests/unit/test_review_preflight_registry.py",
+        "tests/unit/test_reviewer_policy_hot_refresh.py",
+        "webui/src/components/sidebar/LaneBoard.test.tsx",
+        "webui/src/components/sidebar/LaneBoard.tsx"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "Existing unit test suite, the read-only webui LaneBoard display and the design record for this batch",
+      "disposition": "Tests, read-only lane-board plan/progress display and the design document. The lane board only renders plan, per-batch progress, terminal state and reuse reason from the existing status payload; it grants nothing.",
+      "evidence": [
+        "Eleven unit test files updated or added to cover the repaired regressions and the preflight, batch planning, joint consumption and verify binding contracts.",
+        "LaneBoard test covers rendering of plan/progress fields from the read-only status payload."
+      ],
+      "verification_level": "Focused local tests passed; not a gate, review or merge qualification.",
+      "model_evidence_veto_recovery_exit": "Display-only and test-only paths; nothing in this component can grant review, merge, deploy or release authority.",
+      "rollback_route": "Protected corrective revert together with the code paths above."
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "reuse-review-admission-and-r9-gate",
+      "g1": {
+        "necessity": "The candidate could not complete a whole-tree review inside the streaming budget, and the R9 gate stopped on three lane-introduced regressions; batch planning, joint consumption and the environment preflight had to be repaired inside the already existing admission and gate authority rather than by extending timeouts or by accepting a narrow-scope PASS as a tree qualification."
+      },
+      "g2": {
+        "authority_owner": "Existing host review admission and joint consumption, merge-queue verify binding and the R9 commit gate chain",
+        "relationship": "reuse",
+        "non_duplication": "No new lock, queue, receipt ledger, admission path or permission exception; the existing pending-scope consumption, verify binding and gate scripts are extended in place, and single-batch PASS remains non-authorizing."
+      },
+      "g3": {
+        "model_evidence": [
+          "Full R9 tier0 failure on candidate v6 versus the same tests passing on a clean origin/main export tree.",
+          "Focused local re-runs of the guard, admission, preflight and verify suites after the repair."
+        ],
+        "recovery_or_reason": "All repaired branches keep their previous fail-closed exits: missing preflight capability blocks reviewer start, missing or drifted batch bindings refuse tree qualification, and an incomplete Host head binding is verify_stale."
+      },
+      "g4": {
+        "rollback": "Protected corrective revision of the changed paths; no state migration.",
+        "verification": [
+          "Independent whole-tree review of the exact candidate, original full R9, remote CI on the protected branch, protected merge to main and unified deploy acceptance."
+        ]
+      }
+    }
+  ]
+}
