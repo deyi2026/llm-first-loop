@@ -122,6 +122,19 @@ def compile_task_sandbox(
             _task_macos_writable_roots(cwd, roots[1:]),
             protected_roots=protected_dirs,
         )
+        # Git opens /dev/null O_RDWR even for read-only commands. Permit data
+        # writes only to the actual Darwin null character device, not /dev,
+        # device metadata, or an additional writable filesystem root.
+        null_path = "/dev/null"
+        null_stat = os.lstat(null_path)
+        if (
+            stat.S_ISCHR(null_stat.st_mode)
+            and null_stat.st_uid == 0
+            and os.major(null_stat.st_rdev) == 3
+            and os.minor(null_stat.st_rdev) == 2
+            and not any(sbx._inside(null_path, root) for root in protected_dirs)
+        ):
+            profile += '(allow file-write-data (literal "/dev/null"))'
         # Linked-worktree .git is a file; directory-only audit compiler cannot
         # accept it, so apply an exact file deny after all allow rules.
         for path in git_files:

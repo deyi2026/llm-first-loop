@@ -129,6 +129,43 @@ def test_task_profile_ignores_unrelated_global_writable_env(roots, monkeypatch):
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="real Seatbelt requires macOS")
+def test_real_macos_null_device_allows_git_read_without_widening_roots(roots):
+    from llm_loop.tools.sandbox import sandbox_exec_available
+
+    if not sandbox_exec_available() or shutil.which("git") is None:
+        pytest.skip("sandbox-exec and git required")
+    a, _b, c, audit = roots
+    subprocess.run(["git", "init", "-q", str(a)], check=True, timeout=15)
+    config = a / ".git" / "config"
+    original = config.read_bytes()
+    audit_file = audit / "protected"
+    audit_file.write_text("original")
+    forbidden = c / "forbidden"
+    plan = compile_task_sandbox(
+        "git rev-parse --is-inside-work-tree && printf fixture > /dev/null",
+        str(a),
+        verified_project_roots=[],
+        protected_audit_roots=[str(audit)],
+        mode="sandbox-exec",
+    )
+    assert '(allow file-write-data (literal "/dev/null"))' in plan.argv[2]
+    assert '(allow file-write* (literal "/dev/null"))' not in plan.argv[2]
+    assert '(subpath "/dev")' not in plan.argv[2]
+    result = subprocess.run(plan.argv, cwd=a, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "true"
+    for target in (config, audit_file, forbidden):
+        denied = subprocess.run(
+            [*plan.argv[:-1], 'printf forbidden > "$1"', "fixture", str(target)],
+            cwd=a, capture_output=True, text=True, timeout=15,
+        )
+        assert denied.returncode != 0
+    assert config.read_bytes() == original
+    assert audit_file.read_text() == "original"
+    assert not forbidden.exists()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="real Seatbelt requires macOS")
 def test_real_macos_extra_root_allowed_third_root_denied(roots):
     from llm_loop.tools.sandbox import sandbox_exec_available
 
