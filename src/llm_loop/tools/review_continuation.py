@@ -50,4 +50,3 @@ class ReviewContinuationExecution(TrustedTaskExecution):
         elif name in ("get_tool_schema", "subagent_result", "escalation_wait"):
             return
         raise TaskExecutionError("task_review_only")
-
