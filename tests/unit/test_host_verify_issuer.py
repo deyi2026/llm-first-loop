@@ -385,6 +385,88 @@ def test_base_advance_between_request_and_approval_fails_closed(host):
     assert not (audit / "verify_receipts.jsonl").exists()
 
 
+
+def _advance_local_base(host):
+    authority, runner, _, lane_id, repo, audit = host
+    lane_store = LaneStore(audit)
+    lane = lane_store.get(lane_id)
+    old_base = lane["base_main_sha"]
+    worktree = Path(lane["worktree"])
+    (repo / "b.txt").write_text("local advance\n", encoding="utf-8")
+    git(repo, "add", "b.txt")
+    git(repo, "commit", "-m", "local main advance")
+    base = git(repo, "rev-parse", "main")
+    git(worktree, "rebase", base)
+    head = git(worktree, "rev-parse", "HEAD")
+    lane_store.update(
+        lane_id, expected_version=lane["version"],
+        base_main_sha=base, head_sha=head,
+    )
+    runner.facts.update(base_sha=base, head_sha=head)
+    return authority, old_base, base, head
+
+
+def test_local_main_ahead_can_issue_exact_local_receipt(host):
+    authority, old_base, base, head = _advance_local_base(host)
+    _, _, store, lane_id, repo, audit = host
+    assert git(repo, "rev-parse", "refs/remotes/origin/main") == old_base
+    rec = requested(host)
+    approved, reason = human_decide(store, rec, authority)
+    assert approved is not None and reason == ""
+    receipt = load_receipts(audit / "verify_receipts.jsonl")[f"{lane_id}:{base[:8]}"]
+    assert receipt["base_sha"] == base and receipt["head_sha"] == head
+    assert git(repo, "rev-parse", "refs/remotes/origin/main") == old_base
+
+
+@pytest.mark.parametrize("relation", ["behind", "diverged", "missing"])
+def test_local_base_rejects_unsafe_tracking_relation(host, relation):
+    authority, _, _, lane_id, repo, audit = host
+    lane = LaneStore(audit).get(lane_id)
+    base = lane["base_main_sha"]
+    if relation == "missing":
+        git(repo, "update-ref", "-d", "refs/remotes/origin/main")
+    elif relation == "behind":
+        git(repo, "update-ref", "refs/remotes/origin/main", lane["head_sha"])
+    else:
+        _, old_base, base, _ = _advance_local_base(host)
+        git(repo, "update-ref", "refs/remotes/origin/main", old_base)
+        git(repo, "switch", "--detach", old_base)
+        (repo / "remote.txt").write_text("remote advance\n", encoding="utf-8")
+        git(repo, "add", "remote.txt")
+        git(repo, "commit", "-m", "remote divergence")
+        git(repo, "update-ref", "refs/remotes/origin/main", git(repo, "rev-parse", "HEAD"))
+        git(repo, "switch", "main")
+    with pytest.raises(HostVerifyError, match="lane_base_or_head_stale|git_state_unavailable"):
+        authority.start_review(lane_id)
+    assert not (audit / "verify_receipts.jsonl").exists()
+
+
+def test_local_receipt_rejects_lane_head_not_based_on_local_main(host):
+    authority, _, _, lane_id, repo, audit = host
+    lane_store = LaneStore(audit)
+    lane = lane_store.get(lane_id)
+    (repo / "b.txt").write_text("advance\n", encoding="utf-8")
+    git(repo, "add", "b.txt")
+    git(repo, "commit", "-m", "main advance")
+    lane_store.update(
+        lane_id, expected_version=lane["version"],
+        base_main_sha=git(repo, "rev-parse", "main"),
+    )
+    with pytest.raises(HostVerifyError, match="lane_base_or_head_stale"):
+        authority.start_review(lane_id)
+    assert not (audit / "verify_receipts.jsonl").exists()
+
+
+def test_local_receipt_rechecks_tracking_at_human_approval(host):
+    authority, _, _, head = _advance_local_base(host)
+    _, _, store, _, repo, audit = host
+    rec = requested(host)
+    git(repo, "update-ref", "refs/remotes/origin/main", head)
+    approved, reason = human_decide(store, rec, authority)
+    assert approved is None and "lane_base_or_head_stale" in reason
+    assert not (audit / "verify_receipts.jsonl").exists()
+
+
 def test_symlink_receipt_target_rejected(host):
     authority, _, store, _, _, audit = host
     rec = requested(host)

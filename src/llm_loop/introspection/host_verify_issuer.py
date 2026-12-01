@@ -190,9 +190,18 @@ class HostVerifyAuthority:
             raise HostVerifyError("lane_repo_mismatch")
         if (
             _git(self.repo_root, "rev-parse", "refs/heads/main") != base
-            or _git(self.repo_root, "rev-parse", "refs/remotes/origin/main") != base
             or _git(self.repo_root, "rev-parse", f"refs/heads/{branch}") != head
             or _git(worktree, "rev-parse", "HEAD") != head
+        ):
+            raise HostVerifyError("lane_base_or_head_stale")
+        # This receipt qualifies the local merge queue, not a remote publish.
+        # A cached tracking ref may lag a locally integrated main. Only permit
+        # a forward local history; unknown/diverged/behind still fail closed.
+        tracking = _git(self.repo_root, "rev-parse", "refs/remotes/origin/main")
+        if (
+            not _SHA.fullmatch(tracking)
+            or _git(self.repo_root, "merge-base", tracking, base) != tracking
+            or _git(worktree, "merge-base", base, head) != base
         ):
             raise HostVerifyError("lane_base_or_head_stale")
         if _git(worktree, "status", "--porcelain"):

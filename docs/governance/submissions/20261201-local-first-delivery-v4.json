@@ -1,7 +1,7 @@
 {
   "schema": "lfl.architecture_submission.v0.1",
   "submission_id": "20261201-local-first-delivery-v4",
-  "summary": "Owner-approved staged local-first delivery direction. First slice documents separate completion scopes and exposes opt-in read-only local main vs remote-tracking comparison. Existing authority, review, merge, deployment and goal state transitions remain unchanged. No network, background polling, new database or release qualification.",
+  "summary": "Owner-approved staged local-first delivery direction: separate completion scopes, opt-in read-only local/remote-tracking status, and narrowly scoped Host local-base compatibility. Existing independent review, human approval, exact local identity, queue CAS, remote publication authority, deployment and Goal state transitions remain required. No new persistent store or release qualification.",
   "components": [
     {
       "component_id": "local-delivery-policy",
@@ -49,6 +49,22 @@
       "verification_level": "mechanical coverage only",
       "model_evidence_veto_recovery_exit": "Correct declaration if reviewer or checker identifies mismatch.",
       "rollback_route": "Revert manifest with candidate."
+    },
+    {
+      "component_id": "local-merge-host-base-compatibility",
+      "paths": [
+        "src/llm_loop/introspection/host_verify_issuer.py",
+        "tests/unit/test_host_verify_issuer.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "host-governance",
+      "disposition": "modify",
+      "evidence": [
+        "Isolated combined-tree fixture: 107 Host verify issuer tests passed, including local-ahead exact receipt, behind/diverged/missing tracking, stale lane ancestry, approval-time recheck; Ruff PASS."
+      ],
+      "verification_level": "isolated targeted regression only; independent review, full R9 and trusted activation pending",
+      "model_evidence_veto_recovery_exit": "Preserve local main/base/head/branch/worktree identity, clean tree, independent reviewer, browser approval and queue CAS; only accept cached tracking ancestor of local base. Unknown, behind, diverged, stale lane, changed approval input fail closed. Remote publication still requires independent remote authority and protected CI.",
+      "rollback_route": "Revert compatibility change; do not alter existing signed receipts or tracking refs."
     }
   ],
   "declarations": []
