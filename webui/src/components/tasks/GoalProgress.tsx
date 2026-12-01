@@ -43,14 +43,14 @@ export function GoalProgress({openSession, knownSessionIds, canAssist, onAssist,
   },[selected,refresh,refreshKey]);
   return <section aria-label="目标进度" data-testid="tasks-goals" style={{padding:8}}>
     <div className="v2-task-actions">
-      {[["active","进行中"],["blocked","阻塞"],["complete","已完成"],["all","全部"]].map(([key,text])=><button key={key} type="button" className="v2-btn ghost" aria-pressed={status===key} style={{minHeight:44}} onClick={()=>{setPage(null);setStatus(key);setOffset(0);setSelected(null);}}>{text}</button>)}
+      {[["active","进行中"],["blocked","阻塞"],["complete","已完成"],["all","全部"]].map(([key,text])=><button key={key} type="button" className="v2-btn ghost" aria-pressed={status===key} style={{minHeight:44}} onClick={()=>{if(status===key&&offset===0){if(error)setRefresh(n=>n+1);return;}setPage(null);setStatus(key);setOffset(0);setSelected(null);}}>{text}</button>)}
       <button type="button" className="v2-btn ghost" style={{minHeight:44}} onClick={()=>setRefresh(n=>n+1)}>刷新目标</button>
     </div>
     {error?<p role="alert">{error}</p>:!page?<p role="status">读取目标中…</p>:<>
       <p>当前工作区可见 {page.visible_count} 个目标{page.window_truncated?" · 历史窗口已截断":""}</p>
       {page.goals.length===0?<p>当前快照没有匹配目标</p>:null}
       {page.goals.map(g=><div key={g.goal_id} className="v2-task-row" data-testid="goal-row" style={{flexWrap:"wrap"}}>
-        <div className="v2-task-main"><button type="button" className="v2-btn ghost" style={{minHeight:44,whiteSpace:"normal",textAlign:"left"}} aria-expanded={selected===g.goal_id} onClick={()=>{setDetail(null);setSelected(selected===g.goal_id?null:g.goal_id);}}>{g.objective||g.goal_id}</button><span className="v2-task-meta">{g.goal_id} · {label(g.status)}</span>{g.blocked_reason?<span className="v2-task-blocked">{g.blocked_reason}</span>:null}</div>
+        <div className="v2-task-main"><button type="button" className="v2-btn ghost" style={{minHeight:44,whiteSpace:"normal",textAlign:"left"}} aria-expanded={selected===g.goal_id} onClick={()=>{setDetail(null);setSelected(selected===g.goal_id?null:g.goal_id);}}>{g.objective||g.goal_id}</button><span className="v2-task-meta">{g.goal_id} · {label(g.status)}</span><span className="v2-task-meta">最后更新：{g.updated_at||"未提供"}</span>{g.blocked_reason?<span className="v2-task-blocked">{g.blocked_reason}</span>:null}</div>
         {g.aggregate_plan?<span className="v2-task-meta">自主协作计划</span>:<button type="button" className="v2-btn ghost" style={{minHeight:44}} disabled={!knownSessionIds.has(g.owner_session_id)} onClick={()=>openSession(g.owner_session_id)}>打开会话</button>}
         {!g.aggregate_plan&&canAssist(g.owner_session_id)?<button type="button" className="v2-btn ghost" style={{minHeight:44}} onClick={()=>onAssist(g.owner_session_id,`${g.goal_id} · ${g.objective.slice(0,80)}`)}>协调目标</button>:null}
         {selected===g.goal_id?<div style={{width:"100%",overflowWrap:"anywhere"}} data-testid="goal-detail">
