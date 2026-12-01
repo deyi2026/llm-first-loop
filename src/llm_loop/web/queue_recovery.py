@@ -295,6 +295,7 @@ class QueueServerFallback:
             return 0
 
         self._settle_ci_waits(settings)
+        self._settle_approval_resumes(settings)
         # Reuse this bounded tick; no new planner loop or model call.
         from llm_loop.web.plan_dispatch import settle_pending_plans
         try:
@@ -315,6 +316,29 @@ class QueueServerFallback:
         for sid, _oldest in self._due_sessions(now):
             started += self._dispatch_session_now(sid)
         return started
+
+    def _settle_approval_resumes(self, settings: Any) -> None:
+        """审批→接续的重启恢复补扫（复用同一 bounded tick，无新循环/账本）。
+
+        候选仅限受管等待登记（origin_goal_id 来源快照）且令牌未真实过期的
+        approved；唤醒经单一可信 helper（resume_enqueue_once：来源 Goal
+        active + owner 未切换 + 队列幂等），拒绝/过期/签名不可核/owner 切换
+        均 held 不入队。唤醒消息不含执行授权，不得自动消费一次性令牌或
+        重放原命令。
+        """
+        from pathlib import Path
+
+        from llm_loop.tools.escalation import EscalationStore, resume_enqueue_once
+
+        audit_dir = Path(str(getattr(settings, "data_dir", "./data"))) / "audit"
+        path = audit_dir / "escalation_requests.json"
+        if not path.is_file():
+            return
+        store = EscalationStore(str(path))
+        for rec in store.pending_resumes():
+            result = resume_enqueue_once(store, self._hq, rec, audit_dir=str(audit_dir))
+            if result == "enqueued":
+                self.poke_session(str(rec.get("session_id") or ""))  # 仅首投唤醒
 
     def _settle_ci_waits(self, settings: Any) -> None:
         # Disabled role or absent token revokes future automatic continuation.

@@ -8,6 +8,10 @@ from llm_loop.introspection.goal import GoalStore
 from llm_loop.introspection.task_evidence import _refs_digest
 from llm_loop.introspection.task_store import TaskStore
 
+# 跟进 attempt 上限（gate 是安全执行点；plan_dispatch/task_center_projection
+# 从本常量 import，防止多字面量漂移）。
+MAX_FOLLOWUP_ATTEMPTS = 3
+
 
 def child_binding(parent: dict, task: dict) -> dict:
     return {"kind":"task", "scope":parent["dispatch_binding"]["scope"], "parent_goal_id":parent["id"],
@@ -176,11 +180,23 @@ def planned_followup_admission(audit_dir: str, item: dict) -> str:
         child = goals.get(msg["goal_id"])
         # 跟进的两种合法子状态：active（Run 结束未验收）与 complete（结束但证据
         # 缺口）——confirmed_graph 绑定下 complete-未验收是声明的 P0-C 主场景。
-        if (not child or child.get("status") not in {"active", "complete"} or child.get("session_id") != item.get("session_id")
-                or goals.active_identity(child["session_id"]) != (child["id"],GoalStore.generation_of(child))):
+        # owner 归属判定按状态分叉：active 要求 active_identity 精确指向本
+        # Goal（owner 未切换）；complete 后该 Goal 已自然脱离 active 表，
+        # 只要求该会话当前不持有**其他** dispatch Goal（无其他 active owner
+        # 即无抢先者），不复活已关闭目标、不伪造证据。
+        if (not child or child.get("status") not in {"active", "complete"} or child.get("session_id") != item.get("session_id")):
             return "plan_goal_inactive_or_changed"
+        held = goals.active_identity(child["session_id"])
+        generation = GoalStore.generation_of(child)
+        if child.get("status") == "active":
+            if held != (child["id"], generation):
+                return "plan_goal_owner_changed"
+        elif held is not None and held != (child["id"], generation):
+            return "plan_goal_owner_changed"
         parent = goals.get(msg["parent_goal_id"])
         if not parent or parent.get("status") != "active" or parent.get("session_id"):
+            return "plan_parent_inactive"
+        if GoalStore.generation_of(parent) != msg.get("parent_generation"):
             return "plan_parent_inactive"
         binding = parent.get("dispatch_binding") or {}
         scope = binding.get("scope") or {}
@@ -189,12 +205,24 @@ def planned_followup_admission(audit_dir: str, item: dict) -> str:
             return "plan_workspace_mismatch"
         if binding.get("kind") != "plan" or binding.get("acceptance_mode") != "confirmed_graph":
             return "plan_parent_binding_invalid"
+        task = next((t for t in binding.get("tasks", []) if child["id"] == f"{parent['id']}-{t['id']}"), None)
+        if not task or not child_matches(parent, child, task):
+            return "plan_binding_conflict"
+        # 依赖必须真实验收过（复用 child_verified，与 settle 同一口径）——仅
+        # complete 不够：证据账本损坏/被篡改时不得放行依赖方跟进领取。
+        from llm_loop.introspection.task_store import TaskStore
+        dep_store = TaskStore(audit_dir)
+        for dep in task["depends_on"]:
+            pred = next(t for t in binding["tasks"] if t["id"] == dep)
+            dep_child = goals.get(parent["id"]+"-"+dep)
+            if not dep_child or not child_verified(dep_store, parent, dep_child, pred):
+                return "plan_dependency_unverified"
         followups = binding.get("followups") or {}
         child_id = msg["goal_id"]
         entry = followups.get(child_id) or {}
         attempt = int(entry.get("attempt") or 0)
         # 上限与写入侧 MAX_FOLLOWUP_ATTEMPTS(=3) 统一，防止双口径。
-        if not 1 <= attempt <= 3 or item.get("origin_operation_id") != f"{child_id}:followup:{attempt}":
+        if not 1 <= attempt <= MAX_FOLLOWUP_ATTEMPTS or item.get("origin_operation_id") != f"{child_id}:followup:{attempt}":
             return "plan_operation_mismatch"
         if not entry.get("at"):
             return "plan_followup_reservation_missing"

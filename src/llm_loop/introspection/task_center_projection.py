@@ -12,9 +12,14 @@ from pathlib import Path
 from typing import Any
 
 from llm_loop.introspection.goal import GoalStore
-from llm_loop.introspection.plan_goal_gate import child_matches, child_verified
+from llm_loop.introspection.plan_goal_gate import (
+    MAX_FOLLOWUP_ATTEMPTS,
+    child_matches,
+    child_verified,
+)
 from llm_loop.introspection.task_store import TaskStore
 from llm_loop.timekeeping import system_local_now
+from llm_loop.web.human_turn_queue import COORDINATION_FOLLOWUP_S
 
 _GOAL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
 _WINDOW = 500
@@ -116,6 +121,25 @@ def task_center_goal_detail(audit_dir: str | Path, goal_id: str, *,
                     state = "goal_"+str(child.get("status") or "unknown")
             receipt = queue_states.get(child_id,{})
             reason = str((child or {}).get("blocked_reason") or receipt.get("hold_reason") or receipt.get("run_reason") or "")[:500]
+            # 跟进真实投影（P0-C/P1）：attempt 来自持久 reservation，next_due 由
+            # 最近送达的 terminal_at + 指数退避推导；queue_status 为最近一次
+            # 跟进条目状态（与 followup_sent/followup_deduped 前端文案对齐）。
+            followup_entry = (binding.get("followups") or {}).get(child_id) or {}
+            followup_attempt = int(followup_entry.get("attempt") or 0)
+            followup_status = ""
+            next_due = None
+            if queue is not None and plan_scope and followup_attempt:
+                try:
+                    fu_states = queue.operation_statuses([(sid,f"{child_id}:followup:{followup_attempt}")],origin="task_center_plan_followup",workspace_scope=plan_scope["workspace"])
+                    fu = (fu_states or {}).get(f"{child_id}:followup:{followup_attempt}") or {}
+                    followup_status = str(fu.get("status") or "")
+                    terminal = float(fu.get("terminal_at") or 0)
+                    # 与 settle/_followup_attempt 同一退避计算（COORDINATION_FOLLOWUP_S
+                    # 指数式）；已超有界上限不显示下次（不会再有新 attempt）。
+                    if terminal and followup_status == "completed" and followup_attempt < MAX_FOLLOWUP_ATTEMPTS:
+                        next_due = terminal + COORDINATION_FOLLOWUP_S * (2 ** min(followup_attempt - 1, 3))
+                except (OSError,RuntimeError,ValueError):
+                    result["degraded"].append("followup_status_unavailable")
             if state == "goal_active":
                 if receipt.get("status") == "completed":
                     state = "run_ended_unverified"
@@ -125,10 +149,19 @@ def task_center_goal_detail(audit_dir: str | Path, goal_id: str, *,
                     state = "dispatch_hold"
                 elif receipt.get("status") == "queued":
                     state = "queued"
+            elif state == "goal_complete" and followup_status in {"queued","claimed","interject_pending","completed","failed","hold"}:
+                # 结束但证据缺口（未 verified）→ 跟进态真实投影，不虚报已收口。
+                # queued/claimed = 在途（尚未送达 owner）；completed = 已送达；
+                # failed/hold/interject_pending = 投递受阻（如实标注）。
+                state = {"queued":"followup_sent","claimed":"followup_sent",
+                         "interject_pending":"followup_hold","completed":"followup_sent",
+                         "failed":"followup_failed","hold":"followup_hold"}.get(followup_status, state)
             states[tid] = state
             plan_rows.append({"id":tid,"title":planned["title"],"state":state,"target_session":sid,
                               "child_goal_id":child_id if child else None,"depends_on":planned["depends_on"],
-                              "queue_status":receipt.get("status"),"blocked_reason":reason})
+                              "queue_status":receipt.get("status"),"blocked_reason":reason,
+                              "followup_attempt":followup_attempt or None,"followup_queue_status":followup_status or None,
+                              "next_due":next_due})
         result["dispatch_plan"] = plan_rows
         result["plan_completion_receipt"] = bool(row.get("plan_completion_receipt"))
         result["plan_verified_count"] = sum(t["state"] == "verified" for t in plan_rows)

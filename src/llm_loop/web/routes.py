@@ -3377,6 +3377,23 @@ async def escalation_review(request: Request) -> Response:
         )
         return JSONResponse(content={"error": reason}, status_code=code)
     _audit("decided", decided_by=decided_by, channel=channel, command_sha256=command_sha256)
+    # 审批→接续（P0-C 依赖事件收口）：approved 时经单一可信 helper 对
+    # requester 会话发一条有界幂等唤醒（受管等待登记 + 令牌未真实过期 +
+    # 来源 Goal active + owner 未切换全部满足才入队；队列 receipt 幂等去重；
+    # 重启由 recovery tick 用同一 helper 补扫）。唤醒失败不阻断审批回执——
+    # recovery tick 下一轮巡查补发。
+    if payload.decision == "approved" and (rec.get("session_id") or ""):
+        try:
+            from pathlib import Path
+
+            from llm_loop.tools.escalation import resume_enqueue_once
+
+            audit_dir = Path(os.environ.get("LFL_DATA_DIR", "") or Path(__file__).resolve().parents[3] / "data") / "audit"
+            result = resume_enqueue_once(store, _human_turn_queue(request), rec, audit_dir=str(audit_dir))
+            _audit("approval_resume", decided_by=decided_by, channel=channel,
+                   command_sha256=command_sha256, detail=result)
+        except Exception:  # noqa: BLE001 — 唤醒失败由 recovery tick 补发
+            logger.warning("escalation resume enqueue failed for %s", payload.id, exc_info=True)
     return JSONResponse(content={"ok": True, "request": rec})
 
 

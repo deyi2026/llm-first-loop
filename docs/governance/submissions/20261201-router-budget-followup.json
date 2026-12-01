@@ -1,7 +1,7 @@
 {
   "schema": "lfl.architecture_submission.v0.1",
   "submission_id": "20261201-router-budget-followup",
-  "summary": "任务中心智能调度与持续跟进修复（GOAL-20261201-65487f48 / lane-8e6d896e，协调事项 0cf128b0 用户批准）。P0-A Router 有界可配置预算：总预算每次调用动态读取受管 dotenv 的 LFL_ROUTER_BUDGET_S（缺省 45s，夹紧 [5,120] 硬上限），候选间 2/3:剩余 分配为合规替补保留预算；切片内超时的候选换下一候选重试（仅超时/网络/429/既有可重试错误；invalid_plan 与不支持的 transport 不重试），总预算耗尽才终止；迟到计划仍一律丢弃；迟到计划仍一律丢弃。P0-B 统一热重载：provider_admin._reload_registry_locked 在 registry 重载成功后重读环境 LFL_MODEL_ROLES（load_settings）并 replace_model_roles（源不可读或校验失败降级为告警不回滚 registry）——Web reload 与 refresh_config 工具同语义，无需重启。P0-C 已确认任务图未验收终态的有界幂等跟进：settle_plan 对 complete-未验收子任务发送验收跟进消息（_followup_message：只指出验收缺口与合规动作，不含原指令/新授权/副作用；固定 operation id 幂等去重），不盲目重放、不自动重试副作用/取消/撤销；依赖满足后的自动接续由既有巡查重算与 QueueServerFallback 驱动。P1 任务中心展示跟进/等待批次状态（GoalProgress labels 增补 + 巡查提示行）。测试：test_short_router（迟到拒绝 code 更新至等分语义、时间序列适配）+ test_plan_dispatch（corrupt 用例跟进断言更新至 P0-C 契约）定向通过。",
+  "summary": "任务中心智能调度与持续跟进修复（GOAL-20261201-65487f48 / lane-8e6d896e，协调事项 0cf128b0 用户批准）。P0-A Router 有界可配置预算：总预算每次调用动态读取受管 dotenv 的 LFL_ROUTER_BUDGET_S（缺省 45s，夹紧 [5,120] 硬上限），候选间 2/3:剩余 分配为合规替补保留预算；切片内超时的候选换下一候选重试（仅超时/网络/429/既有可重试错误；invalid_plan 与不支持的 transport 不重试），总预算耗尽才终止；迟到计划仍一律丢弃。P0-B 统一热重载：provider_admin._reload_registry_locked 在 registry 重载成功后重读环境 LFL_MODEL_ROLES（load_settings）并 replace_model_roles（源不可读或校验失败降级为告警不回滚 registry）——Web reload 与 refresh_config 工具同语义，无需重启。P0-C 已确认任务图未验收终态的有界幂等跟进：settle_plan 对 complete-未验收子任务发送验收跟进消息（_followup_message：只指出验收缺口与合规动作，不含原指令/新授权/副作用；固定 operation id 幂等去重），不盲目重放、不自动重试副作用/取消/撤销；依赖满足后的自动接续由既有巡查重算与 QueueServerFallback 驱动。P1 任务中心展示跟进/等待批次状态（GoalProgress labels 增补 + 巡查提示行）。测试：test_short_router（迟到拒绝 code 更新至等分语义、时间序列适配）+ test_plan_dispatch（corrupt 用例跟进断言更新至 P0-C 契约）定向通过。",
   "components": [
     {
       "component_id": "router-budget-fallback",
@@ -23,7 +23,8 @@
     {
       "component_id": "provider-reload-role-remap",
       "paths": [
-        "src/llm_loop/web/provider_admin.py"
+        "src/llm_loop/web/provider_admin.py",
+        "src/llm_loop/web/routes.py"
       ],
       "control_machinery": true,
       "owning_subsystem": "web-api",
@@ -44,7 +45,11 @@
         "webui/src/components/tasks/GoalProgress.tsx",
         "src/llm_loop/introspection/goal.py",
         "src/llm_loop/introspection/plan_goal_gate.py",
-        "src/llm_loop/web/human_turn_queue.py"
+        "src/llm_loop/web/human_turn_queue.py",
+        "tests/unit/test_approval_resume.py",
+        "src/llm_loop/tools/escalation.py",
+        "src/llm_loop/web/queue_recovery.py",
+        "src/llm_loop/introspection/task_center_projection.py"
       ],
       "control_machinery": true,
       "owning_subsystem": "web-api",

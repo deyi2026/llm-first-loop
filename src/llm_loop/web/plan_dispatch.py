@@ -15,14 +15,18 @@ from typing import Any
 from llm_loop.core.session import SessionMutationBusyError
 from llm_loop.introspection import plan_goal_gate as _plan_goal_gate
 from llm_loop.introspection.goal import GoalStore
-from llm_loop.introspection.plan_goal_gate import child_binding, child_matches, child_verified
+from llm_loop.introspection.plan_goal_gate import (
+    MAX_FOLLOWUP_ATTEMPTS,
+    child_binding,
+    child_matches,
+    child_verified,
+)
 from llm_loop.introspection.task_store import TaskStore
 from llm_loop.web.human_turn_queue import COORDINATION_FOLLOWUP_S
 from llm_loop.web.short_router import RouterError, validate_plan
 
 ORIGIN = "task_center_plan"
 FOLLOWUP_ORIGIN = "task_center_plan_followup"
-MAX_FOLLOWUP_ATTEMPTS = 3
 MAX_CONFIRMED_BYTES = 256 * 1024
 DISPATCH_BATCH = 8
 logger = logging.getLogger(__name__)
@@ -127,7 +131,7 @@ def _followup_message(parent: dict, child: dict, task: dict) -> str:
     不含原始指令（禁止盲目重放）、不含任何新授权（不得执行副作用/不得撤销
     或取消既有审批）；owner 在原授权内核对证据并如实 task_update 或 blocked。
     """
-    return json.dumps({"kind":"plan_followup", "parent_goal_id":parent["id"], "goal_id":child["id"],
+    return json.dumps({"kind":"plan_followup", "parent_goal_id":parent["id"], "parent_generation":GoalStore.generation_of(parent), "goal_id":child["id"],
         "task":{"id":str(task.get("id") or ""), "title":str(task.get("title") or "")},
         "followup":"该子 Goal 已结束但验收未通过：核对 evidence_refs 是否真实达标，"
         "补齐后 task_update done；确实无法达标则如实 blocked 并写明原因。"
@@ -161,8 +165,6 @@ def _followup_attempt(queue: Any, sid: str, gid: str, binding: dict, workspace: 
     """
     followups = (binding.get("followups") or {}).get(gid) or {}
     prev = int(followups.get("attempt") or 0)
-    if prev >= MAX_FOLLOWUP_ATTEMPTS:
-        return 0
     if prev == 0:
         # 首次跟进的前置：原派工条目（ORIGIN）必须已到可信 completed 终态。
         # 在途/不存在 = 首次派工尚未发生或仍待执行 → 0（不劫持首次派工）；
@@ -187,7 +189,10 @@ def _followup_attempt(queue: Any, sid: str, gid: str, binding: dict, workspace: 
     if status == "failed":
         return prev
     if not status:
-        return prev  # mark 已持久化但 enqueue 未落地：同 attempt 幂等恢复
+        # 持久化 reservation 已存在（binding.followups）而队列条目缺失 = mark
+        # 与 enqueue 之间崩溃/重启 → 同 attempt 幂等恢复。上限检查不得拦截
+        # 该恢复（prev==MAX 时条目缺失同理可恢复，否则最后一次永久丢失）。
+        return prev
     if status == "hold":
         # 门禁类 hold（plan_goal_inactive_or_changed 等）≠ owner 拒绝：准入
         # 修复后允许同 attempt 幂等重发；撤权/取消类 hold_reason 不在此列。
@@ -204,6 +209,8 @@ def _followup_attempt(queue: Any, sid: str, gid: str, binding: dict, workspace: 
             return 0  # fail closed：终态时间缺失不推进
         if time.time() < terminal_at + COORDINATION_FOLLOWUP_S * (2 ** min(prev - 1, 3)):
             return 0  # 已送达且退避未到
+        if prev + 1 > MAX_FOLLOWUP_ATTEMPTS:
+            return 0  # 已达有界上限：不再新增 attempt（上限只拦新增，不拦恢复）
         return prev + 1
     return 0  # queued/claimed/interject_pending 在途或状态不可信
 
@@ -278,12 +285,23 @@ def settle_plan(engine: Any, queue: Any, parent: dict, poke: Any, *, budget: int
             # complete 子 Goal 的跟进发回原 target session（owner active 检查只
             # 适用于 active 子 Goal——complete 后该会话自然不再持有本 Goal）。
             attempt = _followup_attempt(queue, sid, gid, binding, workspace) if child.get("status") == "active" and active.get(sid, {}).get("id") == gid else (_followup_attempt(queue, sid, gid, binding, workspace) if child.get("status") == "complete" else 0)
-            if attempt and new_dispatches < budget:
+            if attempt:
+                if new_dispatches >= budget:
+                    row.update(state="waiting_batch")  # batch 满如实标注，不冒充活动问题
+                    continue
                 new_attempt = store.mark_plan_followup(parent["id"], gid, scope=binding["scope"],
                                                        generation=GoalStore.generation_of(parent),
                                                        desired_attempt=attempt)
                 if new_attempt is None:
-                    new_attempt = attempt  # mark 与 enqueue 间崩溃：同 attempt 幂等恢复
+                    # CAS 失败（parent/binding/scope/generation 不再匹配）：不设
+                    # reservation 就入队会产生无据可依的队列项——本轮 hold，下轮
+                    # 巡查以新事实重判。仅已有有效 reservation 的同 attempt 才
+                    # 恢复入队（attempt==binding.followups 持久值时无需 mark）。
+                    persisted = int((binding.get("followups") or {}).get(gid, {}).get("attempt") or 0)
+                    if persisted != attempt:
+                        row.update(state="hold", reason="followup_reservation_failed")
+                        continue
+                    new_attempt = attempt
                 row.update(_enqueue_followup(queue,sid,gid,parent,child,task,poke,new_attempt))
                 new_dispatches += 1
                 continue
