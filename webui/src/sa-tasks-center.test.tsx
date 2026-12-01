@@ -290,6 +290,18 @@ describe("短 Router 规划预览", () => {
 });
 
 describe("Goal 进度与直接派工", () => {
+  it("重复选择当前目标筛选不清空已加载列表", async () => {
+    const goal = {goal_id:"G1", objective:"测试目标", status:"active", owner_session_id:"cur-1", updated_at:"2026-11-26T00:00:00Z"};
+    const fetcher = vi.fn(async () => ({ok:true,status:200,json:async()=>({available:true,goals:[goal],visible_count:1,has_more:false,window_truncated:false,degraded:[]})}) as Response);
+    vi.stubGlobal("fetch",fetcher);
+    await mountTasks();
+    fireEvent.click(screen.getByTestId("tasks-goal-entry"));
+    await screen.findByRole("button",{name:"测试目标"});
+    fireEvent.click(screen.getByRole("button",{name:"进行中"}));
+    expect(screen.getByRole("button",{name:"测试目标"})).toBeInTheDocument();
+    expect(screen.queryByText("读取目标中…")).not.toBeInTheDocument();
+    expect(screen.getByText("最后更新：2026-11-26T00:00:00Z")).toBeInTheDocument();
+  });
   it("从真实接口按需加载 Goal 任务，不提前读取详情", async () => {
     const goal = {goal_id:"G1", objective:"测试目标", status:"active", owner_session_id:"cur-1"};
     const fetcher = vi.fn(async (url: string) => ({ok:true,status:200,json:async()=>url.includes("/goals/G1")?{...goal,task_data_available:true,task_count:1,done_count:0,ready_count:1,open_count:1,tasks:[{task_id:"T1",title:"真实任务",status:"pending",frontier_state:"ready",acceptance:["验收条件"]}],degraded:[]}:{available:true,goals:[goal],visible_count:1,has_more:false,window_truncated:false,degraded:[]}}) as Response);

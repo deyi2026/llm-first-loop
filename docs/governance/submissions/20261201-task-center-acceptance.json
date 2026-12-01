@@ -1,0 +1,40 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261201-task-center-acceptance",
+  "summary": "任务中心 P1 验收修复（GOAL-20261126-a8d8e33b / lane-22be71c8，用户批准优先正式交付）：GoalProgress 验收态展示修正——纯 UI 层：同筛选条件下保留已完成列表展示、错误时提供重试、展示账本既有 updated_at 字段；不改权限/路由/派工/门禁，不动 Goal/Task 账本与后端。交付形态：ChatGPT 隔离候选（24/24 通过）冻结补丁逐字节应用——补丁 data/tmp/task-center-acceptance-20261201.patch SHA256 897fa7aa53abb4e5667698b7f449b94e15b235abe433f0b06766c6690654c63e，基线 e10e6bec73a133a4a8a0c0120c3bd65b08291eb4（origin/main 实时核验，含 PR#179）。本 lane 会话职责为正式交付手续（A.5 清单、冻结、独审、R9、受管 push/合并），不改两份已测代码、不重复已通过测试。回退方式：git revert 单提交即恢复原状（纯前端两文件，无状态/迁移/API 变更）。",
+  "components": [
+    {
+      "component_id": "task-center-acceptance-ui",
+      "paths": [
+        "webui/src/components/tasks/GoalProgress.tsx",
+        "webui/src/sa-tasks-center.test.tsx"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "webui-frontend",
+      "disposition": "modify",
+      "evidence": [
+        "ChatGPT 隔离候选测试 24/24 通过（基线 e10e6bec，冻结补丁逐字节应用，diff --check PASS；本会话按用户批准不重复执行）。",
+        "git apply --check + apply 成功；git diff --check 无空白错误；两文件 +14/−2（GoalProgress 4 行 ±2、sa-tasks-center.test +12）。"
+      ],
+      "verification_level": "frozen-patch-byte-identical-plus-isolated-24-24-plus-independent-review-pending",
+      "model_evidence_veto_recovery_exit": "任一审查发现否决即 revert 单提交并重走闸链。",
+      "rollback_route": "git revert 单提交即恢复 GoalProgress 原展示行为；测试文件随 revert 还原；无状态、无迁移、无 API 变更。"
+    },
+    {
+      "component_id": "architecture-submission-manifest",
+      "paths": [
+        "docs/governance/submissions/20261201-task-center-acceptance.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "host-governance",
+      "disposition": "add",
+      "evidence": [
+        "本清单即本提交的架构声明文档；加入后以 python scripts/check_architecture_submission.py --base e10e6bec73a133a4a8a0c0120c3bd65b08291eb4 --head HEAD 复核（结果记入 PR 描述）。"
+      ],
+      "verification_level": "mechanical-presence-coverage-check-local",
+      "model_evidence_veto_recovery_exit": "校验器机械失败即修正清单或 revert；清单只改文档不触碰被测代码。",
+      "rollback_route": "revert 包含本清单的提交即可移除，无其他影响面。"
+    }
+  ],
+  "declarations": []
+}
