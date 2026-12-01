@@ -50,6 +50,8 @@ class FakeReviewRunner:
     def start(self, **kwargs):
         self.started = kwargs
         self.started["review_workspace"] = current_workspace_root.get()
+        from llm_loop.core.run_context import current_frozen_review
+        self.started["frozen_read"] = current_frozen_review.get()
         return {"accepted": True, "child_id": "subagent-test-review", "model": "glm/glm-5.3-flash"}
 
     def review_terminal_current(self, child_id, parent):
@@ -1012,3 +1014,36 @@ def test_host_verify_receipt_cannot_resume_on_different_head(host):
     assert check_verify_covers_base({**entry, "head_sha": "f" * 40}, receipts)["reason_code"] == "verify_stale"
     receipts[receipt_id]["head_sha"] = ""
     assert check_verify_covers_base(entry, receipts)["reason_code"] == "verify_stale"
+
+
+def test_host_binds_exact_frozen_read_scope_and_restores_parent(host):
+    from llm_loop.core.run_context import current_frozen_review
+    from llm_loop.tools.frozen_review_read import FrozenReviewRead
+
+    authority, runner, _, lane_id, _, _ = host
+    assert current_frozen_review.get() is None
+    out = authority.start_review(lane_id)
+    scope = runner.started["frozen_read"]
+    assert isinstance(scope, FrozenReviewRead)
+    assert scope.head == authority._reviews[out["child_id"]].head
+    assert scope.root == Path(runner.started["review_workspace"])
+    assert scope.parent == "owner-session"
+    assert current_frozen_review.get() is None
+
+
+def test_running_review_is_resumed_without_new_child_or_receipt(host, monkeypatch):
+    authority, runner, _, lane_id, _, _ = host
+    first = authority.start_review(lane_id)
+    monkeypatch.setattr(runner, "review_terminal_current", lambda *_: None)
+    monkeypatch.setattr(runner, "result_current", lambda *_a, **_k: (
+        True, "ok", {"parent_id": "owner-session", "state": "running", "local_active": True}
+    ), raising=False)
+    def forbidden_start(**_kwargs):
+        pytest.fail("duplicate reviewer")
+    monkeypatch.setattr(runner, "start", forbidden_start)
+    resumed = authority.start_review(lane_id)
+    assert resumed["resumed_running"] is True
+    assert resumed["child_id"] == first["child_id"]
+    assert resumed["review_expires_at"] == first["review_expires_at"]
+    with pytest.raises(HostVerifyError):
+        authority.request(lane_id=lane_id, child_id=first["child_id"])

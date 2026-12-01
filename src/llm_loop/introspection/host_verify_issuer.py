@@ -22,7 +22,11 @@ from pathlib import Path
 from typing import Any
 
 from llm_loop.core.message import ToolResult, ToolResultStatus
-from llm_loop.core.run_context import current_session_id, current_workspace_root
+from llm_loop.core.run_context import (
+    current_frozen_review,
+    current_session_id,
+    current_workspace_root,
+)
 from llm_loop.introspection.lane import LaneStore
 from llm_loop.introspection.merge_queue import issue_verify_receipt
 from llm_loop.security_guard import has_strong_secret, sensitive_path_reason
@@ -223,7 +227,7 @@ class HostVerifyAuthority:
         return lane, changed, diff
 
     def _resume_terminal_review(self, lane: dict, parent: str, diff: str) -> dict | None:
-        """Reuse a live, independently attested terminal PASS, never disk text.
+        """Resume a live running child or independently attested terminal PASS.
 
         The original deadline and all current lane/model checks still apply.
         In particular, this is not a new approval or a new receipt signature.
@@ -240,6 +244,28 @@ class HostVerifyAuthority:
             try:
                 frozen, _ = self._attest(child, parent)
             except (HostVerifyError, OSError, ValueError):
+                # An existing in-process running child is a continuation,
+                # never a PASS or a receipt. Do not launch a duplicate.
+                with self._lock:
+                    pending = self._reviews.get(child)
+                query: Any = getattr(self.runner, "result_current", None)
+                if pending is not None and not pending.reused_from and callable(query):
+                    reply = query(child, wait_seconds=0)
+                    if not isinstance(reply, tuple) or len(reply) != 3 or not isinstance(reply[2], dict):
+                        continue
+                    ok, state = reply[0], reply[2]
+                    if (
+                        ok and state.get("parent_id") == parent
+                        and state.get("local_active") is True
+                        and state.get("state") == "running"
+                        and not state.get("cancel_requested")
+                        and pending.model in self._reviewer_models
+                    ):
+                        return {
+                            "accepted": True, "child_id": child, "model": pending.model,
+                            "lane_id": lane_id, "resumed_running": True,
+                            "review_expires_at": pending.expires_at,
+                        }
                 continue
             if not frozen.reused_from and frozen.model not in self._reviewer_models:
                 continue
@@ -325,7 +351,12 @@ class HostVerifyAuthority:
         )
         # Child's read_file resolves the candidate worktree, not the parent's
         # potentially stale main checkout. The ContextVar is restored for parent.
+        from llm_loop.tools.frozen_review_read import FrozenReviewRead
+
         workspace_token = current_workspace_root.set(str(lane["worktree"]))
+        review_token = current_frozen_review.set(
+            FrozenReviewRead(Path(lane["worktree"]), head, parent)
+        )
         try:
             started = self.runner.start(
                 task=task, inherit=False, review_isolated=True,
@@ -333,6 +364,7 @@ class HostVerifyAuthority:
                 model=requested_model,
             )
         finally:
+            current_frozen_review.reset(review_token)
             current_workspace_root.reset(workspace_token)
         if not started.get("accepted") or not started.get("child_id"):
             raise HostVerifyError(f"review_start_refused:{started.get('detail', 'unknown')}")
@@ -488,7 +520,7 @@ class MergeReviewStartTool:
             return _result(self.name, f"[拒绝] {exc}", False)
         return _result(
             self.name,
-            ("[已接续原独立审查] " if out.get("resumed_terminal") else
+            ("[已接续原独立审查] " if out.get("resumed_terminal") or out.get("resumed_running") else
              "[已复用独立审查] " if out.get("reused") else "[已启动独立审查] ")
             + f"child_id={out['child_id']} model={out['model']} "
             "（read_file/search_files 只读；无 shell；需真实终态 PASS；"
