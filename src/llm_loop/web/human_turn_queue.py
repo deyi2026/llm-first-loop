@@ -123,6 +123,10 @@ class HumanTurnQueue:
         with self._exclusive_locked():
             self._recover_process_restart()
 
+    def current_workspace_scope(self) -> str | None:
+        """当前可信 workspace_scope（公开薄封装，供 origin 过滤查询对齐派工盖章）。"""
+        return self._current_scope_epoch()[0]
+
     def _current_scope_epoch(self) -> tuple[str | None, int | None]:
         """当前可信 (workspace_scope, epoch)：优先 scope_provider 实时读取，
         调用方应在 engine.workspace_snapshot 内调用保证原子一致；provider
@@ -698,11 +702,13 @@ class HumanTurnQueue:
             for sid,op in wanted:
                 receipt = self._operation_receipts.get(self._operation_key(sid,origin,op))
                 if receipt and receipt.get("workspace_scope") == workspace_scope:
-                    out[op] = {"status":receipt.get("status"),"queue_id":receipt.get("queue_id"),"run_reason":receipt.get("run_reason","")}
+                    out[op] = {"status":receipt.get("status"),"queue_id":receipt.get("queue_id"),"run_reason":receipt.get("run_reason",""),
+                               "terminal_at":receipt.get("terminal_at","")}
             for item in self._items:
                 pair = (item.get("session_id"),item.get("origin_operation_id"))
                 if pair in wanted and item.get("origin") == origin and item.get("workspace_scope") == workspace_scope:
-                    out[pair[1]] = {"status":item.get("status"),"queue_id":item.get("queue_id"),"hold_reason":item.get("hold_reason"),"run_reason":self._safe_run_reason(item)}
+                    out[pair[1]] = {"status":item.get("status"),"queue_id":item.get("queue_id"),"hold_reason":item.get("hold_reason"),"run_reason":self._safe_run_reason(item),
+                                    "terminal_at":item.get("terminal_at","")}
         return out
 
     def cancel(self, session_id: str, queue_id: str) -> bool:
@@ -741,7 +747,7 @@ class HumanTurnQueue:
         with self._exclusive_locked():
             for it in self._items:
                 if it.get("queue_id") == queue_id and it.get("session_id") == session_id:
-                    if it.get("status") != "queued" or it.get("origin") in {"task_center_plan", COORDINATION_ORIGIN}:
+                    if it.get("status") != "queued" or it.get("origin") in {"task_center_plan", "task_center_plan_followup", COORDINATION_ORIGIN}:
                         # Planned tasks require their own owner Run and the shared
                         # dispatch_claim authority check; never inject into an
                         # unrelated live Run to bypass dependency/Goal admission.
@@ -976,9 +982,15 @@ class HumanTurnQueue:
                         or self._coordination_op(case) != head.get("origin_operation_id")):
                     self._hold_locked(head, "coordination_case_not_open")
                     return None
-            if head.get("origin") == "task_center_plan":
-                from llm_loop.introspection.plan_goal_gate import planned_queue_admission
-                reason = planned_queue_admission(str(self._path.parent / "audit"),head)
+            if head.get("origin") in {"task_center_plan", "task_center_plan_followup"}:
+                from llm_loop.introspection.plan_goal_gate import (
+                    planned_followup_admission,
+                    planned_queue_admission,
+                )
+                if head.get("origin") == "task_center_plan_followup":
+                    reason = planned_followup_admission(str(self._path.parent / "audit"),head)
+                else:
+                    reason = planned_queue_admission(str(self._path.parent / "audit"),head)
                 if reason:
                     self._hold_locked(head,reason)
                     return None

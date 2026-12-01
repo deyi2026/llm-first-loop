@@ -238,6 +238,34 @@ class GoalStore:
             self._atomic_rewrite([json.dumps(r,ensure_ascii=False) for r in rows.values()])
             return current
 
+    def mark_plan_followup(self, goal_id: str, child_id: str, *, scope: dict, generation: str, desired_attempt: int) -> int | None:
+        """Persist one bounded follow-up attempt for an unverified dispatched child.
+
+        Same CAS + rewrite path as finalize_dispatch_plan (registered write
+        surface); returns the new attempt number (1-based) or None when the
+        parent/binding no longer matches. Bounded by the caller's attempt cap.
+        """
+        snapshot = self.dispatch_snapshot()
+        parent = snapshot.get(goal_id)
+        if not parent or not self.is_dispatch_plan(parent) or self.generation_of(parent) != generation:
+            return None
+        binding = parent["dispatch_binding"]
+        if binding.get("scope") != scope:
+            return None
+        with self._file_lock(required=True):
+            rows = self._dispatch_rows(self._read_lines())
+            current = rows.get(goal_id)
+            if current is None or current != parent:
+                return None
+            followups = dict(binding.get("followups") or {})
+            entry = dict(followups.get(child_id) or {})
+            # 幂等：desired 已持久化（mark 与 enqueue 间崩溃恢复）时保持原值。
+            attempt = max(int(entry.get("attempt") or 0), int(desired_attempt))
+            followups[child_id] = {"attempt": attempt, "at": system_local_now().isoformat()}
+            current.setdefault("dispatch_binding", {})["followups"] = followups
+            self._atomic_rewrite([json.dumps(r, ensure_ascii=False) for r in rows.values()])
+            return attempt
+
     @staticmethod
     def version_of(goal: dict) -> int:
         """Record version（缺字段的旧记录按 1 起算，兼容读取不重写）."""

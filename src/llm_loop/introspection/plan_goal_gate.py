@@ -157,3 +157,47 @@ def planned_queue_admission(audit_dir: str, item: dict) -> str:
         return ""
     except (OSError,RuntimeError,ValueError,TypeError,KeyError,AttributeError,StopIteration):
         return "plan_authority_unavailable"
+
+
+def planned_followup_admission(audit_dir: str, item: dict) -> str:
+    """Claim-boundary admission for a bounded acceptance follow-up item.
+
+    Follow-up messages carry no new authorization, but they must still inherit
+    the plan's authority chain: child Goal active and owned, scope unchanged,
+    parent plan active with confirmed_graph, and the follow-up attempt key must
+    match the persisted reservation in the parent's dispatch_binding (so a
+    forged or replayed attempt cannot claim). Any mismatch holds the item.
+    """
+    try:
+        msg = json.loads(item["message"])
+        if msg.get("kind") != "plan_followup":
+            return "plan_operation_mismatch"
+        goals = GoalStore(audit_dir)
+        child = goals.get(msg["goal_id"])
+        # 跟进的两种合法子状态：active（Run 结束未验收）与 complete（结束但证据
+        # 缺口）——confirmed_graph 绑定下 complete-未验收是声明的 P0-C 主场景。
+        if (not child or child.get("status") not in {"active", "complete"} or child.get("session_id") != item.get("session_id")
+                or goals.active_identity(child["session_id"]) != (child["id"],GoalStore.generation_of(child))):
+            return "plan_goal_inactive_or_changed"
+        parent = goals.get(msg["parent_goal_id"])
+        if not parent or parent.get("status") != "active" or parent.get("session_id"):
+            return "plan_parent_inactive"
+        binding = parent.get("dispatch_binding") or {}
+        scope = binding.get("scope") or {}
+        from pathlib import Path
+        if not item.get("workspace_scope") or scope.get("workspace") != str(Path(item["workspace_scope"]).resolve()):
+            return "plan_workspace_mismatch"
+        if binding.get("kind") != "plan" or binding.get("acceptance_mode") != "confirmed_graph":
+            return "plan_parent_binding_invalid"
+        followups = binding.get("followups") or {}
+        child_id = msg["goal_id"]
+        entry = followups.get(child_id) or {}
+        attempt = int(entry.get("attempt") or 0)
+        # 上限与写入侧 MAX_FOLLOWUP_ATTEMPTS(=3) 统一，防止双口径。
+        if not 1 <= attempt <= 3 or item.get("origin_operation_id") != f"{child_id}:followup:{attempt}":
+            return "plan_operation_mismatch"
+        if not entry.get("at"):
+            return "plan_followup_reservation_missing"
+        return ""
+    except (OSError,RuntimeError,ValueError,TypeError,KeyError,AttributeError,StopIteration):
+        return "plan_authority_unavailable"

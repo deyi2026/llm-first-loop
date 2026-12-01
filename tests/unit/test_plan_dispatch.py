@@ -214,6 +214,10 @@ def test_corrupt_task_ledger_does_not_release_dependency(env):
     parent=confirm(engine,[task(1,"a"),task(2,"b",["T1"])])
     settle_plan(engine,queue,parent,lambda sid:None)
     child=goals.get(parent["id"]+"-T1")
+    # 模拟 owner Run 的生命周期收尾：领取派工条目并置 completed（生产中由
+    # Run 结束时的 queue 管理完成；测试里显式补齐，否则 followup 会冲突）。
+    claim=queue.dispatch_claim("a",expected_workspace_scope=engine.workspace_root)
+    assert queue.mark_terminal("a",claim["queue_id"],"completed")
     assert finish(engine,child,task(1,"a")).status==ToolResultStatus.SUCCESS
     path=TaskStore(engine.settings.data_dir+"/audit")._path(child["id"])
     with path.open("a") as f:

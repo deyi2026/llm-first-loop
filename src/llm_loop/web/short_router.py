@@ -1,12 +1,14 @@
 """Bounded, tool-free Super-Agent planning; never a task or approval writer.
 
-总预算可配置（LFL_ROUTER_BUDGET_S，秒）且在候选间等分：为合规替补保留预算；
-仅预算耗尽/非法计划不可恢复——超时（预算切片内）的候选允许换下一候选重试，
-迟到的计划一律丢弃（完成时间晚于总预算即不接受）。
+总预算每次调用动态读取（受管 dotenv 的 LFL_ROUTER_BUDGET_S，秒；缺省 45，
+硬上限 120）且候选间按 2/3 : 剩余分配——首候选上限约 2/3，为合规替补保留
+至少约 1/3；仅切片内超时/网络/429/既有可重试错误换下一候选重试，非法计划
+与不支持的 transport 不重试；迟到（完成晚于总预算）的计划一律丢弃。
 """
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from collections.abc import Generator
@@ -21,7 +23,30 @@ MAX_TASKS = 8
 MAX_SESSIONS = 8
 MAX_OBJECTIVE = 4000
 MAX_OUTPUT_TOKENS = 2048
-BUDGET_S = float(os.environ.get("LFL_ROUTER_BUDGET_S", "") or 15.0)
+_BUDGET_DEFAULT_S = 45.0
+_BUDGET_HARD_CAP_S = 120.0
+_BUDGET_FLOOR_S = 5.0
+
+
+def _resolve_budget_s() -> float:
+    """每次 plan_goal 调用动态读取受管 dotenv 的 LFL_ROUTER_BUDGET_S（秒）。
+
+    可信配置源复用 model_roles 受管 dotenv 读取（受管文件优先、进程 env 兜底）；
+    非法/inf/nan 回退缺省 45s；结果夹紧到 [5, 120]（硬上限，防预算放开破坏
+    「有界规划/迟到丢弃」不变量）。
+    """
+    from llm_loop.llm.model_roles import _managed_dotenv_value
+
+    raw = _managed_dotenv_value("LFL_ROUTER_BUDGET_S", os.environ.get("LFL_ROUTER_BUDGET_S", ""))
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return _BUDGET_DEFAULT_S
+    if not math.isfinite(value) or value <= 0:
+        return _BUDGET_DEFAULT_S
+    return min(max(value, _BUDGET_FLOOR_S), _BUDGET_HARD_CAP_S)
+
+
 MAX_ATTEMPTS = 2
 _slots = BoundedSemaphore(1)
 
@@ -127,22 +152,24 @@ def plan_goal(pool: Any, objective: str, sessions: list[tuple[str, str]]) -> dic
         candidates = pool.role_client_snapshot("router")
         if not candidates:
             raise RouterError("router_role_unconfigured")
-        # 候选间等分总预算：为合规替补保留预算，首候选超时不吃掉全部时间。
-        per_attempt = max(1.0, BUDGET_S / max(1, len(candidates[:MAX_ATTEMPTS])))
+        # 每次调用动态读取可信配置；候选间 2/3 : 剩余分配——首候选上限约 2/3，
+        # 为合规替补保留至少约 1/3（生产实测：简单 DAG 成功 ~7.7s，等分 7.5s 过紧）。
+        budget = _resolve_budget_s()
+        first_slice = budget * 2.0 / 3.0
         aliases = {f"S{i}": sid for i, (sid, _) in enumerate(sessions, 1)}
         messages = [{"role": "system", "content": _SYSTEM}, {"role": "user", "content": json.dumps({
             "objective": objective, "sessions": [{"alias": f"S{i}", "label": label[:120]} for i, (_, label) in enumerate(sessions, 1)]}, ensure_ascii=False)}]
-        for ref, client in candidates[:MAX_ATTEMPTS]:
-            remaining = BUDGET_S - (time.monotonic() - start)
+        for index, (ref, client) in enumerate(candidates[:MAX_ATTEMPTS]):
+            remaining = budget - (time.monotonic() - start)
             if remaining <= 0:
                 break
             attempt_start = time.monotonic()
             fact: dict[str, Any] = {"requested_model": ref}
             try:
-                response = _call(client, messages, min(remaining, per_attempt))
+                response = _call(client, messages, min(remaining, first_slice if index == 0 else remaining))
                 fact.update(observed_model=response.observed_model or None, provider=response.provider,
                             prompt_tokens=response.prompt_tokens or None, completion_tokens=response.completion_tokens or None)
-                if time.monotonic() - start > BUDGET_S:
+                if time.monotonic() - start > budget:
                     raise RouterError("router_budget_exceeded")
                 if response.tool_calls or response.truncated or response.finish_reason in {"length", "max_tokens"}:
                     raise RouterError("invalid_plan")
@@ -153,9 +180,9 @@ def plan_goal(pool: Any, objective: str, sessions: list[tuple[str, str]]) -> dic
             except RouterError as exc:
                 fact["result"] = exc.code
                 attempts.append({**fact, "elapsed_ms": round((time.monotonic()-attempt_start)*1000)})
-                if exc.code == "invalid_plan":
-                    raise RouterError(exc.code, attempts) from exc  # 非法计划不换候选重试
-                if exc.code == "router_budget_exceeded" and time.monotonic() - start >= BUDGET_S:
+                if exc.code in {"invalid_plan", "router_transport_unsupported"}:
+                    raise RouterError(exc.code, attempts) from exc  # 非法计划/不支持 transport 不重试
+                if time.monotonic() - start >= budget:
                     raise RouterError(exc.code, attempts) from exc  # 总预算耗尽才终止
                 # 切片内超时：仍有剩余预算 → 换下一候选（替补保留份额）
                 continue

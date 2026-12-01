@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import time
 from pathlib import Path
 from typing import Any
 
@@ -16,9 +17,12 @@ from llm_loop.introspection import plan_goal_gate as _plan_goal_gate
 from llm_loop.introspection.goal import GoalStore
 from llm_loop.introspection.plan_goal_gate import child_binding, child_matches, child_verified
 from llm_loop.introspection.task_store import TaskStore
+from llm_loop.web.human_turn_queue import COORDINATION_FOLLOWUP_S
 from llm_loop.web.short_router import RouterError, validate_plan
 
 ORIGIN = "task_center_plan"
+FOLLOWUP_ORIGIN = "task_center_plan_followup"
+MAX_FOLLOWUP_ATTEMPTS = 3
 MAX_CONFIRMED_BYTES = 256 * 1024
 DISPATCH_BATCH = 8
 logger = logging.getLogger(__name__)
@@ -124,17 +128,17 @@ def _followup_message(parent: dict, child: dict, task: dict) -> str:
     或取消既有审批）；owner 在原授权内核对证据并如实 task_update 或 blocked。
     """
     return json.dumps({"kind":"plan_followup", "parent_goal_id":parent["id"], "goal_id":child["id"],
-        "task":{"id":task["id"], "title":task["title"]},
+        "task":{"id":str(task.get("id") or ""), "title":str(task.get("title") or "")},
         "followup":"该子 Goal 已结束但验收未通过：核对 evidence_refs 是否真实达标，"
         "补齐后 task_update done；确实无法达标则如实 blocked 并写明原因。"
         "本消息是验收跟进，不含新授权：不得重放原始指令、不得执行新的副作用、"
         "不得撤销或取消已有审批。"}, ensure_ascii=False, sort_keys=True)
 
 
-def _enqueue_followup(queue: Any, sid: str, gid: str, parent: dict, child: dict, task: dict, poke: Any) -> dict:
-    """同一子 Goal 的跟进幂等键固定：每轮巡查至多触发一次，重复到达被去重。"""
+def _enqueue_followup(queue: Any, sid: str, gid: str, parent: dict, child: dict, task: dict, poke: Any, attempt: int) -> dict:
+    """跟进幂等键含 attempt：每次有界尝试独立去重，重复巡查不重发。"""
     outcome = queue.enqueue_once(sid, _followup_message(parent, child, task),
-                                 origin=ORIGIN+"_followup", origin_operation_id=f"{gid}:followup")
+                                 origin=FOLLOWUP_ORIGIN, origin_operation_id=f"{gid}:followup:{attempt}")
     if outcome["conflict"]:
         return {"state":"hold", "reason":"followup_queue_conflict"}
     item = outcome["item"]
@@ -144,6 +148,64 @@ def _enqueue_followup(queue: Any, sid: str, gid: str, parent: dict, child: dict,
     if item.get("status") in {"failed","cancelled","canceled"}:
         state = "hold"
     return {"state":state, "queue_id":item.get("queue_id"), "duplicate":outcome["duplicate"]}
+
+
+def _followup_attempt(queue: Any, sid: str, gid: str, binding: dict, workspace: str) -> int:
+    """有界幂等的下一跟进 attempt：0=本轮不跟进（超限/在途/退避未到/不可信）。
+
+    先读最近一次跟进 receipt（str 键 = operation id，与
+    HumanTurnQueue.operation_statuses 返回口径一致）：failed → 同 attempt
+    幂等重发（不消耗额度）；completed → 到达有界退避（复用
+    COORDINATION_FOLLOWUP_S 指数式）才 +1；在途/空（mark 已持久化但 enqueue
+    未落地）→ 幂等恢复同 attempt；超上限 → 0。
+    """
+    followups = (binding.get("followups") or {}).get(gid) or {}
+    prev = int(followups.get("attempt") or 0)
+    if prev >= MAX_FOLLOWUP_ATTEMPTS:
+        return 0
+    if prev == 0:
+        # 首次跟进的前置：原派工条目（ORIGIN）必须已到可信 completed 终态。
+        # 在途/不存在 = 首次派工尚未发生或仍待执行 → 0（不劫持首次派工）；
+        # 缺 terminal_at = fail closed；failed/cancelled/撤权类一律不自动跟进
+        # （外部契约：dispatch_terminal_unverified 投影 + settle hold，由 owner
+        # 主动处置，不自动重试）。
+        try:
+            orig = (queue.operation_statuses([(sid, gid)], origin=ORIGIN,
+                    workspace_scope=workspace) or {}).get(gid) or {}
+        except (OSError, RuntimeError, ValueError, AttributeError):
+            return 0
+        if str(orig.get("status") or "") == "completed" and orig.get("terminal_at"):
+            return 1
+        return 0
+    key = f"{gid}:followup:{prev}"
+    try:
+        statuses = queue.operation_statuses([(sid, key)], origin=FOLLOWUP_ORIGIN, workspace_scope=workspace)
+        last = (statuses or {}).get(key) or {}
+    except (OSError, RuntimeError, ValueError, AttributeError):
+        return 0
+    status = str(last.get("status") or "")
+    if status == "failed":
+        return prev
+    if not status:
+        return prev  # mark 已持久化但 enqueue 未落地：同 attempt 幂等恢复
+    if status == "hold":
+        # 门禁类 hold（plan_goal_inactive_or_changed 等）≠ owner 拒绝：准入
+        # 修复后允许同 attempt 幂等重发；撤权/取消类 hold_reason 不在此列。
+        reason = str(last.get("hold_reason") or "")
+        if reason.startswith("plan_"):
+            return prev
+        return 0
+    if status == "completed":
+        try:
+            terminal_at = float(last.get("terminal_at") or 0)
+        except (TypeError, ValueError):
+            return 0  # fail closed：终态时间不可解析不推进
+        if not terminal_at:
+            return 0  # fail closed：终态时间缺失不推进
+        if time.time() < terminal_at + COORDINATION_FOLLOWUP_S * (2 ** min(prev - 1, 3)):
+            return 0  # 已送达且退避未到
+        return prev + 1
+    return 0  # queued/claimed/interject_pending 在途或状态不可信
 
 
 def settle_plan(engine: Any, queue: Any, parent: dict, poke: Any, *, budget: int = DISPATCH_BATCH) -> dict:
@@ -207,11 +269,26 @@ def settle_plan(engine: Any, queue: Any, parent: dict, poke: Any, *, budget: int
         if not child_matches(parent,child,task):
             row.update(state="hold",reason="child_binding_conflict")
             continue
-        if child.get("status") == "complete":
-            # Run 已结束但未验收（verified 分支已在上方接管通过项）：证据缺口 →
-            # 有界幂等跟进（固定 op-id 去重，非原指令重放、无新授权）。
-            row.update(_enqueue_followup(queue,sid,gid,parent,child,task,poke))
-            continue
+        if child.get("status") in {"active", "complete"}:
+            # run_ended_unverified 主场景（P0-C 复核①）：Run 已结束（队列终态）或
+            # 子 Goal 已 complete 但未验收 → 有界幂等证据驱动跟进（attempt 区分
+            # 去重、退避节奏、非原指令重放、无新授权、不抢占其他任务派工——
+            # 跟进计入本轮 DISPATCH_BATCH）。owner 已切换其他 Goal 时不派。
+            workspace = queue.current_workspace_scope() or str((binding.get("scope") or {}).get("workspace", ""))
+            # complete 子 Goal 的跟进发回原 target session（owner active 检查只
+            # 适用于 active 子 Goal——complete 后该会话自然不再持有本 Goal）。
+            attempt = _followup_attempt(queue, sid, gid, binding, workspace) if child.get("status") == "active" and active.get(sid, {}).get("id") == gid else (_followup_attempt(queue, sid, gid, binding, workspace) if child.get("status") == "complete" else 0)
+            if attempt and new_dispatches < budget:
+                new_attempt = store.mark_plan_followup(parent["id"], gid, scope=binding["scope"],
+                                                       generation=GoalStore.generation_of(parent),
+                                                       desired_attempt=attempt)
+                if new_attempt is None:
+                    new_attempt = attempt  # mark 与 enqueue 间崩溃：同 attempt 幂等恢复
+                row.update(_enqueue_followup(queue,sid,gid,parent,child,task,poke,new_attempt))
+                new_dispatches += 1
+                continue
+            # attempt=0（在途/退避未到/超限/owner 已切换）→ 落回既有 queued/hold 路径：
+            # owner 仍持有时原 _enqueue 幂等去重保序，不重放已终态的操作。
         if child.get("status") != "active" or active.get(sid,{}).get("id") != gid:
             row.update(state="hold",reason="child_not_active_or_unverified")
             continue

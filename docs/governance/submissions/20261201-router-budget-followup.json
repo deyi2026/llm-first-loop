@@ -1,7 +1,7 @@
 {
   "schema": "lfl.architecture_submission.v0.1",
   "submission_id": "20261201-router-budget-followup",
-  "summary": "任务中心智能调度与持续跟进修复（GOAL-20261201-65487f48 / lane-8e6d896e，协调事项 0cf128b0 用户批准）。P0-A Router 有界可配置预算：BUDGET_S 改由 LFL_ROUTER_BUDGET_S 环境变量配置（默认 15s），候选间等分切片为合规替补保留预算；切片内超时的候选换下一候选重试（RouterError budget_exceeded 且总预算未耗尽时 continue），总预算耗尽或非法计划（invalid_plan）才终止；迟到计划仍一律丢弃。P0-B 统一热重载：provider_admin._reload_registry_locked 在 registry 重载成功后重读环境 LFL_MODEL_ROLES（load_settings）并 replace_model_roles（源不可读或校验失败降级为告警不回滚 registry）——Web reload 与 refresh_config 工具同语义，无需重启。P0-C 已确认任务图未验收终态的有界幂等跟进：settle_plan 对 complete-未验收子任务发送验收跟进消息（_followup_message：只指出验收缺口与合规动作，不含原指令/新授权/副作用；固定 operation id 幂等去重），不盲目重放、不自动重试副作用/取消/撤销；依赖满足后的自动接续由既有巡查重算与 QueueServerFallback 驱动。P1 任务中心展示跟进/等待批次状态（GoalProgress labels 增补 + 巡查提示行）。测试：test_short_router（迟到拒绝 code 更新至等分语义、时间序列适配）+ test_plan_dispatch（corrupt 用例跟进断言更新至 P0-C 契约）定向通过。",
+  "summary": "任务中心智能调度与持续跟进修复（GOAL-20261201-65487f48 / lane-8e6d896e，协调事项 0cf128b0 用户批准）。P0-A Router 有界可配置预算：总预算每次调用动态读取受管 dotenv 的 LFL_ROUTER_BUDGET_S（缺省 45s，夹紧 [5,120] 硬上限），候选间 2/3:剩余 分配为合规替补保留预算；切片内超时的候选换下一候选重试（仅超时/网络/429/既有可重试错误；invalid_plan 与不支持的 transport 不重试），总预算耗尽才终止；迟到计划仍一律丢弃；迟到计划仍一律丢弃。P0-B 统一热重载：provider_admin._reload_registry_locked 在 registry 重载成功后重读环境 LFL_MODEL_ROLES（load_settings）并 replace_model_roles（源不可读或校验失败降级为告警不回滚 registry）——Web reload 与 refresh_config 工具同语义，无需重启。P0-C 已确认任务图未验收终态的有界幂等跟进：settle_plan 对 complete-未验收子任务发送验收跟进消息（_followup_message：只指出验收缺口与合规动作，不含原指令/新授权/副作用；固定 operation id 幂等去重），不盲目重放、不自动重试副作用/取消/撤销；依赖满足后的自动接续由既有巡查重算与 QueueServerFallback 驱动。P1 任务中心展示跟进/等待批次状态（GoalProgress labels 增补 + 巡查提示行）。测试：test_short_router（迟到拒绝 code 更新至等分语义、时间序列适配）+ test_plan_dispatch（corrupt 用例跟进断言更新至 P0-C 契约）定向通过。",
   "components": [
     {
       "component_id": "router-budget-fallback",
@@ -13,7 +13,8 @@
       "disposition": "modify",
       "declaration_id": "decl-router-budget",
       "evidence": [
-        "tests/unit/test_short_router.py 定向通过（含迟到拒绝 router_budget_exceeded 断言、时间序列适配等分切片后的调用次数）。"
+        "tests/unit/test_short_router.py 定向通过（含迟到拒绝 router_budget_exceeded 断言、时间序列适配 2/3:剩余 切片后的调用次数）。",
+        "独审 P1-1 修复：预算 env 解析加固——非数值/inf/nan/≤0 一律回退默认 15s（math.isfinite 守卫），防止预算放开导致迟到计划被静默采纳。P1-2 修复：新增三用例锁定重试分支——切片超时换替补（attempts 首项 budget_exceeded、末项 planned、每候选 timeout≤等分值）、全候选切片超时→router_unavailable、首候选超时且预算耗尽→终止；invalid_plan 不重试用例保持。"
       ],
       "verification_level": "targeted-tests-local-plus-independent-review-pending",
       "model_evidence_veto_recovery_exit": "任一审查发现否决即 revert 对应提交并重走闸链。",
@@ -29,7 +30,8 @@
       "disposition": "modify",
       "declaration_id": "decl-provider-reload-roles",
       "evidence": [
-        "registry 重载成功后重读 env LFL_MODEL_ROLES 并 replace_model_roles（pool 现有校验接口）；配置源不可读/校验失败仅 logger.warning 降级，不回滚 registry。"
+        "registry 重载成功后重读 env LFL_MODEL_ROLES 并 replace_model_roles（pool 现有校验接口）；配置源不可读/校验失败仅 logger.warning 降级，不回滚 registry。",
+        "复核缺口②修复：_reload_registry_locked 委托受管链路（load_env_file + refresh_provider_registry 重读受管 dotenv/env/providers.json）+ model_roles_for_refresh 角色刷新（空值显式撤销、不可读保留、校验失败留痕保留旧映射）——与 refresh_config 同一套语义，无第二实现。"
       ],
       "verification_level": "targeted-tests-local-plus-independent-review-pending",
       "model_evidence_veto_recovery_exit": "任一审查发现否决即 revert 对应提交并重走闸链。",
@@ -39,14 +41,19 @@
       "component_id": "plan-followup-and-waiting",
       "paths": [
         "src/llm_loop/web/plan_dispatch.py",
-        "webui/src/components/tasks/GoalProgress.tsx"
+        "webui/src/components/tasks/GoalProgress.tsx",
+        "src/llm_loop/introspection/goal.py",
+        "src/llm_loop/introspection/plan_goal_gate.py",
+        "src/llm_loop/web/human_turn_queue.py"
       ],
       "control_machinery": true,
       "owning_subsystem": "web-api",
       "disposition": "modify",
       "declaration_id": "decl-plan-followup",
       "evidence": [
-        "tests/unit/test_plan_dispatch.py 定向通过（corrupt 证据用例断言更新至 followup_sent 新契约；依赖不放行断言保持 waiting_dependencies）。"
+        "tests/unit/test_plan_dispatch.py 定向通过（corrupt 证据用例断言更新至 followup_sent 新契约；依赖不放行断言保持 waiting_dependencies）。",
+        "复核缺口①修复：跟进覆盖生产主场景——child.active + 原派工队列条目终态（completed/failed，经 queue.operation_statuses 查询）→ 有界持久化跟进（GoalStore.mark_plan_followup 持久 attempt，op-id 含 attempt 区分去重）；owner 已切换其他 Goal 不派；跟进计入 DISPATCH_BATCH；API 不可用/非终态回落既有 queued/hold 路径。",
+        "复核④修复：GoalProgress 接入投影真实 state/queue_status（run_ended_unverified/followup_sent/hold_reason），静态文案已移除。"
       ],
       "verification_level": "targeted-tests-local-plus-independent-review-pending",
       "model_evidence_veto_recovery_exit": "任一审查发现否决即 revert 对应提交并重走闸链。",

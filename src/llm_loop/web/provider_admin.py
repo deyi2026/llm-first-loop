@@ -910,43 +910,44 @@ def reload_registry(engine: Any) -> dict[str, Any]:
 
 
 def _reload_registry_locked(engine: Any) -> dict[str, Any]:
-    """Explicitly reload the effective registry file; default startup client is untouched."""
+    """Explicitly reload the effective registry file; default startup client is untouched.
+
+    统一热重载（与 refresh_config 工具同语义）：委托 refresh_provider_registry
+    重读受管 dotenv + env + data/providers.json，registry 原子切表后按
+    model_roles_for_refresh 同款链路刷新角色映射（空值=显式撤销、不可读保留
+    上次有效配置），操作者角色编辑无需重启即生效。
+    """
     _ensure_mutable(engine)
     pool = getattr(engine, "llm_pool", None)
     if pool is None:
         raise ProviderAdminError("provider_admin_unavailable", "模型客户端池未装配。", status_code=503)
     try:
-        from llm_loop.llm.providers import load_registry
+        from llm_loop.config import load_env_file, load_settings
+        from llm_loop.introspection.providers_registry_reload import refresh_provider_registry
 
-        registry = load_registry(_engine_settings(engine))
-        if getattr(registry, "degraded", False):
-            raise ProviderAdminError(
-                "provider_config_invalid",
-                f"Registry 加载处于 degraded：{getattr(registry, 'degraded_reason', 'unknown')}。",
-                status_code=409,
-            )
-        pool.replace_registry(registry)
+        load_env_file()
+        fresh_settings = load_settings()
+        _msg, new_registry = refresh_provider_registry(pool, fresh_settings, re_read_settings=False)
+        pool.replace_registry(new_registry)
     except ProviderAdminError:
         raise
     except Exception as exc:
         raise ProviderAdminError(
             "provider_reload_failed", f"Registry 重载失败：{type(exc).__name__}", status_code=500
         ) from exc
-    # 统一热重载（与 refresh_config 工具同语义）：registry 就绪后重读环境中的
-    # LFL_MODEL_ROLES，角色映射跟随 registry 更新而无需重启。角色源不可读或
-    # 替换校验失败只降级为告警，不影响已成功的 registry 重载。
-    fresh_roles_raw = ""
+    # 角色映射跟随 registry（model_roles_for_refresh：受管 dotenv 重读、空值显式
+    # 撤销、不可读保留上次有效配置；校验失败保留旧映射并留痕，不回滚 registry）。
+    roles_raw = fresh_settings.model_roles_raw
     try:
-        from llm_loop.config import load_settings
+        from llm_loop.llm.model_roles import model_roles_for_refresh
 
-        fresh_roles_raw = str(load_settings().model_roles_raw or "").strip()
-    except Exception as exc:  # noqa: BLE001 — 配置源不可读时保守保留现有映射
-        logger.warning("provider_reload: role config re-read failed (%s)", type(exc).__name__)
-    if fresh_roles_raw and fresh_roles_raw != str(getattr(pool, "model_roles_raw", "") or ""):
-        try:
-            pool.replace_model_roles(fresh_roles_raw)
-        except Exception as exc:  # noqa: BLE001 — 角色校验失败不回滚已生效的 registry
-            logger.warning("provider_reload: role remap skipped (%s: %s)", type(exc).__name__, exc)
+        roles_raw = model_roles_for_refresh(roles_raw)
+        pool.replace_model_roles(roles_raw)
+    except ValueError as exc:
+        logger.warning("provider_reload: role remap skipped, last-known-good kept (%s)", exc)
+    else:
+        logger.info("provider_reload: role text applied (%d chars)%s",
+                    len(roles_raw), " (explicitly empty = revocation)" if not roles_raw else "")
     return snapshot(engine)
 
 
