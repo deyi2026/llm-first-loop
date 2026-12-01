@@ -1,0 +1,55 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261201-local-first-delivery-v4",
+  "summary": "Owner-approved staged local-first delivery direction. First slice documents separate completion scopes and exposes opt-in read-only local main vs remote-tracking comparison. Existing authority, review, merge, deployment and goal state transitions remain unchanged. No network, background polling, new database or release qualification.",
+  "components": [
+    {
+      "component_id": "local-delivery-policy",
+      "paths": [
+        "docs/ai_rules.md",
+        "docs/playbooks/parallel-lane-development.md"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "host-governance",
+      "disposition": "modify",
+      "evidence": [
+        "Owner approved V4 implementation; existing local merge and deployment paths reused; current runtime gates explicitly retained pending qualified wiring."
+      ],
+      "verification_level": "policy candidate; independent review and full R9 pending",
+      "model_evidence_veto_recovery_exit": "Do not enable risk downgrade from documentation; revert if reviewer finds conflicting obligations.",
+      "rollback_route": "Revert documentation changes; existing authority unchanged."
+    },
+    {
+      "component_id": "delivery-readonly-projection",
+      "paths": [
+        "src/llm_loop/web/coordination_routes.py",
+        "tests/unit/test_coordination_routes.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "webui-frontend",
+      "disposition": "modify",
+      "evidence": [
+        "83 targeted tests passed including real Git local-ahead detached, divergence, missing refs, shallow history, opt-in HTTP and zero audit/ref writes; Ruff PASS."
+      ],
+      "verification_level": "isolated targeted regression; full R9 and production acceptance pending",
+      "model_evidence_veto_recovery_exit": "Projection is informational only, not a release or deployment gate. Missing evidence returns unknown. Existing API unchanged unless opted in.",
+      "rollback_route": "Revert route and tests; no state migration or new persistent store."
+    },
+    {
+      "component_id": "architecture-submission-manifest",
+      "paths": [
+        "docs/governance/submissions/20261201-local-first-delivery-v4.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "host-governance",
+      "disposition": "add",
+      "evidence": [
+        "Mechanical A.5 coverage check on staged candidate."
+      ],
+      "verification_level": "mechanical coverage only",
+      "model_evidence_veto_recovery_exit": "Correct declaration if reviewer or checker identifies mismatch.",
+      "rollback_route": "Revert manifest with candidate."
+    }
+  ],
+  "declarations": []
+}
