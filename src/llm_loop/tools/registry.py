@@ -33,17 +33,22 @@ from llm_loop.core.message import (
 from llm_loop.core.run_context import (
     current_evidence_enforce_enabled,
     current_evidence_shadow_enabled,
+    current_frozen_review,
     current_run_generation,
     current_session_id,
+    current_task_execution,
     current_tool_discovery_scope,
     workspace_base,
 )
 from llm_loop.knowledge.injection_ledger import append_row
 from llm_loop.timekeeping import system_local_now
 from llm_loop.tools.eligibility import runtime_tool_health
+from llm_loop.tools.frozen_review_read import FrozenReadTool, FrozenReviewRead
 from llm_loop.tools.pipeline import ImmutableResult, MaterializationError
+from llm_loop.tools.review_continuation import ReviewContinuationExecution
 from llm_loop.tools.review_gate import ARTICLE_REVIEW_OBLIGATION
 from llm_loop.tools.safety import CatastrophicGuard
+from llm_loop.tools.task_execution import TaskExecutionError
 
 logger = logging.getLogger(__name__)
 
@@ -1092,11 +1097,6 @@ class ToolRegistry:
 
         # Host-only review read scope and closing-Lane continuation are
         # enforced at dispatch, not merely hidden from the model schema.
-        from llm_loop.core.run_context import current_frozen_review, current_task_execution
-        from llm_loop.tools.frozen_review_read import FrozenReadTool, FrozenReviewRead
-        from llm_loop.tools.review_continuation import ReviewContinuationExecution
-        from llm_loop.tools.task_execution import TaskExecutionError
-
         review = current_frozen_review.get()
         task = current_task_execution.get()
         try:
