@@ -89,6 +89,21 @@
       "model_evidence_veto_recovery_exit": "Host alone binds exact commit read scope; only regular tracked blobs, sensitive/sealed/runtime paths and write baselines denied; no live file fallback. Closing Lane keeps signed owner/lease/Goal/Task/CAS checks and only review/receipt continuation tools; ordinary command, edit, commit, deployment and arbitrary Lane updates denied. Running review reuse never attests PASS. Browser approval and Host in-process attestation unchanged.",
       "rollback_route": "Revert this component; keep existing signed receipts and candidate history; no ledger rewrite.",
       "declaration_id": "decl-local-first-host-review-continuation"
+    },
+    {
+      "component_id": "export-distill-compat-timing-determinism",
+      "paths": [
+        "tests/unit/test_export_distill_compat.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "test-reliability",
+      "disposition": "modify",
+      "evidence": [
+        "Owner full R9 parallel and parallel retry failed only on text elapsed_s mismatch; JSONL equality passed. Isolated exact-source test reproduces failure with forced unequal timings; fixed test plus export and CLI regressions: 22 passed under four xdist workers; Ruff PASS."
+      ],
+      "verification_level": "isolated deterministic regression; final candidate full R9 pending",
+      "model_evidence_veto_recovery_exit": "Test-only correction: assert both exact structured elapsed values and exact rendered timing lines; normalize only that one verified line; compare all remaining report fields and JSONL bytes. Source hash and readonly checks remain. No production code, baseline, gate, or retry policy change.",
+      "rollback_route": "Revert test-only correction and this manifest component; do not suppress failing R9."
     }
   ],
   "declarations": [
