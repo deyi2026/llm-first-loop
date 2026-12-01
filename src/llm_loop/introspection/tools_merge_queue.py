@@ -12,6 +12,7 @@ import json
 from typing import Any
 
 from llm_loop.core.message import ToolResult, ToolResultStatus
+from llm_loop.core.run_context import current_task_execution
 from llm_loop.introspection.lane import LaneStore, LaneStoreConfigError
 from llm_loop.introspection.lane_gate import (
     GateConfig,
@@ -27,6 +28,8 @@ from llm_loop.introspection.merge_queue import (
     build_merge_advice,
 )
 from llm_loop.introspection.tools_lane import lane_store_from_host
+from llm_loop.tools.review_continuation import ReviewContinuationExecution
+from llm_loop.tools.task_execution import TaskExecutionError
 
 _MAX_TEXT = 12000
 
@@ -238,9 +241,17 @@ def run_lane_queue_submit(ctx: Any, host: Any, args: dict) -> ToolResult:
     lane_id = str(args.get("lane_id") or "").strip()
     if not lane_id:
         return _fail("lane_id 必填", tool, "missing_param")
-    store = _store(host, args.get("repo_root"))
+    task = current_task_execution.get()
     try:
-        lanes = _lanes(host)
+        store = (
+            task.authorize_review_tool(tool, args)
+            if isinstance(task, ReviewContinuationExecution)
+            else _store(host, args.get("repo_root"))
+        )
+    except TaskExecutionError as exc:
+        return _fail(str(exc), tool, exc.reason_code)
+    try:
+        lanes = task.lanes if isinstance(task, ReviewContinuationExecution) else _lanes(host)
     except LaneStoreConfigError as exc:
         # P1-B: 宿主 lane 严格配置非法（INV-1/INV-2）→ 显式失败，不静默降级。
         return _fail(f"lane store 配置非法: {exc}", tool, "invalid_config")
@@ -256,6 +267,11 @@ def run_lane_queue_submit(ctx: Any, host: Any, args: dict) -> ToolResult:
         return _fail(
             f"lane 不存在: {lane_id}（未登记不得进入合并队列）", tool, "lane_not_found"
         )
+    if isinstance(task, ReviewContinuationExecution) and (
+        (lane.get("version"), lane.get("head_sha")) != task.git_cas
+        or lane.get("status") not in ("verifying", "merging")
+    ):
+        return _fail("Lane changed after delivery admission", tool, "task_lane_cas_conflict")
     # M4-A（DESIGN-20261116 §6）: contract_changes 同键提示——纯提示、零阻断、
     # 零审批，不改任何既有判定；同键 ≠ 设计冲突（语义由模型/人判）；不读
     # approved_by/自报理由（本提示无任何授权语义）。计算失败只降级为无提示。
@@ -452,7 +468,15 @@ def run_lane_queue_confirm(ctx: Any, host: Any, args: dict) -> ToolResult:
         return _fail(
             "lane_id 必填且 action ∈ confirm|done|abort", tool, "missing_param"
         )
-    store = _store(host, args.get("repo_root"))
+    task = current_task_execution.get()
+    try:
+        store = (
+            task.authorize_review_tool(tool, args)
+            if isinstance(task, ReviewContinuationExecution)
+            else _store(host, args.get("repo_root"))
+        )
+    except TaskExecutionError as exc:
+        return _fail(str(exc), tool, exc.reason_code)
     if store is None:
         return _fail("audit_dir 未装配或账本不可用", tool, "store_unavailable")
     raw_version = args.get("expected_version")
@@ -478,7 +502,19 @@ def run_lane_queue_confirm(ctx: Any, host: Any, args: dict) -> ToolResult:
                 expected_version=version,
                 merge_commit=str(args.get("merge_commit") or ""),
             )
-            sweep = _autosweep_lane_after_merge(host, entry)
+            if isinstance(task, ReviewContinuationExecution):
+                # Do not close a concurrently replaced Lane on the strength of
+                # an older queue snapshot. The queue's actual merge is durable.
+                try:
+                    closed = task.lanes.close(
+                        lane_id, expected_version=task.git_cas[0], status="merged",
+                        reason=f"queue.merged {entry['queue_id']} commit={entry['merge_commit']}",
+                    )
+                    sweep = {"closed": True, "entry": closed}
+                except Exception as exc:  # noqa: BLE001 — report actual queue fact
+                    sweep = {"closed": False, "note": f"Lane CAS close failed: {exc}"}
+            else:
+                sweep = _autosweep_lane_after_merge(host, entry)
             summary = f"[已登记 merged] lane={lane_id}"
             if sweep.get("closed"):
                 summary += "；lane 已自动落终态 merged"

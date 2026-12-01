@@ -1,0 +1,67 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261201-closing-lane-delivery-continuation",
+  "summary": "Narrow signed closing-Lane continuation for existing Host-approved local merge queue submit, confirm and actual done. Preserve frozen V4 and its receipt; no Git write capability, new signer, ledger, deployment or remote publication authority.",
+  "components": [
+    {
+      "component_id": "closing-lane-local-delivery-continuation",
+      "paths": [
+        "src/llm_loop/tools/review_continuation.py",
+        "src/llm_loop/introspection/tools_merge_queue.py",
+        "tests/unit/test_review_continuation.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "host-governance",
+      "disposition": "modify",
+      "evidence": [
+        "Real V4 Host receipt lane-0b80574c:1ff0e43b issued after browser approval; escalation_wait seq3616 PASS; lane_queue_submit seq3637 denied task_review_only. Four read-only queue checks PASS, no queue entry.",
+        "Isolated real Git/queue regression: 279 passed; final Registry and cross-Run continuation regression 23 passed; Ruff and targeted Pyright zero diagnostics."
+      ],
+      "verification_level": "isolated delta regression only; independent review and final committed candidate full R9 required before activation",
+      "model_evidence_veto_recovery_exit": "Require exact signed owner/Lane CAS, Host local_merge receipt, canonical signed worktree, full base/head/branch, clean tree, declared changed paths, queue CAS and actual main == head before done. Reject other scope, expired/legacy receipt, arbitrary repo/paths/merge_commit, development/shell. On Lane close CAS conflict report actual queue fact without closing newer Lane.",
+      "rollback_route": "Keep original V4 frozen and its receipt intact; revert only this delta; managed Web rollback to known gen478 if activation later fails.",
+      "declaration_id": "decl-closing-lane-local-delivery"
+    },
+    {
+      "component_id": "closing-lane-delivery-submission",
+      "paths": [
+        "docs/governance/submissions/20261201-closing-lane-delivery-continuation.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "host-governance",
+      "disposition": "add",
+      "evidence": [
+        "Records exact delta scope and verified isolated evidence; does not confer runtime or merge authority."
+      ],
+      "verification_level": "mechanical A.5 manifest coverage",
+      "model_evidence_veto_recovery_exit": "No gate or approval semantics changed by this document.",
+      "rollback_route": "Remove with the delta if rejected."
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "decl-closing-lane-local-delivery",
+      "g1": {
+        "necessity": "Gen478 signed review-only continuation successfully receives the Host receipt but rejects its immediate legitimate queue submit; cannot complete delivery."
+      },
+      "g2": {
+        "authority_owner": "Existing signed Task Lease, physical Registry, Host verify receipt, MergeQueueStore and LaneStore CAS; actual Git ref movement remains trusted operator only.",
+        "relationship": "reuse",
+        "non_duplication": "No new authority, persistent store, signer, queue or shell capability."
+      },
+      "g3": {
+        "model_evidence": [
+          "Actual denied native tool receipt seq3637 and existing Host PASS receipt; isolated 279 regression tests and final 23 cross-Run/Registry tests pass."
+        ],
+        "recovery_or_reason": "Fail closed on invalid identity, stale Git/queue, invalid receipt, or unknown store; exact Lane CAS on done. Existing admin recovery remains separate."
+      },
+      "g4": {
+        "rollback": "Revert delta and restore previously verified Web release; do not modify or regenerate old V4 receipt.",
+        "verification": [
+          "Independent delta review and final committed candidate full R9 before managed activation.",
+          "Actual original Owner submit/confirm/done using existing V4 receipt, no other service restart."
+        ]
+      }
+    }
+  ]
+}
