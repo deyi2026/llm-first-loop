@@ -1,0 +1,161 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261201-router-budget-followup",
+  "summary": "任务中心智能调度与持续跟进修复（GOAL-20261201-65487f48 / lane-8e6d896e，协调事项 0cf128b0 用户批准）。P0-A Router 有界可配置预算：BUDGET_S 改由 LFL_ROUTER_BUDGET_S 环境变量配置（默认 15s），候选间等分切片为合规替补保留预算；切片内超时的候选换下一候选重试（RouterError budget_exceeded 且总预算未耗尽时 continue），总预算耗尽或非法计划（invalid_plan）才终止；迟到计划仍一律丢弃。P0-B 统一热重载：provider_admin._reload_registry_locked 在 registry 重载成功后重读环境 LFL_MODEL_ROLES（load_settings）并 replace_model_roles（源不可读或校验失败降级为告警不回滚 registry）——Web reload 与 refresh_config 工具同语义，无需重启。P0-C 已确认任务图未验收终态的有界幂等跟进：settle_plan 对 complete-未验收子任务发送验收跟进消息（_followup_message：只指出验收缺口与合规动作，不含原指令/新授权/副作用；固定 operation id 幂等去重），不盲目重放、不自动重试副作用/取消/撤销；依赖满足后的自动接续由既有巡查重算与 QueueServerFallback 驱动。P1 任务中心展示跟进/等待批次状态（GoalProgress labels 增补 + 巡查提示行）。测试：test_short_router（迟到拒绝 code 更新至等分语义、时间序列适配）+ test_plan_dispatch（corrupt 用例跟进断言更新至 P0-C 契约）定向通过。",
+  "components": [
+    {
+      "component_id": "router-budget-fallback",
+      "paths": [
+        "src/llm_loop/web/short_router.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "web-api",
+      "disposition": "modify",
+      "declaration_id": "decl-router-budget",
+      "evidence": [
+        "tests/unit/test_short_router.py 定向通过（含迟到拒绝 router_budget_exceeded 断言、时间序列适配等分切片后的调用次数）。"
+      ],
+      "verification_level": "targeted-tests-local-plus-independent-review-pending",
+      "model_evidence_veto_recovery_exit": "任一审查发现否决即 revert 对应提交并重走闸链。",
+      "rollback_route": "git revert 单提交恢复 BUDGET_S=15.0 硬编码与首候选超时即终止的原行为。"
+    },
+    {
+      "component_id": "provider-reload-role-remap",
+      "paths": [
+        "src/llm_loop/web/provider_admin.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "web-api",
+      "disposition": "modify",
+      "declaration_id": "decl-provider-reload-roles",
+      "evidence": [
+        "registry 重载成功后重读 env LFL_MODEL_ROLES 并 replace_model_roles（pool 现有校验接口）；配置源不可读/校验失败仅 logger.warning 降级，不回滚 registry。"
+      ],
+      "verification_level": "targeted-tests-local-plus-independent-review-pending",
+      "model_evidence_veto_recovery_exit": "任一审查发现否决即 revert 对应提交并重走闸链。",
+      "rollback_route": "git revert 恢复 reload 只换 registry 的原行为。"
+    },
+    {
+      "component_id": "plan-followup-and-waiting",
+      "paths": [
+        "src/llm_loop/web/plan_dispatch.py",
+        "webui/src/components/tasks/GoalProgress.tsx"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "web-api",
+      "disposition": "modify",
+      "declaration_id": "decl-plan-followup",
+      "evidence": [
+        "tests/unit/test_plan_dispatch.py 定向通过（corrupt 证据用例断言更新至 followup_sent 新契约；依赖不放行断言保持 waiting_dependencies）。"
+      ],
+      "verification_level": "targeted-tests-local-plus-independent-review-pending",
+      "model_evidence_veto_recovery_exit": "任一审查发现否决即 revert 对应提交并重走闸链。",
+      "rollback_route": "git revert 恢复 complete-未验收仅 hold 的原行为与前端旧 labels。"
+    },
+    {
+      "component_id": "router-tests",
+      "paths": [
+        "tests/unit/test_short_router.py",
+        "tests/unit/test_plan_dispatch.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "quality",
+      "disposition": "modify",
+      "evidence": [
+        "测试断言随 P0-A/C 契约更新；定向 43 passed。"
+      ],
+      "verification_level": "executed-alongside-controlled-components",
+      "model_evidence_veto_recovery_exit": "随控制组件一同回退。",
+      "rollback_route": "随控制组件 revert。"
+    },
+    {
+      "component_id": "architecture-submission-manifest",
+      "paths": [
+        "docs/governance/submissions/20261201-router-budget-followup.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "host-governance",
+      "disposition": "add",
+      "evidence": [
+        "本清单即本提交的架构声明文档；加入后以 check_architecture_submission.py 复核（结果记入 PR 描述）。"
+      ],
+      "verification_level": "mechanical-presence-coverage-check-local",
+      "model_evidence_veto_recovery_exit": "校验器机械失败即修正清单或 revert。",
+      "rollback_route": "revert 包含本清单的提交即可移除，无其他影响面。"
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "decl-router-budget",
+      "g1": {
+        "necessity": "生产事实（gen475）：复杂规划 15.013s router_budget_exceeded 直接终止，首候选独占全部预算导致合规替补无时间——调度可用性缺陷。总预算需可配置（不同模型延迟差异大），候选间需为替补保留时间。"
+      },
+      "g2": {
+        "authority_owner": "web-api 子系统（short_router 为 P0 已合并交付的权威实现，本变更为其预算策略修订）；lane-8e6d896e 唯一 writer。",
+        "relationship": "reuse",
+        "non_duplication": "复用既有 role_client_snapshot/validate_plan/_call 管线，仅改预算分配与重试策略；不引入第二路由器。"
+      },
+      "g3": {
+        "model_evidence": [
+          "tests/unit/test_short_router.py 定向通过；迟到响应仍以 router_budget_exceeded 拒绝（丢弃不采纳）。"
+        ],
+        "recovery_or_reason": "最坏后果为规划失败（fail-closed 不产生任务），attempts 留痕可诊断；不会静默采纳不合格计划。"
+      },
+      "g4": {
+        "rollback": "git revert 单提交恢复原硬编码预算与首候选终止行为。",
+        "verification": [
+          "本机定向通过。",
+          "最终 SHA 完整 R9 与远端 CI：待执行，以回执为准。"
+        ]
+      }
+    },
+    {
+      "declaration_id": "decl-provider-reload-roles",
+      "g1": {
+        "necessity": "生产事实：操作者经 Web 改 LFL_MODEL_ROLES 后 reload_registry 只换 registry 对象，角色映射滞留启动快照——router 原未配置即此因。统一 Web reload 与 refresh_config 工具语义（重读 env 角色源），消除需重启的运维缺口。"
+      },
+      "g2": {
+        "authority_owner": "web-api 子系统；角色替换复用 pool.replace_model_roles 既有校验。",
+        "relationship": "reuse",
+        "non_duplication": "调用 pool 既有 replace_model_roles（与 refresh_config 同一校验路径），不另写角色解析。"
+      },
+      "g3": {
+        "model_evidence": [
+          "代码路径：_reload_registry_locked → load_settings 重读 → replace_model_roles（差异时）；源不可读/校验失败降级告警不回滚。"
+        ],
+        "recovery_or_reason": "角色重读失败只保留旧映射（registry 仍生效），可见告警；不会出现半更新状态。"
+      },
+      "g4": {
+        "rollback": "git revert 恢复 reload 原行为。",
+        "verification": [
+          "本机 ruff/定向通过。",
+          "最终 SHA 完整 R9 与远端 CI：待执行，以回执为准。"
+        ]
+      }
+    },
+    {
+      "declaration_id": "decl-plan-followup",
+      "g1": {
+        "necessity": "生产事实：已确认任务图子任务结束但证据未验收时 settle 仅 hold——owner 不知晓验收缺口，交付停滞。需同一子 Goal 的有界幂等证据驱动跟进（用户定义契约：禁盲目重放/副作用/取消撤销自动重试，审批不当执行权限）。"
+      },
+      "g2": {
+        "authority_owner": "web-api 子系统；跟进消息走既有 HumanTurnQueue.enqueue_once 幂等通道（独立 operation id）。",
+        "relationship": "reuse",
+        "non_duplication": "复用 QueueServerFallback 巡查与 enqueue_once 去重，不新增线程/账本/调度器。"
+      },
+      "g3": {
+        "model_evidence": [
+          "tests/unit/test_plan_dispatch.py corrupt 证据用例断言更新为 followup_sent（跟进送达）且依赖不放行（waiting_dependencies 保持）。"
+        ],
+        "recovery_or_reason": "跟进消息本身无副作用；误发仅多一条提醒（幂等去重），漏发由巡查下一轮补。"
+      },
+      "g4": {
+        "rollback": "git revert 恢复 complete-未验收仅 hold 的原行为。",
+        "verification": [
+          "本机定向通过。",
+          "最终 SHA 完整 R9 与远端 CI：待执行，以回执为准。"
+        ]
+      }
+    }
+  ]
+}

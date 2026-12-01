@@ -219,7 +219,8 @@ def test_corrupt_task_ledger_does_not_release_dependency(env):
     with path.open("a") as f:
         f.write("{broken\n")
     result=settle_plan(engine,queue,parent,lambda sid:None)
-    assert result["tasks"][0]["state"]=="hold"
+    # T1 已结束但证据损坏（未验收）→ 有界幂等验收跟进（P0-C）；不释放依赖。
+    assert result["tasks"][0]["state"]=="followup_sent"
     assert result["tasks"][1]["state"]=="waiting_dependencies"
 
 

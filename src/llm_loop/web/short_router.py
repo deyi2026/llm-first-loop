@@ -1,7 +1,13 @@
-"""Bounded, tool-free Super-Agent planning; never a task or approval writer."""
+"""Bounded, tool-free Super-Agent planning; never a task or approval writer.
+
+总预算可配置（LFL_ROUTER_BUDGET_S，秒）且在候选间等分：为合规替补保留预算；
+仅预算耗尽/非法计划不可恢复——超时（预算切片内）的候选允许换下一候选重试，
+迟到的计划一律丢弃（完成时间晚于总预算即不接受）。
+"""
 from __future__ import annotations
 
 import json
+import os
 import time
 from collections.abc import Generator
 from dataclasses import replace
@@ -15,7 +21,7 @@ MAX_TASKS = 8
 MAX_SESSIONS = 8
 MAX_OBJECTIVE = 4000
 MAX_OUTPUT_TOKENS = 2048
-BUDGET_S = 15.0
+BUDGET_S = float(os.environ.get("LFL_ROUTER_BUDGET_S", "") or 15.0)
 MAX_ATTEMPTS = 2
 _slots = BoundedSemaphore(1)
 
@@ -121,6 +127,8 @@ def plan_goal(pool: Any, objective: str, sessions: list[tuple[str, str]]) -> dic
         candidates = pool.role_client_snapshot("router")
         if not candidates:
             raise RouterError("router_role_unconfigured")
+        # 候选间等分总预算：为合规替补保留预算，首候选超时不吃掉全部时间。
+        per_attempt = max(1.0, BUDGET_S / max(1, len(candidates[:MAX_ATTEMPTS])))
         aliases = {f"S{i}": sid for i, (sid, _) in enumerate(sessions, 1)}
         messages = [{"role": "system", "content": _SYSTEM}, {"role": "user", "content": json.dumps({
             "objective": objective, "sessions": [{"alias": f"S{i}", "label": label[:120]} for i, (_, label) in enumerate(sessions, 1)]}, ensure_ascii=False)}]
@@ -131,7 +139,7 @@ def plan_goal(pool: Any, objective: str, sessions: list[tuple[str, str]]) -> dic
             attempt_start = time.monotonic()
             fact: dict[str, Any] = {"requested_model": ref}
             try:
-                response = _call(client, messages, remaining)
+                response = _call(client, messages, min(remaining, per_attempt))
                 fact.update(observed_model=response.observed_model or None, provider=response.provider,
                             prompt_tokens=response.prompt_tokens or None, completion_tokens=response.completion_tokens or None)
                 if time.monotonic() - start > BUDGET_S:
@@ -145,7 +153,12 @@ def plan_goal(pool: Any, objective: str, sessions: list[tuple[str, str]]) -> dic
             except RouterError as exc:
                 fact["result"] = exc.code
                 attempts.append({**fact, "elapsed_ms": round((time.monotonic()-attempt_start)*1000)})
-                raise RouterError(exc.code, attempts) from exc
+                if exc.code == "invalid_plan":
+                    raise RouterError(exc.code, attempts) from exc  # 非法计划不换候选重试
+                if exc.code == "router_budget_exceeded" and time.monotonic() - start >= BUDGET_S:
+                    raise RouterError(exc.code, attempts) from exc  # 总预算耗尽才终止
+                # 切片内超时：仍有剩余预算 → 换下一候选（替补保留份额）
+                continue
             except (LLMHTTPError, LLMNetworkError, LLMTimeoutError) as exc:
                 fact.update(result="provider_error", error_type=type(exc).__name__, status_code=getattr(exc,"status_code",None), provider_code=getattr(exc,"provider_code",None))
                 attempts.append({**fact, "elapsed_ms": round((time.monotonic()-attempt_start)*1000)})

@@ -21,6 +21,7 @@ import contextlib
 import copy
 import hashlib
 import json
+import logging
 import os
 import re
 import tempfile
@@ -32,6 +33,8 @@ from typing import Any
 
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 _SECRET_ENV_SUFFIXES = ("_API_KEY", "_TOKEN", "_SECRET")
+
+logger = logging.getLogger(__name__)
 
 
 class ProviderAdminError(RuntimeError):
@@ -929,6 +932,21 @@ def _reload_registry_locked(engine: Any) -> dict[str, Any]:
         raise ProviderAdminError(
             "provider_reload_failed", f"Registry 重载失败：{type(exc).__name__}", status_code=500
         ) from exc
+    # 统一热重载（与 refresh_config 工具同语义）：registry 就绪后重读环境中的
+    # LFL_MODEL_ROLES，角色映射跟随 registry 更新而无需重启。角色源不可读或
+    # 替换校验失败只降级为告警，不影响已成功的 registry 重载。
+    fresh_roles_raw = ""
+    try:
+        from llm_loop.config import load_settings
+
+        fresh_roles_raw = str(load_settings().model_roles_raw or "").strip()
+    except Exception as exc:  # noqa: BLE001 — 配置源不可读时保守保留现有映射
+        logger.warning("provider_reload: role config re-read failed (%s)", type(exc).__name__)
+    if fresh_roles_raw and fresh_roles_raw != str(getattr(pool, "model_roles_raw", "") or ""):
+        try:
+            pool.replace_model_roles(fresh_roles_raw)
+        except Exception as exc:  # noqa: BLE001 — 角色校验失败不回滚已生效的 registry
+            logger.warning("provider_reload: role remap skipped (%s: %s)", type(exc).__name__, exc)
     return snapshot(engine)
 
 

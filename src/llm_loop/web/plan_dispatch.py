@@ -117,6 +117,35 @@ def _enqueue(queue: Any, sid: str, operation_id: str, message: str, poke: Any) -
             "queue_id":item.get("queue_id"), "queue_status":item.get("status"), "duplicate":outcome["duplicate"]}
 
 
+def _followup_message(parent: dict, child: dict, task: dict) -> str:
+    """证据驱动验收跟进：只指出验收缺口与合规动作。
+
+    不含原始指令（禁止盲目重放）、不含任何新授权（不得执行副作用/不得撤销
+    或取消既有审批）；owner 在原授权内核对证据并如实 task_update 或 blocked。
+    """
+    return json.dumps({"kind":"plan_followup", "parent_goal_id":parent["id"], "goal_id":child["id"],
+        "task":{"id":task["id"], "title":task["title"]},
+        "followup":"该子 Goal 已结束但验收未通过：核对 evidence_refs 是否真实达标，"
+        "补齐后 task_update done；确实无法达标则如实 blocked 并写明原因。"
+        "本消息是验收跟进，不含新授权：不得重放原始指令、不得执行新的副作用、"
+        "不得撤销或取消已有审批。"}, ensure_ascii=False, sort_keys=True)
+
+
+def _enqueue_followup(queue: Any, sid: str, gid: str, parent: dict, child: dict, task: dict, poke: Any) -> dict:
+    """同一子 Goal 的跟进幂等键固定：每轮巡查至多触发一次，重复到达被去重。"""
+    outcome = queue.enqueue_once(sid, _followup_message(parent, child, task),
+                                 origin=ORIGIN+"_followup", origin_operation_id=f"{gid}:followup")
+    if outcome["conflict"]:
+        return {"state":"hold", "reason":"followup_queue_conflict"}
+    item = outcome["item"]
+    if not outcome["duplicate"]:
+        poke(sid)
+    state = "followup_sent" if not outcome["duplicate"] else "followup_deduped"
+    if item.get("status") in {"failed","cancelled","canceled"}:
+        state = "hold"
+    return {"state":state, "queue_id":item.get("queue_id"), "duplicate":outcome["duplicate"]}
+
+
 def settle_plan(engine: Any, queue: Any, parent: dict, poke: Any, *, budget: int = DISPATCH_BATCH) -> dict:
     """Caller holds workspace_snapshot and has checked the existing admission barrier."""
     binding = parent.get("dispatch_binding") or {}
@@ -177,6 +206,11 @@ def settle_plan(engine: Any, queue: Any, parent: dict, poke: Any, *, budget: int
                 continue
         if not child_matches(parent,child,task):
             row.update(state="hold",reason="child_binding_conflict")
+            continue
+        if child.get("status") == "complete":
+            # Run 已结束但未验收（verified 分支已在上方接管通过项）：证据缺口 →
+            # 有界幂等跟进（固定 op-id 去重，非原指令重放、无新授权）。
+            row.update(_enqueue_followup(queue,sid,gid,parent,child,task,poke))
             continue
         if child.get("status") != "active" or active.get(sid,{}).get("id") != gid:
             row.update(state="hold",reason="child_not_active_or_unverified")

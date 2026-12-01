@@ -128,7 +128,7 @@ def test_bounded_client_isolated_transport(monkeypatch):
 
 
 def test_late_response_not_accepted(monkeypatch):
-    times=iter([0,0,0,16,16])
+    times=iter([0,0,0,16,16,16,16])
     monkeypatch.setattr(sr.time,"monotonic",lambda:next(times))
     monkeypatch.setattr(sr,"_call",lambda *a:LLMResponse(content=raw(task()),tool_calls=[]))
     with pytest.raises(sr.RouterError,match="router_budget_exceeded"):
