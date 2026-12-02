@@ -326,3 +326,53 @@ def test_parent_and_child_429_recover_without_cancelling_active_child(
     assert len(handles) == 1 and handles[0].state == "completed"
     assert not handles[0].cancel_requested
     assert current_model_fallback_allowed.get() is False
+
+
+def test_spawn_inherits_actual_route_not_stale_planned_label(
+    build_test_engine, fake_settings, monkeypatch,
+):
+    """A hot route can differ from planning; spawn must inherit the actual canonical route."""
+    import re
+
+    from llm_loop.core.message import ToolCall
+    from llm_loop.core.run_context import current_model_label
+
+    engine, primary = build_test_engine([])
+    backup, _ = _wire_fallback_pool(engine, primary, fake_settings, monkeypatch)
+    engine.llm_pool.set_default_model("fb/fb-model")
+    monkeypatch.setattr(engine, "_planned_model_label", lambda *args, **kwargs: "fake-model")
+    runner = engine.registry.get("spawn_subagent")._runner
+    child = FakeLLM([LLMResponse(content="canonical-child-ok", tool_calls=[], provider="fake")])
+    resolved = []
+
+    def resolve(ref):
+        resolved.append(ref)
+        if ref != "fb/fb-model":
+            raise ValueError("ambiguous inherited model")
+        return child
+
+    runner._llm_resolver = resolve
+
+    def await_child(calls):
+        tool_contents = [m.get("content", "") for m in calls[-1]["messages"] if m.get("role") == "tool"]
+        receipts = [content for content in tool_contents if "child_id=" in str(content)]
+        assert receipts, (resolved, tool_contents)
+        match = re.search(r"child_id=(subagent_[0-9a-f]+)", receipts[0])
+        assert match
+        return LLMResponse(content="", tool_calls=[ToolCall(id="await-canonical", name="subagent_result",
+                           arguments={"child_id": match.group(1), "wait_seconds": 3})], provider="fake")
+
+    backup._responses = [
+        LLMResponse(content="", tool_calls=[ToolCall(id="spawn-canonical", name="spawn_subagent",
+                    arguments={"task": "bounded read-only check"})], provider="fake"),
+        await_child,
+        LLMResponse(content="parent-canonical-ok", tool_calls=[], provider="fake"),
+    ]
+    sid = engine.session.create()
+    result = engine.run(sid, "check canonical inheritance")
+    assert result.final_answer == "parent-canonical-ok"
+    assert resolved == ["fb/fb-model"]
+    with runner._children_guard:
+        handles = [h for h in runner._handles.values() if h.parent_id == sid]
+    assert len(handles) == 1 and handles[0].state == "completed"
+    assert current_model_label.get() == ""

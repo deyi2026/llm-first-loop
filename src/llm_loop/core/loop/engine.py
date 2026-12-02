@@ -1203,6 +1203,9 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
             _plan = self._attempt_executor.plan(model, sess, _planning_registry)
             planned_label = _plan.planned_label
             effective_budget = _plan.effective_budget
+            # Planning sets a budget estimate in context; restore the actual route
+            # before any provider/tool dispatch (notably spawn_subagent inheritance).
+            self._set_model_label_ctx(model_used)
             # P0 压缩风暴熔断（2026-08-25 规格）: 冻结期超安全水位 → context_pressure
             # （实现在 _BuildMixin._breaker_pressure_block——engine 只接线）
             _pressure_block = self._breaker_pressure_block(sess, effective_budget, planned_label)

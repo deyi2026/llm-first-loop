@@ -11,6 +11,7 @@ from __future__ import annotations
 import pytest
 
 from llm_loop.llm.client import LLMClient
+from llm_loop.llm.pool import ModelClientPool
 from llm_loop.llm.providers import ModelSpec, ProviderRegistry, ProviderSpec
 from tests.unit.test_model_attribution import _FakeLLMClient, _make_engine, _make_pool, _settings
 
@@ -124,6 +125,7 @@ def test_routing_default_path_and_stale_override_fallback_use_live_default(
     assert decision1.model_used == "aux/aux-model"
     assert decision1.llm_client.model == "aux-model"
     assert decision1.llm_client is not default
+    assert engine._routing._planned_model_label(None, sess) == "aux/aux-model"  # noqa: SLF001
 
     # 会话 override 失效（模型已被删）→ 回退 live 默认，而非冻结启动 client。
     stale = engine.session.create()
@@ -132,3 +134,22 @@ def test_routing_default_path_and_stale_override_fallback_use_live_default(
     decision2 = engine._routing._route_model(None, stale_sess)  # noqa: SLF001
     assert decision2.model_used == "aux/aux-model"
     assert decision2.llm_client is decision1.llm_client
+
+
+def test_startup_default_label_preserves_known_provider_for_duplicate_model(tmp_path) -> None:
+    """A provider-qualified startup client must not be reduced to an ambiguous bare model."""
+    settings = _settings(tmp_path)
+    default = _FakeLLMClient("same-model")
+    default.provider = "minimax"
+    registry = ProviderRegistry(providers={
+        pid: ProviderSpec(id=pid, base_url="https://example.invalid/v1", api_key_env="",
+                          models={"same-model": ModelSpec(context=131_072)}, default_model="same-model")
+        for pid in ("minimax", "minimax-review")
+    })
+    pool = ModelClientPool(registry=registry, default_client=default, model_fallbacks_raw="")
+    engine = _make_engine(tmp_path, pool, settings)
+    sess = engine.session.load(engine.session.create())
+    assert engine._routing._planned_model_label(None, sess) == "minimax/same-model"  # noqa: SLF001
+    decision = engine._routing._route_model(None, sess)  # noqa: SLF001
+    assert decision.model_used == "minimax/same-model"
+    assert decision.llm_client is default

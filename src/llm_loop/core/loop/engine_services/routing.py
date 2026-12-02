@@ -343,6 +343,16 @@ class RoutingService:
                 registry = registry_snapshot or self._pool_registry_snapshot()
                 if registry is None:
                     return model
+                # The startup client already carries its provider identity. Prefer it
+                # over re-resolving a bare model that may exist under several providers.
+                provider = str(getattr(self._host.llm, "provider", "") or "").strip()
+                if provider:
+                    qualified = model if model.startswith(provider + "/") else f"{provider}/{model}"
+                    try:
+                        pid, mid = registry.resolve(qualified)
+                        return f"{pid}/{mid}"
+                    except ValueError:
+                        pass  # Legacy/duck clients may not expose a registry provider.
                 pid, mid = registry.resolve(model)
                 return f"{pid}/{mid}"
             except ValueError as exc:  # fail-open：模型标签 resolve 失败回退裸名
@@ -456,6 +466,11 @@ class RoutingService:
                 return f"{pid}/{mid}"
             except ValueError:
                 return sess.model_override
+        # Match the actual default route, including a provider-qualified hot switch.
+        live_getter = getattr(self._host.llm_pool, "live_default_ref", None)
+        live_ref = str(live_getter() or "") if callable(live_getter) else ""
+        if live_ref:
+            return live_ref
         if registry_snapshot is None:
             return self._default_model_label()
         return self._default_model_label(registry_snapshot=registry_snapshot)
