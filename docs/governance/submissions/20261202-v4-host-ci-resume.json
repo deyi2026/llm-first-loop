@@ -1,0 +1,112 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261202-v4-host-ci-resume",
+  "summary": "Extend existing approval wake to actual signed Host grant and exact issued verify receipt; fairly scan bounded CI waits.",
+  "components": [
+    {
+      "component_id": "host-approval-resume",
+      "paths": [
+        "src/llm_loop/tools/escalation.py",
+        "src/llm_loop/tools/builtin/host_access.py",
+        "src/llm_loop/introspection/host_verify_issuer.py",
+        "src/llm_loop/web/human_turn_queue.py",
+        "tests/unit/test_approval_resume.py",
+        "tests/unit/test_host_verify_issuer.py"
+      ],
+      "control_machinery": true,
+      "declaration_id": "decl-host-approval-resume",
+      "owning_subsystem": "existing EscalationStore, Host grant and verify issuer, HumanTurnQueue",
+      "disposition": "modify",
+      "evidence": [
+        "sess-94892-1899 actual signed grant and verify issuance, claim, revocation/missing receipt and dedup tests; 237 passed/1 skipped."
+      ],
+      "verification_level": "focused positive and negative authority/queue regression",
+      "model_evidence_veto_recovery_exit": "Wake only, no consume or mint authority; signed binding and existing validity checks; execution/merge rechecks actual candidate.",
+      "rollback_route": "Revert narrow delta; retain existing queue and signed history."
+    },
+    {
+      "component_id": "ci-fairness",
+      "paths": [
+        "src/llm_loop/web/coordinator_ci.py",
+        "src/llm_loop/web/queue_recovery.py",
+        "tests/web/test_light_coordinator_live.py"
+      ],
+      "control_machinery": true,
+      "declaration_id": "decl-ci-fairness",
+      "owning_subsystem": "existing QueueServerFallback and JobRegistry",
+      "disposition": "modify",
+      "evidence": [
+        "sess-94892-1899 bounded 18-item rotation, malformed item isolation, actual job terminal/restart tests."
+      ],
+      "verification_level": "bounded scan and durable job integration",
+      "model_evidence_veto_recovery_exit": "Cursor is only a volatile scan hint; no new remote polls; queue receipts retain authority and dedup.",
+      "rollback_route": "Revert narrow delta; retain existing queue and signed history."
+    },
+    {
+      "component_id": "host-ci-resume-design",
+      "paths": [
+        "docs/design/DESIGN-20261202-local-first-delivery-task-center-v4.1.md",
+        "docs/governance/submissions/20261202-v4-host-ci-resume.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "existing V4 design and A.5 metadata",
+      "disposition": "modify",
+      "evidence": [
+        "Actual focused receipts."
+      ],
+      "verification_level": "mechanical coverage",
+      "model_evidence_veto_recovery_exit": "No deployment or cross-process authority claim.",
+      "rollback_route": "Revert candidate documentation."
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "decl-host-approval-resume",
+      "g1": {
+        "necessity": "Host grants and verify receipts do not have command token expiry; actual deferred tools must register and revalidate kind-specific evidence."
+      },
+      "g2": {
+        "authority_owner": "existing EscalationStore, Host grant and verify issuer, HumanTurnQueue",
+        "relationship": "reuse",
+        "non_duplication": "No new global lock, approval, queue, ledger, scheduler or execution authority."
+      },
+      "g3": {
+        "model_evidence": [
+          "sess-94892-1899 actual signed grant and verify issuance, claim, revocation/missing receipt and dedup tests; 237 passed/1 skipped.",
+          "sess-94892-1904 Pyright 0 errors/warnings."
+        ],
+        "recovery_or_reason": "Wake only, no consume or mint authority; signed binding and existing validity checks; execution/merge rechecks actual candidate."
+      },
+      "g4": {
+        "rollback": "Revert narrow delta; retain original signed records.",
+        "verification": [
+          "Final combined independent review/full R9 and actual deployed task-center acceptance."
+        ]
+      }
+    },
+    {
+      "declaration_id": "decl-ci-fairness",
+      "g1": {
+        "necessity": "Fixed first page of 16 running CI waits starves later terminal jobs."
+      },
+      "g2": {
+        "authority_owner": "existing QueueServerFallback and JobRegistry",
+        "relationship": "reuse",
+        "non_duplication": "No new global lock, approval, queue, ledger, scheduler or execution authority."
+      },
+      "g3": {
+        "model_evidence": [
+          "sess-94892-1899 bounded 18-item rotation, malformed item isolation, actual job terminal/restart tests.",
+          "sess-94892-1904 Pyright 0 errors/warnings."
+        ],
+        "recovery_or_reason": "Cursor is only a volatile scan hint; no new remote polls; queue receipts retain authority and dedup."
+      },
+      "g4": {
+        "rollback": "Revert narrow delta; retain original signed records.",
+        "verification": [
+          "Final combined independent review/full R9 and actual deployed task-center acceptance."
+        ]
+      }
+    }
+  ]
+}

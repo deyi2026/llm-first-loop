@@ -7,6 +7,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from llm_loop.core.run_context import (
     current_run_generation,
     current_session_id,
@@ -239,3 +241,45 @@ def test_pending_request_dedup_does_not_cross_workspace(tmp_path):
     with _owner_context(tmp_path / "other-workspace"):
         c = store.create(tool_name="execute_command", command="true", justification="j", session_id="owner-1")
         assert c["id"] != a["id"]
+
+
+@pytest.mark.parametrize("revoke", [False, True])
+def test_real_host_request_deferred_wake_and_revocation(tmp_path, isolated_data_dir, revoke):
+    from llm_loop.tools.builtin.host_access import HostAccessRequestTool
+    from llm_loop.tools.escalation import HostCapabilityGrantStore, host_grant_store_home
+
+    store = _store(tmp_path)
+    _goal(tmp_path)
+    target = (tmp_path / "target.txt").resolve()
+    target.write_text("original")
+    with _owner_context(tmp_path):
+        result = HostAccessRequestTool(store).execute(path=str(target), operation="read",
+            command=f"cat {target}", justification="Read the precise file for the active goal", wait_seconds=0)
+    assert "已登记原 Goal 的审批接续" in result.content
+    rec = store.list()[0]
+    rid = rec["id"]
+    hr = rec["host_request"]
+    grants = HostCapabilityGrantStore(host_grant_store_home())
+    grant = grants.issue(tool_name="execute_command", canonical_path=str(target), operation="read",
+        requester_session_id="owner-1", ttl_s=60, approver_identity="web:session:unit",
+        request_binding={"request_id": rid, "command_sha256": hr["host_command_sha256"],
+                         "cwd": hr["host_cwd"], "file_sha256": hr["host_file_sha256"]})
+    approved, reason = store.decide(rid, "approved", decided_by="web:session:unit", channel="web_session",
+                                   host_grant_id=grant["grant_id"])
+    assert approved, reason
+    queue = _queue(tmp_path)
+    assert len(store.pending_resumes()) == 1
+    assert resume_enqueue_once(store, queue, store.get(rid), audit_dir=str(tmp_path / "audit")) == "enqueued"
+    assert resume_enqueue_once(store, queue, store.get(rid), audit_dir=str(tmp_path / "audit")) == "duplicate"
+    assert grants.peek(grant["grant_id"])["uses"] == 0
+    if not revoke:
+        claimed = queue.dispatch_claim("owner-1", claimed_by="server-fallback", expected_workspace_scope=str(tmp_path))
+        assert claimed and claimed["origin_operation_id"] == rid
+        assert grants.peek(grant["grant_id"])["uses"] == 0
+        return
+    grants.revoke(grant["grant_id"], revoked_by="test")
+    assert not store.pending_resumes()
+    human = queue.enqueue("owner-1", "continue other work")
+    assert queue.dispatch_claim("owner-1", claimed_by="server-fallback", expected_workspace_scope=str(tmp_path)) is None
+    assert queue.snapshot_items()[0]["status"] == "cancelled"
+    assert queue.dispatch_claim("owner-1", claimed_by="server-fallback", expected_workspace_scope=str(tmp_path))["queue_id"] == human["queue_id"]

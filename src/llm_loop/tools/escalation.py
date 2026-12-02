@@ -436,7 +436,7 @@ class EscalationStore:
         return {"status": "pending", "command_sha256": sha, "session_id": session_id}
 
     def register_managed_wait(self, rid: str) -> bool:
-        """Bind a timed-out command wait to its real owner and original Goal.
+        """Bind a deferred approval to its real owner and original Goal.
 
         No model-supplied scope or authority. Pending/approved covers the race
         where the human decides just after the wait timed out. Legacy unbound
@@ -457,7 +457,8 @@ class EscalationStore:
             nonlocal bound
             for r in records:
                 if (r.get("id") != rid or r.get("_sig_unverified")
-                        or r.get("session_id") != sid or r.get("request_kind", "command") != "command"
+                        or r.get("session_id") != sid
+                        or r.get("request_kind", "command") not in ("command", "host_grant", "verify_receipt")
                         or r.get("status") not in ("pending", "approved")
                         or r.get("origin_goal_id") != goal_id
                         or r.get("origin_goal_generation") != generation
@@ -476,9 +477,9 @@ class EscalationStore:
         return bound
 
     def pending_resumes(self, *, now_epoch: float | None = None) -> list[dict]:
-        """Signed, live command-wait candidates; no grant or token consumption."""
+        """Signed, live approval candidates; no grant or token consumption."""
         now = time.time() if now_epoch is None else now_epoch
-        return [r for r in self._load() if r.get("session_id") and approval_resume_active(r, now_epoch=now)]
+        return [r for r in self._load() if r.get("session_id") and approval_resume_active(r, now_epoch=now, audit_dir=self._path.parent)]
 
     def get(self, rid: str) -> dict | None:
         for r in self._load():
@@ -1563,33 +1564,87 @@ def host_grant_store_home() -> Path:
     return ensure_grant_home_isolated(home)
 
 
-def approval_resume_active(rec: dict, *, now_epoch: float | None = None) -> bool:
-    """统一审批接续有效性判定（单一口径，resume 各处共用）。
+def _host_grant_resume_active(rec: dict) -> bool:
+    """Observe the existing signed grant; never consume or renew it."""
+    request = rec.get("host_request") or {}
+    gid = str(rec.get("host_grant_id") or "")
+    if not gid or not isinstance(request, dict):
+        return False
+    try:
+        store = HostCapabilityGrantStore(host_grant_store_home())
+        grant = store.peek(gid)
+        binding = grant.get("request_binding") or {}
+        expected = {
+            "request_id": rec.get("id"),
+            "command_sha256": request.get("host_command_sha256"),
+            "cwd": request.get("host_cwd"),
+            "file_sha256": request.get("host_file_sha256"),
+        }
+        if (grant.get("_sig_unverified") or grant.get("status") != "approved"
+                or not all(expected.values()) or binding != expected
+                or request.get("host_session_id") != rec.get("session_id")
+                or int(grant.get("uses", 0)) >= int(grant.get("max_uses", 0))):
+            return False
+        # Same scope/expiry predicate as check/consume, on the signed snapshot.
+        # No audit writes on a polling read. Execution still rechecks everything.
+        ok, _ = store._scope_decision(
+            grant, tool_name=str(rec.get("tool_name") or ""),
+            canonical_path=str(request.get("host_canonical_path") or ""),
+            operation=str(request.get("host_operation") or ""),
+            requester_session_id=str(rec.get("session_id") or ""),
+        )
+        return ok
+    except (HostGrantError, OSError, ValueError, TypeError, OverflowError):
+        return False
 
-    全部满足才视为有效：跨重启签名可核（_sig_unverified 排除）、status
-    approved、令牌未消费、含受管等待登记（origin_goal_id 来源快照）、令牌
-    未真实过期（token_expires_at epoch 比较——绝不字符串字典序比较）。
-    """
+
+def _verify_receipt_resume_active(rec: dict, audit_dir: str | Path | None) -> bool:
+    """Observe the exact issued receipt, using the existing merge validity check."""
+    from llm_loop.introspection.merge_queue import check_verify_covers_base, load_receipts
+
+    request = rec.get("host_request") or {}
+    ref = str(rec.get("verify_receipt_id") or "")
+    if not audit_dir or not ref or not isinstance(request, dict):
+        return False
+    if not all(request.get(k) for k in ("host_lane_id", "host_base_sha", "host_head_sha", "host_review_sha256", "host_reviewer_model")):
+        return False
+    receipts = load_receipts(Path(audit_dir) / "verify_receipts.jsonl")
+    row = receipts.get(ref) or {}
+    evidence = str(row.get("evidence") or "")
+    suffix = f":{request['host_review_sha256']}:request:{rec.get('id')}:approver:{rec.get('decided_by')}"
+    if (not evidence.startswith(("host-review:", "host-code-review-reuse:"))
+            or not evidence.endswith(suffix)
+            or row.get("reviewer") != request.get("host_reviewer_model")
+            or str(row.get("scope") or "") != str(request.get("host_scope") or "")):
+        return False
+    entry = {"verify_ref": ref, "lane_id": request["host_lane_id"],
+             "base_main_sha": request["host_base_sha"], "head_sha": request["host_head_sha"]}
+    return check_verify_covers_base(entry, receipts).get("verdict") == "pass"
+
+
+def approval_resume_active(rec: dict, *, now_epoch: float | None = None,
+                           audit_dir: str | Path | None = None) -> bool:
+    """One wake-hint validity predicate; each approval kind retains its own authority."""
     if not rec or rec.get("_sig_unverified"):
         return False
     wait = rec.get("managed_wait") or {}
-    if (rec.get("request_kind", "command") != "command"
-            or not all(wait.get(k) for k in ("goal_id", "generation", "workspace"))
+    if (not all(wait.get(k) for k in ("goal_id", "generation", "workspace"))
             or rec.get("origin_goal_id") != wait.get("goal_id")
             or rec.get("origin_goal_generation") != wait.get("generation")
             or rec.get("origin_workspace") != wait.get("workspace")):
-        return False  # no complete managed command-wait binding
+        return False
     if rec.get("status") != "approved" or rec.get("consumed_at"):
         return False
-    expires = str(rec.get("token_expires_at") or "")
-    try:
-        from datetime import datetime
-
-        expires_epoch = datetime.fromisoformat(expires).timestamp() if expires else 0.0
-    except (ValueError, TypeError):
+    kind = rec.get("request_kind", "command")
+    if kind == "host_grant":
+        return _host_grant_resume_active(rec)
+    if kind == "verify_receipt":
+        return _verify_receipt_resume_active(rec, audit_dir)
+    if kind != "command":
         return False
+    expires = _parse_ts(str(rec.get("token_expires_at") or ""))
     now = time.time() if now_epoch is None else now_epoch
-    return expires_epoch > now
+    return expires is not None and expires.timestamp() > now
 
 
 def resume_enqueue_once(store: EscalationStore, queue: Any, rec: dict, *, audit_dir: str) -> str:
@@ -1610,7 +1665,7 @@ def resume_enqueue_once(store: EscalationStore, queue: Any, rec: dict, *, audit_
     rid = str(rec.get("id") or "")
     sid = str(rec.get("session_id") or "")
     rec_full = store.get(rid)
-    if rec_full is None or not approval_resume_active(rec_full) or rec_full.get("session_id") != sid:
+    if rec_full is None or not approval_resume_active(rec_full, audit_dir=audit_dir) or rec_full.get("session_id") != sid:
         return "held:not_managed_or_expired"
     # Store.get retains signed managed_wait fields and projects token expiry.
     wait = rec_full.get("managed_wait") or {}

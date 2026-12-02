@@ -86,7 +86,7 @@ def _escalation_resume_claim_gate(audit_dir: str, head: dict) -> str:
     rid = str(head.get("origin_operation_id") or "")
     store = EscalationStore(str(Path(audit_dir) / "escalation_requests.json"))
     rec = store.get(rid)
-    if rec is None or not approval_resume_active(rec):
+    if rec is None or not approval_resume_active(rec, audit_dir=audit_dir):
         return "escalation_resume_expired_or_unbound"
     wait = rec.get("managed_wait") or {}
     bound_goal = str(wait.get("goal_id") or "")

@@ -1070,7 +1070,7 @@ def test_real_ci_auto_registration_terminal_restart_and_revocation(tmp_path, bui
     fallback = QueueServerFallback(engine, reloaded, min_age_s=0)
     snap = restarted.snapshot(item["registered_ci_wait"]["job_id"], session_id=item["session_id"])
     assert snap and not snap["local_handle"] and snap["origin_operation_id"] == "real-ci-wait"
-    assert settle_pending_ci(reloaded, restarted, str(tmp_path / "wrong")) == []
+    assert settle_pending_ci(reloaded, restarted, str(tmp_path / "wrong"))[0] == []
     # Disabled role must not create an automatic continuation.
     settings = engine.settings
     engine.settings = dataclasses.replace(settings, coordinator_light_role="disabled")
@@ -1100,13 +1100,13 @@ def test_real_ci_red_and_hold_resume_only_original_owner(tmp_path, build_test_en
 
     _, queue, _, engine, events, item = _run_ci_card(tmp_path, build_test_engine, monkeypatch, code)
     restarted = JobRegistry(event_store=events)
-    assert settle_pending_ci(queue, restarted, engine.workspace_root) == [item["session_id"]]
+    assert settle_pending_ci(queue, restarted, engine.workspace_root)[0] == [item["session_id"]]
     rows = [row for row in queue.snapshot_items() if row.get("origin") == "coordinator_light_resume"]
     assert len(rows) == 1 and rows[0]["session_id"] == item["session_id"]
     msg = json.loads(rows[0]["message"])
     assert msg["exit_code"] == code and msg["merge_authorized"] is False
     assert msg["observation"] == ("terminal_observation" if code == 1 else "hold")
-    assert settle_pending_ci(queue, restarted, engine.workspace_root) == []
+    assert settle_pending_ci(queue, restarted, engine.workspace_root)[0] == []
 
 
 @pytest.mark.parametrize(
@@ -1190,3 +1190,30 @@ def test_ci_registration_refuses_wrong_command_scope_and_duplicate(tmp_path):
     assert queue.pending_ci_waits() == []
     assert queue.mark_resumed_once(qid, "job-real", expected_generation="actual",
                                    continuation_message="must not enqueue", require_ci_registration=True)["conflict"]
+
+
+def test_ci_bounded_scan_rotates_past_running_first_page(monkeypatch):
+    from types import SimpleNamespace
+
+    from llm_loop.web import coordinator_ci
+
+    items = [{"queue_id": f"q_{i:02}", "session_id": f"s{i}", "workspace_scope": "/repo"} for i in range(18)]
+    queue = SimpleNamespace(pending_ci_waits=lambda: list(items), same_workspace_scope=lambda a, b: a == b)
+    seen = []
+
+    def settle(_queue, item, _registry, _scope):
+        seen.append(item["queue_id"])
+        if item["queue_id"] == "q_16":
+            raise ValueError("malformed wait observation")
+        return {"marked": item["queue_id"] == "q_17"}
+
+    monkeypatch.setattr(coordinator_ci, "settle_ci_wait", settle)
+    owners, cursor = coordinator_ci.settle_pending_ci(queue, None, "/repo")
+    assert owners == [] and len(seen) == 16 and cursor == "q_15"
+    owners, cursor = coordinator_ci.settle_pending_ci(queue, None, "/repo", cursor=cursor)
+    assert owners == ["s17"] and len(seen) == 32
+    # Removal of the cursor item does not reset the scan to the first page.
+    items[:] = [it for it in items if it["queue_id"] != cursor]
+    before = len(seen)
+    coordinator_ci.settle_pending_ci(queue, None, "/repo", cursor=cursor, limit=1)
+    assert len(seen) == before + 1 and seen[-1] > cursor

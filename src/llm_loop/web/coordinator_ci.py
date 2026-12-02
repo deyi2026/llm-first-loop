@@ -8,10 +8,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import time
 from collections.abc import Callable
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 _SHA = re.compile(r"[0-9a-f]{40}")
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
@@ -112,13 +115,27 @@ def settle_ci_wait(queue: Any, item: dict[str, Any], registry: Any, scope: str) 
     return {"state": "queued" if result.get("marked") else "hold", **result}
 
 
-def settle_pending_ci(queue: Any, registry: Any, scope: str, *, limit: int = 16) -> list[str]:
-    """Bounded reuse of the existing fallback tick; no new thread or remote poll."""
+def settle_pending_ci(queue: Any, registry: Any, scope: str, *, limit: int = 16,
+                      cursor: str = "") -> tuple[list[str], str]:
+    """Bounded round-robin on the existing fallback tick, no new polling.
+
+    A long-running first page must not starve later terminal jobs. The cursor
+    is only a scan hint; durable queue receipts still own all deduplication.
+    """
     owners: list[str] = []
-    items = [item for item in queue.pending_ci_waits() if scope and item.get("workspace_scope")
-             and queue.same_workspace_scope(scope, item["workspace_scope"])]
-    for item in items[:limit]:
-        result = settle_ci_wait(queue, item, registry, scope)
+    items = sorted((item for item in queue.pending_ci_waits() if scope and item.get("workspace_scope")
+                    and queue.same_workspace_scope(scope, item["workspace_scope"])),
+                   key=lambda item: str(item.get("queue_id") or ""))
+    if not items or limit <= 0:
+        return owners, ""
+    start = next((i for i, item in enumerate(items) if str(item.get("queue_id") or "") > cursor), 0)
+    batch = (items[start:] + items[:start])[:limit]
+    for item in batch:
+        try:
+            result = settle_ci_wait(queue, item, registry, scope)
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+            logger.warning("CI continuation observation failed for %s", item.get("queue_id"), exc_info=True)
+            continue
         if result.get("marked"):
             owners.append(str(item["session_id"]))
-    return owners
+    return owners, str(batch[-1].get("queue_id") or "")

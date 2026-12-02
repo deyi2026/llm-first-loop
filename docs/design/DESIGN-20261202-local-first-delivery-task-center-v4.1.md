@@ -47,3 +47,11 @@ P1：现有 risk_audit shadow_only 尚非正式启用，另以真实风险分类
 实际代码排查：`register_managed_wait` 只有测试调用，正式 `escalation_wait` pending 超时没有登记；旧登记只允许 approved，且入队/claim 没有一致核对 workspace 和 Goal generation。现由原 owner 的真实 wait 超时登记，使用创建时签名覆盖的 Goal/generation/workspace，核对当前可信上下文与原申请，兼容超时与人工批准竞态。相同命令的 pending 去重也核对 kind/tool/原 Goal 及工作区；不跨区复用旧审批。入队在现有原子队列锁内核对预期 scope 并盖同一快照，claim 再核对签名、未消费、有效期、原 owner/Goal/generation/workspace；批准路由只在新入队时复用原 fallback 唤醒。无效的程序生成唤醒以 cancelled 终态保留原因，不占 FIFO 队首阻塞后续真实用户消息；不取消原审批、不重放命令、不签发或消费令牌。普通 command 才自动接续；host_grant、verify_receipt 不共享灾难令牌期限，仍需各自可信凭证有效性接线，跨进程签名不可核仍 fail closed，不能宣称所有审批/重启路径已实现。
 
 定向证据：`sess-94892-1853` 249 passed / 1 failed（新测试误读 decide 返回的脱敏 token 字段，实际消费须由 store.get 获取）；修正测试及收紧原始绑定后 `sess-94892-1857` 8 passed，`sess-94892-1862` 69 passed（含正式 wait 工具、跨区拒绝、同键幂等、已消费唤醒终态、跨区去重；与前组有重叠）；`sess-94892-1865` changed Python Pyright 0 errors/warnings；Ruff PASS。生产实机审批和 CI 仍需最终部署后验证。原冻结 `5838c83c8` 的 `job-fbd9990fd2c94563b5b5` 已真实 completed/exit0/state_durable=true，耗时约19m37s；仅保留该候选证据，未启动新全量测试。Gen480 四服务 PID 保持15031/15142/15402/15537。本批继续开发，不进入交付。
+
+### 5.4 Host 授权、合并凭证接续与 CI 巡查公平性
+
+复用原 EscalationStore/HumanTurnQueue/fallback，不新增授权、调度器、账本或全局锁。HostAccessRequestTool 在明确延后或等待超时登记；VerifyReceiptRequestTool 在待人工批准时登记；普通 wait 统一覆盖三类。原 Goal/generation/workspace 签名绑定不变。Host grant 唤醒只读实际 grant 签名、scope/期限、使用次数、撤销状态及精确 request/command/cwd/file hash 绑定，复用原 scope 判定；不消费或续期。verify receipt 唤醒只读实际账本，复用 `check_verify_covers_base`，核对签发证据中的 request/review/approver、reviewer、scope、base/head/lane 和 TTL；不是合并授权，实际 merge 仍须原 S0/Host 门。真实签发后队列幂等，claim 重验；撤销或缺失凭证取消无效提示，不阻塞后续用户消息。仍不可把跨进程无法验签的旧批准当作可用授权；真实文件版本/候选漂移仍由执行或合并门最终复验。
+
+CI fallback 原 `items[:16]` 会被长期 running 首批永久占据。复用原 tick，按稳定 queue_id 轮转，每轮至多16项；游标只是扫描提示，重启归零无权威影响；单条异常记录留日志，不阻塞其他真实终态。未增加远端请求、计时器、授权或持久状态。测试包含18项前16 pending、后项 terminal、异常项及游标记录移除，另保留真实 JobRegistry 重启/撤销/幂等回归。
+
+实际证据：`sess-94892-1890` 171 passed/1 skipped；`sess-94892-1897` 64 passed；最终合并定向 `sess-94892-1899` 237 passed/1 skipped（包含前两组，不重复计数），新增实际 HostAccessRequestTool + signed grant issue/revoke + queue claim、VerifyReceiptRequestTool + HostVerifyAuthority.issue + receipt 缺失/正常 claim。`sess-94892-1904` changed Python Pyright 0 errors/warnings；Ruff PASS。真实浏览器/跨服务/跨重启验收仍待最终部署；低中风险可信非阻断集成仍未启用，不把 shadow plan 或 wake hint 当作 merge PASS。当前 main 922d2cf6、Gen480 四服务 PID 不变，未启动新独审/R9/Push/部署。

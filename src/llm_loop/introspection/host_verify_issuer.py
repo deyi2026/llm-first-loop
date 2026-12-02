@@ -579,11 +579,13 @@ class VerifyReceiptRequestTool:
             )
         except (HostVerifyError, OSError, ValueError) as exc:
             return _result(self.name, f"[拒绝] {exc}", False)
+        managed = self.authority.escalation_store.register_managed_wait(str(rec["id"]))
         expires = str((rec.get("host_request") or {}).get("host_review_expires_at") or "")
         return _result(
             self.name,
             f"[待人工审批] request_id={rec['id']}；请在已登录 LFL Web 审批。"
             "批准后 escalation_wait 返回 verify_ref；不要用 host-grant 写 audit。"
+            + ("已登记原 Goal 的审批接续。" if managed else "")
             + (
                 f"审查有效期至 {expires}，请提醒人工在此前批准；过期后批准会签发失败"
                 "（申请转终态 failed），需重做 merge_review_start 后重新申请。"

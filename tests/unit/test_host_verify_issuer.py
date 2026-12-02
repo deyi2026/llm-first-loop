@@ -1081,3 +1081,40 @@ def test_local_validation_plan_rejects_dirty_or_stale_candidate(host):
     git(repo, "commit", "--allow-empty", "-m", "advance main")
     assert "lane_base_or_head_stale" in tool.execute(action="plan", lane_id=lane_id).content
     assert runner.started == {} and authority._reviews == {}
+
+
+@pytest.mark.parametrize("remove_receipt", [False, True])
+def test_real_verify_request_registers_and_wakes_only_for_issued_receipt(host, remove_receipt):
+    from llm_loop.core.run_context import current_workspace_root
+    from llm_loop.introspection.goal import GoalStore
+    from llm_loop.introspection.host_verify_issuer import VerifyReceiptRequestTool
+    from llm_loop.tools.escalation import resume_enqueue_once
+    from llm_loop.web.human_turn_queue import HumanTurnQueue
+
+    authority, _, store, lane_id, repo, audit = host
+    goals = GoalStore(audit)
+    goals.create("deliver verified candidate", "owner-session")
+    store._goal_identity_getter = goals.active_identity
+    tok = current_workspace_root.set(str(repo))
+    try:
+        out = authority.start_review(lane_id)
+        result = VerifyReceiptRequestTool(authority).execute(lane_id=lane_id, child_id=out["child_id"], scope="merge")
+        assert "已登记原 Goal 的审批接续" in result.content
+    finally:
+        current_workspace_root.reset(tok)
+    rec = store.list()[0]
+    approved, reason = human_decide(store, rec, authority)
+    assert approved, reason
+    queue = HumanTurnQueue(str(audit.parent), workspace_scope=str(repo))
+    assert len(store.pending_resumes()) == 1
+    assert resume_enqueue_once(store, queue, store.get(rec["id"]), audit_dir=str(audit)) == "enqueued"
+    assert resume_enqueue_once(store, queue, store.get(rec["id"]), audit_dir=str(audit)) == "duplicate"
+    if not remove_receipt:
+        claimed = queue.dispatch_claim("owner-session", claimed_by="server-fallback", expected_workspace_scope=str(repo))
+        assert claimed and claimed["origin_operation_id"] == rec["id"]
+        return
+    # Removing the receipt cannot authorize a wake or a merge.
+    (audit / "verify_receipts.jsonl").unlink()
+    assert not store.pending_resumes()
+    assert queue.dispatch_claim("owner-session", claimed_by="server-fallback", expected_workspace_scope=str(repo)) is None
+    assert queue.snapshot_items()[0]["status"] == "cancelled"
