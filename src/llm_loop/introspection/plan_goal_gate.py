@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 
 from llm_loop.introspection.goal import GoalStore
 from llm_loop.introspection.task_evidence import _refs_digest
@@ -11,6 +12,24 @@ from llm_loop.introspection.task_store import TaskStore
 # 跟进 attempt 上限（gate 是安全执行点；plan_dispatch/task_center_projection
 # 从本常量 import，防止多字面量漂移）。
 MAX_FOLLOWUP_ATTEMPTS = 3
+
+
+def followup_next_due(receipt: dict, attempt: int, delay_s: float) -> float | None:
+    """A new bounded evidence-only inquiry, never replay a terminal operation."""
+    if not 1 <= attempt < MAX_FOLLOWUP_ATTEMPTS:
+        return None
+    status = receipt.get("status")
+    if status != "completed" and not (
+        status == "failed" and receipt.get("run_reason") in {"transport", "llm_error"}
+    ):
+        return None
+    try:
+        terminal = float(receipt.get("terminal_at") or 0)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(terminal) or terminal <= 0:
+        return None
+    return terminal + delay_s * (2 ** min(attempt - 1, 3))
 
 
 def child_binding(parent: dict, task: dict) -> dict:
@@ -50,9 +69,12 @@ def task_evidence_ready(store: TaskStore, gid: str, task: dict) -> bool:
     # legitimately cancelled optional task or non-evidence bookkeeping must
     # not introduce a second, stricter completion policy. The exact confirmed
     # acceptance task itself must be done with valid evidence.
+    # The confirmed graph, not the model-supplied evidence_required hint,
+    # makes this exact acceptance task evidence-mandatory. Never reject a
+    # genuinely verified receipt merely because that optional hint was omitted.
     return (bool(rows) and all(t.status in {"done","failed","cancelled"} for t in rows)
             and all(verified(t) for t in rows if t.evidence_required and t.status != "cancelled")
-            and any(t.status == "done" and t.evidence_required and verified(t)
+            and any(t.status == "done" and verified(t)
                     and t.title == task["title"] and t.acceptance == task["acceptance"] for t in rows))
 
 

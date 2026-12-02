@@ -1,0 +1,102 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261202-v4-closure",
+  "summary": "Close actual Gen480 Router and confirmed evidence blockers, and fix terminal followup dedup using bounded new evidence-only inquiries. Reuse existing graph, queue, scheduler and read-only projection.",
+  "components": [
+    {
+      "component_id": "router-bounded-invalid-preview",
+      "paths": [
+        "src/llm_loop/web/short_router.py",
+        "tests/unit/test_short_router.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "existing short Router",
+      "disposition": "modify",
+      "evidence": [
+        "Production preview invalid_plan then success on Gen480; sess-94892-1724 66 passed."
+      ],
+      "verification_level": "focused positive and negative tests",
+      "model_evidence_veto_recovery_exit": "Strict validation and tool-free boundary unchanged; only configured candidates within original budget.",
+      "rollback_route": "Revert router delta; no state migration.",
+      "declaration_id": "decl-v4-closure"
+    },
+    {
+      "component_id": "confirmed-plan-evidence-and-followup",
+      "paths": [
+        "src/llm_loop/introspection/plan_goal_gate.py",
+        "src/llm_loop/web/plan_dispatch.py",
+        "tests/unit/test_plan_dispatch.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "existing confirmed graph and HumanTurnQueue",
+      "disposition": "modify",
+      "evidence": [
+        "Actual GEN480 T2 evidence verified but evidence_required omitted; original failed followup same operation ID is terminal-deduped; sess-94892-1724 and 1730 passed."
+      ],
+      "verification_level": "real temporary evidence and durable queue fixtures, restart/compaction/backoff",
+      "model_evidence_veto_recovery_exit": "Exact acceptance verified evidence still mandatory; no replay of original task, no new authority, unknown/cancelled/revoked failures not retried.",
+      "rollback_route": "Revert narrow checks; retain all existing evidence and queue receipts.",
+      "declaration_id": "decl-v4-closure"
+    },
+    {
+      "component_id": "task-center-read-only-projection",
+      "paths": [
+        "src/llm_loop/introspection/task_center_projection.py",
+        "webui/src/components/tasks/GoalPlanner.tsx",
+        "webui/src/components/tasks/GoalProgress.tsx",
+        "webui/src/sa-tasks-center.test.tsx"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "existing task center projection and UI",
+      "disposition": "modify",
+      "evidence": [
+        "sess-94892-1730 41 passed, typecheck PASS, 25 WebUI passed."
+      ],
+      "verification_level": "focused projection and UI tests",
+      "model_evidence_veto_recovery_exit": "Display only real receipts; no authority or auto-confirmation.",
+      "rollback_route": "Revert UI and projection with corresponding behavior."
+    },
+    {
+      "component_id": "v4-closure-design",
+      "paths": [
+        "docs/design/DESIGN-20261202-local-first-delivery-task-center-v4.1.md",
+        "docs/governance/submissions/20261202-v4-closure.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "existing design and A.5 governance metadata",
+      "disposition": "add",
+      "evidence": [
+        "Actual Gen480 deployment and partial acceptance, exact original matrix retained."
+      ],
+      "verification_level": "mechanical coverage and honest status",
+      "model_evidence_veto_recovery_exit": "No rule activation or release qualification from documentation.",
+      "rollback_route": "Revert document and manifest with candidate."
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "decl-v4-closure",
+      "g1": {
+        "necessity": "Actual invalid_plan preview, actual verified evidence rejected due to optional flag, and terminal followup dedup prevents retry."
+      },
+      "g2": {
+        "authority_owner": "Existing confirmed graph, task evidence, Router and HumanTurnQueue",
+        "relationship": "reuse",
+        "non_duplication": "No new authority, scheduler, store, lock, model role or approval."
+      },
+      "g3": {
+        "model_evidence": [
+          "Actual Gen480 acceptance plan and focused receipts sess-94892-1724, 1726, 1730."
+        ],
+        "recovery_or_reason": "Reject invalid plans and unverified evidence; bounded next evidence-only inquiry after known failure; preserve cancellation and exact binding."
+      },
+      "g4": {
+        "rollback": "Revert candidate without altering durable evidence or queue history.",
+        "verification": [
+          "Independent review and full R9 of exact candidate before protected local integration.",
+          "Real Router, evidence, followup, approval and CI recovery acceptance after managed deployment."
+        ]
+      }
+    }
+  ]
+}

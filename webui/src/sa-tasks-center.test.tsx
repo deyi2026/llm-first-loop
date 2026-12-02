@@ -237,6 +237,20 @@ describe("短 Router 规划预览", () => {
     expect(writes[0][0]).toBe("/api/v1/task-center/planner/preview");
     expect(JSON.parse(String(writes[0][1]?.body)).session_ids).toHaveLength(1);
   });
+  it("显示真实规划失败原因和替补回执，不自动派工", async () => {
+    const fetcher=vi.fn(async (url:string,_options?:RequestInit)=>url.endsWith("/status")?{ok:true,status:200,json:async()=>({available:true})}:{ok:false,status:503,json:async()=>({detail:{code:"invalid_plan",attempts:[{requested_model:"primary",result:"invalid_plan",reason:"invalid_json",elapsed_ms:12},{requested_model:"backup",result:"invalid_plan",reason:"invalid_dependencies",elapsed_ms:15}]}})} as Response);
+    vi.stubGlobal("fetch",fetcher);
+    await mountTasks();fireEvent.click(screen.getByTestId("tasks-planner-entry"));
+    const objective=await screen.findByRole("textbox",{name:"总体目标"});
+    await act(async()=>{});
+    fireEvent.change(objective,{target:{value:"核对总体目标"}});
+    fireEvent.click(screen.getAllByRole("checkbox")[0]);
+    fireEvent.click(screen.getByRole("button",{name:"生成任务计划"}));
+    expect(await screen.findByTestId("goal-plan-failed-attempts")).toHaveTextContent("primary · invalid_plan (invalid_json)");
+    expect(screen.getByTestId("goal-plan-failed-attempts")).toHaveTextContent("backup · invalid_plan (invalid_dependencies)");
+    expect(screen.queryByTestId("goal-plan-preview")).not.toBeInTheDocument();
+    expect(fetcher.mock.calls.filter(([,o])=>o?.method==="POST")).toHaveLength(1);
+  });
   it("无 Router 时手动编排并确认多任务依赖", async () => {
     const fetcher=vi.fn(async (url:string,options?:RequestInit)=>{
       if(url.endsWith("/status"))return {ok:true,status:200,json:async()=>({available:false,manual_available:true,scope_token:"a".repeat(64)})} as Response;

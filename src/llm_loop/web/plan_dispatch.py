@@ -16,10 +16,10 @@ from llm_loop.core.session import SessionMutationBusyError
 from llm_loop.introspection import plan_goal_gate as _plan_goal_gate
 from llm_loop.introspection.goal import GoalStore
 from llm_loop.introspection.plan_goal_gate import (
-    MAX_FOLLOWUP_ATTEMPTS,
     child_binding,
     child_matches,
     child_verified,
+    followup_next_due,
 )
 from llm_loop.introspection.task_store import TaskStore
 from llm_loop.web.human_turn_queue import (
@@ -161,11 +161,9 @@ def _enqueue_followup(queue: Any, sid: str, gid: str, parent: dict, child: dict,
 def _followup_attempt(queue: Any, sid: str, gid: str, binding: dict, workspace: str) -> int:
     """有界幂等的下一跟进 attempt：0=本轮不跟进（超限/在途/退避未到/不可信）。
 
-    先读最近一次跟进 receipt（str 键 = operation id，与
-    HumanTurnQueue.operation_statuses 返回口径一致）：failed → 同 attempt
-    幂等重发（不消耗额度）；completed → 到达有界退避（复用
-    COORDINATION_FOLLOWUP_S 指数式）才 +1；在途/空（mark 已持久化但 enqueue
-    未落地）→ 幂等恢复同 attempt；超上限 → 0。
+    已终态的 operation_id 不可重放。completed 或明确 transport/llm_error
+    失败后，按既有退避和上限创建下一条只核验证据的询问；仅 reservation 已写
+    但入队记录缺失时恢复同 attempt。取消、未知失败、撤权不自动重发。
     """
     followups = (binding.get("followups") or {}).get(gid) or {}
     prev = int(followups.get("attempt") or 0)
@@ -190,8 +188,6 @@ def _followup_attempt(queue: Any, sid: str, gid: str, binding: dict, workspace: 
     except (OSError, RuntimeError, ValueError, AttributeError):
         return 0
     status = str(last.get("status") or "")
-    if status == "failed":
-        return prev
     if not status:
         # 持久化 reservation 已存在（binding.followups）而队列条目缺失 = mark
         # 与 enqueue 之间崩溃/重启 → 同 attempt 幂等恢复。上限检查不得拦截
@@ -204,17 +200,8 @@ def _followup_attempt(queue: Any, sid: str, gid: str, binding: dict, workspace: 
         if reason.startswith("plan_"):
             return prev
         return 0
-    if status == "completed":
-        try:
-            terminal_at = float(last.get("terminal_at") or 0)
-        except (TypeError, ValueError):
-            return 0  # fail closed：终态时间不可解析不推进
-        if not terminal_at:
-            return 0  # fail closed：终态时间缺失不推进
-        if time.time() < terminal_at + COORDINATION_FOLLOWUP_S * (2 ** min(prev - 1, 3)):
-            return 0  # 已送达且退避未到
-        if prev + 1 > MAX_FOLLOWUP_ATTEMPTS:
-            return 0  # 已达有界上限：不再新增 attempt（上限只拦新增，不拦恢复）
+    due = followup_next_due(last, prev, COORDINATION_FOLLOWUP_S)
+    if due is not None and time.time() >= due:
         return prev + 1
     return 0  # queued/claimed/interject_pending 在途或状态不可信
 
