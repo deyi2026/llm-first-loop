@@ -1,0 +1,41 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261202-v4-final-r9-regression",
+  "summary": "Align final R9 regression fixtures and rule assertions with approved local-first batch delivery; no production behavior change.",
+  "components": [
+    {
+      "component_id": "final-r9-regression-tests",
+      "paths": [
+        "tests/unit/test_dev_commit_flow.py",
+        "tests/unit/test_review_obligation_contract.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "existing development commit and review obligation regression tests",
+      "disposition": "modify",
+      "evidence": [
+        "sess-94892-2055 147 passed, exit 0; Ruff PASS.",
+        "Original job-bd196f654142472e9f86 exit 1, five exact failures retained."
+      ],
+      "verification_level": "disposable Git shell integration and rule contract regression",
+      "model_evidence_veto_recovery_exit": "No new authority; preserve actual local base and Host refusal, exact tree, independent review and protected action requirements.",
+      "rollback_route": "Revert test-only delta; original candidate and receipts retained."
+    },
+    {
+      "component_id": "final-r9-regression-record",
+      "paths": [
+        "docs/design/DESIGN-20261202-local-first-delivery-task-center-v4.1.md",
+        "docs/governance/submissions/20261202-v4-final-r9-regression.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "existing V4 design and A.5 metadata",
+      "disposition": "modify",
+      "evidence": [
+        "Exact original FAIL and PASS receipts, focused regression results and stated limitations."
+      ],
+      "verification_level": "mechanical coverage",
+      "model_evidence_veto_recovery_exit": "Documentation does not qualify changed candidate or activate production.",
+      "rollback_route": "Revert narrow documentation delta."
+    }
+  ],
+  "declarations": []
+}

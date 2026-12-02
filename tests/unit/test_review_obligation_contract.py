@@ -15,8 +15,12 @@ def test_rule28_requires_review_of_current_artifact_before_action() -> None:
     rules = (ROOT / "docs/ai_rules.md").read_text(encoding="utf-8")
     section = rules.split("## 规则二十八：", 1)[1].split("\n## 规则二十九：", 1)[0]
     for phrase in (
-        "审查是强制前置义务",
-        "覆盖当前产物的有效 PASS 回执",
+        "受保护动作的审查义务",
+        "当前可信准入仍要求对应有效独立审查资格",
+        "高风险授权、安全、敏感数据、审批、门禁、工具权限及无法可靠判级的变更仍须当前候选独立 PASS 才能合并",
+        "回执必须对应真实独立子会话、对应审查类型及当前产物",
+        "产物变化后按新指纹窄复审",
+        "不得以自查、口头声明或其他任务 PASS 替代",
         "所有需要对外发表的文稿",
         "暂缓该动作",
         "泛化的“继续 / 按建议执行 / 授权发布”不构成免审",
@@ -24,6 +28,21 @@ def test_rule28_requires_review_of_current_artifact_before_action() -> None:
         assert phrase in section
     assert "**程序角色**：无新增。" not in section
     assert "BLOCK（push 闸专属" not in section
+
+
+def test_rule28_allows_only_host_verified_official_r9_in_parallel() -> None:
+    rules = (ROOT / "docs/ai_rules.md").read_text(encoding="utf-8")
+    section = rules.split("## 规则二十八：", 1)[1].split("\n## 规则二十九：", 1)[0]
+    for phrase in (
+        "每个增量做受影响测试",
+        "不要求每个修复启动独审或完整 R9",
+        "官方 `bash scripts/ci_gate.sh` 经 Host 核实入口后与独审并行",
+        "未识别的受保护测试入口仍按现行准入",
+        "不签发审查/提交/发布资格",
+        "不把旧结果当作新组合 PASS",
+        "最终高风险本地集成及正式发布保留有效独审、完整 R9、Host 权限及真实验收",
+    ):
+        assert phrase in section
 
 
 def test_all_review_skills_keep_mandatory_obligation_and_evidence_boundary() -> None:
