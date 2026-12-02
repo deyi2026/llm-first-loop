@@ -283,3 +283,9 @@ def test_json_or_cross_gate_pass_text_never_establishes_review_qualification() -
         fact = make_review_gate_probe(store, lambda: "sess-1")({"action_kind": "git_push"})
         assert fact.startswith("unverified_verdict_text=PASS")
         assert store.appended[-1][2]["review_qualification_verified"] is False
+
+
+def test_full_test_note_keeps_development_independent_of_review():
+    note = review_gate_note("full_test", "unknown", action_label="bash scripts/ci_gate.sh")
+    assert "开发增量先定向回归" in note and "官方 R9 检查可与审查并行" in note
+    assert "不阻断其他开发" in note and "不是审查通过凭据或免审许可" in note

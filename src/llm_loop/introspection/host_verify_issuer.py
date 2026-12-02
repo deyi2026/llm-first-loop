@@ -275,6 +275,24 @@ class HostVerifyAuthority:
                     "detail": "原独立审查终态仍有效；未启动新 Reviewer，仍需 Host 核验和人工批准"}
         return None
 
+    def plan_local_validation(self, lane_id: str) -> dict:
+        """Read-only, exact local candidate preflight; no child or receipt."""
+        if not current_session_id.get():
+            raise HostVerifyError("parent_session_required")
+        lane, _, _ = self._lane(lane_id)
+        from llm_loop.tools.review_host_admission import _git as git_bytes
+        from llm_loop.tools.review_risk import local_validation_plan
+
+        plan = local_validation_plan(
+            git_bytes, Path(lane["worktree"]), lane["base_main_sha"], lane["head_sha"],
+        )
+        # Recheck mutable refs/worktree after the Git range read. A plan is not
+        # an attestation and cannot be passed to verify_receipt_request.
+        current, _, _ = self._lane(lane_id)
+        if any(current.get(k) != lane.get(k) for k in ("base_main_sha", "head_sha", "worktree", "branch")):
+            raise HostVerifyError("lane_base_or_head_stale")
+        return {**plan, "lane_id": lane_id}
+
     def start_review(self, lane_id: str) -> dict:
         parent = str(current_session_id.get() or "")
         if not parent:
@@ -503,10 +521,12 @@ class MergeReviewStartTool:
     description = (
         "由 Host 冻结 lane/base/head，启动独立只读 Reviewer（模型取自运营者配置 "
         "LFL_REVIEWER_MODELS，未配置即拒绝、不派子代理）；完成后使用 "
-        "verify_receipt_request 请求人工签发。"
+        "verify_receipt_request 请求人工签发。action=plan 仅核对冻结候选并返回本地风险/测试范围，"
+        "不启动 Reviewer、不签发资格；默认 start。"
     )
     parameters = {
-        "type": "object", "properties": {"lane_id": {"type": "string"}},
+        "type": "object", "properties": {"lane_id": {"type": "string"},
+            "action": {"type": "string", "enum": ["plan", "start"], "default": "start"}},
         "required": ["lane_id"],
     }
 
@@ -515,7 +535,14 @@ class MergeReviewStartTool:
 
     def execute(self, **kwargs: Any) -> ToolResult:
         try:
-            out = self.authority.start_review(str(kwargs.get("lane_id") or ""))
+            lane_id = str(kwargs.get("lane_id") or "")
+            action = kwargs.get("action", "start")
+            if action == "plan":
+                plan = self.authority.plan_local_validation(lane_id)
+                return _result(self.name, json.dumps(plan, ensure_ascii=False), True)
+            if action != "start":
+                raise HostVerifyError("invalid_action")
+            out = self.authority.start_review(lane_id)
         except (HostVerifyError, OSError, ValueError) as exc:
             return _result(self.name, f"[拒绝] {exc}", False)
         return _result(

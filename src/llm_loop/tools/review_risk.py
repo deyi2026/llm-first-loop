@@ -1,8 +1,8 @@
-"""Conservative shadow classification of the actual frozen push commit range.
+"""Conservative classification of actual frozen commit ranges.
 
-This module is observation only: no review permit, merge permission or PASS.
-Unknown surfaces and incomplete evidence are high risk. A future trusted
-consumer must independently recompute against the actual remote base and SHA.
+Push classification remains shadow-only. The local validation plan is read-only
+planning from the same conservative classifier, not a review permit, merge
+permission or PASS. Unknown surfaces and incomplete evidence are high risk.
 """
 from __future__ import annotations
 
@@ -79,3 +79,25 @@ def classify_commit_risk(git: Callable[..., bytes], root: Path, base: str, candi
         return {**result, "tier": tier, "reason": "bounded_known_surface", "path_count": len(paths)}
     except (OSError, ValueError, RuntimeError, UnicodeError, subprocess.TimeoutExpired):
         return {**result, "reason": "incomplete_or_unclassifiable_evidence"}
+
+
+def local_validation_plan(git: Callable[..., bytes], root: Path, base: str, candidate: str) -> dict[str, Any]:
+    """Plan the minimum local test scope; never mint an execution qualification.
+
+    The Host caller must bind the real current local main and clean Lane HEAD.
+    The remote publish gate continues to require its own exact evidence.
+    """
+    risk = classify_commit_risk(git, root, base, candidate)
+    tier = risk["tier"]
+    return {
+        **risk,
+        "mode": "local_validation_plan",
+        "scope": "local_integrate",
+        "test_scope": {"low": "focused", "medium": "focused_and_dependencies"}.get(tier, "full_r9"),
+        "full_r9": {"low": "not_default", "medium": "impact_dependent"}.get(tier, "required"),
+        "review_required": True,
+        "host_approval_required": True,
+        "release_qualified": False,
+        "execution_qualified": False,
+        "remote_publish_full_r9": True,
+    }

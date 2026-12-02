@@ -1047,3 +1047,36 @@ def test_running_review_is_resumed_without_new_child_or_receipt(host, monkeypatc
     assert resumed["review_expires_at"] == first["review_expires_at"]
     with pytest.raises(HostVerifyError):
         authority.request(lane_id=lane_id, child_id=first["child_id"])
+
+
+def test_local_validation_plan_does_not_spawn_or_issue_receipt(host):
+    from llm_loop.introspection.host_verify_issuer import MergeReviewStartTool
+
+    authority, runner, _, lane_id, repo, audit = host
+    tool = MergeReviewStartTool(authority)
+    before = set(audit.glob("*"))
+    out = tool.execute(action="plan", lane_id=lane_id)
+    plan = json.loads(out.content)
+    assert plan["lane_id"] == lane_id and plan["base_sha"] == git(repo, "rev-parse", "main")
+    assert plan["candidate_sha"] == runner.facts["head_sha"]
+    assert plan["full_r9"] == "required"  # unclassified a.txt
+    assert plan["review_required"] and not plan["execution_qualified"]
+    assert runner.started == {} and authority._reviews == {}
+    assert set(audit.glob("*")) == before
+    with pytest.raises(HostVerifyError):
+        authority.request(lane_id=lane_id, child_id="plan", scope="local_merge")
+
+
+def test_local_validation_plan_rejects_dirty_or_stale_candidate(host):
+    from llm_loop.introspection.host_verify_issuer import MergeReviewStartTool
+
+    authority, runner, _, lane_id, repo, _ = host
+    tool = MergeReviewStartTool(authority)
+    lane = LaneStore(authority.audit_dir).get(lane_id)
+    path = Path(lane["worktree"]) / "a.txt"
+    path.write_text("dirty\n")
+    assert "lane_worktree_dirty" in tool.execute(action="plan", lane_id=lane_id).content
+    git(path.parent, "restore", "a.txt")
+    git(repo, "commit", "--allow-empty", "-m", "advance main")
+    assert "lane_base_or_head_stale" in tool.execute(action="plan", lane_id=lane_id).content
+    assert runner.started == {} and authority._reviews == {}

@@ -4,10 +4,12 @@ description: 合并 main 审查闸（RULE-AI-34）——分支 Goal/任务收口
 ---
 # 合并 main 审查闸（分支收口前）
 
-触发：任何以 git 分支/worktree 承载的 Goal/任务收口（task→done / Goal→complete / 分支工作全部完成）前必走（RULE-AI-34）。审查者有 BLOCK 权：不通过就不合并、任务不算完成。审查者与执行者分离——本审查子代理不得参与该分支任何产出。
+触发：冻结交付批次实际集成到本地 main 前（RULE-AI-34），而不是每个中间开发/测试 Task done。中间 Task 按自身验收记录真实结果；总交付 Goal 未满足集成/运行验收不得 complete。审查者有 BLOCK 权：不通过就不合并该候选，不阻塞其他独立开发。审查者与执行者分离——本审查子代理不得参与该分支任何产出。
 
 ## 前置义务与资格
-审查是强制前置义务。父 agent 主动 spawn 本审查子代理，取得覆盖当前分支产物的有效 PASS 回执后方可并入 main 并收口任务；缺失、未完成、未通过或失效时暂缓合并，任务转 blocked 而非 done。核实真实子会话终态、审查类型（merge）、分支产物指纹及实际覆盖；completed、工具文本中的 PASS 或父 agent 自查均不构成资格。改动后走窄复审并保留覆盖关系。泛化的"继续 / 按建议执行"不构成免审；用户明确豁免（显式指示暂缓合并，含"攒批一起 push"）须在 Goal/checkpoint 留痕并注明触发条件。
+审查是强制前置义务。父 agent 主动 spawn 本审查子代理，取得覆盖当前分支产物的有效 PASS 回执后方可并入 main 并收口任务；缺失、未完成、未通过或失效时暂缓合并，仅对应集成阶段等待/阻塞，不将无关开发 Task 或整个 Goal 写成不可恢复终态。核实真实子会话终态、审查类型（merge）、分支产物指纹及实际覆盖；completed、工具文本中的 PASS 或父 agent 自查均不构成资格。改动后走窄复审并保留覆盖关系。泛化的"继续 / 按建议执行"不构成免审；用户明确豁免（显式指示暂缓合并，含"攒批一起 push"）须在 Goal/checkpoint 留痕并注明触发条件。
+
+**冻结前只读计划**：`merge_review_start(action=plan,lane_id=...)` 对已登记的精确冻结 Lane 核对当前 base/head/clean，返回保守风险与本地测试范围，不启动 Reviewer、不签发 verify_ref、不改变现有合并授权。未知或混合风险按高风险。
 
 **实现入口**：新版 `merge_review_start` 由 Host 冻结 lane/base/head 并调用
 `SubAgentRunner.start(review_isolated=True)`，工具面严格只读、父会话不可 steer；
@@ -41,7 +43,7 @@ description: 合并 main 审查闸（RULE-AI-34）——分支 Goal/任务收口
 1. **完成证据**：done_when 逐条满足，evidence 真实。
 2. **分支卫生**：树干净、提交原子、无夹带（同 push 闸第 2 条精神）。
 3. **基线新鲜**：基于当前 main；落后已 rebase 并复跑受影响 focused gate。
-4. **测试面**：任务相关 focused gate 通过；全量测试义务归 RULE-AI-28 代码闸（引用其回执，不重复跑）。
+4. **测试面**：任务相关 focused gate 通过；按 RULE-AI-28 和可信冻结候选风险计划确定必要全量测试，引用有效回执，不重复跑；正式发布与高风险完整 R9 不减弱。
 5. **合并方式**：可 fast-forward 则 ff；需 merge commit/冲突解决时，冲突解决点须在回执列出并窄复审。
 6. **合并后**：main 受影响面冒烟 + 按分支卫生契约处置已合并分支（删除或标记保留理由）。
 

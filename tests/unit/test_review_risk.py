@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from llm_loop.tools.review_host_admission import _git
-from llm_loop.tools.review_risk import classify_commit_risk
+from llm_loop.tools.review_risk import classify_commit_risk, local_validation_plan
 
 
 def _run(repo: Path, *args: str) -> str:
@@ -92,3 +92,29 @@ def test_intermediate_mode_change_is_high(repo):
     p.write_text("new documentation\n")
     head = _commit(root, "restore mode")
     assert classify_commit_risk(_git, root, base, head)["tier"] == "high"
+
+
+@pytest.mark.parametrize(("path", "content", "scope", "r9"), [
+    ("README.md", "new documentation\n", "focused", "not_default"),
+    ("webui/src/tokens/app.css", "margin: 8px;\n", "focused_and_dependencies", "impact_dependent"),
+    ("src/llm_loop/llm/pool.py", "retry_count = 2\n", "focused_and_dependencies", "impact_dependent"),
+    ("src/llm_loop/tools/review_host_admission.py", "changed\n", "full_r9", "required"),
+    ("README.md", "credential = changed\n", "full_r9", "required"),
+])
+def test_local_validation_plan_on_exact_commits(repo, path, content, scope, r9):
+    root, base = repo
+    _write(root, path, content)
+    head = _commit(root, "candidate")
+    plan = local_validation_plan(_git, root, base, head)
+    assert plan["mode"] == "local_validation_plan" and plan["scope"] == "local_integrate"
+    assert plan["base_sha"] == base and plan["candidate_sha"] == head
+    assert plan["test_scope"] == scope and plan["full_r9"] == r9
+    assert plan["review_required"] and plan["host_approval_required"] and plan["remote_publish_full_r9"]
+    assert not plan["execution_qualified"] and not plan["release_qualified"]
+    assert classify_commit_risk(_git, root, base, head)["mode"] == "shadow_only"
+
+
+def test_local_validation_plan_unknown_range_requires_full_r9(repo):
+    root, base = repo
+    plan = local_validation_plan(_git, root, "HEAD", base)
+    assert plan["full_r9"] == "required" and not plan["execution_qualified"]

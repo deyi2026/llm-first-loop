@@ -1,0 +1,89 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261202-v4-batch-delivery",
+  "summary": "Align contradictory per-task delivery rules with Owner-approved continuous incremental development and batch freeze. Add read-only exact Host local validation planning without changing authorization.",
+  "components": [
+    {
+      "component_id": "batch-delivery-rules",
+      "paths": [
+        "docs/ai_rules.md",
+        "skills/code-review-gate/SKILL.md",
+        "skills/merge-review-gate/SKILL.md",
+        "src/llm_loop/tools/review_gate.py",
+        "tests/unit/test_review_gate.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "existing governance and review gate prompts",
+      "disposition": "modify",
+      "evidence": [
+        "Owner 2026-12-02 batch delivery instruction; actual previous Reviewer PASS and running durable R9 retained.",
+        "sess-94892-1765 150 passed; sess-94892-1774 32 passed."
+      ],
+      "verification_level": "focused rule sync and actual gate tests",
+      "model_evidence_veto_recovery_exit": "Intermediate task evidence is not delivery qualification; official R9 test-only, existing protected actions unchanged.",
+      "rollback_route": "Revert rule/prompt delta without changing receipts.",
+      "declaration_id": "decl-v4-batch-delivery"
+    },
+    {
+      "component_id": "host-local-validation-plan",
+      "paths": [
+        "src/llm_loop/tools/review_risk.py",
+        "src/llm_loop/introspection/host_verify_issuer.py",
+        "tests/unit/test_review_risk.py",
+        "tests/unit/test_host_verify_issuer.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "existing Host merge verification and risk classifier",
+      "disposition": "modify",
+      "evidence": [
+        "Actual real Git low/medium/high ranges and dirty/stale candidate tests; no reviewer or receipt from plan."
+      ],
+      "verification_level": "focused real Git fixtures and Host negative tests",
+      "model_evidence_veto_recovery_exit": "Read-only exact local candidate; unknown high; no new authority, no remote publish qualification, no bypass of current independent merge review/approval.",
+      "rollback_route": "Revert optional plan action and helper; original start/request/issue unchanged.",
+      "declaration_id": "decl-v4-batch-delivery"
+    },
+    {
+      "component_id": "batch-design",
+      "paths": [
+        "docs/design/DESIGN-20261202-local-first-delivery-task-center-v4.1.md",
+        "docs/governance/submissions/20261202-v4-batch-delivery.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "existing V4 design and A.5 metadata",
+      "disposition": "modify",
+      "evidence": [
+        "Actual retained R9 and user-approved batch direction."
+      ],
+      "verification_level": "mechanical coverage and honest status",
+      "model_evidence_veto_recovery_exit": "No release qualification or activation claim.",
+      "rollback_route": "Revert candidate documentation."
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "decl-v4-batch-delivery",
+      "g1": {
+        "necessity": "Conflicting RULE-AI-28/34 and development closure wording triggers repeated full review/R9/merge/deploy; local risk classification lacked a real Host planning consumer."
+      },
+      "g2": {
+        "authority_owner": "Existing Host merge authority, risk classifier, Task/Goal and review gate",
+        "relationship": "reuse",
+        "non_duplication": "No new state machine, approval, lock, reviewer role, queue or authority."
+      },
+      "g3": {
+        "model_evidence": [
+          "Owner batch instruction; actual previous frozen review/R9; sess-94892-1765 and 1774 focused evidence."
+        ],
+        "recovery_or_reason": "Unknown/stale/dirty fails closed; plan never issues receipt; protected actions and known P0/P1 remain gated."
+      },
+      "g4": {
+        "rollback": "Revert narrow candidate; preserve all review, test and Lane history.",
+        "verification": [
+          "Final combined candidate independent review and full R9 after necessary development complete.",
+          "Actual local zero-Push and protected negative acceptance before claiming activation."
+        ]
+      }
+    }
+  ]
+}

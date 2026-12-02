@@ -23,3 +23,13 @@ P1：现有 risk_audit shadow_only 尚非正式启用，另以真实风险分类
 ## 4. 候选测试证据
 
 `sess-94892-1724`：66 passed；`sess-94892-1726`：79 passed（审批接续、CI 终态、任务投影、证据、队列恢复、风险分类）；`sess-94892-1730`：投影与计划复验 41 passed（重叠，不重复计数），TypeScript typecheck PASS、WebUI 25 passed。测试包含实际临时持久化队列、压缩回执、重建实例、真实 evidence ledger 和依赖图；不冒充生产实机验收。保留原安全边界，正式审查及完整 R9 尚未执行。
+
+## 5. Owner 12-02 批次交付纠偏（V4.2 候选）
+
+原 V4.1 的 full_test Reviewer `subagent_6190d01016c4` 已 PASS；其 R9 `job-fbd9990fd2c94563b5b5` 已运行，保留冻结 `5838c83c8` 的实际终态，不取消、不重复、不将其 PASS 当作后续组合候选的 PASS。Owner 要求先完成批准范围内剩余必要开发，再集中交付。纠偏 `q_3aa004258d9e` 已 applied，原执行 Run 已释放；本地 main 仍 `922d2cf6d`，Gen480 不变。后续开发在独立 `fix/v4-batch-delivery-20261202`，原冻结树不写。
+
+根因：RULE-AI-28 旧代码闸仍写 PASS 才全量测试；RULE-AI-34 把每个中间 Task done 与 main 集成绑定；开发专项纪律仍把正式合并、部署一律串联完整 R9 与远端 PR/CI。三处正文与 code-review-gate、merge-review-gate 及 execute_command 的 review_gate 提示同步修正。中间开发 Task 按自身真实证据完成，交付 Goal 保持开放；不新增阶段账本或全局调度。只有冻结批次才安排必要正式门禁；官方 R9 与 Reviewer 可并行，已知 P0/P1、未知风险、权限、发布仍按原严格边界。
+
+新增现有 `merge_review_start(action=plan)` 的只读分支：Host 核对登记 Lane、当前本地 main、branch/head、干净树、同仓库、远端跟踪祖先及实际 diff，复用现有保守 Git 风险分类，返回精确 base/head、tier、test_scope、full_r9、原因。低风险建议 focused，中风险 focused_and_dependencies 并按影响决定全量，高/未知风险 full_r9 required。计划不是独审、测试或执行资格，不启动 child、不签发 verify_ref、不改变人工批准及远端门禁；旧 push risk_audit 仍 shadow_only。当前 allowlist 保守，未知路径、治理清单及混合敏感变更仍高风险，不能宣称所有普通修复已免审。后续正式风险启用须完成可信入口、负向验收与真实零 Push 本地交付；不得通过作者标签、文档或修改测试降低安全门。
+
+定向回归：`sess-94892-1765` 150 passed（真实 Git 风险分类、Host plan、拒绝脏树/漂移、无 child/receipt、原签发负例、规则同步）；`sess-94892-1774` 32 passed（开发门、官方 R9 不依赖/不签发审查、提示复验，其中1项与前组重叠）；Ruff PASS。当前只完成批次治理及风险测试计划接线，不代表完整 V4 已实现或生产已启用。继续核对原 T01–T24：优先实际补齐风险准入、审批/CI 依赖恢复、任务中心证据与本地工件对账；历史 Goal 只读分类、旧交互 CLI、Deepin/手机/严格并行仍待真实验收。不要为每个增量重新启动独审或完整 R9；最终按实际覆盖链补审并运行一次最终候选完整 R9，之后受管本地集成、一次必要部署及实机验收。旧 Lane 在其真实 R9 终态后正式交接，禁止重写其冻结证据或重复登记重叠 claim。
