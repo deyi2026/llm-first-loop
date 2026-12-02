@@ -465,3 +465,36 @@ it("闭环协调登记后显示真实回执并允许人工核验关闭", async (
   expect(await screen.findByText(/人工核验关闭/)).toBeInTheDocument();
   expect(fetcher.mock.calls.filter(([url,opt])=>url.endsWith("/coordination")&&opt?.method==="POST")).toHaveLength(1);
 });
+
+
+describe("TasksCenter 本地、远端跟踪与运行身份分离", () => {
+  const local = "a".repeat(40), tracking = "b".repeat(40), desired = "c".repeat(40);
+  const delivery = { local_main: { head: local }, remote_tracking: { head: tracking, remote_verified: false, freshness: "unknown" },
+    comparison: { basis: "local_tracking_only", relation: "local_ahead", local_only_commits: 2, tracking_only_commits: 0 }, degraded: [] };
+  it("shows local pending changes without claiming remote publication or runtime acceptance", async () => {
+    await mountTasks();
+    act(() => h.push(board({ main_head: local, delivery, runtime_convergence: { desired_generation: 480, desired_git_head: desired,
+      services: { web: { state: "artifact_matches", git_head: desired, pid: 42, inferred: true }, feishu: { state: "update_required", git_head: tracking, pid: 43, inferred: true } } } })));
+    const view = screen.getByTestId("tasks-delivery-overview");
+    expect(view).toHaveTextContent("本地有待发布增量（相对跟踪引用）");
+    expect(view).toHaveTextContent("未联网核验");
+    expect(view).toHaveTextContent("本地独有提交 2");
+    expect(view).toHaveTextContent("本地 main 与部署目标不同");
+    expect(screen.getByTestId("tasks-delivery-service-web")).toHaveTextContent("工件匹配 · ccccccc · PID 42");
+    expect(screen.getByTestId("tasks-delivery-service-feishu")).toHaveTextContent("待切换 · bbbbbbb · PID 43");
+    expect(screen.getByTestId("tasks-delivery-service-wecom")).toHaveTextContent("待核验");
+    expect(h.subscribeCalls()).toBe(1);
+    act(() => h.push(null));
+    expect(screen.queryByTestId("tasks-delivery-overview")).toBeNull();
+    expect(screen.getByTestId("tasks-delivery-stale")).toHaveTextContent("待刷新");
+  });
+  it("does not claim a coherent comparison when main moved or tracking is absent", async () => {
+    await mountTasks();
+    act(() => h.push(board({ main_head: desired, delivery })));
+    expect(screen.getByTestId("tasks-delivery-overview")).toHaveTextContent("发布差异待核对");
+    expect(screen.getByTestId("tasks-delivery-overview")).not.toHaveTextContent("本地独有提交 2");
+    act(() => h.push(board({ main_head: local, delivery: { ...delivery, remote_tracking: { head: "" } } })));
+    expect(screen.getByTestId("tasks-delivery-overview")).toHaveTextContent("发布差异待核对");
+    expect(screen.getByTestId("tasks-delivery-overview")).not.toHaveTextContent("本地独有提交 2");
+  });
+});

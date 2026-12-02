@@ -56,9 +56,24 @@ interface ChannelBlock {
   help_items?: HelpItem[];
 }
 
+interface DeliveryRefs {
+  local_main?: { head?: string };
+  remote_tracking?: { head?: string; remote_verified?: boolean; freshness?: string };
+  comparison?: { basis?: string; relation?: string; local_only_commits?: number | null; tracking_only_commits?: number | null };
+  degraded?: string[];
+}
+
+interface DeliveryRuntime {
+  desired_generation?: number | null;
+  desired_git_head?: string | null;
+  services?: Record<string, { state?: string; git_head?: string | null; pid?: number | null; inferred?: boolean }>;
+}
+
 interface BoardResp {
   generated_at?: string;
   main_head?: string;
+  delivery?: DeliveryRefs;
+  runtime_convergence?: DeliveryRuntime | null;
   lanes?: LaneRow[];
   degraded?: string[];
   channel?: ChannelBlock | null;
@@ -92,6 +107,52 @@ function stageLabel(status: string): string {
   return STAGE_LABELS[status] ?? (status || "未知");
 }
 
+const DELIVERY_RELATION: Record<string, string> = {
+  equal: "与本地远端跟踪引用一致",
+  local_ahead: "本地有待发布增量（相对跟踪引用）",
+  local_behind: "本地落后于跟踪引用（发布时对账）",
+  diverged: "本地与跟踪引用分叉（发布时对账）",
+  unknown: "发布差异待核对",
+};
+const SERVICE_STATE: Record<string, string> = {
+  artifact_matches: "工件匹配", identity_matches_target: "身份匹配",
+  update_required: "待切换", not_running: "未运行", unverified: "待核验",
+};
+const isFullSha = (sha: string | null | undefined): sha is string => typeof sha === "string" && /^[a-f0-9]{40}$/.test(sha);
+
+/** Read-only display of distinct local, tracking and runtime facts. No completion or publish authority. */
+function DeliveryOverview({ data, stale }: { data: BoardResp | null; stale: boolean }) {
+  if (stale) return <div data-testid="tasks-delivery-stale" role="status" className="v2-task-meta">交付状态待刷新，不能确认当前发布或运行状态。</div>;
+  const refs = data?.delivery;
+  const runtime = data?.runtime_convergence;
+  if (!refs && !runtime) return <div data-testid="tasks-delivery-unavailable" className="v2-task-meta">交付状态待读取（后端未提供投影）。</div>;
+  const local = refs?.local_main?.head;
+  const tracking = refs?.remote_tracking?.head;
+  const comparison = refs?.comparison;
+  // A concurrent main change between the two backend observations is not a
+  // confirmed comparison. Wait for the next shared snapshot, never refetch here.
+  const coherent = isFullSha(local) && isFullSha(tracking) && local === data?.main_head && comparison?.basis === "local_tracking_only";
+  const relation = coherent ? (DELIVERY_RELATION[comparison?.relation || "unknown"] ?? DELIVERY_RELATION.unknown) : DELIVERY_RELATION.unknown;
+  const count = (n: number | null | undefined) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : "未知";
+  const desired = runtime?.desired_git_head;
+  const targetRelation = isFullSha(local) && local === data?.main_head && isFullSha(desired)
+    ? local === desired ? "本地 main 与部署目标一致" : "本地 main 与部署目标不同" : "本地与部署目标关系待核验";
+  return <details className="v2-task-meta" data-testid="tasks-delivery-overview" style={{ padding: "6px 8px", whiteSpace: "normal", overflowWrap: "anywhere" }}>
+    <summary style={{ cursor: "pointer", minHeight: 32 }}><strong>交付状态</strong> · {relation}</summary>
+    <div>本地 main：<span title={local}>{isFullSha(local) ? shortSha(local) : "未知"}</span></div>
+    <div>远端跟踪：<span title={tracking}>{isFullSha(tracking) ? shortSha(tracking) : "未知"}</span>（未联网核验）</div>
+    {coherent && comparison?.relation !== "unknown" ? <div>本地独有提交 {count(comparison?.local_only_commits)} · 跟踪独有提交 {count(comparison?.tracking_only_commits)}</div> : null}
+    <div>部署目标：gen {runtime?.desired_generation ?? "未知"} · <span title={desired ?? undefined}>{isFullSha(desired) ? shortSha(desired) : "未知"}</span> · {targetRelation}</div>
+    <div>实际服务工件（运行清单推断，非功能验收）：</div>
+    {(["web", "feishu", "learning", "wecom"] as const).map(name => {
+      const svc = runtime?.services?.[name];
+      return <div key={name} data-testid={`tasks-delivery-service-${name}`}>{name} · {SERVICE_STATE[svc?.state || ""] ?? "待核验"} · <span title={svc?.git_head ?? undefined}>{isFullSha(svc?.git_head) ? shortSha(svc.git_head) : "未知"}</span>{typeof svc?.pid === "number" && svc.pid > 0 ? ` · PID ${svc.pid}` : ""}</div>;
+    })}
+    {Array.isArray(refs?.degraded) && refs.degraded.length ? <div>差异证据不完整：{refs.degraded.join(" · ")}</div> : null}
+    <div>仅展示当前观察；不代表已发布、已验收或可执行授权。</div>
+  </details>;
+}
+
 export function TasksCenter({ onNavigate }: { onNavigate?: () => void } = {}) {
   const [data, setData] = useState<BoardResp | null>(null);
   const [loadErr, setLoadErr] = useState(false);
@@ -120,7 +181,7 @@ export function TasksCenter({ onNavigate }: { onNavigate?: () => void } = {}) {
     } else {
       setLoadErr(true);
     }
-  }), []);
+  }, { includeDelivery: true }), []);
 
   // lane → 唯一绑定会话（LaneBoard 同款纪律：冲突绑定拒绝导航，绝不采用最后一条）。
   const { sessionByLane, duplicateLanes } = useMemo(() => {
@@ -255,6 +316,8 @@ export function TasksCenter({ onNavigate }: { onNavigate?: () => void } = {}) {
             </button>
           </div>
         ) : null}
+
+        {!authRequired ? <DeliveryOverview data={data} stale={loadErr} /> : null}
 
         <div className="v2-tasks-p1-placeholder" data-testid="tasks-p1-placeholder">
           <span>自主派工无需主统筹；智能规划需要可用 Router 模型</span>

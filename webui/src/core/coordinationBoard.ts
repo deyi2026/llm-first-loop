@@ -4,6 +4,8 @@ import { api } from "./api";
 import { isAuthRequired, subscribeAuthRequired } from "./authSession";
 
 let inFlight: Promise<Record<string, unknown> | null> | null = null;
+// Only the mounted task center needs the extra Git comparison.
+let deliverySubscribers = 0;
 
 export function fetchCoordinationBoard<T extends object>(): Promise<T | null> {
   if (isAuthRequired()) return Promise.resolve(null);
@@ -13,7 +15,8 @@ export function fetchCoordinationBoard<T extends object>(): Promise<T | null> {
     const timeout = window.setTimeout(() => controller.abort(), 10000);
     try {
       const { status, data } = await api<Record<string, unknown>>(
-        "/api/v1/coordination/board", { signal: controller.signal }
+        deliverySubscribers > 0 ? "/api/v1/coordination/board?include_delivery=true" : "/api/v1/coordination/board",
+        { signal: controller.signal }
       );
       return status === 200 && data !== null && typeof data === "object" && !Array.isArray(data)
         ? data : null;
@@ -57,9 +60,12 @@ function pollVisible(): void {
   if (!document.hidden && !isAuthRequired()) void refreshCoordinationBoard();
 }
 
-export function subscribeCoordinationBoard<T extends object>(listener: (value: T | null) => void): () => void {
+export function subscribeCoordinationBoard<T extends object>(
+  listener: (value: T | null) => void, options: { includeDelivery?: boolean } = {},
+): () => void {
   const receive = (value: Snapshot) => listener(value as T | null);
   listeners.add(receive);
+  if (options.includeDelivery) deliverySubscribers++;
   if (listeners.size === 1) {
     timer = window.setInterval(pollVisible, 10000);
     document.addEventListener("visibilitychange", pollVisible);
@@ -79,6 +85,7 @@ export function subscribeCoordinationBoard<T extends object>(listener: (value: T
   }
   return () => {
     if (!listeners.delete(receive)) return;
+    if (options.includeDelivery) deliverySubscribers--;
     if (listeners.size) return;
     epoch++;
     latest = undefined;

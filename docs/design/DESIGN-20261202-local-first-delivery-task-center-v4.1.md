@@ -37,3 +37,7 @@ P1：现有 risk_audit shadow_only 尚非正式启用，另以真实风险分类
 ### 5.1 本地优先的实际程序阻塞补齐
 
 继续排查发现 `dev_gate.py` 与独立 `dev_commit_host_authority.py` 仍把 origin/main 跟踪引用当本地开发基线，`HostVerifyAuthority._lane` 也要求跟踪引用为 local main 的祖先，远端前进、分叉或跟踪引用缺失会错误阻断本地提交/集成。现统一以真实 `refs/heads/main` 为本地基线，保留精确 base/head/祖先、干净或已暂存树、Lane 范围、仓库/remote identity、保护路径、签名/TTL/单次消费、Host 人工批准与短 CAS。远端发布仍按实际远端基线及原保护门禁，不使用本地凭证替代。真实 Git fixtures 验证远端跟踪前进/分叉/缺失不阻断本地，local main 漂移、非祖先、脏树、越权仍拒绝；远端跟踪变化不使同一精确本地审批失效。`sess-94892-1782` 91 passed，`sess-94892-1786` 118 passed（与前组有重叠，不重复计数），Ruff PASS。独立 Host 开发签发器仍需受审后正式更新安装版本并实机验收；未更新前不以仓库源码冒充宿主已生效。仍保留当前候选高风险最终独审/完整 R9，不在每次修复后启动。
+
+### 5.2 任务中心交付事实接线
+
+已有 `coordination/board?include_delivery=true` 后端投影未被任务中心消费。复用唯一可见标签页 Board poller：仅任务中心订阅存续时请求额外 Git 跟踪比较，退出后恢复原请求；不增加轮询、联网 fetch、状态账本或权限。任务中心可展开查看真实 local main、remote tracking（明确未联网核验）、两侧独有提交、部署目标、四服务实际清单身份与 PID；不把跟踪引用一致当作已发布，不把工件匹配当作功能验收。缺失、刷新失败或同一快照 main 漂移均明确未知/待刷新，不显示陈旧绿状态。TypeScript typecheck PASS，`sess-94892-1807` WebUI 4 files / 41 passed，包含单轮询 opt-in 生命周期、main 漂移、缺跟踪、服务混合身份、刷新失败及旧组件回归。真实浏览器/手机验收仍待最终部署。

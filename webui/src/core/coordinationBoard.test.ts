@@ -105,3 +105,27 @@ describe("shared coordination board polling", () => {
     } finally { off(); }
   });
 });
+
+
+it("requests delivery projection only while a task-center subscriber exists, with the same poller", async () => {
+  vi.useFakeTimers();
+  vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+  const fetchMock = vi.fn(async (_input: RequestInfo | URL) => new Response("{}", { status: 200 }));
+  vi.stubGlobal("fetch", fetchMock);
+  const offBoard = subscribeCoordinationBoard(vi.fn());
+  let offTasks: (() => void) | undefined;
+  try {
+    await refreshCoordinationBoard();
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain("/api/v1/coordination/board");
+    expect(String(fetchMock.mock.calls[0]?.[0])).not.toContain("include_delivery");
+    offTasks = subscribeCoordinationBoard(vi.fn(), { includeDelivery: true });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(String(fetchMock.mock.calls[1]?.[0])).toContain("include_delivery=true");
+    offTasks(); offTasks = undefined;
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(String(fetchMock.mock.calls[2]?.[0])).not.toContain("include_delivery");
+  } finally { offTasks?.(); offBoard(); }
+});

@@ -1,0 +1,67 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261202-v4-delivery-overview",
+  "summary": "Connect existing local/remote tracking and runtime projections to task center without adding polling or execution authority.",
+  "components": [
+    {
+      "component_id": "delivery-overview",
+      "paths": [
+        "webui/src/core/coordinationBoard.ts",
+        "webui/src/core/coordinationBoard.test.ts",
+        "webui/src/components/tasks/TasksCenter.tsx",
+        "webui/src/sa-tasks-center.test.tsx"
+      ],
+      "control_machinery": true,
+      "declaration_id": "decl-delivery-overview",
+      "owning_subsystem": "existing shared coordination board and task center",
+      "disposition": "modify",
+      "evidence": [
+        "Existing opt-in delivery endpoint; sess-94892-1807 typecheck and 41 tests passed."
+      ],
+      "verification_level": "focused UI and shared poller tests",
+      "model_evidence_veto_recovery_exit": "Display-only; no remote authority, acceptance or completion claim; missing/stale/mixed identity explicit.",
+      "rollback_route": "Revert opt-in subscriber and display; existing endpoint remains."
+    },
+    {
+      "component_id": "delivery-overview-design",
+      "paths": [
+        "docs/design/DESIGN-20261202-local-first-delivery-task-center-v4.1.md",
+        "docs/governance/submissions/20261202-v4-delivery-overview.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "existing V4 design and A.5 metadata",
+      "disposition": "modify",
+      "evidence": [
+        "Actual focused receipts."
+      ],
+      "verification_level": "mechanical coverage",
+      "model_evidence_veto_recovery_exit": "No deployment claim.",
+      "rollback_route": "Revert candidate documentation."
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "decl-delivery-overview",
+      "g1": {
+        "necessity": "Task center lacks the existing separate local/tracking/runtime facts; users cannot distinguish pending publish from deployment."
+      },
+      "g2": {
+        "authority_owner": "Existing coordination board shared poller and backend read projection",
+        "relationship": "reuse",
+        "non_duplication": "No new timer, queue, ledger, network fetch or action."
+      },
+      "g3": {
+        "model_evidence": [
+          "sess-94892-1807 41 passed, TypeScript PASS."
+        ],
+        "recovery_or_reason": "Stale and inconsistent snapshots explicitly unknown; never derive authority from display."
+      },
+      "g4": {
+        "rollback": "Revert narrow UI delta.",
+        "verification": [
+          "Final combined candidate review and R9; actual task center desktop/mobile acceptance."
+        ]
+      }
+    }
+  ]
+}
