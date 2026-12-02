@@ -652,4 +652,3 @@ def test_failed_followup_receipt_resends_same_attempt(env):
     assert r2["tasks"][0]["state"] in {"followup_sent","followup_deduped"}
     followups=[it for it in queue.snapshot_items() if it.get("origin")=="task_center_plan_followup"]
     assert len(followups)>=1
-

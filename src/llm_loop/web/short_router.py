@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import time
@@ -26,6 +27,7 @@ MAX_OUTPUT_TOKENS = 2048
 _BUDGET_DEFAULT_S = 45.0
 _BUDGET_HARD_CAP_S = 120.0
 _BUDGET_FLOOR_S = 5.0
+logger = logging.getLogger(__name__)
 
 
 def _resolve_budget_s() -> float:
@@ -37,7 +39,13 @@ def _resolve_budget_s() -> float:
     """
     from llm_loop.llm.model_roles import managed_dotenv_value
 
-    raw = managed_dotenv_value("LFL_ROUTER_BUDGET_S", os.environ.get("LFL_ROUTER_BUDGET_S", ""))
+    try:
+        raw = managed_dotenv_value("LFL_ROUTER_BUDGET_S", os.environ.get("LFL_ROUTER_BUDGET_S", ""))
+    except ValueError:
+        # An unreadable managed file must not turn a bounded preview into HTTP 500
+        # or revive a stale startup budget. Use the existing bounded default.
+        logger.warning("Router budget config unreadable; using bounded default")
+        return _BUDGET_DEFAULT_S
     try:
         value = float(raw)
     except (TypeError, ValueError):

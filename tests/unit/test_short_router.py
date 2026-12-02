@@ -219,3 +219,22 @@ def test_budget_clamped_to_hard_cap(monkeypatch):
     assert sr._resolve_budget_s() == 45.0
     monkeypatch.setenv("LFL_ROUTER_BUDGET_S", "7.7")
     assert sr._resolve_budget_s() == 7.7
+
+
+def test_budget_unreadable_managed_config_uses_bounded_default(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("LFL_ENV_FILE", str(tmp_path / "missing.env"))
+    monkeypatch.setenv("LFL_ROUTER_BUDGET_S", "120")
+    assert sr._resolve_budget_s() == 45.0
+    assert "Router budget config unreadable" in caplog.text
+
+
+def test_budget_managed_config_hot_reload(tmp_path, monkeypatch):
+    env = tmp_path / "router.env"
+    monkeypatch.setenv("LFL_ENV_FILE", str(env))
+    monkeypatch.setenv("LFL_ROUTER_BUDGET_S", "120")
+    env.write_text("LFL_ROUTER_BUDGET_S=12\n")
+    assert sr._resolve_budget_s() == 12.0
+    env.write_text("LFL_ROUTER_BUDGET_S=500\n")
+    assert sr._resolve_budget_s() == 120.0
+    env.write_text("")
+    assert sr._resolve_budget_s() == 45.0
