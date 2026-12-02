@@ -369,6 +369,32 @@ def _staged_tree_readonly(root: Path, *, owner_uid: int,
         os.close(fd)
 
 
+def _latest_lane_rows(raw: bytes) -> list[dict[str, Any]]:
+    """Read the append-only LaneStore projection, not historical live claims."""
+    require(raw.endswith(b"\n"), "lane_ledger_truncated")
+    live = {"open", "active", "verifying", "merging"}
+    terminal = {"merged", "closed", "abandoned"}
+    latest: dict[str, dict[str, Any]] = {}
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        row = json_object(line)
+        lane_id, version, status, paths = (row.get(k) for k in ("lane_id", "version", "status", "paths"))
+        require(isinstance(lane_id, str) and bool(lane_id)
+                and type(version) is int and version > 0
+                and isinstance(status, str) and status in live | terminal
+                and isinstance(paths, list) and all(isinstance(p, str) and p for p in paths),
+                "lane_ledger_identity_invalid")
+        assert isinstance(lane_id, str)
+        previous = latest.get(lane_id)
+        if previous is not None:
+            require(version > previous["version"]
+                    and not (previous["status"] in terminal and status in live),
+                    "lane_ledger_history_invalid")
+        latest[lane_id] = row
+    return list(latest.values())
+
+
 def inspect_repo(root: Path, *, goal: str, req: str, base: str,
                  message_sha256: str, owner_uid: int = WEB_UID) -> dict[str, Any]:
     """Re-derive context from Git and the independent Lane ledger."""
@@ -410,8 +436,7 @@ def inspect_repo(root: Path, *, goal: str, req: str, base: str,
     audit = common.parent / "data" / "audit"
     secure_dir(audit, owner_uid)
     raw = secure_file(audit / "lanes.jsonl", owner_uid, max_bytes=4 * 1024 * 1024)
-    require(raw.endswith(b"\n"), "lane_ledger_truncated")
-    lanes = [json_object(line) for line in raw.splitlines() if line.strip()]
+    lanes = _latest_lane_rows(raw)
     mine = [
         row for row in lanes
         if row.get("goal_id") == goal and row.get("branch") == branch
@@ -424,7 +449,7 @@ def inspect_repo(root: Path, *, goal: str, req: str, base: str,
             and set(paths) <= set(lane.get("paths") or []),
             "lane_scope_or_base_changed")
     for row in lanes:
-        if row.get("lane_id") == lane.get("lane_id") or row.get("status") not in ("open", "active"):
+        if row.get("lane_id") == lane.get("lane_id") or row.get("status") not in ("open", "active", "verifying", "merging"):
             continue
         require(not set(paths) & set(row.get("paths") or []),
                 "cross_lane_path_conflict")

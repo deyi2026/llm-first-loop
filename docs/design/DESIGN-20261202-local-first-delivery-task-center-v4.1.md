@@ -55,3 +55,11 @@ P1：现有 risk_audit shadow_only 尚非正式启用，另以真实风险分类
 CI fallback 原 `items[:16]` 会被长期 running 首批永久占据。复用原 tick，按稳定 queue_id 轮转，每轮至多16项；游标只是扫描提示，重启归零无权威影响；单条异常记录留日志，不阻塞其他真实终态。未增加远端请求、计时器、授权或持久状态。测试包含18项前16 pending、后项 terminal、异常项及游标记录移除，另保留真实 JobRegistry 重启/撤销/幂等回归。
 
 实际证据：`sess-94892-1890` 171 passed/1 skipped；`sess-94892-1897` 64 passed；最终合并定向 `sess-94892-1899` 237 passed/1 skipped（包含前两组，不重复计数），新增实际 HostAccessRequestTool + signed grant issue/revoke + queue claim、VerifyReceiptRequestTool + HostVerifyAuthority.issue + receipt 缺失/正常 claim。`sess-94892-1904` changed Python Pyright 0 errors/warnings；Ruff PASS。真实浏览器/跨服务/跨重启验收仍待最终部署；低中风险可信非阻断集成仍未启用，不把 shadow plan 或 wake hint 当作 merge PASS。当前 main 922d2cf6、Gen480 四服务 PID 不变，未启动新独审/R9/Push/部署。
+
+### 5.5 已签发凭证复用、开发 Host 当前态及并行增量门
+
+`merge_review_start` 先查现有受保护 verify_receipts 账本的同 Lane/base/head、scope=merge、当前配置 Reviewer、正式 Host 人工批准来源及原 TTL，复用原 `check_verify_covers_base`。返回原 verify_ref 而非新 child/grant，不签发、不续期、不复活未批准的跨进程 review；重新核对真实 Lane/本地 main/干净候选，原合并队列继续执行全部机检。相同候选启动中使用原短 mutex 的临时 reservation，finally 释放，不持锁跨 Git/Reviewer 请求，不增加全局锁。`sess-94892-1923` 191 passed（含真实签发后重建 authority、原字节/TTL 不变、失效/漂移/模型拒绝、启动竞态和原 merge queue）。
+
+独立 dev Host `inspect_repo` 原错误遍历全部 append-only Lane 历史行：同 Lane 多次更新被当成多个当前 Lane，已关闭 Lane 的旧 open/active 仍误阻断；反之 verifying/merging 的真实冲突漏判。改为按 Lane ID 取严格递增 version 的最新行，终态不得复活，坏行/逆序/重复/非法状态 fail closed；当前四种 live 状态均保留路径冲突检查。真实账本只读验证 266 个 Lane，0 非法/逆序记录；237 个终态、29 个 live。`sess-94892-1938` 91 passed（Host+dev gate）；Pyright 首轮类型收窄2错误，显式收窄后 `sess-94892-1944` 0 errors/warnings，11项新增回归复验通过。未更新独立宿主安装件，须最终受审安装后实机验收。
+
+`r9_commit.sh --dev` 原从进入起占用 common lock 直至定向测试结束，导致独立 worktree 互相排队。复用原 worktree 锁覆盖各自检查，common lock 缩至 Host 消费和原生提交；取锁后、消费后均核对 exact HEAD/ref/tree、本地 main base、无未暂存/未跟踪文件，保留原 Host 签名/期限/单次消费/路径保护和 hook。`sess-94892-1941` 19 passed（真实锁函数两独立工作树同时进入检查、提交临界区串行、同工作树互斥、原 R9 证据回归）；bash -n/Ruff PASS。该测试不冒充独立 Host 真实签发/消费。未启动新独审/完整 R9/Push/部署。低中风险 shadow 分类尚不能独立签发 merge 资格；不能以路径标签或 agent 测试报告替代可信证据，正式非阻断集成仍待收口。

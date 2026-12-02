@@ -570,3 +570,53 @@ def test_host_dev_commit_uses_local_main_not_remote_tracking(live_repo, tracking
                             message_sha256="d" * 64, owner_uid=os.geteuid())
     assert ctx["base"] == base and ctx["paths"] == ["src/llm_loop/pkg/feature.py"]
     assert _git(root, "rev-parse", "refs/heads/main") == base
+
+
+def test_host_uses_latest_lane_version_and_ignores_terminal_historical_claim(live_repo):
+    root, base = live_repo
+    path = root / "data/audit/lanes.jsonl"
+    row = json.loads(path.read_text())
+    other = {**row, "lane_id": "lane-other", "branch": "fix/other", "goal_id": "GOAL-other-test"}
+    rows = [row, {**row, "version": 2, "status": "active"}, other,
+            {**other, "version": 2, "status": "closed"}]
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    ctx = host.inspect_repo(root, goal=GOAL, req=REQ, base=base,
+                            message_sha256="d" * 64, owner_uid=os.geteuid())
+    assert ctx["lane_version"] == 2
+
+
+@pytest.mark.parametrize("status", ["open", "active", "verifying", "merging"])
+def test_host_refuses_all_current_overlapping_live_claims(live_repo, status):
+    root, base = live_repo
+    path = root / "data/audit/lanes.jsonl"
+    row = json.loads(path.read_text())
+    with path.open("a") as f:
+        f.write(json.dumps({**row, "lane_id": "lane-other", "branch": "fix/other",
+                            "goal_id": "GOAL-other-test", "status": status}) + "\n")
+    with pytest.raises(host.HostHoldError, match="cross_lane_path_conflict"):
+        host.inspect_repo(root, goal=GOAL, req=REQ, base=base,
+                          message_sha256="d" * 64, owner_uid=os.geteuid())
+
+
+@pytest.mark.parametrize("change", ["terminal", "duplicate", "backwards", "bad_status", "bad_paths", "reopen"])
+def test_host_refuses_invalid_or_terminal_current_lane_history(live_repo, change):
+    root, base = live_repo
+    path = root / "data/audit/lanes.jsonl"
+    row = json.loads(path.read_text())
+    rows = [row]
+    if change == "terminal":
+        rows.append({**row, "version": 2, "status": "merged"})
+    elif change == "duplicate":
+        rows.append(row)
+    elif change == "backwards":
+        rows.extend([{**row, "version": 3}, {**row, "version": 2}])
+    elif change == "bad_status":
+        rows.append({**row, "version": 2, "status": "unknown"})
+    elif change == "bad_paths":
+        rows.append({**row, "version": 2, "paths": "src/llm_loop/pkg/feature.py"})
+    else:
+        rows.extend([{**row, "version": 2, "status": "closed"}, {**row, "version": 3}])
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    with pytest.raises(host.HostHoldError):
+        host.inspect_repo(root, goal=GOAL, req=REQ, base=base,
+                          message_sha256="d" * 64, owner_uid=os.geteuid())

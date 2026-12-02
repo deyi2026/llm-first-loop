@@ -1118,3 +1118,71 @@ def test_real_verify_request_registers_and_wakes_only_for_issued_receipt(host, r
     assert not store.pending_resumes()
     assert queue.dispatch_claim("owner-session", claimed_by="server-fallback", expected_workspace_scope=str(repo)) is None
     assert queue.snapshot_items()[0]["status"] == "cancelled"
+
+
+def test_issued_merge_receipt_reused_after_restart_without_new_authority(host, monkeypatch):
+    from llm_loop.introspection.host_verify_issuer import MergeReviewStartTool
+
+    authority, runner, store, lane_id, repo, audit = host
+    first = authority.start_review(lane_id)
+    rec = authority.request(lane_id=lane_id, child_id=first["child_id"], scope="merge")
+    ok, reason = human_decide(store, rec, authority)
+    assert ok, reason
+    path = audit / "verify_receipts.jsonl"
+    before = path.read_bytes()
+    approved = store.get(rec["id"])
+    restarted = HostVerifyAuthority(audit_dir=audit, repo_root=repo, runner=runner,
+                                    escalation_store=store, reviewer_models_raw="glm/glm-5.3-flash")
+    monkeypatch.setattr(runner, "start", lambda **kw: pytest.fail("duplicate Reviewer"))
+    out = restarted.start_review(lane_id)
+    assert out["existing_receipt"] and out["verify_ref"] == approved["verify_receipt_id"]
+    assert "child_id" not in out and restarted._reviews == {}
+    result = MergeReviewStartTool(restarted).execute(lane_id=lane_id)
+    assert result.status == ToolResultStatus.SUCCESS
+    assert out["verify_ref"] in result.content and "未重审" in result.content
+    assert path.read_bytes() == before and store.pending_count() == 0
+    with pytest.raises(HostVerifyError, match="review_not_host_owned_or_expired"):
+        restarted.request(lane_id=lane_id, child_id=first["child_id"])
+
+
+@pytest.mark.parametrize("changes", [
+    {"head_sha": "f" * 40}, {"base_sha": "e" * 40}, {"lane_id": "lane-ffffffff"},
+    {"scope": "focused"}, {"reviewer": "other/model"}, {"result": "fail"},
+    {"created_at": "2000-01-01T00:00:00+00:00"}, {"ttl_s": 0},
+    {"evidence": "legacy"}, {"evidence": "host-review:fake"},
+])
+def test_issued_merge_receipt_lookup_rejects_invalid_or_stale_receipt(host, changes):
+    authority, runner, store, lane_id, repo, audit = host
+    first = authority.start_review(lane_id)
+    rec = authority.request(lane_id=lane_id, child_id=first["child_id"], scope="merge")
+    ok, reason = human_decide(store, rec, authority)
+    assert ok, reason
+    path = audit / "verify_receipts.jsonl"
+    ref = store.get(rec["id"])["verify_receipt_id"]
+    row = load_receipts(path)[ref]
+    with path.open("a") as f:
+        f.write(json.dumps({**row, **changes}) + "\n")
+    restarted = HostVerifyAuthority(audit_dir=audit, repo_root=repo, runner=runner,
+                                    escalation_store=store, reviewer_models_raw="glm/glm-5.3-flash")
+    out = restarted.start_review(lane_id)
+    assert out["child_id"] == first["child_id"] and not out.get("existing_receipt")
+
+
+def test_merge_review_start_same_candidate_reservation_is_released_on_failure(host, monkeypatch):
+    authority, runner, _, lane_id, *_ = host
+    original = runner.start
+    calls = []
+
+    def refuse(**kwargs):
+        calls.append(1)
+        with pytest.raises(HostVerifyError, match="review_start_in_progress_same_candidate"):
+            authority.start_review(lane_id)
+        return {"accepted": False, "detail": "test refusal"}
+
+    monkeypatch.setattr(runner, "start", refuse)
+    with pytest.raises(HostVerifyError, match="review_start_refused"):
+        authority.start_review(lane_id)
+    assert calls == [1] and not authority._starting
+    monkeypatch.setattr(runner, "start", original)
+    assert authority.start_review(lane_id)["child_id"] == "subagent-test-review"
+    assert not authority._starting

@@ -28,7 +28,11 @@ from llm_loop.core.run_context import (
     current_workspace_root,
 )
 from llm_loop.introspection.lane import LaneStore
-from llm_loop.introspection.merge_queue import issue_verify_receipt
+from llm_loop.introspection.merge_queue import (
+    check_verify_covers_base,
+    issue_verify_receipt,
+    load_receipts,
+)
 from llm_loop.security_guard import has_strong_secret, sensitive_path_reason
 from llm_loop.timekeeping import system_local_now
 from llm_loop.tools.escalation import EscalationStore, IssueVerifyError
@@ -174,6 +178,7 @@ class HostVerifyAuthority:
         )
         self._lock = threading.RLock()
         self._reviews: dict[str, _FrozenReview] = {}
+        self._starting: set[tuple[str, str, str]] = set()
 
     def _lane(self, lane_id: str) -> tuple[dict, str, str]:
         if not _LANE.fullmatch(lane_id):
@@ -289,11 +294,57 @@ class HostVerifyAuthority:
             raise HostVerifyError("lane_base_or_head_stale")
         return {**plan, "lane_id": lane_id}
 
+    def _issued_merge_receipt(self, lane: dict) -> dict | None:
+        """Return existing Host-issued authority, never create or renew it.
+
+        The protected receipt ledger is already the merge queue's authority.
+        This is discovery of the same exact still-valid receipt, not recovery
+        of a consumed review grant or an unapproved pre-restart review.
+        """
+        lane_id = str(lane["lane_id"])
+        base, head = str(lane["base_main_sha"]), str(lane["head_sha"])
+        ref = f"{lane_id}:{base[:8]}"
+        receipts = load_receipts(self.audit_dir / "verify_receipts.jsonl")
+        row = receipts.get(ref) or {}
+        evidence = str(row.get("evidence") or "")
+        if (row.get("scope") != "merge" or row.get("head_sha") != head
+                or row.get("reviewer") not in self._reviewer_models
+                or not re.fullmatch(r"host-(?:review|code-review-reuse):.+:[0-9a-f]{64}:request:ESC-[^:]+:approver:web:session:.+", evidence)):
+            return None
+        entry = {"lane_id": lane_id, "base_main_sha": base, "head_sha": head, "verify_ref": ref}
+        if check_verify_covers_base(entry, receipts).get("verdict") != "pass":
+            return None
+        return {"accepted": True, "lane_id": lane_id, "verify_ref": ref,
+                "existing_receipt": True, "base_sha": base, "head_sha": head,
+                "model": row["reviewer"], "created_at": row["created_at"], "ttl_s": row["ttl_s"]}
+
     def start_review(self, lane_id: str) -> dict:
         parent = str(current_session_id.get() or "")
         if not parent:
             raise HostVerifyError("parent_session_required")
         lane, changed, diff = self._lane(lane_id)
+        key = (lane_id, str(lane["base_main_sha"]), str(lane["head_sha"]))
+        # Reserve only this exact candidate under the existing short mutex.
+        # Never hold it while querying Git, the runner or a remote model.
+        with self._lock:
+            if key in self._starting:
+                raise HostVerifyError("review_start_in_progress_same_candidate")
+            self._starting.add(key)
+        try:
+            existing = self._issued_merge_receipt(lane)
+            if existing is not None:
+                current, _, current_diff = self._lane(lane_id)
+                if current_diff != diff or any(current.get(k) != lane.get(k) for k in (
+                    "base_main_sha", "head_sha", "branch", "worktree",
+                )):
+                    raise HostVerifyError("lane_changed_after_review")
+                return existing
+            return self._start_review_for_lane(lane_id, parent, lane, changed, diff)
+        finally:
+            with self._lock:
+                self._starting.discard(key)
+
+    def _start_review_for_lane(self, lane_id: str, parent: str, lane: dict, changed: str, diff: str) -> dict:
         if len(changed) > 12_000:
             raise HostVerifyError("review_scope_too_large")
         base, head = str(lane["base_main_sha"]), str(lane["head_sha"])
@@ -518,7 +569,7 @@ class MergeReviewStartTool:
         "由 Host 冻结 lane/base/head，启动独立只读 Reviewer（模型取自运营者配置 "
         "LFL_REVIEWER_MODELS，未配置即拒绝、不派子代理）；完成后使用 "
         "verify_receipt_request 请求人工签发。action=plan 仅核对冻结候选并返回本地风险/测试范围，"
-        "不启动 Reviewer、不签发资格；默认 start。"
+        "不启动 Reviewer、不签发资格；默认 start，若已有精确且有效的 Host merge 凭证，直接返回 verify_ref，不重复审查或批准。"
     )
     parameters = {
         "type": "object", "properties": {"lane_id": {"type": "string"},
@@ -541,6 +592,10 @@ class MergeReviewStartTool:
             out = self.authority.start_review(lane_id)
         except (HostVerifyError, OSError, ValueError) as exc:
             return _result(self.name, f"[拒绝] {exc}", False)
+        if out.get("existing_receipt"):
+            return _result(self.name, "[已存在有效 Host 合并凭证；未重审、未续期、未重新签发] "
+                           + json.dumps(out, ensure_ascii=False)
+                           + "；直接使用原 verify_ref 走现有 lane_queue_submit/合并机检；不代表已合并。", True)
         return _result(
             self.name,
             ("[已接续原独立审查] " if out.get("resumed_terminal") or out.get("resumed_running") else

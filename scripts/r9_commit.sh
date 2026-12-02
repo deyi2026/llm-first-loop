@@ -275,7 +275,7 @@ r9_acquire_lock() {
   echo "R9 lock acquired ($(date +%H:%M:%S) · ${LOCK_MODE} @ ${lock_file})"
 }
 # Idempotent in both flock and fcntl modes; a second fcntl holder would
-# deadlock against the first. Dev keeps its original full-lock contract.
+# deadlock against the first. Both paths acquire it only for publication.
 r9_acquire_global_lock() {
   if [ "$GLOBAL_LOCK_ACQUIRED" -eq 1 ]; then return 0; fi
   r9_acquire_lock "$COMMON_LOCK_FILE" 9 || return 1
@@ -305,7 +305,6 @@ trap 'r9_release_locks' EXIT
 r9_acquire_lock "$WORKTREE_LOCK_FILE" 8
 WORKTREE_LOCK_HOLDER_PID="$LOCK_HOLDER_PID"
 LOCK_HOLDER_PID=""
-if [ "$DEV_MODE" -eq 1 ]; then r9_acquire_global_lock; fi
 
 # 队头 ff 再检（排队语义）：等待期间他人已提交（HEAD ≠ 取锁前观测基线）→ 在新
 # 队头基线重跑机检/门禁；暂存触碰面与前驱提交重叠 = stale 暂存基线 → 中止人工处置
@@ -564,7 +563,8 @@ R9_HOOKS_PY
   fi
 }
 
-# Dev-only local commit: same global lock, exact staged PROBE, fixture
+# Dev-only local commit: worktree lock during incremental checks, short common
+# lock for exact Host consumption and publication; exact staged PROBE, fixture
 # verification, machine checks, staged scan and Git hooks. No R9 receipt,
 # no release qualification and no Host review/PR bypass. Any missing trusted
 # Host installation/activation/one-use grant is a hard refusal.
@@ -585,8 +585,13 @@ if [[ "$DEV_MODE" -eq 1 ]]; then
     --goal "$DEV_GOAL" --req "$DEV_REQ" --base "$DEV_BASE" \
     --design "$DEV_DESIGN" --audit-dir "$AUDIT_DIR" \
     --receipt "$DEV_RECEIPT"
-  [[ "$(git write-tree)" == "$TREE" && "$(git rev-parse HEAD)" == "$HEAD_NOW" ]] ||
-    { echo "[DEV_COMMIT_DISABLED] candidate changed during incremental gate" >&2; exit 78; }
+  # Distinct worktrees may test concurrently. Only the final Host check,
+  # one-use consumption and native commit serialize on the common lock.
+  r9_acquire_global_lock
+  r9_assert_candidate || exit 78
+  [[ "$(git rev-parse refs/heads/main)" == "$DEV_BASE" &&
+     -z "$(git diff --name-only)" && -z "$(git ls-files --others --exclude-standard)" ]] ||
+    { echo "[DEV_COMMIT_DISABLED] base or staged worktree changed during incremental gate" >&2; exit 78; }
   MSG_SHA="$(printf '%s' "$MSG" | /usr/bin/python3 -I -S -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')"
   HOST_REPLY="$(/usr/bin/sudo -n -u _lfl_dual_witness /usr/bin/python3 -I -S \
     "$HOST_DEV_AUTH" consume \
@@ -605,8 +610,9 @@ except (ValueError,TypeError,AttributeError):
 sys.exit(0 if ok else 1)
 ' "$DEV_GRANT" "$TREE" ||
     { echo "[DEV_COMMIT_DISABLED] Host consumption response invalid" >&2; exit 78; }
-  [[ "$(git write-tree)" == "$TREE" && "$(git rev-parse HEAD)" == "$HEAD_NOW" &&
-     -z "$(git diff --name-only)" ]] ||
+  r9_assert_candidate || exit 78
+  [[ "$(git rev-parse refs/heads/main)" == "$DEV_BASE" &&
+     -z "$(git diff --name-only)" && -z "$(git ls-files --others --exclude-standard)" ]] ||
     { echo "[DEV_COMMIT_DISABLED] candidate changed after Host consumption" >&2; exit 78; }
   r9_publish_checked_commit || exit 78
   echo "[DEV_COMMIT_ONLY] Local commit created; no R9, Host review, push or release qualification."
