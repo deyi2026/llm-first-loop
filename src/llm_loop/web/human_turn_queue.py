@@ -73,7 +73,13 @@ class QueuePersistError(RuntimeError):
 
 
 def _escalation_resume_claim_gate(audit_dir: str, head: dict) -> str:
-    """escalation_resume 条目 claim 前再校验（token 有效性 + 来源 Goal 归属）。"""
+    """escalation_resume 条目 claim 前再校验（token 有效性 + 来源 Goal 归属）。
+
+    绑定单一权威源（merge review P2）：入队侧（resume_enqueue_once）与 claim
+    侧都只认 managed_wait.goal_id 这一登记簿——origin_goal_id 只是创建时的
+    来源快照，可能与等待登记分化；两闸用同一字段才不会「按 A 登记入队、
+    按 B 校验领取」。
+    """
     from llm_loop.introspection.goal import GoalStore
     from llm_loop.tools.escalation import EscalationStore, approval_resume_active
 
@@ -82,7 +88,11 @@ def _escalation_resume_claim_gate(audit_dir: str, head: dict) -> str:
     rec = next((c for c in store.pending_resumes() if c.get("id") == rid), None)
     if rec is None or not approval_resume_active(rec):
         return "escalation_resume_expired_or_unbound"
-    goal = GoalStore(audit_dir).get(str(rec.get("origin_goal_id") or ""))
+    wait = rec.get("managed_wait") or {}
+    bound_goal = str(wait.get("goal_id") or rec.get("origin_goal_id") or "")
+    if not bound_goal:
+        return "escalation_resume_expired_or_unbound"
+    goal = GoalStore(audit_dir).get(bound_goal)
     if not goal or goal.get("status") != "active" or goal.get("session_id") != head.get("session_id"):
         return "escalation_resume_owner_changed"
     return ""

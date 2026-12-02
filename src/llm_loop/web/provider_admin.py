@@ -928,6 +928,20 @@ def _reload_registry_locked(engine: Any) -> dict[str, Any]:
         load_env_file()
         fresh_settings = load_settings()
         _msg, new_registry = refresh_provider_registry(pool, fresh_settings, re_read_settings=False)
+        # 诚实回执（merge review P1-1）：degraded/failed 重载不得静默装表。
+        # refresh_provider_registry 在 providers.json 不可读时返回 degraded
+        # registry、异常时返回旧 registry——两者都必须如实拒绝并留痕，操作者
+        # 才能区分成功与静默失败。
+        if getattr(new_registry, "degraded", False):
+            raise ProviderAdminError(
+                "provider_config_invalid", str(_msg or "providers.json 读取降级，registry 未切换。"),
+                status_code=409,
+            )
+        if new_registry is pool.registry:
+            raise ProviderAdminError(
+                "provider_reload_failed", "Registry 重载未生效（保留旧表），请检查 providers.json。",
+                status_code=500,
+            )
         pool.replace_registry(new_registry)
     except ProviderAdminError:
         raise

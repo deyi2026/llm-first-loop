@@ -154,6 +154,6 @@ def test_recovery_tick_enqueues_once(tmp_path):
     assert len(items) == 1
     assert pokes == ["owner-1"]
     pokes.clear()
-    fb._settle_approval_resumes({"data_dir": str(tmp_path)})
+    fb._settle_approval_resumes(SimpleNamespace(data_dir=str(tmp_path)))
     assert len([it for it in queue.snapshot_items() if it.get("origin") == "escalation_resume"]) == 1
     assert pokes == []

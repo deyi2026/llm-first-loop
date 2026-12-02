@@ -19,7 +19,7 @@ from llm_loop.introspection.plan_goal_gate import (
 )
 from llm_loop.introspection.task_store import TaskStore
 from llm_loop.timekeeping import system_local_now
-from llm_loop.web.human_turn_queue import COORDINATION_FOLLOWUP_S
+from llm_loop.web.human_turn_queue import COORDINATION_FOLLOWUP_S, TASK_CENTER_FOLLOWUP_ORIGIN
 
 _GOAL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
 _WINDOW = 500
@@ -107,7 +107,7 @@ def _followup_projection(queue, plan_scope, sid, child_id, followup_entry):
     degraded = False
     if queue is not None and plan_scope and attempt:
         try:
-            states = queue.operation_statuses([(sid,f"{child_id}:followup:{attempt}")],origin="task_center_plan_followup",workspace_scope=plan_scope["workspace"])
+            states = queue.operation_statuses([(sid,f"{child_id}:followup:{attempt}")],origin=TASK_CENTER_FOLLOWUP_ORIGIN,workspace_scope=plan_scope["workspace"])
             fu = (states or {}).get(f"{child_id}:followup:{attempt}") or {}
             status = str(fu.get("status") or "")
             terminal = float(fu.get("terminal_at") or 0)
