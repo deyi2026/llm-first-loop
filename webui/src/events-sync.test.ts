@@ -3,17 +3,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const h = vi.hoisted(() => ({
   fetchSessionsResult: vi.fn(),
   refreshCurrentSessionMessages: vi.fn(),
+  notifyProvidersUpdated: vi.fn(),
+  notifyModelCatalogChanged: vi.fn(),
 }));
 
 vi.mock("./core/api", () => ({
   fetchSessionsResult: h.fetchSessionsResult,
   fetchSharedCurrent: vi.fn(),
-  notifyProvidersUpdated: vi.fn(),
+  notifyProvidersUpdated: h.notifyProvidersUpdated,
 }));
 vi.mock("./core/conversation", () => ({
   refreshCurrentSessionMessages: h.refreshCurrentSessionMessages,
 }));
-vi.mock("./core/chat", () => ({ notifyModelCatalogChanged: vi.fn() }));
+vi.mock("./core/chat", () => ({ notifyModelCatalogChanged: h.notifyModelCatalogChanged }));
 vi.mock("./core/sessionUrl", () => ({ readSessionIdFromLocation: () => null }));
 
 import { initEventStream, stopEventStream } from "./core/events";
@@ -48,6 +50,16 @@ describe("SSE 会话更新去重", () => {
     source = new EventTarget();
     closedSources = 0;
     vi.stubGlobal("EventSource", FakeEventSource);
+    vi.stubGlobal("BroadcastChannel", class {
+      postMessage() {}
+      close() {}
+    });
+    Object.defineProperty(navigator, "locks", {
+      configurable: true,
+      value: { request: async (_name: string, _options: unknown, callback: () => Promise<void>) => callback() },
+    });
+    h.notifyProvidersUpdated.mockClear();
+    h.notifyModelCatalogChanged.mockClear();
     h.fetchSessionsResult.mockReset();
     h.refreshCurrentSessionMessages.mockReset().mockResolvedValue(undefined);
     sessionStore.setSessions([s1, s2]);
@@ -60,6 +72,7 @@ describe("SSE 会话更新去重", () => {
     vi.clearAllTimers();
     vi.useRealTimers();
     vi.unstubAllGlobals();
+    Reflect.deleteProperty(navigator, "locks");
     vi.restoreAllMocks();
     sessionStore.setCurrentSession("");
     sessionStore.setSessions([]);
@@ -129,6 +142,28 @@ describe("SSE 会话更新去重", () => {
     expect(h.fetchSessionsResult).toHaveBeenCalledTimes(1);
     expect(h.refreshCurrentSessionMessages).toHaveBeenCalledTimes(1);
     hidden.mockRestore();
+  });
+
+  it("后台模型目录变化延迟到可见时刷新", async () => {
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    initEventStream();
+    source.dispatchEvent(new MessageEvent("providers_updated", { data: '{"catalog_version":"v2"}' }));
+    expect(h.notifyModelCatalogChanged).not.toHaveBeenCalled();
+    hidden.mockReturnValue(false);
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(h.notifyModelCatalogChanged).toHaveBeenCalledTimes(1);
+    expect(h.notifyProvidersUpdated).toHaveBeenCalledTimes(1);
+  });
+
+  it("缺少跨页能力时不建立独占 SSE，仍通过可见页看门狗补读", async () => {
+    Reflect.deleteProperty(navigator, "locks");
+    h.fetchSessionsResult.mockResolvedValue({ ok: true, status: 200, sessions: [s1, s2] });
+    initEventStream();
+    await vi.advanceTimersByTimeAsync(40000);
+    expect(h.fetchSessionsResult).toHaveBeenCalledTimes(1);
+    expect(h.notifyModelCatalogChanged).toHaveBeenCalledTimes(1);
+    stopEventStream();
+    expect(closedSources).toBe(0);
   });
 
   it("列表读取失败时保留现有消息，不将失败当成会话清空", async () => {

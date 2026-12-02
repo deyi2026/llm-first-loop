@@ -1,0 +1,44 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261201-web-shared-sse",
+  "summary": "webui SSE 传输跨浏览器标签页共享（fix/web-shared-sse-20261201，PR #181）：多个标签复用单一 SSE 连接而非每标签各建连接。基线 origin/main=58f5b4b7a3b4d71f082770f747a928e9cca82476，候选提交 63fde69c2fa3f3e7c03bfb0afd8bee9d2a4d3e20（4 个 webui 文件 modify）；本清单为后续补交的 A.5 声明。前端既有 786 项测试与多标签实机证据按协调授权复用，本会话未重复执行；当前候选由整树独立审查覆盖。回退方式：git revert 单提交即恢复每标签独立连接行为（无状态/迁移/API 变更）。",
+  "components": [
+    {
+      "component_id": "web-shared-sse-transport",
+      "paths": [
+        "webui/src/core/events.ts",
+        "webui/src/core/sharedEventStream.ts",
+        "webui/src/core/sharedEventStream.test.ts",
+        "webui/src/events-sync.test.ts"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "webui-frontend",
+      "disposition": "modify",
+      "evidence": [
+        "独立整树审查 PASS（kind=full_test，bash scripts/ci_gate.sh）：child=subagent_d1055514467f，candidate_sha256=bdf9539f1ac9cf0337482dcea389e678e90f5ea5ab909933e161ee01cc8aa032，reviewer=glm/glm-5.3-flash，scope=tree（覆盖 4 个变更文件的整树执行面）。",
+        "Push 闸审查 PASS（kind=git_push）：child=subagent_b0d01d8f1846，candidate_sha256=a6ccca6d208c38e4d40f9538b712e952807f672d553eee0c4c0f564fea7a4fdb；已按该资格受管推送 63fde69c 至 origin，ls-remote 回读一致。",
+        "安全/隐私扫描 exit 0 两处（本地 git_security_scan.sh --range origin/main HEAD 与 pre-push hook，范围 58f5b4b7..63fde69c，4 文件无敏感内容）；开发阶段既有 786 项前端测试与多标签实机证据按协调授权复用，未重复执行。",
+        "PR CI privacy-gate PASS（run 46578432774）；A.5 门首次运行因缺本清单 FAIL（run 46578432779），本清单即修复。"
+      ],
+      "verification_level": "full-tree-independent-review-pass-plus-security-scan-exit0-plus-pending-ci",
+      "model_evidence_veto_recovery_exit": "任一审查/门禁发现否决即停止合并并 revert 对应提交重走闸链；独立审查回执绑定冻结 SHA，候选漂移即失效。",
+      "rollback_route": "git revert 单提交即恢复每标签独立 SSE 连接的旧行为；测试文件随 revert 还原；无状态、无迁移、无 API 变更。"
+    },
+    {
+      "component_id": "architecture-submission-manifest",
+      "paths": [
+        "docs/governance/submissions/20261201-web-shared-sse.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "host-governance",
+      "disposition": "add",
+      "evidence": [
+        "本清单即本提交的架构声明文档；提交后以 python scripts/check_architecture_submission.py --base 58f5b4b7a3b4d71f082770f747a928e9cca82476 --head HEAD 本地复核（结果记入 PR），CI 侧由 A.5 门以 A5_BASE_SHA/A5_HEAD_SHA 复核。"
+      ],
+      "verification_level": "mechanical-presence-coverage-check-local",
+      "model_evidence_veto_recovery_exit": "校验器机械失败即修正清单或 revert；清单只改文档不触碰被测代码。",
+      "rollback_route": "revert 包含本清单的提交即可移除，无其他影响面。"
+    }
+  ],
+  "declarations": []
+}
