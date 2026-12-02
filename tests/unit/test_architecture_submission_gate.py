@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -164,13 +165,13 @@ def test_manifest_discovery_requires_at_least_one_changed_submission_manifest() 
     ("valid", 0), ("missing", 1), ("extra", 1), ("invalid", 1),
     ("missing_file", 2), ("explicit_single", 1),
 ])
-def test_unified_release_manifest_union(tmp_path, monkeypatch, capsys, case, expected):
-    from scripts import check_architecture_submission as gate
-
+def test_unified_release_manifest_union(tmp_path, capsys, case, expected):
+    # Exercise the actual staged-path inventory. A mock of a module imported
+    # after collection can target a different instance after sys.modules churn.
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
     first = f"{MANIFEST_PREFIX}first.json"
     second = f"{MANIFEST_PREFIX}second.json"
     changed = {first, second, "src/a.py", "src/b.py", "src/shared.py"}
-    monkeypatch.setattr(gate, "git_changed_paths", lambda *args, **kwargs: changed)
     docs = [_manifest(), _manifest()]
     docs[0]["components"][0]["paths"] = [first, "src/a.py", "src/shared.py"]
     docs[1]["components"][0]["paths"] = [second, "src/b.py", "src/shared.py"]
@@ -181,11 +182,16 @@ def test_unified_release_manifest_union(tmp_path, monkeypatch, capsys, case, exp
     elif case == "invalid":
         del docs[1]["declarations"][0]["g4"]
     for path, doc in zip((first, second), docs, strict=True):
-        if case == "missing_file" and path == second:
-            continue
         target = tmp_path / path
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(json.dumps(doc), encoding="utf-8")
+    for path in sorted(changed - {first, second}):
+        target = tmp_path / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("# staged change\n", encoding="utf-8")
+    subprocess.run(["git", "add", "--", *sorted(changed)], cwd=tmp_path, check=True)
+    if case == "missing_file":
+        (tmp_path / second).unlink()
     args = ["--staged", "--root", str(tmp_path)]
     if case == "explicit_single":
         args.extend(["--manifest", first])

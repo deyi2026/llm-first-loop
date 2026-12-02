@@ -10,7 +10,6 @@ from __future__ import annotations
 import json
 import logging
 import math
-import os
 import time
 from collections.abc import Generator
 from dataclasses import replace
@@ -37,10 +36,11 @@ def _resolve_budget_s() -> float:
     非法/inf/nan 回退缺省 45s；结果夹紧到 [5, 120]（硬上限，防预算放开破坏
     「有界规划/迟到丢弃」不变量）。
     """
+    from llm_loop.config import _raw_env
     from llm_loop.llm.model_roles import managed_dotenv_value
 
     try:
-        raw = managed_dotenv_value("LFL_ROUTER_BUDGET_S", os.environ.get("LFL_ROUTER_BUDGET_S", ""))
+        raw = managed_dotenv_value("LFL_ROUTER_BUDGET_S", _raw_env("LFL_ROUTER_BUDGET_S", preserve_raw=True))
     except ValueError:
         # An unreadable managed file must not turn a bounded preview into HTTP 500
         # or revive a stale startup budget. Use the existing bounded default.

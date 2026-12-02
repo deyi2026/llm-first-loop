@@ -3172,11 +3172,10 @@ def _decide_escalation_with_host_verify(
 
 def _enqueue_escalation_resume(request: Request, store: Any, rec: dict) -> None:
     """审批批准 → 单一可信 helper 唤醒原 owner（有界幂等；不含执行授权）。"""
-    from pathlib import Path
-
+    from llm_loop.config import _raw_env
     from llm_loop.tools.escalation import resume_enqueue_once
 
-    audit_dir = Path(os.environ.get("LFL_DATA_DIR", "") or Path(__file__).resolve().parents[3] / "data") / "audit"
+    audit_dir = Path(_raw_env("LFL_DATA_DIR", preserve_raw=True) or Path(__file__).resolve().parents[3] / "data") / "audit"
     resume_enqueue_once(store, _human_turn_queue(request), rec, audit_dir=str(audit_dir))
 
 

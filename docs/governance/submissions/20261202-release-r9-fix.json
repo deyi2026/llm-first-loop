@@ -1,0 +1,83 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261202-release-r9-fix",
+  "summary": "Repair the seven actual failures of the frozen unified release 3b70f6aa. Six A.5 fixture failures use a real staged Git repository instead of a potentially stale module mock. The runtime environment access ratchet exposed two direct reads in approval resume and router budget; reuse the existing raw config accessor without changing precedence or fallback. No gate or baseline is relaxed.",
+  "components": [
+    {
+      "component_id": "a5-real-staged-regression",
+      "paths": [
+        "tests/unit/test_architecture_submission_gate.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "existing A.5 deterministic test suite",
+      "disposition": "modify",
+      "evidence": [
+        "job-62e903951bc347bc8102 exit 1: six parameterized A.5 tests failed because the real git diff ran against a non-repository despite the mock.",
+        "sess-94892-1553: 93 focused tests passed, including all six real staged-repository cases."
+      ],
+      "verification_level": "real disposable Git index and exact positive/negative assertions",
+      "model_evidence_veto_recovery_exit": "Keep all original expected exit codes and missing/extra/invalid/missing-file assertions. No checker behavior is weakened.",
+      "rollback_route": "Revert only the test fixture delta; do not waive the failing release.",
+      "declaration_id": "decl-release-r9-fix"
+    },
+    {
+      "component_id": "runtime-config-access",
+      "paths": [
+        "src/llm_loop/web/routes.py",
+        "src/llm_loop/web/short_router.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "existing config accessor, approval resume and bounded router",
+      "disposition": "modify",
+      "evidence": [
+        "Actual release runtime_env_access_gate identified two new direct read signatures.",
+        "sess-94892-1553: runtime access ratchet, router, approval resume and Web approval focused tests passed; Ruff passed."
+      ],
+      "verification_level": "existing environment ratchet and focused behavior regressions",
+      "model_evidence_veto_recovery_exit": "Use _raw_env(preserve_raw=True) to preserve prior process value, managed dotenv precedence, bounded default, and audit directory semantics. No new permission, state or execution path.",
+      "rollback_route": "Revert narrow accessor substitutions; release remains blocked if the ratchet fails.",
+      "declaration_id": "decl-release-r9-fix"
+    },
+    {
+      "component_id": "release-r9-fix-submission",
+      "paths": [
+        "docs/governance/submissions/20261202-release-r9-fix.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "repository governance metadata",
+      "disposition": "add",
+      "evidence": [
+        "Exact four-path delta; focused evidence only, not final release qualification."
+      ],
+      "verification_level": "mechanical exact coverage",
+      "model_evidence_veto_recovery_exit": "No new approval or waiver.",
+      "rollback_route": "Remove with rejected delta."
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "decl-release-r9-fix",
+      "g1": {
+        "necessity": "Actual release R9 exit 1: seven failures, 17826 passed. Repair only those failures without changing the release gate."
+      },
+      "g2": {
+        "authority_owner": "Existing A.5 checker, config accessor and runtime access ratchet",
+        "relationship": "reuse",
+        "non_duplication": "No new gate, policy, coordinator, authority, baseline exception or persistent store."
+      },
+      "g3": {
+        "model_evidence": [
+          "Actual job report /tmp/ci_gate.rgHGoS/report.xml; focused test receipt sess-94892-1553 exit 0."
+        ],
+        "recovery_or_reason": "Fail closed if any expected coverage or runtime access assertion fails; preserve raw env semantics."
+      },
+      "g4": {
+        "rollback": "Revert the narrow fix; preserve frozen failed candidate and its evidence.",
+        "verification": [
+          "Independent review of exact repair delta and appropriate final candidate coverage.",
+          "One clean release R9 on the final candidate before managed publication."
+        ]
+      }
+    }
+  ]
+}
