@@ -230,6 +230,7 @@ def live_repo(tmp_path: Path):
     _git(root, "add", "-A")
     _git(root, "commit", "-qm", "initial")
     base = _git(root, "rev-parse", "HEAD")
+    _git(root, "update-ref", "refs/heads/main", base)
     _git(root, "update-ref", "refs/remotes/origin/main", base)
     source.write_text("x = 2\n")
     _git(root, "add", "src/llm_loop/pkg/feature.py")
@@ -536,8 +537,8 @@ def test_host_rejects_untrusted_git_or_lane_state(live_repo, change):
         script.write_text("echo case bypass\n")
         _git(root, "add", "ScRiPtS/ci_gate.sh")
     elif change == "base":
-        _git(root, "commit", "--allow-empty", "-qm", "remote main advanced")
-        _git(root, "update-ref", "refs/remotes/origin/main", "HEAD")
+        _git(root, "commit", "--allow-empty", "-qm", "local main advanced")
+        _git(root, "update-ref", "refs/heads/main", "HEAD")
     elif change == "origin":
         _git(root, "remote", "set-url", "origin", "https://example.com/evil.git")
     elif change == "lane":
@@ -554,3 +555,18 @@ def test_uninstalled_runtime_denied_without_host_uid():
     if os.geteuid() != host.HOST_UID:
         with pytest.raises(host.HostHoldError, match="independent_host_runtime_required"):
             host._require_installed()
+
+
+@pytest.mark.parametrize("tracking", ["advanced", "missing"])
+def test_host_dev_commit_uses_local_main_not_remote_tracking(live_repo, tracking):
+    root, base = live_repo
+    if tracking == "advanced":
+        tree = _git(root, "rev-parse", f"{base}^{{tree}}")
+        remote = _git(root, "commit-tree", tree, "-p", base, "-m", "unrelated remote advance")
+        _git(root, "update-ref", "refs/remotes/origin/main", remote)
+    else:
+        _git(root, "update-ref", "-d", "refs/remotes/origin/main")
+    ctx = host.inspect_repo(root, goal=GOAL, req=REQ, base=base,
+                            message_sha256="d" * 64, owner_uid=os.geteuid())
+    assert ctx["base"] == base and ctx["paths"] == ["src/llm_loop/pkg/feature.py"]
+    assert _git(root, "rev-parse", "refs/heads/main") == base

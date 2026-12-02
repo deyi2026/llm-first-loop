@@ -421,7 +421,7 @@ def test_local_main_ahead_can_issue_exact_local_receipt(host):
 
 
 @pytest.mark.parametrize("relation", ["behind", "diverged", "missing"])
-def test_local_base_rejects_unsafe_tracking_relation(host, relation):
+def test_local_base_is_independent_of_remote_tracking(host, relation):
     authority, _, _, lane_id, repo, audit = host
     lane = LaneStore(audit).get(lane_id)
     base = lane["base_main_sha"]
@@ -438,8 +438,9 @@ def test_local_base_rejects_unsafe_tracking_relation(host, relation):
         git(repo, "commit", "-m", "remote divergence")
         git(repo, "update-ref", "refs/remotes/origin/main", git(repo, "rev-parse", "HEAD"))
         git(repo, "switch", "main")
-    with pytest.raises(HostVerifyError, match="lane_base_or_head_stale|git_state_unavailable"):
-        authority.start_review(lane_id)
+    plan = authority.plan_local_validation(lane_id)
+    assert plan["base_sha"] == base and not plan["release_qualified"]
+    assert authority.start_review(lane_id)["child_id"] == "subagent-test-review"
     assert not (audit / "verify_receipts.jsonl").exists()
 
 
@@ -459,14 +460,14 @@ def test_local_receipt_rejects_lane_head_not_based_on_local_main(host):
     assert not (audit / "verify_receipts.jsonl").exists()
 
 
-def test_local_receipt_rechecks_tracking_at_human_approval(host):
+def test_remote_tracking_change_does_not_invalidate_exact_local_receipt(host):
     authority, _, _, head = _advance_local_base(host)
     _, _, store, _, repo, audit = host
     rec = requested(host)
     git(repo, "update-ref", "refs/remotes/origin/main", head)
     approved, reason = human_decide(store, rec, authority)
-    assert approved is None and "lane_base_or_head_stale" in reason
-    assert not (audit / "verify_receipts.jsonl").exists()
+    assert approved is not None, reason
+    assert (audit / "verify_receipts.jsonl").exists()
 
 
 def test_symlink_receipt_target_rejected(host):

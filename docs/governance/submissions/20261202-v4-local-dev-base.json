@@ -1,0 +1,85 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261202-v4-local-dev-base",
+  "summary": "Remove remote tracking dependency from local-only development and local merge verification while retaining exact local identity and all protected action boundaries.",
+  "components": [
+    {
+      "component_id": "local-dev-base",
+      "paths": [
+        "src/llm_loop/introspection/dev_gate.py",
+        "scripts/dev_commit_host_authority.py",
+        "tests/unit/test_dev_gate.py",
+        "tests/unit/test_dev_commit_host_authority.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "existing dev gate and independent Host signer",
+      "disposition": "modify",
+      "evidence": [
+        "sess-94892-1782 91 passed; remote tracking advance/missing does not block exact local main."
+      ],
+      "verification_level": "focused real Git and Host fixtures",
+      "model_evidence_veto_recovery_exit": "Exact local base/head, protected paths, origin identity, staged tree, Lane and signed single-use grant unchanged.",
+      "rollback_route": "Revert candidate; preserve existing receipts and local refs.",
+      "declaration_id": "decl-local-dev-base"
+    },
+    {
+      "component_id": "local-merge-base",
+      "paths": [
+        "src/llm_loop/introspection/host_verify_issuer.py",
+        "tests/unit/test_host_verify_issuer.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "existing Host local merge receipt",
+      "disposition": "modify",
+      "evidence": [
+        "sess-94892-1786 118 passed; real Git remote tracking advance/divergence/missing, local stale/dirty/nonancestor rejection."
+      ],
+      "verification_level": "focused real Git and Host fixtures",
+      "model_evidence_veto_recovery_exit": "Local-only receipt; exact local base/head/ancestor and human approval retained; no remote publication qualification.",
+      "rollback_route": "Revert candidate; preserve existing receipts and local refs.",
+      "declaration_id": "decl-local-dev-base"
+    },
+    {
+      "component_id": "local-base-design",
+      "paths": [
+        "docs/design/DESIGN-20261202-local-first-delivery-task-center-v4.1.md",
+        "docs/governance/submissions/20261202-v4-local-dev-base.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "existing V4 design and A.5 metadata",
+      "disposition": "modify",
+      "evidence": [
+        "Actual source blockers and focused test receipts."
+      ],
+      "verification_level": "focused real Git and Host fixtures",
+      "model_evidence_veto_recovery_exit": "No activation or release claim.",
+      "rollback_route": "Revert candidate; preserve existing receipts and local refs."
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "decl-local-dev-base",
+      "g1": {
+        "necessity": "Remote tracking ref changes or absence incorrectly block local-only dev and local merge under V4."
+      },
+      "g2": {
+        "authority_owner": "Existing dev gate, independent Host signer and local merge authority",
+        "relationship": "reuse",
+        "non_duplication": "No new authority or state; remote publish unchanged."
+      },
+      "g3": {
+        "model_evidence": [
+          "Real Git fixture receipts sess-94892-1782 and 1786."
+        ],
+        "recovery_or_reason": "Local main drift still refuses; remote reconciliation only at publication."
+      },
+      "g4": {
+        "rollback": "Revert narrow candidate; retain original durable receipts.",
+        "verification": [
+          "Final combined candidate independent review and full R9.",
+          "Trusted Host signer update and actual zero-Push local development/integration/acceptance, protected negative cases."
+        ]
+      }
+    }
+  ]
+}

@@ -248,9 +248,11 @@ def _changed_paths(root: Path, base: str) -> tuple[list[str], str]:
         raise ValueError("base must be an exact 40-character commit SHA")
     head = _git(root, "rev-parse", "HEAD")
     resolved_base = _git(root, "rev-parse", "--verify", f"{base}^{{commit}}")
-    remote_main = _git(root, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}")
-    if resolved_base != remote_main:
-        raise ValueError("stale base: must equal current origin/main SHA")
+    # Development-only validation is anchored to the actual local integration
+    # main. Remote tracking refs are publication state, not a dev dependency.
+    local_main = _git(root, "rev-parse", "--verify", "refs/heads/main^{commit}")
+    if resolved_base != local_main:
+        raise ValueError("stale base: must equal current local main SHA")
     _git(root, "merge-base", "--is-ancestor", resolved_base, head)
     if _git(root, "symbolic-ref", "--short", "HEAD") == "main":
         raise ValueError("dev gate is forbidden on protected main")

@@ -30,6 +30,10 @@ P1：现有 risk_audit shadow_only 尚非正式启用，另以真实风险分类
 
 根因：RULE-AI-28 旧代码闸仍写 PASS 才全量测试；RULE-AI-34 把每个中间 Task done 与 main 集成绑定；开发专项纪律仍把正式合并、部署一律串联完整 R9 与远端 PR/CI。三处正文与 code-review-gate、merge-review-gate 及 execute_command 的 review_gate 提示同步修正。中间开发 Task 按自身真实证据完成，交付 Goal 保持开放；不新增阶段账本或全局调度。只有冻结批次才安排必要正式门禁；官方 R9 与 Reviewer 可并行，已知 P0/P1、未知风险、权限、发布仍按原严格边界。
 
-新增现有 `merge_review_start(action=plan)` 的只读分支：Host 核对登记 Lane、当前本地 main、branch/head、干净树、同仓库、远端跟踪祖先及实际 diff，复用现有保守 Git 风险分类，返回精确 base/head、tier、test_scope、full_r9、原因。低风险建议 focused，中风险 focused_and_dependencies 并按影响决定全量，高/未知风险 full_r9 required。计划不是独审、测试或执行资格，不启动 child、不签发 verify_ref、不改变人工批准及远端门禁；旧 push risk_audit 仍 shadow_only。当前 allowlist 保守，未知路径、治理清单及混合敏感变更仍高风险，不能宣称所有普通修复已免审。后续正式风险启用须完成可信入口、负向验收与真实零 Push 本地交付；不得通过作者标签、文档或修改测试降低安全门。
+新增现有 `merge_review_start(action=plan)` 的只读分支：Host 核对登记 Lane、当前本地 main、branch/head、干净树、同仓库、本地 base 祖先及实际 diff，复用现有保守 Git 风险分类，返回精确 base/head、tier、test_scope、full_r9、原因。低风险建议 focused，中风险 focused_and_dependencies 并按影响决定全量，高/未知风险 full_r9 required。计划不是独审、测试或执行资格，不启动 child、不签发 verify_ref、不改变人工批准及远端门禁；旧 push risk_audit 仍 shadow_only。当前 allowlist 保守，未知路径、治理清单及混合敏感变更仍高风险，不能宣称所有普通修复已免审。后续正式风险启用须完成可信入口、负向验收与真实零 Push 本地交付；不得通过作者标签、文档或修改测试降低安全门。
 
 定向回归：`sess-94892-1765` 150 passed（真实 Git 风险分类、Host plan、拒绝脏树/漂移、无 child/receipt、原签发负例、规则同步）；`sess-94892-1774` 32 passed（开发门、官方 R9 不依赖/不签发审查、提示复验，其中1项与前组重叠）；Ruff PASS。当前只完成批次治理及风险测试计划接线，不代表完整 V4 已实现或生产已启用。继续核对原 T01–T24：优先实际补齐风险准入、审批/CI 依赖恢复、任务中心证据与本地工件对账；历史 Goal 只读分类、旧交互 CLI、Deepin/手机/严格并行仍待真实验收。不要为每个增量重新启动独审或完整 R9；最终按实际覆盖链补审并运行一次最终候选完整 R9，之后受管本地集成、一次必要部署及实机验收。旧 Lane 在其真实 R9 终态后正式交接，禁止重写其冻结证据或重复登记重叠 claim。
+
+### 5.1 本地优先的实际程序阻塞补齐
+
+继续排查发现 `dev_gate.py` 与独立 `dev_commit_host_authority.py` 仍把 origin/main 跟踪引用当本地开发基线，`HostVerifyAuthority._lane` 也要求跟踪引用为 local main 的祖先，远端前进、分叉或跟踪引用缺失会错误阻断本地提交/集成。现统一以真实 `refs/heads/main` 为本地基线，保留精确 base/head/祖先、干净或已暂存树、Lane 范围、仓库/remote identity、保护路径、签名/TTL/单次消费、Host 人工批准与短 CAS。远端发布仍按实际远端基线及原保护门禁，不使用本地凭证替代。真实 Git fixtures 验证远端跟踪前进/分叉/缺失不阻断本地，local main 漂移、非祖先、脏树、越权仍拒绝；远端跟踪变化不使同一精确本地审批失效。`sess-94892-1782` 91 passed，`sess-94892-1786` 118 passed（与前组有重叠，不重复计数），Ruff PASS。独立 Host 开发签发器仍需受审后正式更新安装版本并实机验收；未更新前不以仓库源码冒充宿主已生效。仍保留当前候选高风险最终独审/完整 R9，不在每次修复后启动。

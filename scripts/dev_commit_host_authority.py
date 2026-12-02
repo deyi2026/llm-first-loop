@@ -389,7 +389,7 @@ def inspect_repo(root: Path, *, goal: str, req: str, base: str,
             "development_branch_required")
     head = _git(root, "rev-parse", "HEAD")
     require(bool(HEX40.fullmatch(head))
-            and _git(root, "rev-parse", "refs/remotes/origin/main") == base,
+            and _git(root, "rev-parse", "refs/heads/main") == base,
             "main_base_changed")
     require(_git(root, "merge-base", base, head) == base,
             "development_base_not_ancestor")
@@ -402,7 +402,7 @@ def inspect_repo(root: Path, *, goal: str, req: str, base: str,
     ), "protected_change_requires_full_r9")
     require(_git(root, "symbolic-ref", "--short", "HEAD") == branch
             and _git(root, "rev-parse", "HEAD") == head
-            and _git(root, "rev-parse", "refs/remotes/origin/main") == base
+            and _git(root, "rev-parse", "refs/heads/main") == base
             and _git(root, "remote", "get-url", "origin") == origin,
             "host_git_refs_changed")
     common = Path(_git(root, "rev-parse", "--path-format=absolute",

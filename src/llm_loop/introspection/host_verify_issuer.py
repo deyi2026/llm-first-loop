@@ -198,15 +198,11 @@ class HostVerifyAuthority:
             or _git(worktree, "rev-parse", "HEAD") != head
         ):
             raise HostVerifyError("lane_base_or_head_stale")
-        # This receipt qualifies the local merge queue, not a remote publish.
-        # A cached tracking ref may lag a locally integrated main. Only permit
-        # a forward local history; unknown/diverged/behind still fail closed.
-        tracking = _git(self.repo_root, "rev-parse", "refs/remotes/origin/main")
-        if (
-            not _SHA.fullmatch(tracking)
-            or _git(self.repo_root, "merge-base", tracking, base) != tracking
-            or _git(worktree, "merge-base", base, head) != base
-        ):
+        # This receipt qualifies only the local merge queue. A fetched remote
+        # tracking ref may be ahead, divergent, stale or absent; that is a
+        # publication dependency, not authority over local main. The exact
+        # local base/head/ancestor checks remain mandatory at every issuance.
+        if _git(worktree, "merge-base", base, head) != base:
             raise HostVerifyError("lane_base_or_head_stale")
         if _git(worktree, "status", "--porcelain"):
             raise HostVerifyError("lane_worktree_dirty")

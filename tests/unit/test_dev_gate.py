@@ -202,6 +202,7 @@ def _repo(tmp_path: Path) -> tuple[Path, Path, Path, str]:
     _git(root, "add", "-A")
     _git(root, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base")
     base = _git(root, "rev-parse", "HEAD")
+    _git(root, "update-ref", "refs/heads/main", base)
     _git(root, "update-ref", "refs/remotes/origin/main", base)
     _write(root, "src/llm_loop/pkg/foo.py", "def value():\n    return 2\n")
     audit = tmp_path / "audit"
@@ -310,7 +311,7 @@ def test_cli_rejects_non_temporary_receipt_path(tmp_path):
 
 def test_protected_main_refused(tmp_path):
     root, audit, design, base = _repo(tmp_path)
-    _git(root, "branch", "-m", "main")
+    _git(root, "checkout", "-q", "main")
     report = run_dev_gate(
         root=root,
         design=design,
@@ -336,14 +337,14 @@ def test_unknown_req_or_bad_base_blocked(tmp_path):
     )["status"] == "BLOCKED"
 
 
-def test_stale_origin_main_base_is_rejected(tmp_path):
+def test_stale_local_main_base_is_rejected(tmp_path):
     root, audit, design, base = _repo(tmp_path)
     assert run_dev_gate(
         root=root, design=design, audit_dir=audit, goal_id=GOAL,
         req_id="REQ-FLOW-003", base=base, dry_run=True,
     )["status"] == "DRY_RUN"
-    _git(root, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "remote advanced")
-    _git(root, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(root, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "local main advanced")
+    _git(root, "update-ref", "refs/heads/main", "HEAD")
     report = run_dev_gate(
         root=root, design=design, audit_dir=audit, goal_id=GOAL,
         req_id="REQ-FLOW-003", base=base, dry_run=True,
@@ -481,3 +482,17 @@ def test_fingerprint_changes_with_uncommitted_source_bytes(tmp_path):
     )
     assert first["status"] == second["status"] == "DRY_RUN"
     assert first["worktree_fingerprint"] != second["worktree_fingerprint"]
+
+
+@pytest.mark.parametrize("tracking", ["advanced", "missing"])
+def test_dev_gate_does_not_depend_on_remote_tracking(tmp_path, tracking):
+    root, audit, design, base = _repo(tmp_path)
+    if tracking == "advanced":
+        _git(root, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "unrelated remote advance")
+        _git(root, "update-ref", "refs/remotes/origin/main", "HEAD")
+    else:
+        _git(root, "update-ref", "-d", "refs/remotes/origin/main")
+    report = run_dev_gate(root=root, design=design, audit_dir=audit, goal_id=GOAL,
+                          req_id="REQ-FLOW-003", base=base, dry_run=True)
+    assert report["status"] == "DRY_RUN", report
+    assert _git(root, "rev-parse", "refs/heads/main") == base
