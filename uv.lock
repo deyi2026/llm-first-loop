@@ -840,7 +840,7 @@ wheels = [
 
 [[package]]
 name = "llm-first-loop"
-version = "0.6.60"
+version = "0.6.61"
 source = { editable = "." }
 dependencies = [
     { name = "cryptography" },
