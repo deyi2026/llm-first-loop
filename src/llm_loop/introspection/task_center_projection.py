@@ -71,7 +71,7 @@ def _plan_dispatch_projection(result, binding, goal_id, snapshot, task_store, qu
         reason = str((child or {}).get("blocked_reason") or receipt.get("hold_reason") or receipt.get("run_reason") or "")[:500]
         # 跟进真实投影（P0-C/P1）：attempt 来自持久 reservation，next_due 由
         # 最近送达的 terminal_at + 指数退避推导；queue_status 为最近一次
-        # 跟进条目状态（与 followup_sent/followup_deduped 前端文案对齐）。
+        # 跟进条目状态（与前端 followup_* 文案对齐；真实投递状态，不虚报送达）。
         followup_attempt, followup_status, next_due, fu_degraded = _followup_projection(queue, plan_scope, sid, child_id, (binding.get("followups") or {}).get(child_id) or {})
         if fu_degraded:
             result["degraded"].append("followup_status_unavailable")
@@ -86,11 +86,12 @@ def _plan_dispatch_projection(result, binding, goal_id, snapshot, task_store, qu
                 state = "queued"
         elif state == "goal_complete" and followup_status in {"queued","claimed","interject_pending","completed","failed","hold"}:
             # 结束但证据缺口（未 verified）→ 跟进态真实投影，不虚报已收口。
-            # queued/claimed = 在途（尚未送达 owner）；completed = 已送达；
-            # failed/hold/interject_pending = 投递受阻（如实标注）。
-            state = {"queued":"followup_sent","claimed":"followup_sent",
-                     "interject_pending":"followup_hold","completed":"followup_sent",
-                     "failed":"followup_failed","hold":"followup_hold"}.get(followup_status, state)
+            # queued/claimed/interject_pending = 在途（尚未送达 owner）；
+            # completed = 已送达；failed = 下轮巡查同 attempt 重发；
+            # hold = 门禁暂扣待准入修复。均如实标注，不冒充送达。
+            state = {"queued":"followup_in_flight","claimed":"followup_in_flight",
+                     "interject_pending":"followup_in_flight","completed":"followup_sent",
+                     "failed":"followup_retry_due","hold":"followup_hold"}.get(followup_status, state)
         states[tid] = state
         plan_rows.append({"id":tid,"title":planned["title"],"state":state,"target_session":sid,
                           "child_goal_id":child_id if child else None,"depends_on":planned["depends_on"],

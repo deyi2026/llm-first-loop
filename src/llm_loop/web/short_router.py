@@ -35,9 +35,9 @@ def _resolve_budget_s() -> float:
     非法/inf/nan 回退缺省 45s；结果夹紧到 [5, 120]（硬上限，防预算放开破坏
     「有界规划/迟到丢弃」不变量）。
     """
-    from llm_loop.llm.model_roles import _managed_dotenv_value
+    from llm_loop.llm.model_roles import managed_dotenv_value
 
-    raw = _managed_dotenv_value("LFL_ROUTER_BUDGET_S", os.environ.get("LFL_ROUTER_BUDGET_S", ""))
+    raw = managed_dotenv_value("LFL_ROUTER_BUDGET_S", os.environ.get("LFL_ROUTER_BUDGET_S", ""))
     try:
         value = float(raw)
     except (TypeError, ValueError):

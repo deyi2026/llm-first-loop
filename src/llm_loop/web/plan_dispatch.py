@@ -22,11 +22,15 @@ from llm_loop.introspection.plan_goal_gate import (
     child_verified,
 )
 from llm_loop.introspection.task_store import TaskStore
-from llm_loop.web.human_turn_queue import COORDINATION_FOLLOWUP_S
+from llm_loop.web.human_turn_queue import (
+    COORDINATION_FOLLOWUP_S,
+    TASK_CENTER_FOLLOWUP_ORIGIN,
+    TASK_CENTER_PLAN_ORIGIN,
+)
 from llm_loop.web.short_router import RouterError, validate_plan
 
-ORIGIN = "task_center_plan"
-FOLLOWUP_ORIGIN = "task_center_plan_followup"
+ORIGIN = TASK_CENTER_PLAN_ORIGIN
+FOLLOWUP_ORIGIN = TASK_CENTER_FOLLOWUP_ORIGIN
 MAX_CONFIRMED_BYTES = 256 * 1024
 DISPATCH_BATCH = 8
 logger = logging.getLogger(__name__)
@@ -215,17 +219,31 @@ def _followup_attempt(queue: Any, sid: str, gid: str, binding: dict, workspace: 
     return 0  # queued/claimed/interject_pending 在途或状态不可信
 
 
+def _binding_core_matches(binding: dict, expected_scope: dict) -> bool:
+    """忽略 followups 演进字段（mark_plan_followup 持久化产生），核心字段与
+    原 `binding.get("scope") != scope_binding(engine)` 校验同口径。"""
+    if binding.get("kind") != "plan" or binding.get("acceptance_mode") != "confirmed_graph":
+        return False
+    return binding.get("scope") == expected_scope
+
+
 def settle_plan(engine: Any, queue: Any, parent: dict, poke: Any, *, budget: int = DISPATCH_BATCH) -> dict:
     """Caller holds workspace_snapshot and has checked the existing admission barrier."""
     binding = parent.get("dispatch_binding") or {}
-    if not enabled(engine) or binding.get("kind") != "plan" or binding.get("scope") != scope_binding(engine) or binding.get("acceptance_mode") != "confirmed_graph" or parent.get("session_id"):
+    if not enabled(engine) or binding.get("kind") != "plan" or not _binding_core_matches(binding, scope_binding(engine)) or binding.get("acceptance_mode") != "confirmed_graph" or parent.get("session_id"):
         return {"state":"hold", "reason":"plan_scope_or_binding_changed"}
     store = GoalStore(Path(engine.settings.data_dir)/"audit")
     tasks = TaskStore(Path(engine.settings.data_dir)/"audit")
     snapshot = store.dispatch_snapshot()
     active = {r.get("session_id"):r for r in snapshot.values() if r.get("status") == "active"}
     current = snapshot.get(parent["id"])
-    if not current or current.get("status") != "active" or current.get("dispatch_binding") != binding:
+    if not current or current.get("status") != "active":
+        return {"state":"hold", "reason":"parent_inactive"}
+    # followups 演进字段忽略：mark_plan_followup 持久化 followups 后，调用方的
+    # 旧快照 parent 与 store 最新行在 followups 上必然不同，不属于绑定变更。
+    def _core(b):
+        return {k: v for k, v in (b or {}).items() if k != "followups"}
+    if _core(current.get("dispatch_binding")) != _core(binding):
         return {"state":"hold", "reason":"parent_inactive"}
     allowed = _allowed(engine)
     # Revalidate the frozen graph separately from current eligibility. A single

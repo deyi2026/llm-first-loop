@@ -53,7 +53,8 @@ def test_unrelated_owner_without_managed_binding_is_held(tmp_path):
                        session_id="stranger", requested_by="ai")
     _approve(store, rec)
     result = resume_enqueue_once(store, queue, store.get(rec["id"]), audit_dir=str(tmp_path / "audit"))
-    assert result.startswith("held:")
+    # 无受管等待登记（缺 origin_goal_id）→ 精确原因，不是签名兜底。
+    assert result == "held:not_managed_or_expired"
     assert queue.snapshot_items() == []
 
 
@@ -156,3 +157,4 @@ def test_recovery_tick_enqueues_once(tmp_path):
     fb._settle_approval_resumes({"data_dir": str(tmp_path)})
     assert len([it for it in queue.snapshot_items() if it.get("origin") == "escalation_resume"]) == 1
     assert pokes == []
+

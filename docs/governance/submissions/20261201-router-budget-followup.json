@@ -6,7 +6,8 @@
     {
       "component_id": "router-budget-fallback",
       "paths": [
-        "src/llm_loop/web/short_router.py"
+        "src/llm_loop/web/short_router.py",
+        "src/llm_loop/llm/model_roles.py"
       ],
       "control_machinery": true,
       "owning_subsystem": "web-api",
@@ -14,7 +15,8 @@
       "declaration_id": "decl-router-budget",
       "evidence": [
         "tests/unit/test_short_router.py 定向通过（含迟到拒绝 router_budget_exceeded 断言、时间序列适配 2/3:剩余 切片后的调用次数）。",
-        "独审 P1-1 修复：预算 env 解析加固——非数值/inf/nan/≤0 一律回退默认 15s（math.isfinite 守卫），防止预算放开导致迟到计划被静默采纳。P1-2 修复：新增三用例锁定重试分支——切片超时换替补（attempts 首项 budget_exceeded、末项 planned、每候选 timeout≤等分值）、全候选切片超时→router_unavailable、首候选超时且预算耗尽→终止；invalid_plan 不重试用例保持。"
+        "独审 P1-1 修复：预算 env 解析加固——非数值/inf/nan/≤0 一律回退默认 45s（math.isfinite 守卫），防止预算放开导致迟到计划被静默采纳。P1-2 修复：新增三用例锁定重试分支——切片超时换替补（attempts 首项 budget_exceeded、末项 planned、每候选 timeout≤等分值）、全候选切片超时→router_unavailable、首候选超时且预算耗尽→终止；invalid_plan 不重试用例保持。",
+        "独立审查 P2-5 修复：managed-config 访问器升级为公开 managed_dotenv_value（model_roles.py），_resolve_budget_s 复用同一可信源，消除私有跨模块耦合。"
       ],
       "verification_level": "targeted-tests-local-plus-independent-review-pending",
       "model_evidence_veto_recovery_exit": "任一审查发现否决即 revert 对应提交并重走闸链。",
@@ -32,7 +34,8 @@
       "declaration_id": "decl-provider-reload-roles",
       "evidence": [
         "registry 重载成功后重读 env LFL_MODEL_ROLES 并 replace_model_roles（pool 现有校验接口）；配置源不可读/校验失败仅 logger.warning 降级，不回滚 registry。",
-        "复核缺口②修复：_reload_registry_locked 委托受管链路（load_env_file + refresh_provider_registry 重读受管 dotenv/env/providers.json）+ model_roles_for_refresh 角色刷新（空值显式撤销、不可读保留、校验失败留痕保留旧映射）——与 refresh_config 同一套语义，无第二实现。"
+        "复核缺口②修复：_reload_registry_locked 委托受管链路（load_env_file + refresh_provider_registry 重读受管 dotenv/env/providers.json）+ model_roles_for_refresh 角色刷新（空值显式撤销、不可读保留、校验失败留痕保留旧映射）——与 refresh_config 同一套语义，无第二实现。",
+        "独立审查 P2-5 修复（上轮）：managed-config 访问器公开化。"
       ],
       "verification_level": "targeted-tests-local-plus-independent-review-pending",
       "model_evidence_veto_recovery_exit": "任一审查发现否决即 revert 对应提交并重走闸链。",
@@ -49,7 +52,8 @@
         "tests/unit/test_approval_resume.py",
         "src/llm_loop/tools/escalation.py",
         "src/llm_loop/web/queue_recovery.py",
-        "src/llm_loop/introspection/task_center_projection.py"
+        "src/llm_loop/introspection/task_center_projection.py",
+        "webui/vite.config.ts"
       ],
       "control_machinery": true,
       "owning_subsystem": "web-api",
@@ -58,7 +62,10 @@
       "evidence": [
         "tests/unit/test_plan_dispatch.py 定向通过（corrupt 证据用例断言更新至 followup_sent 新契约；依赖不放行断言保持 waiting_dependencies）。",
         "复核缺口①修复：跟进覆盖生产主场景——child.active + 原派工队列条目终态（completed/failed，经 queue.operation_statuses 查询）→ 有界持久化跟进（GoalStore.mark_plan_followup 持久 attempt，op-id 含 attempt 区分去重）；owner 已切换其他 Goal 不派；跟进计入 DISPATCH_BATCH；API 不可用/非终态回落既有 queued/hold 路径。",
-        "复核④修复：GoalProgress 接入投影真实 state/queue_status（run_ended_unverified/followup_sent/hold_reason），静态文案已移除。"
+        "复核④修复：GoalProgress 接入投影真实 state/queue_status（run_ended_unverified/followup_sent/hold_reason），静态文案已移除。",
+        "复核①修复（RBF-APPROVAL-BOUNDARY）：webui/vite.config.ts 显式 test.include 限定 src/**/*.{test,spec}.* 并排除 .tmp-tmp/dist——Vitest 不再扫描 webui 内 Python pytest 临时目录（含 lfl-prebackup-evil->/etc symlink fixture），77 files/779 tests 与修复前一致；.tmp-tmp 残留受管清理。",
+        "独立审查 P2 修复：投影状态映射收敛（followup_deduped 死分支移除，followup_hold/failed 如实产出）、attempt 上限常量收敛至 plan_goal_gate（gate 安全执行点）、batch 满如实标 waiting_batch。",
+        "独立审查 P1-1/P2-3 修复：verified 短路顺序证明测试（completed receipt + verified child → no followup；followup 送达后 owner 补证据 → verified 无新 attempt）；failed receipt 同 attempt 幂等恢复测试；投影状态真实化（queued/claimed→followup_in_flight 未送达，failed→followup_retry_due，hold→followup_hold），labels 同步。"
       ],
       "verification_level": "targeted-tests-local-plus-independent-review-pending",
       "model_evidence_veto_recovery_exit": "任一审查发现否决即 revert 对应提交并重走闸链。",

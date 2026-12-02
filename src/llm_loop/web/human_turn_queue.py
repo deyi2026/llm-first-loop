@@ -45,6 +45,9 @@ INTERJECT_RECEIPT_VISIBLE_S = 8.0
 # 数据窗口即此值——端点以 window_terminal_cap 如实标注（B5：防误读全历史）。
 TERMINAL_HISTORY_KEEP_N = 500
 COORDINATION_ORIGIN = "task_center_coordination"
+TASK_CENTER_PLAN_ORIGIN = "task_center_plan"
+TASK_CENTER_FOLLOWUP_ORIGIN = "task_center_plan_followup"
+ESCALATION_RESUME_ORIGIN = "escalation_resume"
 COORDINATION_MAX_FOLLOWUPS = 3
 COORDINATION_FOLLOWUP_S = 120.0
 COORDINATION_INSPECT_S = 60.0
@@ -67,6 +70,22 @@ class QueuePersistError(RuntimeError):
     def __init__(self, stage: str, detail: str = "") -> None:
         super().__init__(f"human turn queue persist {stage}: {detail}")
         self.stage = stage
+
+
+def _escalation_resume_claim_gate(audit_dir: str, head: dict) -> str:
+    """escalation_resume 条目 claim 前再校验（token 有效性 + 来源 Goal 归属）。"""
+    from llm_loop.introspection.goal import GoalStore
+    from llm_loop.tools.escalation import EscalationStore, approval_resume_active
+
+    rid = str(head.get("origin_operation_id") or "")
+    store = EscalationStore(str(Path(audit_dir) / "escalation_requests.json"))
+    rec = next((c for c in store.pending_resumes() if c.get("id") == rid), None)
+    if rec is None or not approval_resume_active(rec):
+        return "escalation_resume_expired_or_unbound"
+    goal = GoalStore(audit_dir).get(str(rec.get("origin_goal_id") or ""))
+    if not goal or goal.get("status") != "active" or goal.get("session_id") != head.get("session_id"):
+        return "escalation_resume_owner_changed"
+    return ""
 
 
 class HumanTurnQueue:
@@ -747,7 +766,7 @@ class HumanTurnQueue:
         with self._exclusive_locked():
             for it in self._items:
                 if it.get("queue_id") == queue_id and it.get("session_id") == session_id:
-                    if it.get("status") != "queued" or it.get("origin") in {"task_center_plan", "task_center_plan_followup", "escalation_resume", COORDINATION_ORIGIN}:
+                    if it.get("status") != "queued" or it.get("origin") in {TASK_CENTER_PLAN_ORIGIN, TASK_CENTER_FOLLOWUP_ORIGIN, ESCALATION_RESUME_ORIGIN, COORDINATION_ORIGIN}:
                         # Planned tasks require their own owner Run and the shared
                         # dispatch_claim authority check; never inject into an
                         # unrelated live Run to bypass dependency/Goal admission.
@@ -982,7 +1001,7 @@ class HumanTurnQueue:
                         or self._coordination_op(case) != head.get("origin_operation_id")):
                     self._hold_locked(head, "coordination_case_not_open")
                     return None
-            if head.get("origin") in {"task_center_plan", "task_center_plan_followup"}:
+            if head.get("origin") in {TASK_CENTER_PLAN_ORIGIN, TASK_CENTER_FOLLOWUP_ORIGIN}:
                 from llm_loop.introspection.plan_goal_gate import (
                     planned_followup_admission,
                     planned_queue_admission,
@@ -995,32 +1014,13 @@ class HumanTurnQueue:
                     self._hold_locked(head,reason)
                     return None
             if head.get("origin") == "escalation_resume":
-                # 专用 origin：只允许 server-fallback 领取（非人类/浏览器入口，
-                # 不经人工 claim）。claim 前复用统一审批接续有效性判定（真实
-                # token 有效期 epoch 比较 + 签名可核 + 受管登记；入队后过期/
-                # 撤销/切换 → hold 不领取）。
+                # 专用 origin：只允许 server-fallback 领取（非人类/浏览器入口）。
+                # claim 前复用统一审批接续有效性判定 + 来源 Goal 归属复查。
                 if claimed_by != "server-fallback":
                     return None
-                try:
-                    from llm_loop.tools.escalation import (
-                        EscalationStore,
-                        approval_resume_active,
-                    )
-
-                    rid = str(head.get("origin_operation_id") or "")
-                    store = EscalationStore(str(self._path.parent / "audit" / "escalation_requests.json"))
-                    rec = next((c for c in store.pending_resumes() if c.get("id") == rid), None)
-                    if rec is None or not approval_resume_active(rec):
-                        self._hold_locked(head,"escalation_resume_expired_or_unbound")
-                        return None
-                    from llm_loop.introspection.goal import GoalStore
-
-                    goal = GoalStore(str(self._path.parent / "audit")).get(str(rec.get("origin_goal_id") or ""))
-                    if not goal or goal.get("status") != "active" or goal.get("session_id") != head.get("session_id"):
-                        self._hold_locked(head,"escalation_resume_owner_changed")
-                        return None
-                except (OSError, RuntimeError, ValueError):
-                    self._hold_locked(head,"escalation_resume_admission_unavailable")
+                gate_reason = _escalation_resume_claim_gate(str(self._path.parent / "audit"), head)
+                if gate_reason:
+                    self._hold_locked(head,gate_reason)
                     return None
             head.pop("accepted_run_generation", None)
             head.pop("registered_ci_wait", None)

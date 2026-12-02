@@ -35,5 +35,10 @@ export default defineConfig({
     globals: true,
     environment: "jsdom",
     setupFiles: ["src/test/setup.ts"],
+    // git 跟踪的 WebUI 测试全部位于 src/；显式 include + exclude 防止 Vitest
+    // 默认扫描把 webui/.tmp-tmp（Python pytest tmp_path/符号链接 fixture 残留，
+    // 如 lfl-prebackup-evil -> /etc）等临时目录卷入收集导致 EACCES/误收集。
+    include: ["src/**/*.{test,spec}.{js,ts,jsx,tsx}"],
+    exclude: ["**/node_modules/**", "**/.tmp-tmp/**", "**/dist/**"],
   },
 });

@@ -3170,6 +3170,30 @@ def _decide_escalation_with_host_verify(
     return decided, reason
 
 
+def _enqueue_escalation_resume(request: Request, store: Any, rec: dict) -> None:
+    """审批批准 → 单一可信 helper 唤醒原 owner（有界幂等；不含执行授权）。"""
+    from pathlib import Path
+
+    from llm_loop.tools.escalation import resume_enqueue_once
+
+    audit_dir = Path(os.environ.get("LFL_DATA_DIR", "") or Path(__file__).resolve().parents[3] / "data") / "audit"
+    resume_enqueue_once(store, _human_turn_queue(request), rec, audit_dir=str(audit_dir))
+
+
+def _check_expected_sha256(payload: Any, command_sha256: str) -> dict | None:
+    """P0-5 展示-审批绑定：返回错误投影 dict 或 None（校验通过）。"""
+    expected = (getattr(payload, "expected_sha256", "") or "").strip().lower()
+    if not expected:
+        return {"outcome": "missing_expected_sha256", "error": "missing_expected_sha256",
+                "detail": "审批请求必须携带 expected_sha256（= 列表/详情返回的 command_sha256），确保批准的就是展示给审批者的命令。",
+                "status_code": 400}
+    if expected != command_sha256.lower():
+        return {"outcome": "stale_review", "error": "stale_review",
+                "detail": "expected_sha256 与当前待审记录不一致（命令已变化或视图过期），请重新打开详情后再审批。",
+                "status_code": 409}
+    return None
+
+
 @router.post("/api/v1/escalation/review")
 async def escalation_review(request: Request) -> Response:
     """web 提权审批（人工决定端点；批准 = 铸造一次性令牌，拒绝 = 记录理由）.
@@ -3270,32 +3294,12 @@ async def escalation_review(request: Request) -> Response:
 
     # ── P0-5 展示-审批绑定: expected_sha256 必填且等于待审记录 command_sha256 ──
     command_sha256 = str(rec.get("command_sha256") or "")
-    expected = (payload.expected_sha256 or "").strip().lower()
-    if not expected:
-        _audit(
-            "missing_expected_sha256",
-            decided_by=decided_by, channel=channel, command_sha256=command_sha256,
-        )
-        return JSONResponse(
-            content={
-                "error": "missing_expected_sha256",
-                "detail": "审批请求必须携带 expected_sha256（= 列表/详情返回的 command_sha256），确保批准的就是展示给审批者的命令。",
-            },
-            status_code=400,
-        )
-    if expected != command_sha256.lower():
-        _audit(
-            "stale_review",
-            decided_by=decided_by, channel=channel, command_sha256=command_sha256,
-            detail=f"expected={expected}",
-        )
-        return JSONResponse(
-            content={
-                "error": "stale_review",
-                "detail": "expected_sha256 与当前待审记录不一致（命令已变化或视图过期），请重新打开详情后再审批。",
-            },
-            status_code=409,
-        )
+    stale = _check_expected_sha256(payload, command_sha256)
+    if stale is not None:
+        _audit(stale["outcome"], decided_by=decided_by, channel=channel,
+               command_sha256=command_sha256, detail=stale.get("detail", ""))
+        return JSONResponse(content={"error": stale["error"], "detail": stale["detail"]}, status_code=stale["status_code"])
+    expected = (getattr(payload, "expected_sha256", "") or "").strip().lower()
 
     # ── DESIGN-20261114（Deepin P0）: host-grant 批准 → 先签发持久 grant 再落决定 ──
     # 顺序: issue（可被审计/撤销）→ decide(host_grant_id=...)；decide 冲突时撤销
@@ -3384,14 +3388,9 @@ async def escalation_review(request: Request) -> Response:
     # recovery tick 下一轮巡查补发。
     if payload.decision == "approved" and (rec.get("session_id") or ""):
         try:
-            from pathlib import Path
-
-            from llm_loop.tools.escalation import resume_enqueue_once
-
-            audit_dir = Path(os.environ.get("LFL_DATA_DIR", "") or Path(__file__).resolve().parents[3] / "data") / "audit"
-            result = resume_enqueue_once(store, _human_turn_queue(request), rec, audit_dir=str(audit_dir))
+            _enqueue_escalation_resume(request, store, rec)
             _audit("approval_resume", decided_by=decided_by, channel=channel,
-                   command_sha256=command_sha256, detail=result)
+                   command_sha256=command_sha256)
         except Exception:  # noqa: BLE001 — 唤醒失败由 recovery tick 补发
             logger.warning("escalation resume enqueue failed for %s", payload.id, exc_info=True)
     return JSONResponse(content={"ok": True, "request": rec})
