@@ -55,7 +55,7 @@ def _standing(entry: dict[str, Any]) -> bool:
     return str(entry.get("task_mode") or "") == "task_recurring"
 
 
-def _scope(entry: dict[str, Any]) -> str:
+def _scope(entry: dict[str, Any], *, bind_event: bool = True) -> str:
     keys = [
         "sid", "session_id", "message", "created_at", "repeat_interval",
         "max_count", "goal_id", "goal_generation",
@@ -78,6 +78,11 @@ def _scope(entry: dict[str, Any]) -> str:
         if pool:
             fields["wake_pool"] = pool
     fields["subject_refs"] = entry.get("subject_refs") or []
+    # Preserve the historical digest for ordinary timers. New event grants
+    # bind both immutable event identifiers; mutable delivery state is not scope.
+    if bind_event and (entry.get("event_predicate") or entry.get("predicate_ref")):
+        fields["event_predicate"] = str(entry.get("event_predicate") or "")
+        fields["predicate_ref"] = str(entry.get("predicate_ref") or "")
     # Store round-trips normalize numeric values (e.g. 0 -> 0.0).
     for name in ("created_at", "repeat_interval"):
         fields[name] = float(fields.get(name) or 0.0)
@@ -228,9 +233,25 @@ class WakeAuthorizationStore:
             isinstance(record, dict)
             and record.get("version") == 1
             and record.get("sid") == entry.get("sid")
-            and record.get("scope") == _scope(entry)
+            and record.get("scope") in {_scope(entry), _scope(entry, bind_event=False)}
             and hmac.compare_digest(str(record.get("signature") or ""), self._sign(record, key))
         )
+
+    def event_bound(self, entry: dict[str, Any]) -> bool:
+        """Only a pending signature that originally bound the event permits early admission."""
+        if not entry.get("event_predicate") or not entry.get("predicate_ref"):
+            return False
+        try:
+            with self._locked():
+                record = self._read().get(str(entry.get("sid") or ""))
+                return (
+                    isinstance(record, dict)
+                    and record.get("state") == "pending"
+                    and record.get("scope") == _scope(entry)
+                    and self._valid(record, entry, self._key())
+                )
+        except (OSError, ValueError, TypeError):
+            return False
 
     def issue(self, entry: dict[str, Any], grant: Any) -> bool:
         if not isinstance(grant, IngressToken) or not grant.delegated or not is_whitelisted(grant):
@@ -256,6 +277,10 @@ class WakeAuthorizationStore:
                 if standing:
                     return False  # 已终结的常驻授权不能靠重新 issue 复活额度
                 raise ValueError("consumed or revoked wake cannot be reauthorized")
+            # An old signed timer cannot acquire event authority from mutable
+            # schedule fields, even during automatic same-session re-arm.
+            if existing is not None and existing.get("scope") != _scope(entry):
+                return True
             pool = str(entry.get("wake_pool") or "")
             if pool:
                 self._ensure_pool(records, entry, key)
@@ -289,9 +314,14 @@ class WakeAuthorizationStore:
     def _projection(entry: dict[str, Any]) -> dict[str, Any]:
         # Pre-upgrade services rewrite the shared schedule using their old schema.
         # Keep new projection fields in the signed private ledger, never a second queue.
-        return {name: entry.get(name) for name in (
+        fields = {name: entry.get(name) for name in (
             "scheduled_trigger_at", "wake_delivery_state", "wake_wait_reason",
         )}
+        if entry.get("event_predicate"):
+            fields.update({name: entry[name] for name in (
+                "event_predicate", "predicate_ref", "armed", "event_won", "event_fired_at",
+            ) if name in entry})
+        return fields
 
     def restore_fields(self, entry: dict[str, Any]) -> dict[str, Any]:
         """Restore only absent fields after verifying the original authorization scope."""
@@ -304,7 +334,10 @@ class WakeAuthorizationStore:
                     return entry
                 restored = dict(entry)
                 for name, value in record["projection"].items():
-                    if name in self._projection(entry) and name not in restored:
+                    if name in {
+                        "scheduled_trigger_at", "wake_delivery_state", "wake_wait_reason",
+                        "event_predicate", "predicate_ref", "armed", "event_won", "event_fired_at",
+                    } and name not in restored:
                         restored[name] = value
                 if self._valid(record, restored, self._key()):
                     return restored
@@ -327,6 +360,10 @@ class WakeAuthorizationStore:
                 if not isinstance(record, dict) or not self._valid(record, entry, key):
                     continue
                 projection = self._projection(entry)
+                if record.get("scope") != _scope(entry):
+                    # Legacy timer authority cannot attest an event reference.
+                    for name in ("event_predicate", "predicate_ref", "armed", "event_won", "event_fired_at"):
+                        projection.pop(name, None)
                 if record.get("projection") != projection:
                     record["projection"] = projection
                     record["signature"] = self._sign(record, key)
