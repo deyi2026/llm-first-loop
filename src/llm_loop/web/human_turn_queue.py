@@ -85,15 +85,20 @@ def _escalation_resume_claim_gate(audit_dir: str, head: dict) -> str:
 
     rid = str(head.get("origin_operation_id") or "")
     store = EscalationStore(str(Path(audit_dir) / "escalation_requests.json"))
-    rec = next((c for c in store.pending_resumes() if c.get("id") == rid), None)
+    rec = store.get(rid)
     if rec is None or not approval_resume_active(rec):
         return "escalation_resume_expired_or_unbound"
     wait = rec.get("managed_wait") or {}
-    bound_goal = str(wait.get("goal_id") or rec.get("origin_goal_id") or "")
+    bound_goal = str(wait.get("goal_id") or "")
     if not bound_goal:
         return "escalation_resume_expired_or_unbound"
-    goal = GoalStore(audit_dir).get(bound_goal)
-    if not goal or goal.get("status") != "active" or goal.get("session_id") != head.get("session_id"):
+    sid = str(head.get("session_id") or "")
+    scope = str(head.get("workspace_scope") or "")
+    if (rec.get("session_id") != sid or not scope
+            or not HumanTurnQueue.same_workspace_scope(scope, str(wait.get("workspace") or ""))):
+        return "escalation_resume_scope_changed"
+    goals = GoalStore(audit_dir)
+    if goals.active_identity(sid) != (bound_goal, str(wait.get("generation") or "")):
         return "escalation_resume_owner_changed"
     return ""
 
@@ -487,6 +492,7 @@ class HumanTurnQueue:
         *,
         origin: str = "",
         origin_operation_id: str = "",
+        expected_workspace_scope: str | None = None,
     ) -> dict[str, Any]:
         """幂等入队（SA-LIGHT-COORDINATOR-P0-LIVE-WIRING）：同键查重+入队在
         同一 _exclusive_locked 临界区（flock+fresh reload 原子事务）.
@@ -502,7 +508,9 @@ class HumanTurnQueue:
             if self._load_unconfirmed:
                 raise QueuePersistError("definitely_not_committed", "operation history unavailable")
             self._reap_stale_claims_locked(_now())
-            scope, _ = self._current_scope_epoch()
+            scope, epoch = self._current_scope_epoch()
+            if expected_workspace_scope is not None and (not scope or not self._same_workspace_scope(scope, expected_workspace_scope)):
+                return {"item": {"status": "scope_conflict"}, "duplicate": False, "conflict": True}
             key = self._operation_key(session_id, origin, origin_operation_id)
             receipt = self._operation_receipts.get(key) if origin and origin_operation_id else None
             if receipt is not None:
@@ -543,6 +551,7 @@ class HumanTurnQueue:
                 origin,
                 origin_operation_id,
                 _now(),
+                scope_stamp=(scope, epoch),
             )
             return {"item": item, "duplicate": False, "conflict": False}
 
@@ -1030,7 +1039,15 @@ class HumanTurnQueue:
                     return None
                 gate_reason = _escalation_resume_claim_gate(str(self._path.parent / "audit"), head)
                 if gate_reason:
-                    self._hold_locked(head,gate_reason)
+                    # This is a program-generated wake hint, not a user turn.
+                    # An invalid hint must not occupy the FIFO forever. Keep
+                    # its terminal receipt; never replay the original command.
+                    head["status"] = "cancelled"
+                    head["terminal_at"] = _now()
+                    head["cancelled_by"] = "system"
+                    head["hold_reason"] = gate_reason
+                    head["run_error"] = "run_incomplete:" + gate_reason
+                    self._save()
                     return None
             head.pop("accepted_run_generation", None)
             head.pop("registered_ci_wait", None)

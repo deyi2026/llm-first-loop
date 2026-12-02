@@ -41,3 +41,9 @@ P1：现有 risk_audit shadow_only 尚非正式启用，另以真实风险分类
 ### 5.2 任务中心交付事实接线
 
 已有 `coordination/board?include_delivery=true` 后端投影未被任务中心消费。复用唯一可见标签页 Board poller：仅任务中心订阅存续时请求额外 Git 跟踪比较，退出后恢复原请求；不增加轮询、联网 fetch、状态账本或权限。任务中心可展开查看真实 local main、remote tracking（明确未联网核验）、两侧独有提交、部署目标、四服务实际清单身份与 PID；不把跟踪引用一致当作已发布，不把工件匹配当作功能验收。缺失、刷新失败或同一快照 main 漂移均明确未知/待刷新，不显示陈旧绿状态。TypeScript typecheck PASS，`sess-94892-1807` WebUI 4 files / 41 passed，包含单轮询 opt-in 生命周期、main 漂移、缺跟踪、服务混合身份、刷新失败及旧组件回归。真实浏览器/手机验收仍待最终部署。
+
+### 5.3 普通命令审批真实接续与失效队首治理
+
+实际代码排查：`register_managed_wait` 只有测试调用，正式 `escalation_wait` pending 超时没有登记；旧登记只允许 approved，且入队/claim 没有一致核对 workspace 和 Goal generation。现由原 owner 的真实 wait 超时登记，使用创建时签名覆盖的 Goal/generation/workspace，核对当前可信上下文与原申请，兼容超时与人工批准竞态。相同命令的 pending 去重也核对 kind/tool/原 Goal 及工作区；不跨区复用旧审批。入队在现有原子队列锁内核对预期 scope 并盖同一快照，claim 再核对签名、未消费、有效期、原 owner/Goal/generation/workspace；批准路由只在新入队时复用原 fallback 唤醒。无效的程序生成唤醒以 cancelled 终态保留原因，不占 FIFO 队首阻塞后续真实用户消息；不取消原审批、不重放命令、不签发或消费令牌。普通 command 才自动接续；host_grant、verify_receipt 不共享灾难令牌期限，仍需各自可信凭证有效性接线，跨进程签名不可核仍 fail closed，不能宣称所有审批/重启路径已实现。
+
+定向证据：`sess-94892-1853` 249 passed / 1 failed（新测试误读 decide 返回的脱敏 token 字段，实际消费须由 store.get 获取）；修正测试及收紧原始绑定后 `sess-94892-1857` 8 passed，`sess-94892-1862` 69 passed（含正式 wait 工具、跨区拒绝、同键幂等、已消费唤醒终态、跨区去重；与前组有重叠）；`sess-94892-1865` changed Python Pyright 0 errors/warnings；Ruff PASS。生产实机审批和 CI 仍需最终部署后验证。原冻结 `5838c83c8` 的 `job-fbd9990fd2c94563b5b5` 已真实 completed/exit0/state_durable=true，耗时约19m37s；仅保留该候选证据，未启动新全量测试。Gen480 四服务 PID 保持15031/15142/15402/15537。本批继续开发，不进入交付。

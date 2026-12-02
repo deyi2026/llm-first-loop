@@ -205,9 +205,15 @@ class EscalationWaitTool:
             return _fail(self.name, "[参数错误] timeout_s 非法")
         timeout_s = max(1.0, min(timeout_s, _MAX_WAIT_S))
 
+        owner = current_session_id.get()
+        initial = self._store.get(rid)
+        if owner and initial is not None and initial.get("session_id") != owner:
+            return _fail(self.name, "[归属不符] 请在原申请会话等待审批。")
         rec = self._store.wait_for_decision(rid, timeout_s)
         if rec is None:
             return _fail(self.name, f"[未找到] 提权申请不存在: {rid}")
+        if owner and rec.get("session_id") != owner:
+            return _fail(self.name, "[归属不符] 请在原申请会话等待审批。")
 
         if rec.get("_sig_unverified"):
             # ESC-03（FR-03）: 签名失效（跨进程/重启）的申请面板永远无法审批，
@@ -220,13 +226,14 @@ class EscalationWaitTool:
 
         status = rec.get("status", "")
         if status == "pending":
+            managed = self._store.register_managed_wait(rid)
             return ToolResult(
                 status=ToolResultStatus.SUCCESS,
                 content=(
                     f"[等待超时] request_id={rid} 仍为 pending（人工未处理）。"
                     + _review_expiry_note(rec)
-                    + "可再次 escalation_wait 继续等待，或向用户说明后改期；"
-                    "不要在无令牌状态下重试被阻断命令。"
+                    + ("已登记原 Goal 的审批接续，批准后由队列唤醒；" if managed else "可再次 escalation_wait 继续等待，或向用户说明后改期；")
+                    + "不要在无令牌状态下重试被阻断命令。"
                 ),
                 tool_call_id="",
                 tool_name=self.name,

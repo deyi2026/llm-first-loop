@@ -1,0 +1,68 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261202-v4-approval-resume",
+  "summary": "Wire real command approval wait registration, exact owner/goal/workspace continuation and terminal invalid wake hints without changing execution authority.",
+  "components": [
+    {
+      "component_id": "approval-resume-binding",
+      "paths": [
+        "src/llm_loop/tools/escalation.py",
+        "src/llm_loop/tools/builtin/escalation.py",
+        "src/llm_loop/web/human_turn_queue.py",
+        "src/llm_loop/web/routes.py",
+        "tests/unit/test_approval_resume.py"
+      ],
+      "control_machinery": true,
+      "declaration_id": "decl-approval-resume",
+      "owning_subsystem": "existing escalation store/wait tool and HumanTurnQueue/fallback",
+      "disposition": "modify",
+      "evidence": [
+        "Production wait registration was missing; actual real store/queue fixtures, sess-94892-1862 69 passed, Pyright 0 errors."
+      ],
+      "verification_level": "focused signed request and persistent queue positive/negative tests",
+      "model_evidence_veto_recovery_exit": "Wake hint only; no token/command replay, no foreign signature revival, exact owner/generation/scope and existing token validity; invalid hint cancelled without blocking later human turns.",
+      "rollback_route": "Revert narrow registration and wake delta; retain signed requests and queue receipts."
+    },
+    {
+      "component_id": "approval-resume-design",
+      "paths": [
+        "docs/design/DESIGN-20261202-local-first-delivery-task-center-v4.1.md",
+        "docs/governance/submissions/20261202-v4-approval-resume.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "existing V4 design and A.5 metadata",
+      "disposition": "modify",
+      "evidence": [
+        "Actual focused receipts and old R9 terminal."
+      ],
+      "verification_level": "mechanical coverage",
+      "model_evidence_veto_recovery_exit": "No production or full approval-kind acceptance claim.",
+      "rollback_route": "Revert candidate documentation."
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "decl-approval-resume",
+      "g1": {
+        "necessity": "Real wait path did not register; cross-workspace and generation checks inconsistent; invalid wake could block FIFO."
+      },
+      "g2": {
+        "authority_owner": "Existing signed EscalationStore, GoalStore, HumanTurnQueue and fallback",
+        "relationship": "reuse",
+        "non_duplication": "No new queue, scheduler, grant, approval or state machine."
+      },
+      "g3": {
+        "model_evidence": [
+          "sess-94892-1853 249 pass/1 fixture failure; sess-94892-1862 69 pass; sess-94892-1865 Pyright 0 errors."
+        ],
+        "recovery_or_reason": "Fail closed on stale/foreign/unbound approval; cancel only invalid program hint, not original request or user turn."
+      },
+      "g4": {
+        "rollback": "Revert narrow delta; retain original signed history.",
+        "verification": [
+          "Final combined candidate independent review/full R9 and actual owner approval/CI recovery, including other grant kinds before claiming full acceptance."
+        ]
+      }
+    }
+  ]
+}

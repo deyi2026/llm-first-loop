@@ -43,7 +43,11 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from llm_loop.core.run_context import current_run_generation, current_session_id
+from llm_loop.core.run_context import (
+    current_run_generation,
+    current_session_id,
+    current_workspace_root,
+)
 from llm_loop.timekeeping import system_local_now
 
 logger = logging.getLogger(__name__)
@@ -194,6 +198,9 @@ class EscalationStore:
                 identity = self._goal_identity_getter(session_id)
                 if identity:
                     fields["origin_goal_id"] = identity[0]
+                    fields["origin_goal_generation"] = identity[1]
+                    if current_workspace_root.get():
+                        fields["origin_workspace"] = str(Path(current_workspace_root.get()).resolve())
             except (OSError, ValueError, RuntimeError):
                 logger.warning("escalation origin Goal unavailable", exc_info=True)
         return fields
@@ -384,6 +391,10 @@ class EscalationStore:
                     and not r.get("_sig_unverified")
                     and r.get("command_sha256") == sha
                     and r.get("session_id") == session_id
+                    and r.get("request_kind", "command") == kind
+                    and r.get("tool_name") == tool_name
+                    and all(r.get(k) == origin_fields.get(k) for k in
+                            ("origin_goal_id", "origin_goal_generation", "origin_workspace"))
                 ):
                     created = r
                     return records  # 幂等复用已有 pending
@@ -424,62 +435,50 @@ class EscalationStore:
             return _public(created)
         return {"status": "pending", "command_sha256": sha, "session_id": session_id}
 
-    def register_managed_wait(self, rid: str, *, goal_id: str, generation: str,
-                              workspace: str) -> bool:
-        """owner 侧受管等待登记（审批→接续的可信依据，decide 同锁重签）.
+    def register_managed_wait(self, rid: str) -> bool:
+        """Bind a timed-out command wait to its real owner and original Goal.
 
-        只有 owner 会话自身的等待流程会调用（生产中由 escalation wait 端点
-        触发）；CAS 条件 = status approved 且尚未登记。写入 managed_wait
-        {goal_id, generation, workspace, at} 并整条重签（防篡改链保持）。
+        No model-supplied scope or authority. Pending/approved covers the race
+        where the human decides just after the wait timed out. Legacy unbound
+        requests and foreign signatures remain manual; this is only a wake hint.
         """
-        changed = False
+        sid, workspace = current_session_id.get(), current_workspace_root.get()
+        if not sid or not workspace or self._goal_identity_getter is None:
+            return False
+        identity = self._goal_identity_getter(sid)
+        if not identity or not all(identity):
+            return False
+        goal_id, generation = identity
+        workspace = str(Path(workspace).resolve())
+        binding = {"goal_id": goal_id, "generation": generation, "workspace": workspace}
+        bound = False
 
         def _fn(records: list[dict]) -> list[dict]:
-            nonlocal changed
+            nonlocal bound
             for r in records:
-                if r.get("id") == rid and r.get("status") == "approved" and not r.get("managed_wait"):
-                    r["managed_wait"] = {"goal_id": goal_id, "generation": generation,
-                                         "workspace": workspace, "at": _now()}
-                    changed = True
+                if (r.get("id") != rid or r.get("_sig_unverified")
+                        or r.get("session_id") != sid or r.get("request_kind", "command") != "command"
+                        or r.get("status") not in ("pending", "approved")
+                        or r.get("origin_goal_id") != goal_id
+                        or r.get("origin_goal_generation") != generation
+                        or r.get("origin_workspace") != workspace):
+                    continue
+                existing = r.get("managed_wait")
+                if existing:
+                    bound = all(existing.get(k) == v for k, v in binding.items())
+                else:
+                    r["managed_wait"] = {**binding, "at": _now()}
+                    bound = True
+                break
             return records
 
         self._mutate(_fn)
-        return changed
+        return bound
 
     def pending_resumes(self, *, now_epoch: float | None = None) -> list[dict]:
-        """受管等待登记的接续候选（单一可信来源，bounded 语义）。
-
-        「受管等待登记」= managed_wait 字段（只能由 owner 会话自身的等待
-        流程经 register_managed_wait 写入——CAS 要求 approved 且 sig 有效，
-        web/routes 进程无法伪造）。令牌真实过期（token_expires_at epoch
-        比较）、已消费、跨重启签名不可核（_sig_unverified）的记录一律不在
-        候选内（fail-closed，不作为权限/任务依据）。
-
-        幂等由队列侧承担（origin=escalation_resume + op-id=request id 的
-        enqueue_once 去重/receipt 即持久账），本方法不做写标记（追加字段会
-        破坏验签链）。
-        """
-        from datetime import datetime
-
+        """Signed, live command-wait candidates; no grant or token consumption."""
         now = time.time() if now_epoch is None else now_epoch
-        out: list[dict] = []
-        for r in self._load():
-            wait = r.get("managed_wait") or {}
-            if not wait.get("goal_id"):
-                continue  # 无受管等待登记 → 不唤醒
-            if r.get("_sig_unverified"):
-                continue  # 跨重启 HMAC 不可核：fail-closed
-            if r.get("status") != "approved" or r.get("consumed_at"):
-                continue  # 非 approved 或 owner 已消费令牌接续执行
-            expires = str(r.get("token_expires_at") or "")
-            try:
-                if not expires or datetime.fromisoformat(expires).timestamp() <= now:
-                    continue  # 令牌真实过期：不唤醒（过期=显式撤销语义）
-            except (ValueError, TypeError):
-                continue
-            if r.get("session_id"):
-                out.append(r)
-        return out
+        return [r for r in self._load() if r.get("session_id") and approval_resume_active(r, now_epoch=now)]
 
     def get(self, rid: str) -> dict | None:
         for r in self._load():
@@ -1574,8 +1573,12 @@ def approval_resume_active(rec: dict, *, now_epoch: float | None = None) -> bool
     if not rec or rec.get("_sig_unverified"):
         return False
     wait = rec.get("managed_wait") or {}
-    if not wait.get("goal_id"):
-        return False  # 无受管等待登记 → 不接续
+    if (rec.get("request_kind", "command") != "command"
+            or not all(wait.get(k) for k in ("goal_id", "generation", "workspace"))
+            or rec.get("origin_goal_id") != wait.get("goal_id")
+            or rec.get("origin_goal_generation") != wait.get("generation")
+            or rec.get("origin_workspace") != wait.get("workspace")):
+        return False  # no complete managed command-wait binding
     if rec.get("status") != "approved" or rec.get("consumed_at"):
         return False
     expires = str(rec.get("token_expires_at") or "")
@@ -1606,14 +1609,15 @@ def resume_enqueue_once(store: EscalationStore, queue: Any, rec: dict, *, audit_
 
     rid = str(rec.get("id") or "")
     sid = str(rec.get("session_id") or "")
-    rec_full = next((c for c in store.pending_resumes() if c.get("id") == rid), None)
-    if rec_full is None:
+    rec_full = store.get(rid)
+    if rec_full is None or not approval_resume_active(rec_full) or rec_full.get("session_id") != sid:
         return "held:not_managed_or_expired"
-    # 原始记录（非 FR-09 投影）承载 managed_wait 绑定——投影会剥离内部字段。
+    # Store.get retains signed managed_wait fields and projects token expiry.
     wait = rec_full.get("managed_wait") or {}
     goal_id = str(wait.get("goal_id") or "")
     generation = str(wait.get("generation") or "")
-    if not goal_id:
+    workspace = str(wait.get("workspace") or "")
+    if not goal_id or not generation or not workspace:
         return "held:no_managed_binding"
     goals = GoalStore(audit_dir)
     goal = goals.get(goal_id)
@@ -1622,12 +1626,13 @@ def resume_enqueue_once(store: EscalationStore, queue: Any, rec: dict, *, audit_
     if generation and GoalStore.generation_of(goal) != generation:
         return "held:origin_goal_generation_changed"
     held = goals.active_identity(sid)
-    if held is not None and held[0] != goal_id:
+    if held != (goal_id, generation):
         return "held:owner_switched"
     msg = _json.dumps({"kind":"escalation_resume","request_id":rid,
         "resume":"提权审批已由人工批准；请在原授权范围内接续尚未执行的事项。"
         "本消息不含执行授权：不得自动消费一次性令牌、不得重放原命令。"}, ensure_ascii=False)
-    outcome = queue.enqueue_once(sid, msg, origin="escalation_resume", origin_operation_id=rid)
+    outcome = queue.enqueue_once(sid, msg, origin="escalation_resume", origin_operation_id=rid,
+                                 expected_workspace_scope=workspace)
     if outcome.get("conflict"):
         return "held:queue_conflict"
     return "duplicate" if outcome.get("duplicate") else "enqueued"
