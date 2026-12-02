@@ -250,7 +250,10 @@ def manifest_path_set(doc: Any) -> set[str]:
 
 def validate_coverage(doc: Any, changed_paths: set[str]) -> list[str]:
     """Require exact changed-path coverage; no source semantics are inspected."""
-    declared = manifest_path_set(doc)
+    return _validate_path_coverage(manifest_path_set(doc), changed_paths)
+
+
+def _validate_path_coverage(declared: set[str], changed_paths: set[str]) -> list[str]:
     errors: list[str] = []
     for path in sorted(changed_paths - declared):
         errors.append(f"coverage: missing changed path {path!r}")
@@ -282,18 +285,18 @@ def parse_name_status_z(payload: str) -> set[str]:
     return paths
 
 
-def discover_manifest_path(changed_paths: set[str]) -> str:
+def discover_manifest_paths(changed_paths: set[str]) -> list[str]:
     candidates = sorted(
         path
         for path in changed_paths
         if path.startswith(MANIFEST_PREFIX) and path.endswith(".json")
     )
-    if len(candidates) != 1:
+    if not candidates:
         raise ValueError(
-            "expected exactly one changed architecture-submission manifest under "
-            f"{MANIFEST_PREFIX!r}; found {len(candidates)}: {candidates}"
+            "expected at least one changed architecture-submission manifest under "
+            f"{MANIFEST_PREFIX!r}; found 0"
         )
-    return candidates[0]
+    return candidates
 
 
 def git_changed_paths(
@@ -335,7 +338,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--manifest",
         default="auto",
-        help="repo-relative manifest path; default auto-discovers exactly one changed manifest",
+        help="repo-relative manifest path; default auto-discovers all changed manifests",
     )
     parser.add_argument(
         "--root",
@@ -361,30 +364,37 @@ def main(argv: list[str] | None = None) -> int:
         changed = git_changed_paths(root, base=args.base, head=args.head, staged=bool(args.staged))
         if not changed:
             raise ValueError("diff is empty; no architecture submission to review")
-        manifest_path = discover_manifest_path(changed) if args.manifest == "auto" else str(args.manifest)
-        doc = _load_manifest(root, manifest_path)
+        manifest_paths = discover_manifest_paths(changed) if args.manifest == "auto" else [str(args.manifest)]
+        docs = [(path, _load_manifest(root, path)) for path in manifest_paths]
     except (OSError, subprocess.CalledProcessError, ValueError) as exc:
         print("A.5 architecture submission gate: FAIL", file=sys.stderr)
         print(f"- {exc}", file=sys.stderr)
         return 2
 
-    errors = validate_manifest(doc)
-    errors.extend(validate_coverage(doc, changed))
+    # A unified release may carry several independently declared local slices.
+    # Validate each declaration, then require their union to cover the exact PR
+    # diff. Repeated paths across slices are legitimate sequential edits.
+    errors: list[str] = []
+    declared: set[str] = set()
+    for path, doc in docs:
+        errors.extend(f"{path}: {error}" for error in validate_manifest(doc))
+        declared.update(manifest_path_set(doc))
+    errors.extend(_validate_path_coverage(declared, changed))
     if errors:
         print("A.5 architecture submission gate: FAIL", file=sys.stderr)
         for error in errors:
             print(f"- {error}", file=sys.stderr)
         return 1
 
+    components = [item for _, doc in docs for item in doc.get("components", [])]
     controls = sum(
-        1
-        for item in doc.get("components", [])
+        1 for item in components
         if isinstance(item, dict) and item.get("control_machinery") is True
     )
     print(
         "A.5 architecture submission gate: PASS "
-        f"manifest={manifest_path} changed_paths={len(changed)} "
-        f"components={len(doc.get('components', []))} controls={controls}"
+        f"manifest={','.join(manifest_paths)} manifest_count={len(manifest_paths)} "
+        f"changed_paths={len(changed)} components={len(components)} controls={controls}"
     )
     print("semantic_quality=not_evaluated classification_truth=not_evaluated")
     return 0

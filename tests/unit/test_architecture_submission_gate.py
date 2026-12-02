@@ -9,7 +9,8 @@ import pytest
 from scripts.check_architecture_submission import (
     MANIFEST_PREFIX,
     SCHEMA_ID,
-    discover_manifest_path,
+    discover_manifest_paths,
+    main,
     parse_name_status_z,
     validate_coverage,
     validate_manifest,
@@ -150,13 +151,58 @@ def test_parse_name_status_z_covers_both_sides_of_rename() -> None:
     assert parse_name_status_z(payload) == {"a.py", "old.py", "new.py", "gone.py"}
 
 
-def test_manifest_discovery_requires_exactly_one_changed_submission_manifest() -> None:
+def test_manifest_discovery_requires_at_least_one_changed_submission_manifest() -> None:
     good = f"{MANIFEST_PREFIX}20260915-example.json"
-    assert discover_manifest_path({"src/a.py", good}) == good
-    with pytest.raises(ValueError, match="exactly one"):
-        discover_manifest_path({"src/a.py"})
-    with pytest.raises(ValueError, match="exactly one"):
-        discover_manifest_path({good, f"{MANIFEST_PREFIX}other.json"})
+    other = f"{MANIFEST_PREFIX}other.json"
+    assert discover_manifest_paths({"src/a.py", good}) == [good]
+    assert discover_manifest_paths({good, other}) == [good, other]
+    with pytest.raises(ValueError, match="at least one"):
+        discover_manifest_paths({"src/a.py"})
+
+
+@pytest.mark.parametrize("case,expected", [
+    ("valid", 0), ("missing", 1), ("extra", 1), ("invalid", 1),
+    ("missing_file", 2), ("explicit_single", 1),
+])
+def test_unified_release_manifest_union(tmp_path, monkeypatch, capsys, case, expected):
+    from scripts import check_architecture_submission as gate
+
+    first = f"{MANIFEST_PREFIX}first.json"
+    second = f"{MANIFEST_PREFIX}second.json"
+    changed = {first, second, "src/a.py", "src/b.py", "src/shared.py"}
+    monkeypatch.setattr(gate, "git_changed_paths", lambda *args, **kwargs: changed)
+    docs = [_manifest(), _manifest()]
+    docs[0]["components"][0]["paths"] = [first, "src/a.py", "src/shared.py"]
+    docs[1]["components"][0]["paths"] = [second, "src/b.py", "src/shared.py"]
+    if case == "missing":
+        docs[1]["components"][0]["paths"].remove("src/b.py")
+    elif case == "extra":
+        docs[1]["components"][0]["paths"].append("src/not-changed.py")
+    elif case == "invalid":
+        del docs[1]["declarations"][0]["g4"]
+    for path, doc in zip((first, second), docs, strict=True):
+        if case == "missing_file" and path == second:
+            continue
+        target = tmp_path / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(doc), encoding="utf-8")
+    args = ["--staged", "--root", str(tmp_path)]
+    if case == "explicit_single":
+        args.extend(["--manifest", first])
+    assert main(args) == expected
+    out = capsys.readouterr()
+    if case == "valid":
+        assert "manifest_count=2" in out.out and "changed_paths=5" in out.out
+    elif case == "missing":
+        assert "missing changed path 'src/b.py'" in out.err
+    elif case == "extra":
+        assert "manifest path not changed 'src/not-changed.py'" in out.err
+    elif case == "invalid":
+        assert second in out.err and "g4" in out.err
+    elif case == "missing_file":
+        assert "manifest file not found" in out.err
+    else:
+        assert "missing changed path" in out.err
 
 
 def test_unused_declaration_is_rejected_as_stale_authority_surface() -> None:

@@ -1,0 +1,66 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261202-a5-unified-release",
+  "summary": "A.5 compatibility for local-first unified publication. Actual combined candidate e809c54a6 against 58f5b4b7 had five valid manifests whose union exactly covered 49 paths, but the single-manifest discovery rule returned exit 2. Preserve all existing declarations and exact coverage; validate each changed manifest independently, then compare their union to the complete PR diff. No required check, schema or authorization is removed.",
+  "components": [
+    {
+      "component_id": "a5-unified-release-coverage",
+      "paths": [
+        "scripts/check_architecture_submission.py",
+        "tests/unit/test_architecture_submission_gate.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "repository A.5 architecture submission review",
+      "disposition": "modify",
+      "evidence": [
+        "sess-94892-1415: five individually valid manifests, exact 49-path union, old CLI exit 2.",
+        "sess-94892-1424: 28 focused tests passed, including valid overlap across slices, missing/extra paths, invalid declaration, missing manifest file and explicit single-manifest rejection; Ruff passed."
+      ],
+      "verification_level": "deterministic focused tests and exact candidate coverage; independent review and final combined R9 remain required",
+      "model_evidence_veto_recovery_exit": "Reject zero manifests, unreadable or invalid manifests, missing paths and extra paths. Preserve duplicate-path rejection within each manifest and explicit single-manifest coverage. No semantic verdict or authorization is inferred.",
+      "rollback_route": "Revert only this delta; original required PR context and manifests remain intact.",
+      "declaration_id": "decl-a5-unified-release"
+    },
+    {
+      "component_id": "a5-unified-release-submission",
+      "paths": [
+        "docs/governance/submissions/20261202-a5-unified-release.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "repository governance metadata",
+      "disposition": "add",
+      "evidence": [
+        "Exact three-path delta declaration; records actual focused evidence, not release qualification."
+      ],
+      "verification_level": "mechanical exact path coverage",
+      "model_evidence_veto_recovery_exit": "No new gate, approval, runtime authority or waiver.",
+      "rollback_route": "Remove with rejected delta."
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "decl-a5-unified-release",
+      "g1": {
+        "necessity": "Local-first unified release intentionally combines multiple independently reviewed local slices. The required A.5 PR check rejects a complete exact union solely because there is more than one manifest."
+      },
+      "g2": {
+        "authority_owner": "Existing A.5 checker, schema and required PR-only context",
+        "relationship": "reuse",
+        "non_duplication": "No new workflow, gate, manifest schema, authorization, coordination or persistent store."
+      },
+      "g3": {
+        "model_evidence": [
+          "Real 49-path/five-manifest reproduction; 28 focused tests passed, with negative coverage and schema cases."
+        ],
+        "recovery_or_reason": "Fail closed on any invalid declaration or non-exact union. Explicit single-manifest invocation retains exact coverage semantics."
+      },
+      "g4": {
+        "rollback": "Revert the delta, preserving historical manifests and required context.",
+        "verification": [
+          "Independent review of this narrow gate change.",
+          "Exact final combined PR diff coverage and one final complete R9 before publication."
+        ]
+      }
+    }
+  ]
+}
