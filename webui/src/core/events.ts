@@ -8,9 +8,13 @@ import { sessionStore } from "./stores";
 import { notifyModelCatalogChanged } from "./chat";
 import { readSessionIdFromLocation } from "./sessionUrl";
 import { isAuthRequired, subscribeAuthRequired } from "./authSession";
+import { startSharedEventStream } from "./sharedEventStream";
+import type { SharedEvent } from "./sharedEventStream";
 
 let lastSyncEvent = Date.now();
-let es: EventSource | null = null;
+let stopTransport: (() => void) | null = null;
+let pollingOnly = false;
+let providerSyncPending = false;
 let watchdogTimer: number | null = null;
 let onVisibilityChange: (() => void) | null = null;
 let hiddenSyncPending = false;
@@ -99,31 +103,30 @@ export async function refreshSessionsAndCurrent(): Promise<boolean> {
   return true;
 }
 
-export function initEventStream(): void {
-  if (typeof EventSource === "undefined" || isAuthRequired()) return;
-  if (es) return;
-  es = new EventSource("/api/v1/events");
-  unsubscribeAuth = subscribeAuthRequired(() => {
-    if (isAuthRequired()) stopEventStream(); // stop EventSource automatic 401 reconnects
-  });
-  es.addEventListener("connected", () => {
-    lastSyncEvent = Date.now();
-    void refreshSessionsAndCurrent();
-  });
-  es.addEventListener("sessions_updated", () => {
-    lastSyncEvent = Date.now();
+function refreshProviders(fact: ProvidersUpdatedFact = {}): void {
+  if (document.hidden) {
+    providerSyncPending = true;
+    return;
+  }
+  providerSyncPending = false;
+  notifyModelCatalogChanged();
+  notifyProvidersUpdated(fact);
+}
+
+function handleSharedEvent(event: SharedEvent): void {
+  if (isAuthRequired()) return;
+  lastSyncEvent = Date.now();
+  if (event.type === "connected") {
+    // A new owner or reconnect may have missed changes while disconnected.
     refreshFromSync();
-  });
-  // §5.6/§6.2.5 providers_updated（data: type/config_version/catalog_version/default_model）：
-  // 配置热变更后刷新模型目录（Composer 经 MODEL_CATALOG_CHANGED_EVENT 重拉 /api/v1/models）
-  // 与打开中的 Provider 快照（api.ts 订阅 → ProviderManager；有 draft 只提示冲突不覆盖）。
-  es.addEventListener("providers_updated", (event: Event) => {
-    lastSyncEvent = Date.now();
+    refreshProviders();
+  } else if (event.type === "sessions_updated") {
+    refreshFromSync();
+  } else {
     let fact: ProvidersUpdatedFact = {};
-    const data = (event as MessageEvent).data;
-    if (typeof data === "string" && data) {
+    if (event.data) {
       try {
-        const parsed = JSON.parse(data) as Record<string, unknown>;
+        const parsed = JSON.parse(event.data) as Record<string, unknown>;
         fact = {
           type: typeof parsed.type === "string" ? parsed.type : undefined,
           config_version: typeof parsed.config_version === "string" ? parsed.config_version : undefined,
@@ -134,14 +137,24 @@ export function initEventStream(): void {
         fact = {};
       }
     }
-    notifyModelCatalogChanged();
-    notifyProvidersUpdated(fact);
+    refreshProviders(fact);
+  }
+}
+
+export function initEventStream(): void {
+  if (stopTransport || isAuthRequired()) return;
+  lastSyncEvent = Date.now();
+  pollingOnly = false;
+  stopTransport = startSharedEventStream(handleSharedEvent, () => { pollingOnly = true; });
+  unsubscribeAuth = subscribeAuthRequired(() => {
+    if (isAuthRequired()) stopEventStream(); // stop EventSource automatic 401 reconnects
   });
   // 看门狗：事件流静默失联（>25s 无事件且页面可见）→ 自愈刷新（SSE 健康时不触发）
   watchdogTimer = window.setInterval(() => {
     if (document.visibilityState === "visible" && Date.now() - lastSyncEvent > staleThresholdMs) {
       lastSyncEvent = Date.now();
       refreshFromSync();
+      if (pollingOnly) refreshProviders();
     }
   }, watchdogMs);
   // 后台 SSE 只记更新事实；重新可见时立即补读，不依赖 5s 静默阈值。
@@ -151,6 +164,7 @@ export function initEventStream(): void {
       lastSyncEvent = Date.now();
       refreshFromSync();
     }
+    if (!document.hidden && (providerSyncPending || pollingOnly)) refreshProviders();
   };
   document.addEventListener("visibilitychange", onVisibilityChange);
 }
@@ -158,10 +172,10 @@ export function initEventStream(): void {
 export function stopEventStream(): void {
   unsubscribeAuth?.();
   unsubscribeAuth = null;
-  if (es) {
-    es.close();
-    es = null;
-  }
+  stopTransport?.();
+  stopTransport = null;
+  pollingOnly = false;
+  providerSyncPending = false;
   if (watchdogTimer !== null) {
     window.clearInterval(watchdogTimer);
     watchdogTimer = null;
