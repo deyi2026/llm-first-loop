@@ -119,6 +119,11 @@ current_task_execution: contextvars.ContextVar[object | None] = contextvars.Cont
     "llm_loop_current_task_execution", default=None
 )
 
+# Host-only immutable merge-review read capability; never model-supplied.
+current_frozen_review: contextvars.ContextVar[object | None] = contextvars.ContextVar(
+    "llm_loop_current_frozen_review", default=None
+)
+
 # EVO-20261012-65475c5a (E5): child 会话内的取消事件与等待预算。
 # runner 在 child context 内注入（父会话保持 None，互不影响）；
 # wait 工具读取它们实现「可取消的只读等待 + 每 child 累计上限」。

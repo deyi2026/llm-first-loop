@@ -12,9 +12,14 @@ from pathlib import Path
 from typing import Any
 
 from llm_loop.introspection.goal import GoalStore
-from llm_loop.introspection.plan_goal_gate import child_matches, child_verified
+from llm_loop.introspection.plan_goal_gate import (
+    MAX_FOLLOWUP_ATTEMPTS,
+    child_matches,
+    child_verified,
+)
 from llm_loop.introspection.task_store import TaskStore
 from llm_loop.timekeeping import system_local_now
+from llm_loop.web.human_turn_queue import COORDINATION_FOLLOWUP_S, TASK_CENTER_FOLLOWUP_ORIGIN
 
 _GOAL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
 _WINDOW = 500
@@ -36,6 +41,81 @@ def _summary(row: dict[str, Any]) -> dict[str, Any]:
         "last_checkpoint": {"ts": str(cp.get("ts") or ""), "what": str(cp.get("what") or "")[:500], "next": str(cp.get("next") or "")[:500]},
         "completed_at": str(row.get("completed_at") or ""),
     }
+
+
+def _plan_dispatch_projection(result, binding, goal_id, snapshot, task_store, queue, plan_scope, allowed_session_ids, row, states, plan_rows):
+    queue_states = {}
+    if queue is not None and plan_scope:
+        try:
+            queue_states = queue.operation_statuses([(t["target_session"],goal_id+"-"+t["id"]) for t in binding.get("tasks",[]) if t["target_session"] in allowed_session_ids],origin="task_center_plan",workspace_scope=plan_scope["workspace"])
+        except (OSError,RuntimeError,ValueError):
+            result["degraded"].append("queue_status_unavailable")
+    for planned in binding.get("tasks", []):
+        tid = planned["id"]
+        sid = planned["target_session"]
+        if sid not in allowed_session_ids:
+            states[tid] = "scope_unavailable"
+            plan_rows.append({"id":tid,"state":"scope_unavailable"})
+            continue
+        child_id = goal_id+"-"+tid
+        child = snapshot.get(child_id)
+        state = "waiting_dependencies" if any(states.get(d) != "verified" for d in planned["depends_on"]) else "awaiting_dispatch"
+        if child:
+            if not child_matches(row,child,planned):
+                state = "binding_conflict"
+            elif task_store is not None and child_verified(task_store,row,child,planned):
+                state = "verified"
+            else:
+                state = "goal_"+str(child.get("status") or "unknown")
+        receipt = queue_states.get(child_id,{})
+        reason = str((child or {}).get("blocked_reason") or receipt.get("hold_reason") or receipt.get("run_reason") or "")[:500]
+        # 跟进真实投影（P0-C/P1）：attempt 来自持久 reservation，next_due 由
+        # 最近送达的 terminal_at + 指数退避推导；queue_status 为最近一次
+        # 跟进条目状态（与前端 followup_* 文案对齐；真实投递状态，不虚报送达）。
+        followup_attempt, followup_status, next_due, fu_degraded = _followup_projection(queue, plan_scope, sid, child_id, (binding.get("followups") or {}).get(child_id) or {})
+        if fu_degraded:
+            result["degraded"].append("followup_status_unavailable")
+        if state == "goal_active":
+            if receipt.get("status") == "completed":
+                state = "run_ended_unverified"
+            elif receipt.get("status") in {"failed","cancelled","canceled"}:
+                state = "dispatch_terminal_unverified"
+            elif receipt.get("hold_reason"):
+                state = "dispatch_hold"
+            elif receipt.get("status") == "queued":
+                state = "queued"
+        elif state == "goal_complete" and followup_status in {"queued","claimed","interject_pending","completed","failed","hold"}:
+            # 结束但证据缺口（未 verified）→ 跟进态真实投影，不虚报已收口。
+            # queued/claimed/interject_pending = 在途（尚未送达 owner）；
+            # completed = 已送达；failed = 下轮巡查同 attempt 重发；
+            # hold = 门禁暂扣待准入修复。均如实标注，不冒充送达。
+            state = {"queued":"followup_in_flight","claimed":"followup_in_flight",
+                     "interject_pending":"followup_in_flight","completed":"followup_sent",
+                     "failed":"followup_retry_due","hold":"followup_hold"}.get(followup_status, state)
+        states[tid] = state
+        plan_rows.append({"id":tid,"title":planned["title"],"state":state,"target_session":sid,
+                          "child_goal_id":child_id if child else None,"depends_on":planned["depends_on"],
+                          "queue_status":receipt.get("status"),"blocked_reason":reason,
+                          "followup_attempt":followup_attempt or None,"followup_queue_status":followup_status or None,
+                          "next_due":next_due})
+
+def _followup_projection(queue, plan_scope, sid, child_id, followup_entry):
+    """跟进真实投影字段（attempt/queue_status/next_due；与 settle 同一退避式）。"""
+    attempt = int(followup_entry.get("attempt") or 0)
+    status = ""
+    next_due = None
+    degraded = False
+    if queue is not None and plan_scope and attempt:
+        try:
+            states = queue.operation_statuses([(sid,f"{child_id}:followup:{attempt}")],origin=TASK_CENTER_FOLLOWUP_ORIGIN,workspace_scope=plan_scope["workspace"])
+            fu = (states or {}).get(f"{child_id}:followup:{attempt}") or {}
+            status = str(fu.get("status") or "")
+            terminal = float(fu.get("terminal_at") or 0)
+            if terminal and status == "completed" and attempt < MAX_FOLLOWUP_ATTEMPTS:
+                next_due = terminal + COORDINATION_FOLLOWUP_S * (2 ** min(attempt - 1, 3))
+        except (OSError,RuntimeError,ValueError):
+            degraded = True
+    return attempt, status, next_due, degraded
 
 
 def _visible(row: dict, allowed: Collection[str], plan_scope: dict | None) -> bool:
@@ -91,44 +171,8 @@ def task_center_goal_detail(audit_dir: str | Path, goal_id: str, *,
         task_store = TaskStore(audit) if (audit / "tasks").is_dir() else None
         states = {}
         snapshot = GoalStore(audit).dispatch_snapshot()
-        queue_states = {}
-        if queue is not None and plan_scope:
-            try:
-                queue_states = queue.operation_statuses([(t["target_session"],goal_id+"-"+t["id"]) for t in binding.get("tasks",[]) if t["target_session"] in allowed_session_ids],origin="task_center_plan",workspace_scope=plan_scope["workspace"])
-            except (OSError,RuntimeError,ValueError):
-                result["degraded"].append("queue_status_unavailable")
-        for planned in binding.get("tasks", []):
-            tid = planned["id"]
-            sid = planned["target_session"]
-            if sid not in allowed_session_ids:
-                states[tid] = "scope_unavailable"
-                plan_rows.append({"id":tid,"state":"scope_unavailable"})
-                continue
-            child_id = goal_id+"-"+tid
-            child = snapshot.get(child_id)
-            state = "waiting_dependencies" if any(states.get(d) != "verified" for d in planned["depends_on"]) else "awaiting_dispatch"
-            if child:
-                if not child_matches(row,child,planned):
-                    state = "binding_conflict"
-                elif task_store is not None and child_verified(task_store,row,child,planned):
-                    state = "verified"
-                else:
-                    state = "goal_"+str(child.get("status") or "unknown")
-            receipt = queue_states.get(child_id,{})
-            reason = str((child or {}).get("blocked_reason") or receipt.get("hold_reason") or receipt.get("run_reason") or "")[:500]
-            if state == "goal_active":
-                if receipt.get("status") == "completed":
-                    state = "run_ended_unverified"
-                elif receipt.get("status") in {"failed","cancelled","canceled"}:
-                    state = "dispatch_terminal_unverified"
-                elif receipt.get("hold_reason"):
-                    state = "dispatch_hold"
-                elif receipt.get("status") == "queued":
-                    state = "queued"
-            states[tid] = state
-            plan_rows.append({"id":tid,"title":planned["title"],"state":state,"target_session":sid,
-                              "child_goal_id":child_id if child else None,"depends_on":planned["depends_on"],
-                              "queue_status":receipt.get("status"),"blocked_reason":reason})
+        _plan_dispatch_projection(result, binding, goal_id, snapshot, task_store, queue, plan_scope,
+                             allowed_session_ids, row, states, plan_rows)
         result["dispatch_plan"] = plan_rows
         result["plan_completion_receipt"] = bool(row.get("plan_completion_receipt"))
         result["plan_verified_count"] = sum(t["state"] == "verified" for t in plan_rows)

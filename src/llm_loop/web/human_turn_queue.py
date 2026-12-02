@@ -45,6 +45,9 @@ INTERJECT_RECEIPT_VISIBLE_S = 8.0
 # 数据窗口即此值——端点以 window_terminal_cap 如实标注（B5：防误读全历史）。
 TERMINAL_HISTORY_KEEP_N = 500
 COORDINATION_ORIGIN = "task_center_coordination"
+TASK_CENTER_PLAN_ORIGIN = "task_center_plan"
+TASK_CENTER_FOLLOWUP_ORIGIN = "task_center_plan_followup"
+ESCALATION_RESUME_ORIGIN = "escalation_resume"
 COORDINATION_MAX_FOLLOWUPS = 3
 COORDINATION_FOLLOWUP_S = 120.0
 COORDINATION_INSPECT_S = 60.0
@@ -67,6 +70,32 @@ class QueuePersistError(RuntimeError):
     def __init__(self, stage: str, detail: str = "") -> None:
         super().__init__(f"human turn queue persist {stage}: {detail}")
         self.stage = stage
+
+
+def _escalation_resume_claim_gate(audit_dir: str, head: dict) -> str:
+    """escalation_resume 条目 claim 前再校验（token 有效性 + 来源 Goal 归属）。
+
+    绑定单一权威源（merge review P2）：入队侧（resume_enqueue_once）与 claim
+    侧都只认 managed_wait.goal_id 这一登记簿——origin_goal_id 只是创建时的
+    来源快照，可能与等待登记分化；两闸用同一字段才不会「按 A 登记入队、
+    按 B 校验领取」。
+    """
+    from llm_loop.introspection.goal import GoalStore
+    from llm_loop.tools.escalation import EscalationStore, approval_resume_active
+
+    rid = str(head.get("origin_operation_id") or "")
+    store = EscalationStore(str(Path(audit_dir) / "escalation_requests.json"))
+    rec = next((c for c in store.pending_resumes() if c.get("id") == rid), None)
+    if rec is None or not approval_resume_active(rec):
+        return "escalation_resume_expired_or_unbound"
+    wait = rec.get("managed_wait") or {}
+    bound_goal = str(wait.get("goal_id") or rec.get("origin_goal_id") or "")
+    if not bound_goal:
+        return "escalation_resume_expired_or_unbound"
+    goal = GoalStore(audit_dir).get(bound_goal)
+    if not goal or goal.get("status") != "active" or goal.get("session_id") != head.get("session_id"):
+        return "escalation_resume_owner_changed"
+    return ""
 
 
 class HumanTurnQueue:
@@ -122,6 +151,10 @@ class HumanTurnQueue:
         # reload，恢复写全局单赢家（恢复语义不变：活性证明通过则保留 pending）。
         with self._exclusive_locked():
             self._recover_process_restart()
+
+    def current_workspace_scope(self) -> str | None:
+        """当前可信 workspace_scope（公开薄封装，供 origin 过滤查询对齐派工盖章）。"""
+        return self._current_scope_epoch()[0]
 
     def _current_scope_epoch(self) -> tuple[str | None, int | None]:
         """当前可信 (workspace_scope, epoch)：优先 scope_provider 实时读取，
@@ -698,11 +731,13 @@ class HumanTurnQueue:
             for sid,op in wanted:
                 receipt = self._operation_receipts.get(self._operation_key(sid,origin,op))
                 if receipt and receipt.get("workspace_scope") == workspace_scope:
-                    out[op] = {"status":receipt.get("status"),"queue_id":receipt.get("queue_id"),"run_reason":receipt.get("run_reason","")}
+                    out[op] = {"status":receipt.get("status"),"queue_id":receipt.get("queue_id"),"run_reason":receipt.get("run_reason",""),
+                               "terminal_at":receipt.get("terminal_at","")}
             for item in self._items:
                 pair = (item.get("session_id"),item.get("origin_operation_id"))
                 if pair in wanted and item.get("origin") == origin and item.get("workspace_scope") == workspace_scope:
-                    out[pair[1]] = {"status":item.get("status"),"queue_id":item.get("queue_id"),"hold_reason":item.get("hold_reason"),"run_reason":self._safe_run_reason(item)}
+                    out[pair[1]] = {"status":item.get("status"),"queue_id":item.get("queue_id"),"hold_reason":item.get("hold_reason"),"run_reason":self._safe_run_reason(item),
+                                    "terminal_at":item.get("terminal_at","")}
         return out
 
     def cancel(self, session_id: str, queue_id: str) -> bool:
@@ -741,7 +776,7 @@ class HumanTurnQueue:
         with self._exclusive_locked():
             for it in self._items:
                 if it.get("queue_id") == queue_id and it.get("session_id") == session_id:
-                    if it.get("status") != "queued" or it.get("origin") in {"task_center_plan", COORDINATION_ORIGIN}:
+                    if it.get("status") != "queued" or it.get("origin") in {TASK_CENTER_PLAN_ORIGIN, TASK_CENTER_FOLLOWUP_ORIGIN, ESCALATION_RESUME_ORIGIN, COORDINATION_ORIGIN}:
                         # Planned tasks require their own owner Run and the shared
                         # dispatch_claim authority check; never inject into an
                         # unrelated live Run to bypass dependency/Goal admission.
@@ -976,11 +1011,26 @@ class HumanTurnQueue:
                         or self._coordination_op(case) != head.get("origin_operation_id")):
                     self._hold_locked(head, "coordination_case_not_open")
                     return None
-            if head.get("origin") == "task_center_plan":
-                from llm_loop.introspection.plan_goal_gate import planned_queue_admission
-                reason = planned_queue_admission(str(self._path.parent / "audit"),head)
+            if head.get("origin") in {TASK_CENTER_PLAN_ORIGIN, TASK_CENTER_FOLLOWUP_ORIGIN}:
+                from llm_loop.introspection.plan_goal_gate import (
+                    planned_followup_admission,
+                    planned_queue_admission,
+                )
+                if head.get("origin") == "task_center_plan_followup":
+                    reason = planned_followup_admission(str(self._path.parent / "audit"),head)
+                else:
+                    reason = planned_queue_admission(str(self._path.parent / "audit"),head)
                 if reason:
                     self._hold_locked(head,reason)
+                    return None
+            if head.get("origin") == "escalation_resume":
+                # 专用 origin：只允许 server-fallback 领取（非人类/浏览器入口）。
+                # claim 前复用统一审批接续有效性判定 + 来源 Goal 归属复查。
+                if claimed_by != "server-fallback":
+                    return None
+                gate_reason = _escalation_resume_claim_gate(str(self._path.parent / "audit"), head)
+                if gate_reason:
+                    self._hold_locked(head,gate_reason)
                     return None
             head.pop("accepted_run_generation", None)
             head.pop("registered_ci_wait", None)

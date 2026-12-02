@@ -21,6 +21,7 @@ import contextlib
 import copy
 import hashlib
 import json
+import logging
 import os
 import re
 import tempfile
@@ -32,6 +33,8 @@ from typing import Any
 
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 _SECRET_ENV_SUFFIXES = ("_API_KEY", "_TOKEN", "_SECRET")
+
+logger = logging.getLogger(__name__)
 
 
 class ProviderAdminError(RuntimeError):
@@ -907,28 +910,58 @@ def reload_registry(engine: Any) -> dict[str, Any]:
 
 
 def _reload_registry_locked(engine: Any) -> dict[str, Any]:
-    """Explicitly reload the effective registry file; default startup client is untouched."""
+    """Explicitly reload the effective registry file; default startup client is untouched.
+
+    统一热重载（与 refresh_config 工具同语义）：委托 refresh_provider_registry
+    重读受管 dotenv + env + data/providers.json，registry 原子切表后按
+    model_roles_for_refresh 同款链路刷新角色映射（空值=显式撤销、不可读保留
+    上次有效配置），操作者角色编辑无需重启即生效。
+    """
     _ensure_mutable(engine)
     pool = getattr(engine, "llm_pool", None)
     if pool is None:
         raise ProviderAdminError("provider_admin_unavailable", "模型客户端池未装配。", status_code=503)
     try:
-        from llm_loop.llm.providers import load_registry
+        from llm_loop.config import load_env_file, load_settings
+        from llm_loop.introspection.providers_registry_reload import refresh_provider_registry
 
-        registry = load_registry(_engine_settings(engine))
-        if getattr(registry, "degraded", False):
+        load_env_file()
+        fresh_settings = load_settings()
+        _msg, new_registry = refresh_provider_registry(pool, fresh_settings, re_read_settings=False)
+        # 诚实回执（merge review P1-1）：degraded/failed 重载不得静默装表。
+        # refresh_provider_registry 在 providers.json 不可读时返回 degraded
+        # registry、异常时返回旧 registry——两者都必须如实拒绝并留痕，操作者
+        # 才能区分成功与静默失败。
+        if getattr(new_registry, "degraded", False):
             raise ProviderAdminError(
-                "provider_config_invalid",
-                f"Registry 加载处于 degraded：{getattr(registry, 'degraded_reason', 'unknown')}。",
+                "provider_config_invalid", str(_msg or "providers.json 读取降级，registry 未切换。"),
                 status_code=409,
             )
-        pool.replace_registry(registry)
+        if new_registry is pool.registry:
+            raise ProviderAdminError(
+                "provider_reload_failed", "Registry 重载未生效（保留旧表），请检查 providers.json。",
+                status_code=500,
+            )
+        pool.replace_registry(new_registry)
     except ProviderAdminError:
         raise
     except Exception as exc:
         raise ProviderAdminError(
             "provider_reload_failed", f"Registry 重载失败：{type(exc).__name__}", status_code=500
         ) from exc
+    # 角色映射跟随 registry（model_roles_for_refresh：受管 dotenv 重读、空值显式
+    # 撤销、不可读保留上次有效配置；校验失败保留旧映射并留痕，不回滚 registry）。
+    roles_raw = fresh_settings.model_roles_raw
+    try:
+        from llm_loop.llm.model_roles import model_roles_for_refresh
+
+        roles_raw = model_roles_for_refresh(roles_raw)
+        pool.replace_model_roles(roles_raw)
+    except ValueError as exc:
+        logger.warning("provider_reload: role remap skipped, last-known-good kept (%s)", exc)
+    else:
+        logger.info("provider_reload: role text applied (%d chars)%s",
+                    len(roles_raw), " (explicitly empty = revocation)" if not roles_raw else "")
     return snapshot(engine)
 
 

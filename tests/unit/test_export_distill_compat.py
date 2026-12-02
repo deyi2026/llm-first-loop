@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+from types import SimpleNamespace
 
 from llm_loop.event_log.migrate import run_migration
+from llm_loop.introspection import export_distill
 from llm_loop.introspection.export_distill import run_export
 
 
@@ -65,7 +67,10 @@ def _write_sessions(sessions_dir) -> dict[str, str]:
     return baseline
 
 
-def test_export_distill_identical_before_after_migration(tmp_path):
+def test_export_distill_identical_before_after_migration(tmp_path, monkeypatch):
+    # Deliberately different elapsed times, without touching the process-wide clock.
+    ticks = iter((10.0, 10.01, 20.0, 20.07))
+    monkeypatch.setattr(export_distill, "time", SimpleNamespace(monotonic=ticks.__next__))
     sessions_dir = tmp_path / "sessions"
     logs_dir = tmp_path / "event_logs"
     baseline = _write_sessions(sessions_dir)
@@ -89,9 +94,18 @@ def test_export_distill_identical_before_after_migration(tmp_path):
     # 报告除 elapsed_s 外逐字段一致（elapsed_s 为运行耗时，非导出内容）
     d1 = json.loads(rep_before.read_text(encoding="utf-8"))
     d2 = json.loads(rep_after.read_text(encoding="utf-8"))
-    assert d1["elapsed_s"] != d2["elapsed_s"] or True  # 耗时允许差异
-    for k in set(d1) - {"elapsed_s"}:
-        assert d1[k] == d2[k], f"报告字段不一致: {k}"
+    assert d1["elapsed_s"] == r1.elapsed_s == 0.01
+    assert d2["elapsed_s"] == r2.elapsed_s == 0.07
+    # Only normalize the exact rendered timing line; compare all other fields
+    # and every other character of the human-readable report.
+    for report in (d1, d2):
+        elapsed = report.pop("elapsed_s")
+        line = f"耗时              elapsed_s           = {elapsed:.2f}s"
+        lines = report["text"].split("\n")
+        assert lines.count(line) == 1
+        lines[lines.index(line)] = "耗时              elapsed_s           = <elapsed>"
+        report["text"] = "\n".join(lines)
+    assert d1 == d2
     # 导出规模与闭环对账
     assert r1.sessions_total == r2.sessions_total == 3
     assert r1.segments_passed + r1.segments_filtered == r1.segments_total

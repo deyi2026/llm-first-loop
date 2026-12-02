@@ -32,7 +32,7 @@ from typing import Any
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
-from llm_loop.introspection.lane_board import build_board
+from llm_loop.introspection.lane_board import _probe_git, _sha40, build_board
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -55,8 +55,59 @@ def _workspace_root(engine: Any) -> str:
     return str(getattr(engine, "workspace_root", "") or "") or str(Path.cwd())
 
 
+def _delivery_refs(workspace_root: str) -> dict[str, Any]:
+    """On-demand local facts, never remote authority or deployment qualification."""
+    degraded: list[str] = []
+
+    def ref(name: str, reason: str) -> str:
+        raw, error = _probe_git(workspace_root, "rev-parse", "--verify", f"{name}^{{commit}}")
+        sha = "" if error else _sha40(raw)
+        if not sha:
+            degraded.append(reason)
+        return sha
+
+    local = ref("refs/heads/main", "local_main_unknown")
+    tracking = ref("refs/remotes/origin/main", "remote_tracking_unknown")
+    local_only: int | None = None
+    tracking_only: int | None = None
+    relation = "unknown"
+    if local and tracking:
+        shallow, error = _probe_git(workspace_root, "rev-parse", "--is-shallow-repository")
+        if error or shallow != "false":
+            degraded.append("history_incomplete_or_unknown")
+        else:
+            raw, error = _probe_git(
+                workspace_root, "rev-list", "--left-right", "--count", f"{local}...{tracking}"
+            )
+            counts = raw.split()
+            if not error and len(counts) == 2 and all(x.isascii() and x.isdecimal() for x in counts):
+                local_only, tracking_only = map(int, counts)
+                relation = (
+                    "diverged" if local_only and tracking_only
+                    else "local_ahead" if local_only
+                    else "local_behind" if tracking_only
+                    else "equal"
+                )
+            else:
+                degraded.append("tracking_comparison_unavailable")
+    return {
+        "local_main": {"head": local, "ref": "refs/heads/main"},
+        "remote_tracking": {
+            "head": tracking, "ref": "refs/remotes/origin/main",
+            "remote_verified": False, "freshness": "unknown",
+        },
+        "comparison": {
+            "basis": "local_tracking_only",
+            "relation": relation,
+            "local_only_commits": local_only,
+            "tracking_only_commits": tracking_only,
+        },
+        "degraded": degraded,
+    }
+
+
 @router.get("/api/v1/coordination/board")
-def coordination_board(request: Request) -> JSONResponse:
+def coordination_board(request: Request, include_delivery: bool = False) -> JSONResponse:
     """Board 聚合只读视图（部署条带 + 在途 lane + 路径重叠 + degraded）.
 
     build_board 内部已把各数据源缺失收敛进 degraded（不抛 500）；本层只兜底
@@ -108,5 +159,6 @@ def coordination_board(request: Request) -> JSONResponse:
             "overlaps": overlaps,
             "summary": summary,
             "degraded": board.get("degraded", []),
+            **({"delivery": _delivery_refs(_workspace_root(engine))} if include_delivery else {}),
         }
     )

@@ -77,6 +77,7 @@ def _run_gate(
     symlink_cwd: bool = False,
     capture_home_file: Path | None = None,
     capture_tmp_file: Path | None = None,
+    mode: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     root = tmp_path / "root"
     (root / "scripts").mkdir(parents=True)
@@ -111,7 +112,7 @@ def _run_gate(
         run_root.symlink_to(root, target_is_directory=True)
         env["PWD"] = str(run_root)
     return subprocess.run(
-        ["bash", "scripts/ci_gate.sh"],
+        ["bash", "scripts/ci_gate.sh"] + ([mode] if mode else []),
         cwd=run_root,
         env=env,
         capture_output=True,
@@ -275,3 +276,83 @@ exit 0
     result = _run_gate(tmp_path, "R9 pyright status=complete", python_script=python_script)
     assert result.returncode == 0, result.stdout + result.stderr
     assert (foreign / ".git" / "config").read_bytes() == before
+
+def test_full_does_not_repeat_quick_or_guard_report(tmp_path: Path) -> None:
+    fake = _FAKE_PYTHON.replace('*"pytest"*)', '*"pytest"*)\n    echo "TEST_ARGS: $*"')
+    result = _run_gate(tmp_path, "R9 pyright status=complete", python_script=fake)
+    assert result.returncode == 0, result.stdout + result.stderr
+    calls = [line for line in result.stdout.splitlines() if line.startswith("TEST_ARGS:")]
+    assert len(calls) == 4, calls
+    assert not any("tier0" in line or "-m guard_report" in line for line in calls)
+    assert any("--dist loadfile" in line for line in calls)
+    assert any("serial_signal" in line and "--dist" not in line for line in calls)
+    assert any("serial_perf" in line and "--dist" not in line for line in calls)
+
+
+def test_quick_keeps_tier0_and_never_claims_full(tmp_path: Path) -> None:
+    fake = _FAKE_PYTHON.replace('*"pytest"*)', '*"pytest"*)\n    echo "TEST_ARGS: $*"')
+    result = _run_gate(tmp_path, "R9 pyright status=complete", python_script=fake, mode="--quick")
+    assert result.returncode == 0, result.stdout + result.stderr
+    calls = [line for line in result.stdout.splitlines() if line.startswith("TEST_ARGS:")]
+    assert calls == ["TEST_ARGS: -m pytest -m tier0 and not real_llm -q"]
+    assert "ci_gate 全链路通过" not in result.stdout
+
+
+def test_incomplete_parallel_execution_does_not_retry(tmp_path: Path) -> None:
+    fake = _FAKE_PYTHON_FLAKY.replace("exit 1", "exit 2")
+    result = _run_gate(tmp_path, "R9 pyright status=complete", python_script=fake)
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "execution incomplete" in result.stderr
+    assert "serial 单点复核" not in result.stdout
+
+
+def test_release_stops_on_first_parallel_failure(tmp_path: Path) -> None:
+    result = _run_gate(
+        tmp_path, "R9 pyright status=complete",
+        python_script=_FAKE_PYTHON_FLAKY, mode="--release",
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "first-round failure retained" in result.stderr
+    assert "serial 单点复核" not in result.stdout
+
+
+@pytest.mark.parametrize("first_report_ok", [True, False])
+def test_registered_red_requires_both_reports(tmp_path: Path, first_report_ok: bool) -> None:
+    fake = _FAKE_PYTHON_FLAKY.replace(
+        '  *"-m pytest"*)', """  *"red_reconciliation.py"*)
+    echo "RECONCILE: $*"
+    case "$*" in
+      *"/report.xml"*) exit FIRST_RC ;;
+    esac
+    exit 0 ;;
+  *"-m pytest"*)""",
+    ).replace("FIRST_RC", "0" if first_report_ok else "1")
+    fake = fake.replace(
+        '        exit 0\n        ;;',
+        '        exit 0\n        ;;\n      *"test_flaky_sample.py"*) exit 1 ;;',
+    )
+    result = _run_gate(tmp_path, "R9 pyright status=complete", python_script=fake)
+    out = result.stdout + result.stderr
+    assert "RECONCILE:" in out and "/report.xml --require-red" in out
+    assert "ci_gate 全链路通过" not in out
+    if first_report_ok:
+        assert result.returncode == 0, out
+        assert "/serial.log.xml --require-red" in out
+        assert "KNOWN-RED" in out
+    else:
+        assert result.returncode != 0, out
+        assert "KNOWN-RED" not in out
+
+def test_gate_drops_checkout_local_python_temp(tmp_path: Path, monkeypatch) -> None:
+    contaminated = tmp_path / "root" / "webui" / ".tmp-tmp"
+    contaminated.mkdir(parents=True)
+    for variable in ("TMPDIR", "TMP", "TEMP"):
+        monkeypatch.setenv(variable, str(contaminated))
+    capture = tmp_path / "temp-environments.txt"
+    result = _run_gate(tmp_path, "R9 pyright status=complete", capture_tmp_file=capture)
+    assert result.returncode == 0, result.stdout + result.stderr
+    observed = capture.read_text().splitlines()
+    assert "python:" in observed
+    assert all(str(contaminated) not in line for line in observed)
+    assert "[R9_ENV] ignored checkout-local TMPDIR" in result.stdout
+    assert contaminated.is_dir()

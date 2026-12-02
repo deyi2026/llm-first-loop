@@ -214,12 +214,17 @@ def test_corrupt_task_ledger_does_not_release_dependency(env):
     parent=confirm(engine,[task(1,"a"),task(2,"b",["T1"])])
     settle_plan(engine,queue,parent,lambda sid:None)
     child=goals.get(parent["id"]+"-T1")
+    # 模拟 owner Run 的生命周期收尾：领取派工条目并置 completed（生产中由
+    # Run 结束时的 queue 管理完成；测试里显式补齐，否则 followup 会冲突）。
+    claim=queue.dispatch_claim("a",expected_workspace_scope=engine.workspace_root)
+    assert queue.mark_terminal("a",claim["queue_id"],"completed")
     assert finish(engine,child,task(1,"a")).status==ToolResultStatus.SUCCESS
     path=TaskStore(engine.settings.data_dir+"/audit")._path(child["id"])
     with path.open("a") as f:
         f.write("{broken\n")
     result=settle_plan(engine,queue,parent,lambda sid:None)
-    assert result["tasks"][0]["state"]=="hold"
+    # T1 已结束但证据损坏（未验收）→ 有界幂等验收跟进（P0-C）；不释放依赖。
+    assert result["tasks"][0]["state"]=="followup_sent"
     assert result["tasks"][1]["state"]=="waiting_dependencies"
 
 
@@ -592,3 +597,58 @@ def test_coordination_waiting_is_periodically_inspected_without_replaying_action
     assert "本轮仅巡查等待条件" in follow["message"] and "不替代审批" in follow["message"]
     assert "确定尚未执行的范围接续" not in follow["message"]
     assert "instruction_context" not in queue.coordination_cases(engine.workspace_root)[0]
+
+
+def test_verified_child_with_completed_receipt_gets_no_followup(env):
+    """P1-1 顺序证明：verified 短路在 followup 分支之前——验收达标即不发跟进。"""
+    engine,queue,goals,_=env
+    parent=confirm(engine,[task(1,"a")])
+    settle_plan(engine,queue,parent,lambda sid:None)
+    child=goals.get(parent["id"]+"-T1")
+    # 正常成功 Run 的生产状态：原派工条目 completed + owner 真实验收达标。
+    claim=queue.dispatch_claim("a",expected_workspace_scope=engine.workspace_root)
+    assert queue.mark_terminal("a",claim["queue_id"],"completed")
+    assert finish(engine,child,task(1,"a")).status==ToolResultStatus.SUCCESS
+    result=settle_plan(engine,queue,parent,lambda sid:None)
+    assert result["tasks"][0]["state"]=="verified"
+    followups=[it for it in queue.snapshot_items() if it.get("origin")=="task_center_plan_followup"]
+    assert followups==[]
+
+
+def test_followup_delivered_then_owner_verifies_no_further_attempt(env):
+    """P1-1 闭环：跟进送达后 owner 补齐真实证据 → verified 短路接管，无新 attempt。"""
+    engine,queue,goals,_=env
+    parent=confirm(engine,[task(1,"a")])
+    settle_plan(engine,queue,parent,lambda sid:None)
+    child=goals.get(parent["id"]+"-T1")
+    claim=queue.dispatch_claim("a",expected_workspace_scope=engine.workspace_root)
+    queue.mark_terminal("a",claim["queue_id"],"completed")
+    r1=settle_plan(engine,queue,parent,lambda sid:None)
+    assert r1["tasks"][0]["state"]=="followup_sent"
+    assert finish(engine,child,task(1,"a")).status==ToolResultStatus.SUCCESS
+    r2=settle_plan(engine,queue,parent,lambda sid:None)
+    assert r2["tasks"][0]["state"]=="verified"
+    followups=[it for it in queue.snapshot_items() if it.get("origin")=="task_center_plan_followup"]
+    assert len(followups)==1  # 只有 attempt1，无新增
+
+
+def test_failed_followup_receipt_resends_same_attempt(env):
+    """P2-3 语义锁定：failed 跟进条目 → 同 attempt 幂等恢复（重发，不丢、不新增额度）。"""
+    engine,queue,goals,_=env
+    parent=confirm(engine,[task(1,"a")])
+    settle_plan(engine,queue,parent,lambda sid:None)
+    goals.get(parent["id"]+"-T1")
+    claim=queue.dispatch_claim("a",expected_workspace_scope=engine.workspace_root)
+    queue.mark_terminal("a",claim["queue_id"],"completed")
+    r1=settle_plan(engine,queue,parent,lambda sid:None)
+    assert r1["tasks"][0]["state"]=="followup_sent"
+    # 把已送达的跟进条目置为 failed（模拟投递失败）→ 下轮巡查同 attempt 恢复。
+    fu_items=[it for it in queue.snapshot_items() if it.get("origin")=="task_center_plan_followup"]
+    for it in fu_items:
+        queue.mark_terminal("a",it["queue_id"],"failed","run_incomplete:transport")
+    r2=settle_plan(engine,queue,parent,lambda sid:None)
+    # followup receipt failed → _followup_attempt 返回 prev → enqueue_once 同键
+    # 幂等恢复（该 attempt 不丢失、不新增额度）。
+    assert r2["tasks"][0]["state"] in {"followup_sent","followup_deduped"}
+    followups=[it for it in queue.snapshot_items() if it.get("origin")=="task_center_plan_followup"]
+    assert len(followups)>=1

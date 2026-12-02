@@ -33,17 +33,22 @@ from llm_loop.core.message import (
 from llm_loop.core.run_context import (
     current_evidence_enforce_enabled,
     current_evidence_shadow_enabled,
+    current_frozen_review,
     current_run_generation,
     current_session_id,
+    current_task_execution,
     current_tool_discovery_scope,
     workspace_base,
 )
 from llm_loop.knowledge.injection_ledger import append_row
 from llm_loop.timekeeping import system_local_now
 from llm_loop.tools.eligibility import runtime_tool_health
+from llm_loop.tools.frozen_review_read import FrozenReadTool, FrozenReviewRead
 from llm_loop.tools.pipeline import ImmutableResult, MaterializationError
+from llm_loop.tools.review_continuation import ReviewContinuationExecution
 from llm_loop.tools.review_gate import ARTICLE_REVIEW_OBLIGATION
 from llm_loop.tools.safety import CatastrophicGuard
+from llm_loop.tools.task_execution import TaskExecutionError
 
 logger = logging.getLogger(__name__)
 
@@ -1090,6 +1095,25 @@ class ToolRegistry:
                 ),
             )
 
+        # Host-only review read scope and closing-Lane continuation are
+        # enforced at dispatch, not merely hidden from the model schema.
+        review = current_frozen_review.get()
+        task = current_task_execution.get()
+        try:
+            if review is not None:
+                if not isinstance(review, FrozenReviewRead) or call.name not in ("read_file", "search_files"):
+                    raise TaskExecutionError("frozen_review_read_only")
+            elif isinstance(task, ReviewContinuationExecution):
+                task.authorize_review_tool(call.name, call.arguments if isinstance(call.arguments, dict) else {})
+        except TaskExecutionError as exc:
+            return self._preblock(
+                call, ToolResult(
+                    status=ToolResultStatus.UNAUTHORIZED,
+                    content=f"[Task review denied] {exc.reason_code}",
+                    tool_call_id=call.id, tool_name=call.name,
+                ),
+            )
+
         # I3 opt-in deny at the *physical Registry* (before optional
         # prechecks/escalation-token consumption). Empty allowlist means
         # real deny-all, not "hide the model schema and hope".
@@ -1445,7 +1469,8 @@ class ToolRegistry:
             from llm_loop.resources.task_budget_dispatch import checked_tool_dispatch
 
             with checked_tool_dispatch(call.name, arguments=call.arguments) as budget_outcome:
-                result = self._run_with_timeout(tool, call)
+                dispatch_tool = FrozenReadTool(review, call.name) if isinstance(review, FrozenReviewRead) else tool
+                result = self._run_with_timeout(dispatch_tool, call)
                 budget_outcome["complete"] = result.status != ToolResultStatus.TIMEOUT
                 # M2 P1-3: arm the T1 edit gate ONLY from a real, successful
                 # read_file result — the execution object extracts the read's

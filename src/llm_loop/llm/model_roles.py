@@ -61,6 +61,11 @@ def reviewer_models_configured(raw: str, legacy_raw: str = "") -> str:
     return ",".join(roles.get("reviewer", ()))
 
 
+def managed_dotenv_value(key: str, process_raw: str) -> str:
+    """Public managed-config accessor (single trusted source for runtime refresh)."""
+    return _managed_dotenv_value(key, process_raw)
+
+
 def _managed_dotenv_value(key: str, process_raw: str) -> str:
     """Read one non-secret operator setting from the managed dotenv.
 

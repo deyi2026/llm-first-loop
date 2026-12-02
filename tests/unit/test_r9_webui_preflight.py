@@ -105,3 +105,39 @@ def test_reports_read_only_existing_results_without_truncation(probe: Path) -> N
         assert result_file.read_bytes() == b"keep"
     finally:
         result_file.chmod(0o600)
+
+def test_refuses_discovery_symlink_before_creating_cache(probe: Path) -> None:
+    root = probe.parent.parent
+    webui = root / "webui"
+    webui.mkdir()
+    outside = root / "outside"
+    outside.mkdir()
+    marker = outside / "marker"
+    marker.write_text("keep")
+    (webui / ".tmp-tmp").symlink_to(outside, target_is_directory=True)
+    result = _run(probe)
+    assert result.returncode == 78
+    assert "UNSAFE_PATH webui/.tmp-tmp" in result.stderr
+    # Global test isolation creates data/ before this fixture runs.
+    assert not (root / "data/.ci-test-home").exists()
+    assert marker.read_text() == "keep"
+
+
+def test_refuses_nested_source_symlink(probe: Path) -> None:
+    root = probe.parent.parent
+    source = root / "webui/src"
+    source.mkdir(parents=True)
+    (source / "broken").symlink_to(root / "missing", target_is_directory=True)
+    result = _run(probe)
+    assert result.returncode == 78
+    assert "UNSAFE_PATH webui/src/broken" in result.stderr
+
+
+def test_allows_shared_dependencies_and_generated_dist(probe: Path) -> None:
+    root = probe.parent.parent
+    webui = root / "webui"
+    webui.mkdir()
+    for name in ("node_modules", "dist"):
+        (webui / name).symlink_to(root / "missing", target_is_directory=True)
+    result = _run(probe)
+    assert result.returncode == 0, result.stderr

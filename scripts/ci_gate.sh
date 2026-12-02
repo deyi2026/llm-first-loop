@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ci_gate.sh — R9 CI 同款三件套门禁（一条命令本地复现）
 #
-# 链路: ruff → 测试环境声明门禁 → pyright → pytest -m tier0（预检快反馈）→ 全量门禁（并行集 --dist loadfile -n auto + serial_signal 串行补跑）
+# 链路: ruff → 测试环境声明门禁 → pyright → WebUI → 全量门禁（并行集 + 串行补集）
 #
 # ⚠️ 门禁不降级（R9-WF-01c 常驻原则）: tier0 仅是开发回路预检（分钟级反馈），
 #    提交门禁恒为【全量】——本脚本最后一步永远跑全量用例，任何"分层=可以少跑"
@@ -10,7 +10,7 @@
 # 依赖: uv sync --frozen --extra dev（R9-IMM-03 一键安装三件套）
 #
 # 用法:
-#   bash scripts/ci_gate.sh            # 全链路（预检 + 全量）
+#   bash scripts/ci_gate.sh            # 全链路（全量覆盖，不重复 tier0）
 #   bash scripts/ci_gate.sh --release  # 共通门禁 + 必须完成类型分析 + 不接受复跑放行
 #   bash scripts/ci_gate.sh --quick    # 仅预检（tier0，开发回路；不构成提交门禁）
 #
@@ -49,6 +49,25 @@ case "$MODE" in
   full|--quick|--release) ;;
   *) echo "Usage: bash scripts/ci_gate.sh [--quick|--release]" >&2; exit 2 ;;
 esac
+
+# Python fixtures must not inherit a temp directory inside any checkout.
+# Node gets its own isolated temp below; keep valid external caller temps.
+# Drop only polluted inherited variables, without touching their contents.
+CI_GIT_COMMON="$(git rev-parse --git-common-dir 2>/dev/null || true)"
+CI_REPO_ROOT="$ROOT"
+if [[ -n "$CI_GIT_COMMON" ]]; then
+  CI_REPO_ROOT="$(cd "$CI_GIT_COMMON/.." 2>/dev/null && pwd -P)" || CI_REPO_ROOT="$ROOT"
+fi
+for CI_TMP_VAR in TMPDIR TMP TEMP; do
+  CI_TMP_VALUE="${!CI_TMP_VAR:-}"
+  [[ -n "$CI_TMP_VALUE" ]] || continue
+  CI_TMP_REAL="$(cd "$CI_TMP_VALUE" 2>/dev/null && pwd -P)" || continue
+  if [[ "$CI_TMP_REAL" == "$ROOT" || "$CI_TMP_REAL" == "$ROOT/"* ||
+        "$CI_TMP_REAL" == "$CI_REPO_ROOT" || "$CI_TMP_REAL" == "$CI_REPO_ROOT/"* ]]; then
+    unset "$CI_TMP_VAR"
+    echo "[R9_ENV] ignored checkout-local $CI_TMP_VAR; Python uses external temp"
+  fi
+done
 
 # Fail before long analysis when a clean environment lacks test-only dependencies.
 if ! "$PY" -c 'import jsonschema, pytest, xdist'; then
@@ -256,10 +275,9 @@ test -f "$ROOT/webui/dist/index.html" || { echo "❌ CI WebUI candidate dist mis
 echo "═══ WebUI Vitest behavior tests ═══"
 (cd "$ROOT/webui" && TMPDIR="$CI_TEST_TMP/" TMP="$CI_TEST_TMP" TEMP="$CI_TEST_TMP" npm test -- --maxWorkers=2 --minWorkers=1)
 
-echo "═══ [4/5] pytest tier0 预检（分钟级快反馈，非提交门禁）═══"
-"$PY" -m pytest -m tier0 -q
-
 if [[ "$MODE" == "--quick" ]]; then
+  echo "═══ [4/5] pytest tier0 预检（分钟级快反馈，非提交门禁）═══"
+  "$PY" -m pytest -m "tier0 and not real_llm" -q
   echo "── quick 模式止于预检：不构成提交门禁（R9-WF-01c）──"
   exit 0
 fi
@@ -310,14 +328,16 @@ echo "── isolated memory plateau gate (fresh process) ──"
 
 ci_resource_phase shared
 
-GATE_OUT="$(mktemp /tmp/ci_gate_out.XXXXXX)"; GATE_SER="$(mktemp /tmp/ci_gate_ser.XXXXXX)"
 # 2026-10-23（P1 出口判据③ CI 红数对账）：产出 junitxml 供红数对账脚本消费。
 # 实测红项与登记基线 eval/rules/known_reds_current.json 对账：超出登记项 = 新红 = 阻断。
 # 2026-10-23 修（macOS 可重跑性）：`mktemp <template>.XXXXXX.xml` 在 BSD mktemp 下
 # 只会把 "XXXXXX.xml" 当字面量 → 第二次调用即 "File exists" 失败，残留文件让
 # 后续每次运行都挂（2026-10-23 14:01 实测：2 个 ci_gate 结论行测试因此变红）。
 # 改为"独立临时目录 + 固定文件名"，跨平台且可反复运行。
-GATE_TMP="$(mktemp -d /tmp/ci_gate.XXXXXX)"; GATE_XML="$GATE_TMP/report.xml"
+GATE_TMP="$(mktemp -d /tmp/ci_gate.XXXXXX)"
+GATE_XML="$GATE_TMP/report.xml"
+GATE_OUT="$GATE_TMP/parallel.log"; GATE_SER="$GATE_TMP/serial.log"
+echo "R9 Python gate evidence: $GATE_TMP"
 run_logged() {
   local log="$1"; shift
   local statuses
@@ -332,7 +352,18 @@ run_logged() {
 if run_logged "$GATE_OUT" "$PY" -m pytest --dist loadfile -n auto -q -m "not real_llm and not serial_signal and not serial_perf" --junitxml="$GATE_XML"; then
   echo "（xdist 全量绿）"
 else
-  [ "$?" -ne 125 ] || exit 125
+  GATE_RC=$?
+  # Only pytest exit 1 is eligible for test-level retry.
+  if [[ "$GATE_RC" -ne 1 ]]; then
+    echo "Parallel test execution incomplete (exit=$GATE_RC); evidence: $GATE_TMP" >&2
+    exit "$GATE_RC"
+  fi
+  # Release cannot accept either flaky or registered reds. Do not spend
+  # another full run trying to produce an ineligible result.
+  if [[ "$MODE" == "--release" ]]; then
+    echo "Release requires a clean parallel result; first-round failure retained: $GATE_TMP" >&2
+    exit 1
+  fi
   # xdist 假红降级（D-B2-09，第四轮审查采纳）：红 → serial 单点复核——仍红 = 真回归（阻断）。
   # 2026-11-10 加固（判别力缺口，用户授权）：serial 绿**不再**单独构成放行依据。
   # 串行复核把并发负载整个移除，而被移除的负载本身可能就是红的诱因：`--dist loadfile`
@@ -348,20 +379,15 @@ else
   fail_files="$({ grep '^FAILED ' "$GATE_OUT" || true; grep '^ERROR ' "$GATE_OUT" || true; } \
     | sed -E 's/^(FAILED|ERROR) //' | cut -d: -f1 | sort -u)"
   if [ -z "$fail_files" ]; then
-    rm -f "$GATE_OUT" "$GATE_SER" "$GATE_XML"; exit 1
+    echo "No failed test identifiers; evidence: $GATE_TMP" >&2
+    exit 1
   fi
   n_files="$(echo "$fail_files" | wc -l | tr -d ' ')"
   echo "── xdist 红（${n_files} 文件）→ serial 单点复核（D-B2-09 降级流程）──"
-  if run_logged "$GATE_SER" "$PY" -m pytest $fail_files -q --junitxml="$GATE_SER.xml"; then  # shellcheck disable=SC2086
+  if run_logged "$GATE_SER" "$PY" -m pytest $fail_files -q -m "not real_llm and not serial_signal and not serial_perf" --junitxml="$GATE_SER.xml"; then  # shellcheck disable=SC2086
     echo "── serial 复核绿 → 并行同构复跑（保持原 xdist 条件；串行绿不构成放行依据）──"
     GATE_RETRY_XML="$GATE_TMP/retry.xml"; GATE_RETRY_OUT="$GATE_TMP/retry.log"
     if run_logged "$GATE_RETRY_OUT" "$PY" -m pytest --dist loadfile -n auto -q -m "not real_llm and not serial_signal and not serial_perf" --junitxml="$GATE_RETRY_XML"; then
-      if [[ "$MODE" == "--release" ]]; then
-        echo "❌ Release requires a clean parallel result; first-round failure retained" >&2
-        echo "$fail_files" >&2
-        echo "   Gate logs: $GATE_TMP" >&2
-        exit 1
-      fi
       # 2026-11-11（P1-1 暴露面收口）：放行语义不变（抖动不该退化成假红噪声），
       # 但放行必须与「零失败」在**外部输出上可区分**。此前本分支只打印一行 ⚠️ 就继续
       # 往下走，最终仍打无条件 ✅ 结论行——抖动绿与干净绿对下游不可区分，引用「CI 绿」
@@ -381,32 +407,39 @@ else
       exit 1
     fi
   else
-    [ "$?" -ne 125 ] || exit 125
+    SERIAL_RECHECK_RC=$?
+    if [[ "$SERIAL_RECHECK_RC" -ne 1 ]]; then
+      echo "Serial recheck incomplete (exit=$SERIAL_RECHECK_RC); evidence: $GATE_TMP" >&2
+      exit "$SERIAL_RECHECK_RC"
+    fi
     # 2026-10-23（P1 出口判据③）：真回归（serial 复现红）→ 先做红数对账。
     #   * 红项全部已登记（存量债）→ 呈现归因后放行（本次提交未引入新红）
     #   * 出现未登记新红 → 阻断（超出登记项）
-    # 对账用 serial 的 junitxml（xdist 下 FAILED 行含随机 worker 前缀，文本解析不可靠）。
+    # 对账用两轮 junitxml（xdist 下 FAILED 行含随机 worker 前缀，文本解析不可靠）。
     echo "── CI 红数对账（known-reds 登记基线）──"
-    set +e
-    "$PY" eval/rules/red_reconciliation.py --report "$GATE_SER.xml"
-    RED_RC=$?
-    set -e
-    rm -f "$GATE_OUT" "$GATE_SER" "$GATE_XML" "$GATE_SER.xml"
-    if [ "$RED_RC" -ne 0 ]; then
-      echo "❌ 红数对账失败：存在未登记新红（阻断）"
+    # Serial recheck can hide parallel-only regressions. Reconcile both
+    # reports and retain all evidence; a failed run must contain red nodes.
+    if ! "$PY" eval/rules/red_reconciliation.py --report "$GATE_XML" --require-red ||
+       ! "$PY" eval/rules/red_reconciliation.py --report "$GATE_SER.xml" --require-red; then
+      echo "❌ 红数对账失败：存在未登记新红或证据不完整（阻断）"
       exit 1
     fi
-    echo "✅ 红项均为已登记存量红（本次提交未引入新红）"
-    exit 0
+    GATE_VERDICT="KNOWN-RED"
+    echo "⚠️ 红项均为已登记存量红（非零失败；证据：${GATE_TMP}）"
   fi
 fi
 
-# Phase 2 接线（B2-P2-08）：守卫 WARN 汇总呈现（不阻断；FAIL 用例已在 [4/4] 全量天然覆盖）
-"$PY" -m pytest tests/unit/test_arch_guards.py -m guard_report -q
+# guard_report is already collected in the full parallel selection.
+# Its advisory diagnostics use pytest warnings; no duplicate collection.
 
-# 结论行三态（2026-11-11）：FLAKY-PASS / pyright=UNKNOWN / 干净 ✅ 必须互斥可辨。
+# 结论行：KNOWN-RED / FLAKY-PASS / pyright=UNKNOWN / CLEAN 必须可辨。
 # 抖动放行仍是 exit 0，但不得借用「全链路通过」的措辞——那是零失败才配的说法。
-if [[ "${GATE_VERDICT:-CLEAN}" == "FLAKY-PASS" ]]; then
+if [[ "${GATE_VERDICT:-CLEAN}" == "KNOWN-RED" ]]; then
+  echo "⚠️ ci_gate 全链路完成：KNOWN-RED（非零失败，不构成 CLEAN 凭据；证据：${GATE_TMP}）"
+  if [[ "$PYRIGHT_STATUS" == "unknown" ]]; then
+    echo "   另：pyright=UNKNOWN（本轮无类型诊断数据）"
+  fi
+elif [[ "${GATE_VERDICT:-CLEAN}" == "FLAKY-PASS" ]]; then
   echo "⚠️ ci_gate 全链路完成：FLAKY-PASS（并行首轮 ${GATE_FLAKY_COUNT} 文件红 → serial 单点复核绿 → 并行同构复跑绿 = xdist 分布抖动放行，非零失败）"
   echo "   本次结果不得引用为「全量零失败」凭据（发布/合并资格以 CLEAN 绿为准）；首轮红清单：${GATE_FLAKY_MANIFEST}"
   if [[ "$PYRIGHT_STATUS" == "unknown" ]]; then
@@ -414,8 +447,8 @@ if [[ "${GATE_VERDICT:-CLEAN}" == "FLAKY-PASS" ]]; then
   fi
 elif [[ "$PYRIGHT_STATUS" == "unknown" ]]; then
   echo "⚠️ ci_gate 全链路完成，但 pyright=UNKNOWN（本轮无类型诊断数据，非 PASS）："
-  echo "   ruff + env-pin 声明门禁 + tier0 预检 + 全量门禁（并行集 + serial_signal 串行补跑）均已通过；"
+  echo "   ruff + env-pin 声明门禁 + WebUI + 全量门禁（并行集 + 串行补集）均已通过；"
   echo "   发布资格（release.yml 带 --require-complete）不得引用本次结果作为类型检查通过。"
 else
-  echo "✅ ci_gate 全链路通过（ruff + env-pin 声明门禁 + pyright + tier0 预检 + 全量门禁 = 并行集 + serial_signal 串行补跑）"
+  echo "✅ ci_gate 全链路通过（ruff + env-pin 声明门禁 + pyright + WebUI + 全量门禁 = 并行集 + 串行补集）"
 fi

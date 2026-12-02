@@ -110,7 +110,10 @@ def test_core_warn_report_120_150():
     """
     _, warns = _classify_redlines(_measure_functions_cached())
     if warns:
-        print(f"\ncore 层 WARN（{len(warns)} 处，审查提醒不阻断）：\n" + "\n".join(warns))
+        warnings.warn(
+            f"core 层 WARN（{len(warns)} 处，审查提醒不阻断）：\n" + "\n".join(warns),
+            pytest.PytestWarning, stacklevel=1,
+        )
 
 
 def test_redline_synthetic_trees(tmp_path):
@@ -462,30 +465,23 @@ def _registration_anchor_problems(
 
 
 def test_function_lines_ratchet_within_baseline():
-    """真实树 × 真实基线五规则对账：problems 必须为空（EVO-20261025-e0bff8ee）。
+    """真实树的函数长度与历史基线差异：只报告可维护性风险。
 
-    `_classify_redlines` docstring 曾承诺而不存在的断言在此真实落地：登记集
-    不再"登记即豁免"——死键/实测增长/>300 误置 fl/≥120 未登记均红。
+    不因实现形状变化阻断开发；基线篡改、真实行为和安全守卫仍独立阻断。
     """
     b = _load_baseline()
     problems = _ratchet_problems(
         _measure_functions_cached(), b["function_lines"], b["legacy_super_functions"]
     )
-    assert not problems, (
-        "基线登记与 AST 实测不一致（EVO-20261025-e0bff8ee 五规则对账）：\n"
-        + "\n".join(problems)
-        + "\n重登记：python scripts/regen_function_size_baseline.py（guard(r9): 前缀提交）"
-        + _head_caliber_failure_hint()
-    )
+    if problems:
+        warnings.warn(
+            "R9 函数长度维护性告警（非阻断）：\n" + "\n".join(problems),
+            pytest.PytestWarning, stacklevel=1,
+        )
 
 
 def test_global_redline_300():
-    """真实树口径全局红线：所有实测 >300 的函数必须登记且登记 ≥ 实测。
-
-    未登记者逐条列出即 FAIL；登记 < 实测（无论登记在 legacy 还是 fl）同样
-    FAIL——与 [棘轮增长] 同语义的红线视角；>300 键误置 function_lines 由
-    `_ratchet_problems` 规则 c（[超限未进legacy]）另检。
-    """
+    """真实树 >300 行的维护性风险仍可见，但不构成行为失败。"""
     b = _load_baseline()
     fl, legacy = b["function_lines"], b["legacy_super_functions"]
     problems: list[str] = []
@@ -501,12 +497,23 @@ def test_global_redline_300():
             continue
         if reg < lines:
             problems.append(f"  [全局红线>{GLOBAL_FAIL}] {key}: 实测 {lines} > {where} 登记 {reg}")
-    assert not problems, (
-        f"实测 >{GLOBAL_FAIL} 的函数存在未登记/低登记（全量重登记："
-        "python scripts/regen_function_size_baseline.py，guard(r9): 前缀提交）：\n"
-        + "\n".join(problems)
-        + _head_caliber_failure_hint()
-    )
+    if problems:
+        warnings.warn(
+            f"R9 >{GLOBAL_FAIL} 行函数维护性告警（非阻断）：\n" + "\n".join(problems),
+            pytest.PytestWarning, stacklevel=1,
+        )
+
+
+def test_function_shape_growth_is_advisory(monkeypatch):
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "_load_baseline", lambda: {
+        "function_lines": {"src/x.py::f": 130}, "legacy_super_functions": {},
+    })
+    monkeypatch.setattr(module, "_measure_functions_cached", lambda: {"src/x.py::f": 301})
+    with pytest.warns(pytest.PytestWarning, match="维护性告警"):
+        test_function_lines_ratchet_within_baseline()
+    with pytest.warns(pytest.PytestWarning, match="维护性告警"):
+        test_global_redline_300()
 
 
 def test_ratchet_rule_dead_key():

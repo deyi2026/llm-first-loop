@@ -9,6 +9,7 @@
 
 import hashlib
 import json
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -413,3 +414,99 @@ def test_board_runtime_strip_readonly_and_no_port_probe(tmp_path, monkeypatch):
     assert strip["services"]["wecom"]["state"] == "unverified"
     assert strip["cli"]["coverage"] == "registered_cli_processes_only"
     assert _tree_digests(data) == before
+
+
+def _delivery_git(repo: Path, *args: str) -> str:
+    return subprocess.check_output(
+        ["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
+        text=True, stderr=subprocess.DEVNULL,
+    ).strip()
+
+
+def _delivery_repo(tmp_path: Path) -> tuple[Path, str]:
+    repo = tmp_path / "delivery-repo"
+    repo.mkdir()
+    _delivery_git(repo, "init", "-b", "main")
+    (repo / "sample.txt").write_text("base")
+    _delivery_git(repo, "add", "sample.txt")
+    _delivery_git(repo, "commit", "-m", "base")
+    base = _delivery_git(repo, "rev-parse", "HEAD")
+    _delivery_git(repo, "update-ref", "refs/remotes/origin/main", base)
+    return repo, base
+
+
+def test_delivery_projection_opt_in_and_local_ahead_detached(tmp_path: Path) -> None:
+    client, data_dir = _make_client(tmp_path)
+    repo, base = _delivery_repo(tmp_path)
+    (repo / "sample.txt").write_text("local")
+    _delivery_git(repo, "commit", "-am", "local")
+    local = _delivery_git(repo, "rev-parse", "HEAD")
+    _delivery_git(repo, "checkout", "--detach", base)
+    client.app.state.engine.workspace_root = str(repo)
+    before = _tree_digests(data_dir)
+    refs_before = _delivery_git(repo, "show-ref")
+    ordinary = client.get(BOARD_PATH)
+    assert ordinary.status_code == 200
+    assert "delivery" not in ordinary.json()
+    response = client.get(BOARD_PATH, params={"include_delivery": "true"})
+    assert response.status_code == 200
+    body = response.json()
+    delivery = body["delivery"]
+    assert delivery["local_main"]["head"] == local
+    assert delivery["remote_tracking"]["head"] == base
+    assert delivery["remote_tracking"]["remote_verified"] is False
+    assert delivery["remote_tracking"]["freshness"] == "unknown"
+    assert delivery["comparison"] == {
+        "basis": "local_tracking_only", "relation": "local_ahead",
+        "local_only_commits": 1, "tracking_only_commits": 0,
+    }
+    assert delivery["degraded"] == []
+    assert body["main_head"] == base  # existing API semantics unchanged
+    assert _delivery_git(repo, "rev-parse", "HEAD") == base
+    assert _delivery_git(repo, "show-ref") == refs_before
+    assert _tree_digests(data_dir) == before
+
+
+def test_delivery_projection_divergence_and_missing_tracking(tmp_path: Path) -> None:
+    from llm_loop.web.coordination_routes import _delivery_refs
+
+    repo, base = _delivery_repo(tmp_path)
+    assert _delivery_refs(str(repo))["comparison"]["relation"] == "equal"
+    (repo / "sample.txt").write_text("local")
+    _delivery_git(repo, "commit", "-am", "local")
+    local = _delivery_git(repo, "rev-parse", "HEAD")
+    _delivery_git(repo, "checkout", "--detach", base)
+    (repo / "sample.txt").write_text("remote")
+    _delivery_git(repo, "commit", "-am", "remote")
+    remote = _delivery_git(repo, "rev-parse", "HEAD")
+    _delivery_git(repo, "update-ref", "refs/remotes/origin/main", remote)
+    assert _delivery_refs(str(repo))["comparison"] == {
+        "basis": "local_tracking_only", "relation": "diverged",
+        "local_only_commits": 1, "tracking_only_commits": 1,
+    }
+    _delivery_git(repo, "update-ref", "-d", "refs/remotes/origin/main")
+    result = _delivery_refs(str(repo))
+    assert result["local_main"]["head"] == local
+    assert result["remote_tracking"]["head"] == ""
+    assert result["comparison"]["relation"] == "unknown"
+    assert result["comparison"]["local_only_commits"] is None
+    assert result["comparison"]["tracking_only_commits"] is None
+    assert "remote_tracking_unknown" in result["degraded"]
+
+
+def test_delivery_projection_missing_workspace_and_shallow(tmp_path: Path) -> None:
+    from llm_loop.web.coordination_routes import _delivery_refs
+
+    missing = _delivery_refs(str(tmp_path / "missing"))
+    assert missing["comparison"]["relation"] == "unknown"
+    assert set(missing["degraded"]) == {"local_main_unknown", "remote_tracking_unknown"}
+    repo, _ = _delivery_repo(tmp_path)
+    (repo / "sample.txt").write_text("second")
+    _delivery_git(repo, "commit", "-am", "second")
+    clone = tmp_path / "shallow"
+    _delivery_git(tmp_path, "clone", "--depth=1", repo.as_uri(), str(clone))
+    result = _delivery_refs(str(clone))
+    assert result["local_main"]["head"] == result["remote_tracking"]["head"]
+    assert result["comparison"]["relation"] == "unknown"
+    assert result["comparison"]["local_only_commits"] is None
+    assert "history_incomplete_or_unknown" in result["degraded"]

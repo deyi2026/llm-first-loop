@@ -1,0 +1,68 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261201-task-seatbelt-null-device",
+  "summary": "Mac Task Seatbelt compatibility: allow data writes to the verified root-owned Darwin null character device only, so Git can open its standard null sink. Keep Git metadata, audit and unsigned project roots protected. No new authorization authority.",
+  "components": [
+    {
+      "component_id": "task-seatbelt-null-device",
+      "paths": [
+        "src/llm_loop/tools/task_sandbox.py",
+        "tests/unit/test_task_sandbox.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "task-capability-host-execution",
+      "disposition": "modify",
+      "declaration_id": "existing-seatbelt-compatibility",
+      "evidence": [
+        "Mac real Seatbelt reproduction: original git rev-parse fails opening /dev/null; exact file-write-data rule succeeds. Git metadata, audit and unsigned root writes remain denied.",
+        "82 targeted tests passed; one real Linux bwrap test skipped on Mac. Ruff passed. Local fixture push delivered to its test remote while local tracking ref writes remained denied."
+      ],
+      "verification_level": "targeted-regression-and-real-macos-fixture-pass; independent review and full gate pending",
+      "model_evidence_veto_recovery_exit": "If device identity or protection checks fail, retain denial. Existing Host review, Task Lease and Git gates remain authoritative. Reject candidate on any security regression; do not broaden writable roots.",
+      "rollback_route": "Revert this isolated PR through the protected merge process; no persistent permission or OS identity changes."
+    },
+    {
+      "component_id": "architecture-submission-manifest",
+      "paths": [
+        "docs/governance/submissions/20261201-task-seatbelt-null-device.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "host-governance",
+      "disposition": "add",
+      "evidence": [
+        "A.5 declaration for the exact changed paths and compatibility boundary."
+      ],
+      "verification_level": "mechanical A.5 check required",
+      "model_evidence_veto_recovery_exit": "Correct or reject on mechanical failure; never waive A.5.",
+      "rollback_route": "Revert together with the compatibility change."
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "existing-seatbelt-compatibility",
+      "g1": {
+        "necessity": "The OS sandbox denies opening the standard null sink even for read-only Git commands. Model judgment cannot override a physical Seatbelt denial. A narrowly typed device-data exception is sufficient; no additional project write root is needed."
+      },
+      "g2": {
+        "authority_owner": "Existing Host Task Lease and OS Seatbelt enforcement; no new issuer or authority.",
+        "relationship": "reuse",
+        "non_duplication": "Retain the existing compiler, signed project roots, protected audit and Git metadata denies. Only the verified null character device is eligible."
+      },
+      "g3": {
+        "model_evidence": [
+          "Real Mac positive and negative tests, 82 targeted passes, one Linux-only skip.",
+          "No production policy change or production push has been performed."
+        ],
+        "recovery_or_reason": "Fail closed on invalid device identity or protected path overlap. Use existing Host review and authorized recovery; no model self-authorization."
+      },
+      "g4": {
+        "rollback": "Protected revert of the isolated candidate; no system device or permission changes.",
+        "verification": [
+          "Independent reviewer on exact candidate; full R9 and remote CI.",
+          "Mac real null-device, Git read, protected metadata/audit and unsigned root checks.",
+          "Verify remote SHA after authorized push; do not retry based solely on local tracking-ref warning."
+        ]
+      }
+    }
+  ]
+}

@@ -156,6 +156,8 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="只报告不阻断（用于观察；发布门禁不得使用此开关）",
     )
+    ap.add_argument("--require-red", action="store_true",
+                    help="失败运行必须含实际失败或错误测试记录")
     args = ap.parse_args(argv)
 
     if args.stdin:
@@ -169,6 +171,9 @@ def main(argv: list[str] | None = None) -> int:
         failed, errored, stats = parse_junit(p)
 
     observed = failed | errored
+    if args.require_red and not observed:
+        print("[FAIL] 失败运行的报告没有失败或错误测试记录", file=sys.stderr)
+        return 2
     registered, data = load_registry()
     if registered is None:
         print(f"[FAIL] 登记红项文件不存在: {REGISTRY}", file=sys.stderr)

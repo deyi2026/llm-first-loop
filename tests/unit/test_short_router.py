@@ -36,10 +36,12 @@ def pool(*refs):
 
 
 def test_fallback_only_configured_candidates_and_no_tools(monkeypatch):
+    # 确定性锁定 15s 预算语义（env/受管 dotenv 读取链不在本用例覆盖面内）。
+    monkeypatch.setattr(sr, "_resolve_budget_s", lambda: 15.0)
     seen=[]
     def call(client,messages,timeout):
         seen.append(client)
-        assert 0<timeout<=15
+        assert 0<timeout<=15  # 429 立即换候选：替补拿到剩余预算（≤总预算）
         assert "secret-session-id" not in json.dumps(messages)
         if len(seen)==1:
             raise LLMHTTPError("busy",status_code=429,provider_code="1305")
@@ -128,8 +130,111 @@ def test_bounded_client_isolated_transport(monkeypatch):
 
 
 def test_late_response_not_accepted(monkeypatch):
-    times=iter([0,0,0,16,16])
+    # 确定性锁定 15s 预算语义；16s 完成即迟到（预算耗尽）。
+    monkeypatch.setattr(sr, "_resolve_budget_s", lambda: 15.0)
+    times=iter([0,0,0,16,16,16,16])
     monkeypatch.setattr(sr.time,"monotonic",lambda:next(times))
     monkeypatch.setattr(sr,"_call",lambda *a:LLMResponse(content=raw(task()),tool_calls=[]))
     with pytest.raises(sr.RouterError,match="router_budget_exceeded"):
         sr.plan_goal(pool("a/b"),"goal",[("a","label")])
+
+
+def test_slice_timeout_falls_back_within_budget(monkeypatch):
+    """P0-A：候选1 切片内超时 → 为替补保留预算并换候选；替补在总预算内成功。"""
+    monkeypatch.setattr(sr, "_resolve_budget_s", lambda: 15.0)
+    monkeypatch.setattr(sr, "MAX_ATTEMPTS", 2)
+    times=iter([0,0,0,3,3,3,3.5,3.5,3.5,3.5,3.5,3.5])
+    calls=[]
+    def call(client,messages,timeout):
+        calls.append((client,round(timeout,1)))
+        if len(calls)==1:
+            raise sr.RouterError("router_budget_exceeded")  # _call 的 deadline 映射
+        return LLMResponse(content=raw(task()),tool_calls=[],observed_model="backup")
+    monkeypatch.setattr(sr.time,"monotonic",lambda:next(times))
+    monkeypatch.setattr(sr,"_call",call)
+    result=sr.plan_goal(pool("a/first","b/backup"),"goal",[("a","label")])
+    assert result["state"]=="preview"
+    assert result["attempts"][0]["result"]=="router_budget_exceeded" and result["attempts"][-1]["result"]=="planned"
+    assert calls[0][1]<=10.0 and calls[1][1]>=5.0
+
+
+def test_all_candidates_slice_timeout_yields_router_unavailable(monkeypatch):
+    """候选间等分后仍全部切片超时（总预算未耗尽但候选耗尽）→ router_unavailable。"""
+    monkeypatch.setattr(sr, "_resolve_budget_s", lambda: 45.0)
+    monkeypatch.setattr(sr, "MAX_ATTEMPTS", 3)
+    calls=[]
+    def call(client,messages,timeout):
+        calls.append(client)
+        raise sr.RouterError("router_budget_exceeded")
+    times=iter([0]*40)
+    monkeypatch.setattr(sr.time,"monotonic",lambda:next(times))
+    monkeypatch.setattr(sr,"_call",call)
+    with pytest.raises(sr.RouterError,match="router_unavailable"):
+        sr.plan_goal(pool("a","b","c"),"goal",[("a","label")])
+    assert calls==["a","b","c"]
+
+
+def test_first_slice_timeout_with_budget_exhausted_terminates(monkeypatch):
+    """候选1 超时且总预算已耗尽 → 终止（不无限换候选）。"""
+    monkeypatch.setattr(sr, "_resolve_budget_s", lambda: 10.0)
+    monkeypatch.setattr(sr, "MAX_ATTEMPTS", 2)
+    calls=[]
+    def call(client,messages,timeout):
+        calls.append(client)
+        raise sr.RouterError("router_budget_exceeded")
+    times=iter([0,0,0]+[16]*30)
+    monkeypatch.setattr(sr.time,"monotonic",lambda:next(times))
+    monkeypatch.setattr(sr,"_call",call)
+    with pytest.raises(sr.RouterError,match="router_budget_exceeded"):
+        sr.plan_goal(pool("a/b"),"goal",[("a","label")])
+    assert calls==["a/b"]
+
+
+def test_invalid_plan_does_not_retry(monkeypatch):
+    """invalid_plan 不换候选重试（迟到/非法不接受；同一 prompt 换模型不作为）。"""
+    calls=[]
+    def call(client,messages,timeout):
+        calls.append(client)
+        return LLMResponse(content=raw(task()),tool_calls=[object()],observed_model="m")
+    monkeypatch.setattr(sr.time,"monotonic",lambda:0)
+    monkeypatch.setattr(sr,"_call",call)
+    with pytest.raises(sr.RouterError,match="invalid_plan"):
+        sr.plan_goal(pool("a/first","b/backup"),"goal",[("a","label")])
+    assert calls==["a/first"]
+
+
+def test_budget_clamped_to_hard_cap(monkeypatch):
+    """配置超过硬上限时 _resolve_budget_s 夹紧到 120s（有界规划不变量）。
+
+    受管 dotenv 定位由 LFL_ENV_FILE/LFL_RUNTIME_ROOT 决定；测试进程可能带着
+    会话 env，先清空定位变量回到 process-env 语义再断言。
+    """
+    monkeypatch.setenv("LFL_ENV_FILE", "")
+    monkeypatch.setenv("LFL_RUNTIME_ROOT", "")
+    monkeypatch.setenv("LFL_ROUTER_BUDGET_S", "500")
+    assert sr._resolve_budget_s() == 120.0
+    monkeypatch.setenv("LFL_ROUTER_BUDGET_S", "not-a-number")
+    assert sr._resolve_budget_s() == 45.0
+    monkeypatch.setenv("LFL_ROUTER_BUDGET_S", "inf")
+    assert sr._resolve_budget_s() == 45.0
+    monkeypatch.setenv("LFL_ROUTER_BUDGET_S", "7.7")
+    assert sr._resolve_budget_s() == 7.7
+
+
+def test_budget_unreadable_managed_config_uses_bounded_default(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("LFL_ENV_FILE", str(tmp_path / "missing.env"))
+    monkeypatch.setenv("LFL_ROUTER_BUDGET_S", "120")
+    assert sr._resolve_budget_s() == 45.0
+    assert "Router budget config unreadable" in caplog.text
+
+
+def test_budget_managed_config_hot_reload(tmp_path, monkeypatch):
+    env = tmp_path / "router.env"
+    monkeypatch.setenv("LFL_ENV_FILE", str(env))
+    monkeypatch.setenv("LFL_ROUTER_BUDGET_S", "120")
+    env.write_text("LFL_ROUTER_BUDGET_S=12\n")
+    assert sr._resolve_budget_s() == 12.0
+    env.write_text("LFL_ROUTER_BUDGET_S=500\n")
+    assert sr._resolve_budget_s() == 120.0
+    env.write_text("")
+    assert sr._resolve_budget_s() == 45.0

@@ -220,3 +220,15 @@ def test_error_node_counted_as_red(tmp_path, monkeypatch):
     rep = _junit(tmp_path / "r.xml", [("tests/b.py::test_err", "setup error")])
     rc = red_reconciliation.main(["--report", str(rep)])
     assert rc == 1
+
+def test_failed_run_cannot_reconcile_empty_or_green_report(monkeypatch, tmp_path):
+    _registry(monkeypatch, tmp_path, [])
+    for cases in ([], [("tests/a.py::test_x", None)]):
+        report = _junit(tmp_path / "report.xml", cases)
+        assert red_reconciliation.main(["--report", str(report), "--require-red"]) == 2
+
+
+def test_failed_run_can_reconcile_actual_registered_red(monkeypatch, tmp_path):
+    _registry(monkeypatch, tmp_path, ["tests/a.py::test_x"])
+    report = _junit(tmp_path / "report.xml", [("tests/a.py::test_x", "failure")])
+    assert red_reconciliation.main(["--report", str(report), "--require-red"]) == 0

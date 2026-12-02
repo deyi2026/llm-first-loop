@@ -126,7 +126,7 @@ def resolve_task_execution_for_run(
     lane = lanes.get(claims.lane_id)
     if (
         not lane
-        or lane.get("status") != "active"
+        or lane.get("status") not in ("active", "verifying", "merging")
         or lane.get("goal_id") != claims.goal_id
         or lane.get("owner_session_id") != session_id
         or lane.get("worktree") != workspace_root
@@ -168,7 +168,13 @@ def resolve_task_execution_for_run(
         validator()
     except TaskExecutionError as exc:
         raise TaskRuntimeActivationError(exc.reason_code) from exc
-    return TrustedTaskExecution(
+    from llm_loop.tools.review_continuation import ReviewContinuationExecution
+
+    execution_cls = (
+        ReviewContinuationExecution if lane["status"] in ("verifying", "merging")
+        else TrustedTaskExecution
+    )
+    return execution_cls(
         authority=authority,
         lanes=lanes,
         lease_id=claims.lease_id,

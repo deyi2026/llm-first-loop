@@ -2311,8 +2311,9 @@ def _source_snapshot_sections(
 
     def _diff_names(*ref_args: str) -> list[str]:
         raw = _git(repo, "diff", "--no-ext-diff", "--no-textconv",
-                   "--name-only", "-z", *ref_args)
-        return [n.decode("utf-8", "replace") for n in raw.split(b"\0") if n]
+                   "--no-renames", "--no-relative", "--ignore-submodules=none",
+                   "--name-only", "-z", *ref_args, "--")
+        return [n.decode("utf-8", "strict") for n in raw.split(b"\0") if n]
 
     def _path_diffs(names: list[str], *ref_args: str) -> list[tuple[str, str]]:
         # Per-path diffs with :(literal) pathspec magic: union is byte-equal
@@ -2324,9 +2325,15 @@ def _source_snapshot_sections(
         out: list[tuple[str, str]] = []
         for name in names:
             blob = _git_capped(repo, _diff_acquire_cap(name), "diff", "--binary",
-                               "--no-ext-diff", "--no-textconv", *ref_args,
-                               "--", f":(literal){name}",
+                               "--no-ext-diff", "--no-textconv", "--no-renames",
+                               "--no-relative", "--no-color", "--ignore-submodules=none",
+                               *ref_args, "--", f":(literal){name}",
                                too_large_code=_diff_material_code(name))
+            # A path in the actual name inventory must have a corresponding
+            # patch (including binary/mode-only diffs). Refuse before spawn,
+            # not as a reviewer REVISE on an incomplete artifact.
+            if not blob.startswith(b"diff --git "):
+                raise ValueError("review_material_incomplete:missing_path_diff")
             text = blob.decode("utf-8", "replace")
             text = _project_committed_runtime_diff(name, text)
             text = _project_vendored_asset(name, text, vendored_projected)
@@ -3438,10 +3445,10 @@ def _full_test_target_for_command(workdir: str, command: str) -> tuple[str, str]
 
 # Pin the deployed policy's official gate bytes, not a candidate-writable Git ref.
 # If the gate changes, the old strict admission remains until the new pin is reviewed.
-_OFFICIAL_R9_GATE_SHA256 = "0b5d2b55ecb680071852e651b476c751e1795001e1e20cce14174f02c0f625f7"
+_OFFICIAL_R9_GATE_SHA256 = "8a07a8982a9afbf6eab9463bd7e3a0796b1f1f90e2c702056d483fbd00cc1f4d"
 
 
-_R9_WEBUI_PREFLIGHT_SHA256 = "a607f8070769ff1d8885b8fba8a512b3dd955dceca99e346df1c026719bdbdfc"
+_R9_WEBUI_PREFLIGHT_SHA256 = "1b1f0799f7737098a2498a95a298fe2e32b7d0eda98f29592903781ba3ee97d2"
 
 # Which review_admission calls this selector can ever serve. ToolRegistry mirrors
 # these two sets (it cannot import this module: that would close the runtime
@@ -5055,6 +5062,11 @@ class HostReviewAdmission:
             diagnostics = _review_kind_diagnostics(exc, command)
             self._audit(parent, "review_admission_kind_mismatch", diagnostics)
             return {"accepted": False, "reason": str(exc), "diagnostics": diagnostics}
+        if str(exc).startswith("review_material_incomplete:"):
+            return {"accepted": False, "qualification": "INCOMPLETE",
+                    "reason": str(exc), "artifact_reviewed": False,
+                    "retryable": False,
+                    "detail": "Rebuild the exact frozen material before requesting review; no reviewer started."}
         if str(exc).startswith("git_state_too_large"):
             return {
                 "accepted": False, "reason": str(exc),

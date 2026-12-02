@@ -1,0 +1,137 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261201-local-first-delivery-v4",
+  "summary": "Owner-approved staged local-first delivery direction: separate completion scopes, opt-in read-only local/remote-tracking status, and narrowly scoped Host local-base compatibility. Existing independent review, human approval, exact local identity, queue CAS, remote publication authority, deployment and Goal state transitions remain required. No new persistent store or release qualification. Add Host-bound immutable reviewer reads and signed closing-Lane review-only continuation; resume live reviewer without duplicate admission.",
+  "components": [
+    {
+      "component_id": "local-delivery-policy",
+      "paths": [
+        "docs/ai_rules.md",
+        "docs/playbooks/parallel-lane-development.md"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "host-governance",
+      "disposition": "modify",
+      "evidence": [
+        "Owner approved V4 implementation; existing local merge and deployment paths reused; current runtime gates explicitly retained pending qualified wiring."
+      ],
+      "verification_level": "policy candidate; independent review and full R9 pending",
+      "model_evidence_veto_recovery_exit": "Do not enable risk downgrade from documentation; revert if reviewer finds conflicting obligations.",
+      "rollback_route": "Revert documentation changes; existing authority unchanged."
+    },
+    {
+      "component_id": "delivery-readonly-projection",
+      "paths": [
+        "src/llm_loop/web/coordination_routes.py",
+        "tests/unit/test_coordination_routes.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "webui-frontend",
+      "disposition": "modify",
+      "evidence": [
+        "83 targeted tests passed including real Git local-ahead detached, divergence, missing refs, shallow history, opt-in HTTP and zero audit/ref writes; Ruff PASS."
+      ],
+      "verification_level": "isolated targeted regression; full R9 and production acceptance pending",
+      "model_evidence_veto_recovery_exit": "Projection is informational only, not a release or deployment gate. Missing evidence returns unknown. Existing API unchanged unless opted in.",
+      "rollback_route": "Revert route and tests; no state migration or new persistent store."
+    },
+    {
+      "component_id": "architecture-submission-manifest",
+      "paths": [
+        "docs/governance/submissions/20261201-local-first-delivery-v4.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "host-governance",
+      "disposition": "add",
+      "evidence": [
+        "Mechanical A.5 coverage check on staged candidate."
+      ],
+      "verification_level": "mechanical coverage only",
+      "model_evidence_veto_recovery_exit": "Correct declaration if reviewer or checker identifies mismatch.",
+      "rollback_route": "Revert manifest with candidate."
+    },
+    {
+      "component_id": "local-merge-host-base-compatibility",
+      "paths": [
+        "src/llm_loop/introspection/host_verify_issuer.py",
+        "tests/unit/test_host_verify_issuer.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "host-governance",
+      "disposition": "modify",
+      "evidence": [
+        "Isolated combined-tree fixture: 107 Host verify issuer tests passed, including local-ahead exact receipt, behind/diverged/missing tracking, stale lane ancestry, approval-time recheck; Ruff PASS.",
+        "Host issuer also binds immutable commit reads and resumes same running review; covered by 191 targeted regression and final 3 identity tests."
+      ],
+      "verification_level": "isolated targeted regression; original V4 R9 retained; changed candidate full R9 and independent review pending",
+      "model_evidence_veto_recovery_exit": "Preserve local main/base/head/branch/worktree identity, clean tree, independent reviewer, browser approval and queue CAS; only accept cached tracking ancestor of local base. Unknown, behind, diverged, stale lane, changed approval input fail closed. Remote publication still requires independent remote authority and protected CI.",
+      "rollback_route": "Revert compatibility change; do not alter existing signed receipts or tracking refs.",
+      "declaration_id": "decl-local-first-host-review-continuation"
+    },
+    {
+      "component_id": "host-frozen-review-continuation",
+      "paths": [
+        "src/llm_loop/core/run_context.py",
+        "src/llm_loop/tools/frozen_review_read.py",
+        "src/llm_loop/tools/review_continuation.py",
+        "src/llm_loop/tools/task_runtime.py",
+        "src/llm_loop/tools/registry.py",
+        "tests/unit/test_frozen_review_read.py",
+        "tests/unit/test_review_continuation.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "host-governance",
+      "disposition": "modify",
+      "evidence": [
+        "Isolated exact V4 source fixture: 191 targeted tests PASS (Host issuer, task runtime, task file/Git, subagent and registry); final identity recheck 3 tests PASS; Ruff and targeted Pyright PASS. Original V4 owner R9 evidence retained, not a full R9 of this changed candidate."
+      ],
+      "verification_level": "isolated targeted regression; independent review, full R9 and trusted activation pending",
+      "model_evidence_veto_recovery_exit": "Host alone binds exact commit read scope; only regular tracked blobs, sensitive/sealed/runtime paths and write baselines denied; no live file fallback. Closing Lane keeps signed owner/lease/Goal/Task/CAS checks and only review/receipt continuation tools; ordinary command, edit, commit, deployment and arbitrary Lane updates denied. Running review reuse never attests PASS. Browser approval and Host in-process attestation unchanged.",
+      "rollback_route": "Revert this component; keep existing signed receipts and candidate history; no ledger rewrite.",
+      "declaration_id": "decl-local-first-host-review-continuation"
+    },
+    {
+      "component_id": "export-distill-compat-timing-determinism",
+      "paths": [
+        "tests/unit/test_export_distill_compat.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "test-reliability",
+      "disposition": "modify",
+      "evidence": [
+        "Owner full R9 parallel and parallel retry failed only on text elapsed_s mismatch; JSONL equality passed. Isolated exact-source test reproduces failure with forced unequal timings; fixed test plus export and CLI regressions: 22 passed under four xdist workers; Ruff PASS."
+      ],
+      "verification_level": "isolated deterministic regression; final candidate full R9 pending",
+      "model_evidence_veto_recovery_exit": "Test-only correction: assert both exact structured elapsed values and exact rendered timing lines; normalize only that one verified line; compare all remaining report fields and JSONL bytes. Source hash and readonly checks remain. No production code, baseline, gate, or retry policy change.",
+      "rollback_route": "Revert test-only correction and this manifest component; do not suppress failing R9."
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "decl-local-first-host-review-continuation",
+      "g1": {
+        "necessity": "Real gen477 merge review failed closed: child inherited owner Task Lease and all read_file calls were denied; verifying Lane could not activate a follow-up Run. Local-ahead main also required exact local-base compatibility."
+      },
+      "g2": {
+        "authority_owner": "Existing HostVerifyAuthority, Task Runtime, signed Task Lease and physical ToolRegistry; browser human approval remains mandatory.",
+        "relationship": "reuse",
+        "non_duplication": "No new signer, ledger, lease or merge authority. Bind exact Git commit read scope and restrict existing signed closing-Lane continuation; preserve all existing write CAS and queue gates."
+      },
+      "g3": {
+        "model_evidence": [
+          "Real subagent_41585c3c0b7e REVISE P0=0/P1=3 because candidate files were inaccessible; actual V4 R9 report 17971 tests/0 failures/0 errors/165 skipped preserved for original SHA only.",
+          "191 isolated targeted regression tests PASS; final identity checks 3 PASS; Ruff and targeted Pyright PASS. Independent review and full R9 of changed candidate pending."
+        ],
+        "recovery_or_reason": "Unknown, sensitive, untracked, binary, sealed, symlink and out-of-tree reads deny; expired/revoked lease, changed Lane CAS, other lane, write/command/commit/deploy deny. Running review reuse does not qualify a receipt; only real in-process terminal PASS plus human approval does."
+      },
+      "g4": {
+        "rollback": "Revert component and deploy prior known release via existing managed service control; no persistent schema or signed receipt changes.",
+        "verification": [
+          "Targeted regression and static checks completed in isolated exact V4 fixture.",
+          "Independent code review and complete R9 on new frozen SHA before trusted activation.",
+          "Real reviewer reads exact committed files, resumes same child across Run boundary, then Host receipt browser approval and local queue checks."
+        ]
+      }
+    }
+  ]
+}

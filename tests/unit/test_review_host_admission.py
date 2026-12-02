@@ -5392,3 +5392,40 @@ def test_operator_review_resume_is_exact_single_process_and_one_shot(tmp_path, m
     host.refresh_reviewer_models("glm/glm-5.3-flash")
     assert not host.check_shell("author-1", "pytest -q", str(repo)).allowed
     assert not host.resume("author-1", "full_test", **args)["accepted"]
+
+def test_missing_path_patch_refused_before_reviewer(tmp_path, monkeypatch):
+    repo = _repo(tmp_path)
+    runner = FakeChildRunner()
+    host = HostReviewAdmission(reviewer_models_raw=TEST_REVIEWER_MODELS)
+    host.attach_runner(runner)
+    original = rha._git_capped
+
+    def missing_patch(root, cap, *argv, **kwargs):
+        if argv[:2] == ("diff", "--binary") and ":(literal)example.py" in argv:
+            return b""
+        return original(root, cap, *argv, **kwargs)
+
+    monkeypatch.setattr(rha, "_git_capped", missing_patch)
+    result = host.start("author-1", "full_test", workdir=str(repo), command="pytest -q")
+    assert not result["accepted"], result
+    assert result["qualification"] == "INCOMPLETE"
+    assert result["artifact_reviewed"] is False
+    assert result["retryable"] is False
+    assert runner.started == 0
+
+
+def test_rename_inventory_and_patches_cover_both_paths(tmp_path):
+    repo = _repo(tmp_path)
+    subprocess.run(["git", "-C", str(repo), "restore", "example.py"], check=True)
+    subprocess.run(["git", "-C", str(repo), "mv", "example.py", "renamed.py"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "diff.renames", "true"], check=True)
+    _, material, sections, _, _ = rha._source_snapshot_sections(str(repo))
+    assert {name for name, _ in sections} == {"working:example.py", "working:renamed.py"}
+    assert "diff --git a/example.py b/example.py" in material
+    assert "diff --git a/renamed.py b/renamed.py" in material
+
+
+def test_candidate_gate_and_probe_pins_match_source():
+    root = Path(rha.__file__).resolve().parents[3]
+    assert hashlib.sha256((root / "scripts/ci_gate.sh").read_bytes()).hexdigest() == rha._OFFICIAL_R9_GATE_SHA256
+    assert hashlib.sha256((root / "scripts/r9_webui_preflight.mjs").read_bytes()).hexdigest() == rha._R9_WEBUI_PREFLIGHT_SHA256

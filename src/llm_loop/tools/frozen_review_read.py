@@ -1,0 +1,221 @@
+"""Host-bound read-only view of a frozen merge candidate.
+
+No live worktree file reads, shell tool, task lease inheritance, or write
+baseline. Only tracked regular blobs of the exact reviewed commit are exposed.
+"""
+from __future__ import annotations
+
+import fnmatch
+import re
+import subprocess
+import time
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+
+from llm_loop.core.message import ToolResult, ToolResultStatus
+from llm_loop.core.run_context import current_session_id
+from llm_loop.sealed_paths import seal_enabled, sealed_path_reason
+from llm_loop.security_guard import (
+    has_strong_secret,
+    redact_sensitive_content,
+    sensitive_path_reason,
+)
+from llm_loop.tools.task_execution import _task_git_env
+
+_MAX_BLOB = 512_000
+_MAX_TREE = 4_000_000
+_MAX_OUTPUT = 24_000
+_MAX_SEARCH_FILES = 200
+_SHA = re.compile(r"[0-9a-f]{40}")
+
+
+class FrozenReadError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class FrozenReviewRead:
+    root: Path
+    head: str
+    parent: str
+
+    def _git(self, *args: str, limit: int) -> bytes:
+        if not _SHA.fullmatch(self.head):
+            raise FrozenReadError("invalid_frozen_head")
+        env = _task_git_env()
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null",
+                   GIT_NO_REPLACE_OBJECTS="1")
+        try:
+            p = subprocess.run(
+                ["git", "--no-replace-objects", "-C", str(self.root), *args],
+                env=env, capture_output=True, timeout=5, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise FrozenReadError("frozen_git_unavailable") from exc
+        if p.returncode or len(p.stdout) > limit:
+            raise FrozenReadError("frozen_git_unavailable_or_too_large")
+        return p.stdout
+
+    def _relative(self, value: str, *, allow_root: bool = False) -> str:
+        if not isinstance(value, str) or "\x00" in value or "\\" in value:
+            raise FrozenReadError("invalid_frozen_path")
+        p = PurePosixPath(value)
+        if p.is_absolute():
+            try:
+                p = p.relative_to(self.root)
+            except ValueError as exc:
+                raise FrozenReadError("outside_frozen_tree") from exc
+        if ".." in p.parts or ".git" in p.parts:
+            raise FrozenReadError("outside_frozen_tree")
+        if not p.parts:
+            if allow_root:
+                return ""
+            raise FrozenReadError("invalid_frozen_path")
+        rel = p.as_posix()
+        if not self._safe(rel):
+            raise FrozenReadError("sensitive_or_sealed_frozen_path")
+        return rel
+
+    def _safe(self, rel: str) -> bool:
+        runtime_roots = (
+            ".git", ".releases", ".worktrees", ".venv",
+            "data/audit", "data/runtime", "data/event_logs", "data/tmp",
+        )
+        return (
+            not any(rel == root or rel.startswith(root + "/") for root in runtime_roots)
+            and not sensitive_path_reason(rel)
+            and not sensitive_path_reason(self.root / rel)
+            and not (seal_enabled() and sealed_path_reason(self.root / rel))
+        )
+
+    def _entries(self, rel: str = "") -> dict[str, str]:
+        args = ["--literal-pathspecs", "ls-tree", "-r", "-z", self.head]
+        if rel:
+            args += ["--", rel]
+        entries = {}
+        for raw in self._git(*args, limit=_MAX_TREE).split(b"\0"):
+            if not raw:
+                continue
+            try:
+                meta, name = raw.split(b"\t", 1)
+                mode, kind, oid = meta.decode("ascii").split()
+                path = name.decode("utf-8")
+            except (ValueError, UnicodeError) as exc:
+                raise FrozenReadError("invalid_frozen_tree") from exc
+            if (
+                mode in ("100644", "100755") and kind == "blob"
+                and _SHA.fullmatch(oid) and self._safe(path)
+            ):
+                entries[path] = oid
+        return entries
+
+    def _text(self, oid: str) -> str:
+        try:
+            size = int(self._git("cat-file", "-s", oid, limit=32))
+        except ValueError as exc:
+            raise FrozenReadError("invalid_frozen_blob") from exc
+        if not 0 <= size <= _MAX_BLOB:
+            raise FrozenReadError("frozen_blob_too_large")
+        raw = self._git("cat-file", "blob", oid, limit=_MAX_BLOB)
+        if len(raw) != size or b"\0" in raw:
+            raise FrozenReadError("invalid_or_binary_frozen_blob")
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeError as exc:
+            raise FrozenReadError("invalid_or_binary_frozen_blob") from exc
+        if has_strong_secret(text):
+            raise FrozenReadError("sensitive_frozen_blob")
+        return redact_sensitive_content(text)[0]
+
+    def _read(self, args: dict) -> str:
+        if args.get("snapshot"):
+            raise FrozenReadError("review_cannot_create_write_baseline")
+        rel = self._relative(args.get("path", ""))
+        oid = self._entries(rel).get(rel)
+        if oid is None:
+            raise FrozenReadError("not_a_frozen_regular_file")
+        lines = self._text(oid).splitlines()
+        offset = max(0, int(args.get("offset", 0)))
+        limit = max(1, min(500, int(args.get("limit") or 500)))
+        out = [f"Frozen commit {self.head}, {rel}, {len(lines)} lines"]
+        for i, line in enumerate(lines[offset:offset + limit], offset + 1):
+            row = f"{i}: {line}"
+            if sum(len(s) + 1 for s in out) + len(row) > _MAX_OUTPUT:
+                out.append(f"[bounded output; continue at offset={i-1}]")
+                break
+            out.append(row)
+        return "\n".join(out)
+
+    def _search(self, args: dict) -> str:
+        exact = args.get("path") or ""
+        root = self._relative(args.get("root") or "", allow_root=True)
+        if exact:
+            rel = self._relative(exact)
+            entries = self._entries(rel)
+            return f"Frozen commit {self.head}: {rel}: " + (
+                "regular file" if rel in entries else
+                "directory" if entries else "not found"
+            )
+        pattern = str(args.get("pattern") or "")
+        content = str(args.get("content") or "")
+        if not pattern and not content:
+            raise FrozenReadError("search_pattern_required")
+        limit = max(1, min(200, int(args.get("max_results") or 20)))
+        entries = self._entries(root)
+        matches = []
+        scanned = 0
+        partial = False
+        deadline = time.monotonic() + 4
+        for path, oid in entries.items():
+            if time.monotonic() >= deadline:
+                partial = True
+                break
+            if pattern and not (fnmatch.fnmatchcase(path, pattern)
+                                or fnmatch.fnmatchcase(PurePosixPath(path).name, pattern)):
+                continue
+            if content:
+                if scanned >= _MAX_SEARCH_FILES:
+                    partial = True
+                    break
+                scanned += 1
+                try:
+                    if content not in self._text(oid):
+                        continue
+                except FrozenReadError:
+                    partial = True
+                    continue
+            if sum(len(item) + 1 for item in matches) + len(path) > _MAX_OUTPUT:
+                partial = True
+                break
+            matches.append(path)
+            if len(matches) >= limit:
+                partial = True
+                break
+        return f"Frozen commit {self.head}: {len(matches)} matches" + (
+            " (bounded/partial; narrow root or pattern)" if partial else ""
+        ) + "\n" + "\n".join(matches)
+
+    def execute(self, name: str, args: dict) -> ToolResult:
+        try:
+            sid = current_session_id.get()
+            if not sid or sid == self.parent:
+                raise FrozenReadError("review_child_required")
+            if name == "read_file":
+                content = self._read(args)
+            elif name == "search_files":
+                content = self._search(args)
+            else:
+                raise FrozenReadError("review_read_only")
+        except (TypeError, ValueError, OSError) as exc:
+            return ToolResult(ToolResultStatus.UNAUTHORIZED, f"[Frozen review denied] {exc}", "", name)
+        return ToolResult(ToolResultStatus.SUCCESS, content, "", name)
+
+
+@dataclass(frozen=True)
+class FrozenReadTool:
+    """Internal dispatch adapter; never registered as a model-visible tool."""
+    scope: FrozenReviewRead
+    name: str
+
+    def execute(self, **kwargs) -> ToolResult:
+        return self.scope.execute(self.name, kwargs)

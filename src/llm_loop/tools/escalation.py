@@ -355,6 +355,7 @@ class EscalationStore:
         requested_by: str = "ai",
         kind: str = "command",
         extra: Mapping[str, Any] | None = None,
+        origin_goal_id: str = "",
     ) -> dict:
         """创建提权申请（同会话同命令的 pending 请求幂等复用）.
 
@@ -369,6 +370,8 @@ class EscalationStore:
             raise ValueError(f"unknown escalation kind: {kind}")
         sha = hashlib.sha256(command.encode("utf-8")).hexdigest()
         origin_fields = self._origin_fields(session_id)
+        if origin_goal_id:
+            origin_fields["origin_goal_id"] = origin_goal_id  # 受管等待登记（签名覆盖）
         created: dict | None = None
 
         def _fn(records: list[dict]) -> list[dict]:
@@ -420,6 +423,63 @@ class EscalationStore:
         if created is not None:
             return _public(created)
         return {"status": "pending", "command_sha256": sha, "session_id": session_id}
+
+    def register_managed_wait(self, rid: str, *, goal_id: str, generation: str,
+                              workspace: str) -> bool:
+        """owner 侧受管等待登记（审批→接续的可信依据，decide 同锁重签）.
+
+        只有 owner 会话自身的等待流程会调用（生产中由 escalation wait 端点
+        触发）；CAS 条件 = status approved 且尚未登记。写入 managed_wait
+        {goal_id, generation, workspace, at} 并整条重签（防篡改链保持）。
+        """
+        changed = False
+
+        def _fn(records: list[dict]) -> list[dict]:
+            nonlocal changed
+            for r in records:
+                if r.get("id") == rid and r.get("status") == "approved" and not r.get("managed_wait"):
+                    r["managed_wait"] = {"goal_id": goal_id, "generation": generation,
+                                         "workspace": workspace, "at": _now()}
+                    changed = True
+            return records
+
+        self._mutate(_fn)
+        return changed
+
+    def pending_resumes(self, *, now_epoch: float | None = None) -> list[dict]:
+        """受管等待登记的接续候选（单一可信来源，bounded 语义）。
+
+        「受管等待登记」= managed_wait 字段（只能由 owner 会话自身的等待
+        流程经 register_managed_wait 写入——CAS 要求 approved 且 sig 有效，
+        web/routes 进程无法伪造）。令牌真实过期（token_expires_at epoch
+        比较）、已消费、跨重启签名不可核（_sig_unverified）的记录一律不在
+        候选内（fail-closed，不作为权限/任务依据）。
+
+        幂等由队列侧承担（origin=escalation_resume + op-id=request id 的
+        enqueue_once 去重/receipt 即持久账），本方法不做写标记（追加字段会
+        破坏验签链）。
+        """
+        from datetime import datetime
+
+        now = time.time() if now_epoch is None else now_epoch
+        out: list[dict] = []
+        for r in self._load():
+            wait = r.get("managed_wait") or {}
+            if not wait.get("goal_id"):
+                continue  # 无受管等待登记 → 不唤醒
+            if r.get("_sig_unverified"):
+                continue  # 跨重启 HMAC 不可核：fail-closed
+            if r.get("status") != "approved" or r.get("consumed_at"):
+                continue  # 非 approved 或 owner 已消费令牌接续执行
+            expires = str(r.get("token_expires_at") or "")
+            try:
+                if not expires or datetime.fromisoformat(expires).timestamp() <= now:
+                    continue  # 令牌真实过期：不唤醒（过期=显式撤销语义）
+            except (ValueError, TypeError):
+                continue
+            if r.get("session_id"):
+                out.append(r)
+        return out
 
     def get(self, rid: str) -> dict | None:
         for r in self._load():
@@ -1502,3 +1562,72 @@ def host_grant_store_home() -> Path:
         base = Path(xdg).expanduser() if xdg else (Path.home() / ".local" / "state")
         home = base / "lfl-host-grants"
     return ensure_grant_home_isolated(home)
+
+
+def approval_resume_active(rec: dict, *, now_epoch: float | None = None) -> bool:
+    """统一审批接续有效性判定（单一口径，resume 各处共用）。
+
+    全部满足才视为有效：跨重启签名可核（_sig_unverified 排除）、status
+    approved、令牌未消费、含受管等待登记（origin_goal_id 来源快照）、令牌
+    未真实过期（token_expires_at epoch 比较——绝不字符串字典序比较）。
+    """
+    if not rec or rec.get("_sig_unverified"):
+        return False
+    wait = rec.get("managed_wait") or {}
+    if not wait.get("goal_id"):
+        return False  # 无受管等待登记 → 不接续
+    if rec.get("status") != "approved" or rec.get("consumed_at"):
+        return False
+    expires = str(rec.get("token_expires_at") or "")
+    try:
+        from datetime import datetime
+
+        expires_epoch = datetime.fromisoformat(expires).timestamp() if expires else 0.0
+    except (ValueError, TypeError):
+        return False
+    now = time.time() if now_epoch is None else now_epoch
+    return expires_epoch > now
+
+
+def resume_enqueue_once(store: EscalationStore, queue: Any, rec: dict, *, audit_dir: str) -> str:
+    """单一可信审批唤醒 helper（routes 与 recovery tick 共用同一实现）。
+
+    唤醒前置（全部满足才入队，任一不满足返回 held:*）：受管等待登记
+    （managed_wait：只能由 owner 会话自身的等待流程经 register_managed_wait
+    写入，含 goal_id/generation/workspace 绑定）、令牌未消费且未真实过期、
+    跨重启签名可核（_sig_unverified 排除）、登记 Goal 仍 active 且 owner 未
+    切换到其他 Goal。入队幂等键 = (session, escalation_resume, request id)
+    ——队列 receipt 即持久去重账；唤醒消息不含执行授权，不得自动消费一次性
+    令牌、不得重放原命令。
+    """
+    import json as _json
+
+    from llm_loop.introspection.goal import GoalStore
+
+    rid = str(rec.get("id") or "")
+    sid = str(rec.get("session_id") or "")
+    rec_full = next((c for c in store.pending_resumes() if c.get("id") == rid), None)
+    if rec_full is None:
+        return "held:not_managed_or_expired"
+    # 原始记录（非 FR-09 投影）承载 managed_wait 绑定——投影会剥离内部字段。
+    wait = rec_full.get("managed_wait") or {}
+    goal_id = str(wait.get("goal_id") or "")
+    generation = str(wait.get("generation") or "")
+    if not goal_id:
+        return "held:no_managed_binding"
+    goals = GoalStore(audit_dir)
+    goal = goals.get(goal_id)
+    if not goal or goal.get("status") != "active" or goal.get("session_id") != sid:
+        return "held:origin_goal_inactive_or_owner_changed"
+    if generation and GoalStore.generation_of(goal) != generation:
+        return "held:origin_goal_generation_changed"
+    held = goals.active_identity(sid)
+    if held is not None and held[0] != goal_id:
+        return "held:owner_switched"
+    msg = _json.dumps({"kind":"escalation_resume","request_id":rid,
+        "resume":"提权审批已由人工批准；请在原授权范围内接续尚未执行的事项。"
+        "本消息不含执行授权：不得自动消费一次性令牌、不得重放原命令。"}, ensure_ascii=False)
+    outcome = queue.enqueue_once(sid, msg, origin="escalation_resume", origin_operation_id=rid)
+    if outcome.get("conflict"):
+        return "held:queue_conflict"
+    return "duplicate" if outcome.get("duplicate") else "enqueued"

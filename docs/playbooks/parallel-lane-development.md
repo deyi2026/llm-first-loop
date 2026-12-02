@@ -48,3 +48,12 @@
    - **机械判据**（`src/llm_loop/tools/mechanical_diff.py`，全部机检、fail-closed）: 触碰文件全为 `.py` 且解析成功; 每文件判为 `format_only`（AST 完全相等）或 `annotation_only`（注解消除归一后 AST 相等，且过急切求值安全闸: 有 `from __future__ import annotations` 或新注解为不可执行结构且裸名为内建/旧代码已知名字——无 future import 时注解在 import/def 时急切求值，"注解无运行时语义"不是无条件成立的）; 非 .py、语法错误、越出切片、任何语义变化、急切求值风险（`eager_annotation_risk`）⇒ not mechanical，按全新变更整轮重审。
    - **接入点**: `review_admission.start(previous_child_id=...)` 续审时，宿主自动用两轮冻结 HEAD 做 git diff 预检，结论（MECHANICAL/NOT MECHANICAL + 逐文件类别）注入任务书; 预检是**信息注入**，不改变任何资格判定——判不了按 NOT MECHANICAL 披露。
    - **测试**: `tests/unit/test_mechanical_diff.py`（16 例含应拦分支: Call 注解/未知名/控制流/字面量/签名/新增语句/非py/语法错/越出切片/坏ref 等）+ `test_review_host_admission.py` 集成 2 例（注解修复标 MECHANICAL; 值变化标 NOT MECHANICAL/semantic_change）。
+
+## 6. 2026-12-01 本地交付优先（Owner 批准，分阶段接线）
+
+- 复用现有 Lane、merge-review、verify receipt、合并队列及受管部署；队列当前 main_ref 为本地 main，不另建合并队列。远端发布使用独立冻结候选与远端 Host 快照。
+- 本地集成前在独立干净工作树核对真实 base/head、路径和契约、有效证据；短 CAS 内推进本地 main。若 main 正被检出，不能只挪 ref 留下旧工作树。共享脏树、其他 Lane 与知识资产不纳入本次候选。
+- 不为每个小修复 Push；本地部署验收后保留 commit/tree、运行工件与证据引用，阶段发布时汇总。远端限流不占用本地集成槽；已有远端槽通过正式 abort/requeue 释放并保全证据。
+- 基线变化先查实际影响，复用已有纯 replay/路径不相交 carryover；跨契约、权限或环境变化补验，不以 SHA 变化强制所有任务重跑。
+- 现行高风险审查、R9、权限、合并及部署门禁保持；低中风险非阻断路径须经正式接线和验收才启用。旧 Goal 仅按真实验收或移交证据收口。
+- 任务中心的本地 main、remote-tracking ref、权威远端观测、实际部署必须分开；tracking 差异只作提示，不签发发布资格。
