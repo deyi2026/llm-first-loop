@@ -1612,7 +1612,7 @@ def _verify_receipt_resume_active(rec: dict, audit_dir: str | Path | None) -> bo
     row = receipts.get(ref) or {}
     evidence = str(row.get("evidence") or "")
     suffix = f":{request['host_review_sha256']}:request:{rec.get('id')}:approver:{rec.get('decided_by')}"
-    if (not evidence.startswith(("host-review:", "host-code-review-reuse:"))
+    if (not evidence.startswith(("host-review:", "host-code-review-reuse:", "host-local-validation:"))
             or not evidence.endswith(suffix)
             or row.get("reviewer") != request.get("host_reviewer_model")
             or str(row.get("scope") or "") != str(request.get("host_scope") or "")):

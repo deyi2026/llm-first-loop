@@ -650,7 +650,19 @@ def check_verify_covers_base(
     # with a missing or changed candidate head.
     rhead = str(receipt.get("head_sha") or "").strip()
     head = str(entry.get("head_sha") or "").strip()
-    host_issued = str(receipt.get("evidence") or "").startswith(("host-review:", "host-code-review-reuse:"))
+    evidence = str(receipt.get("evidence") or "")
+    import re
+
+    from llm_loop.tools.review_risk import LOCAL_EVIDENCE_PREFIX, LOCAL_VALIDATOR
+
+    local_validation = evidence.startswith(LOCAL_EVIDENCE_PREFIX)
+    if local_validation and (
+        receipt.get("scope") != "local_merge" or receipt.get("reviewer") != LOCAL_VALIDATOR
+        or receipt.get("carryover_of")
+        or not re.fullmatch(r"host-local-validation:host-local-validation-v1:[0-9a-f]{64}:request:ESC-[^:]+:approver:web:session:.+", evidence)
+    ):
+        return _check(CHECK_VERIFY, False, "verify_invalid", {"verify_ref": ref, "detail": "invalid local validation receipt"})
+    host_issued = local_validation or evidence.startswith(("host-review:", "host-code-review-reuse:"))
     # Host 回执必须绑定完整 candidate：缺 rhead 或 entry 缺 head 都判 stale，
     # 不留「回执带 head、entry 空 head」的静默放行窗口。legacy（非 Host）行只有
     # base 契约，entry 不带 head 照旧通过；但双方都有值时不一致仍判 stale。
@@ -889,6 +901,8 @@ def _validate_carryover(
     src = load_receipts(Path(receipts_path)).get(str(carryover_of))
     if src is None or str(src.get("lane_id") or "") != str(lane_id):
         raise ValueError(f"carryover 源凭证不存在或不属于该 lane: {carryover_of}")
+    if str(src.get("evidence") or "").startswith("host-local-validation:"):
+        raise ValueError("local_validation_requires_exact_candidate_recheck")
     if str(src.get("result") or "").strip().lower() != "pass":
         raise ValueError(f"carryover 源凭证不是 pass: {carryover_of}")
     if str(src.get("base_sha") or "") != str(old_base):

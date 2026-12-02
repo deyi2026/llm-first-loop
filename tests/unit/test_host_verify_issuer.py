@@ -1186,3 +1186,130 @@ def test_merge_review_start_same_candidate_reservation_is_released_on_failure(ho
     monkeypatch.setattr(runner, "start", original)
     assert authority.start_review(lane_id)["child_id"] == "subagent-test-review"
     assert not authority._starting
+
+
+@pytest.fixture
+def local_validation_host(host):
+    authority, runner, store, lane_id, repo, audit = host
+    # Create a genuine exact low-risk range in the existing repository fixture.
+    git(repo, "checkout", "main")
+    (repo / "README.md").write_text("Original documentation.\n")
+    git(repo, "add", "README.md")
+    git(repo, "commit", "-m", "documentation base")
+    base = git(repo, "rev-parse", "HEAD")
+    lane = LaneStore(audit).get(lane_id)
+    wt = Path(lane["worktree"])
+    git(wt, "reset", "--hard", base)
+    (wt / "README.md").write_text("Updated documentation.\n")
+    git(wt, "add", "README.md")
+    git(wt, "commit", "-m", "documentation correction")
+    head = git(wt, "rev-parse", "HEAD")
+    LaneStore(audit).update(lane_id, expected_version=lane["version"],
+                            base_main_sha=base, head_sha=head, paths=["README.md"])
+    return host
+
+
+def test_local_validation_uses_real_host_approval_and_exact_receipt(local_validation_host, monkeypatch):
+    from llm_loop.introspection.host_verify_issuer import MergeReviewStartTool
+    from llm_loop.tools.review_risk import LOCAL_VALIDATOR
+
+    authority, runner, store, lane_id, repo, audit = local_validation_host
+    monkeypatch.setattr(runner, "start", lambda **kw: pytest.fail("unexpected independent reviewer"))
+    result = MergeReviewStartTool(authority).execute(action="validate", lane_id=lane_id)
+    assert result.status == ToolResultStatus.SUCCESS and "非独审 PASS" in result.content
+    out = authority.start_local_validation(lane_id)
+    assert out["local_validation_only"] and not out["proof"]["independent_review"]
+    assert not out["proof"]["release_qualified"]
+    with pytest.raises(HostVerifyError, match="local_validation_scope_required"):
+        authority.request(lane_id=lane_id, child_id=out["child_id"], scope="merge")
+    rec = authority.request(lane_id=lane_id, child_id=out["child_id"], scope="local_merge")
+    assert not (audit / "verify_receipts.jsonl").exists()
+    assert "非 Reviewer PASS" in rec["justification"]
+    ok, reason = human_decide(store, rec, authority)
+    assert ok, reason
+    ref = store.get(rec["id"])["verify_receipt_id"]
+    path = audit / "verify_receipts.jsonl"
+    before = path.read_bytes()
+    rows = load_receipts(path)
+    row = rows[ref]
+    assert row["reviewer"] == LOCAL_VALIDATOR and row["scope"] == "local_merge"
+    entry = {"lane_id": lane_id, "base_main_sha": row["base_sha"], "head_sha": row["head_sha"], "verify_ref": ref}
+    assert check_verify_covers_base(entry, rows)["verdict"] == "pass"
+    assert check_verify_covers_base({**entry, "head_sha": ""}, rows)["verdict"] == "fail"
+    assert check_verify_covers_base(entry, {ref: {**row, "scope": "merge"}})["verdict"] == "fail"
+    assert check_verify_covers_base(entry, {ref: {**row, "carryover_of": "old"}})["verdict"] == "fail"
+    restarted = HostVerifyAuthority(audit_dir=audit, repo_root=repo, runner=runner,
+                                    escalation_store=store, reviewer_models_raw="glm/glm-5.3-flash")
+    reused = restarted.start_local_validation(lane_id)
+    assert reused["existing_receipt"] and reused["local_validation_only"] and reused["verify_ref"] == ref
+    assert path.read_bytes() == before
+
+
+def test_local_validation_rejects_unclassified_candidate(host):
+    authority, runner, _, lane_id, _, audit = host
+    with pytest.raises(HostVerifyError, match="local_validation_proof_unavailable_review_required"):
+        authority.start_local_validation(lane_id)
+    assert not authority._reviews and not runner.started
+    assert not (audit / "verify_receipts.jsonl").exists()
+
+
+def test_local_validation_cannot_replace_existing_independent_review(local_validation_host):
+    authority, runner, _, lane_id, *_ = local_validation_host
+    authority.start_review(lane_id)
+    with pytest.raises(HostVerifyError, match="existing_independent_review_must_settle"):
+        authority.start_local_validation(lane_id)
+
+
+def test_explicit_independent_review_not_replaced_by_local_proof(local_validation_host):
+    authority, runner, store, lane_id, repo, audit = local_validation_host
+    out = authority.start_local_validation(lane_id)
+    rec = authority.request(lane_id=lane_id, child_id=out["child_id"], scope="local_merge")
+    ok, reason = human_decide(store, rec, authority)
+    assert ok, reason
+    independent = authority.start_review(lane_id)
+    assert independent["child_id"] == "subagent-test-review"
+    assert not independent.get("existing_receipt") and runner.started
+    with pytest.raises(HostVerifyError, match="existing_independent_review_must_settle"):
+        authority.start_local_validation(lane_id)
+
+
+def test_local_validation_expiry_never_revives_old_pending_request(local_validation_host, monkeypatch):
+    import dataclasses
+
+    authority, runner, store, lane_id, *_ = local_validation_host
+    first = authority.start_local_validation(lane_id)
+    child = first["child_id"]
+    rec = authority.request(lane_id=lane_id, child_id=child, scope="local_merge")
+    frozen = authority._reviews[child]
+    authority._reviews[child] = dataclasses.replace(frozen, created=frozen.created - 7200)
+    second = authority.start_local_validation(lane_id)
+    assert second["child_id"] != child
+    with pytest.raises(HostVerifyError, match="review_not_host_owned_or_expired"):
+        authority.issue(store.get(rec["id"]), approver="web:session:12345678")
+
+
+def test_local_validation_approval_wake_uses_actual_issued_receipt(local_validation_host):
+    from llm_loop.introspection.goal import GoalStore
+    from llm_loop.introspection.host_verify_issuer import VerifyReceiptRequestTool
+    from llm_loop.tools.escalation import resume_enqueue_once
+    from llm_loop.web.human_turn_queue import HumanTurnQueue
+
+    authority, runner, store, lane_id, repo, audit = local_validation_host
+    goals = GoalStore(audit)
+    goals.create("local validation delivery", "owner-session")
+    store._goal_identity_getter = goals.active_identity
+    tok = current_workspace_root.set(str(repo))
+    try:
+        out = authority.start_local_validation(lane_id)
+        result = VerifyReceiptRequestTool(authority).execute(lane_id=lane_id, child_id=out["child_id"], scope="local_merge")
+        assert "已登记原 Goal 的审批接续" in result.content
+    finally:
+        current_workspace_root.reset(tok)
+    rec = store.list()[0]
+    approved, reason = human_decide(store, rec, authority)
+    assert approved, reason
+    queue = HumanTurnQueue(str(audit.parent), workspace_scope=str(repo))
+    assert resume_enqueue_once(store, queue, store.get(rec["id"]), audit_dir=str(audit)) == "enqueued"
+    assert resume_enqueue_once(store, queue, store.get(rec["id"]), audit_dir=str(audit)) == "duplicate"
+    claimed = queue.dispatch_claim("owner-session", claimed_by="server-fallback", expected_workspace_scope=str(repo))
+    assert claimed and claimed["origin_operation_id"] == rec["id"]

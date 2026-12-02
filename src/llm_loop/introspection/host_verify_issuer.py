@@ -16,6 +16,7 @@ import re
 import subprocess
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -37,6 +38,11 @@ from llm_loop.security_guard import has_strong_secret, sensitive_path_reason
 from llm_loop.timekeeping import system_local_now
 from llm_loop.tools.escalation import EscalationStore, IssueVerifyError
 from llm_loop.tools.review_host_admission import _configured_reviewer_models
+from llm_loop.tools.review_risk import (
+    LOCAL_EVIDENCE_PREFIX,
+    LOCAL_VALIDATOR,
+    local_validation_proof,
+)
 
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
 _LANE = re.compile(r"lane-[0-9a-f]{8}\Z")
@@ -70,6 +76,7 @@ class _FrozenReview:
     expires_at: str
     reused_from: str = ""
     reuse_receipt_sha256: str = ""
+    validation_digest: str = ""
 
 
 _GIT_OUTPUT_LIMIT = 100_000
@@ -238,7 +245,7 @@ class HostVerifyAuthority:
                     lane["branch"], lane["worktree"], hashlib.sha256(diff.encode()).hexdigest())
         with self._lock:
             children = [child for child, row in reversed(tuple(self._reviews.items()))
-                        if (row.lane_id, row.parent, row.base, row.head, row.branch,
+                        if not row.validation_digest and (row.lane_id, row.parent, row.base, row.head, row.branch,
                             row.worktree, row.diff_sha256) == identity
                         and time.monotonic() - row.created <= _REVIEW_TTL_S]
         for child in children:
@@ -294,7 +301,7 @@ class HostVerifyAuthority:
             raise HostVerifyError("lane_base_or_head_stale")
         return {**plan, "lane_id": lane_id}
 
-    def _issued_merge_receipt(self, lane: dict) -> dict | None:
+    def _issued_merge_receipt(self, lane: dict, *, allow_local_validation: bool = False) -> dict | None:
         """Return existing Host-issued authority, never create or renew it.
 
         The protected receipt ledger is already the merge queue's authority.
@@ -307,16 +314,89 @@ class HostVerifyAuthority:
         receipts = load_receipts(self.audit_dir / "verify_receipts.jsonl")
         row = receipts.get(ref) or {}
         evidence = str(row.get("evidence") or "")
-        if (row.get("scope") != "merge" or row.get("head_sha") != head
-                or row.get("reviewer") not in self._reviewer_models
-                or not re.fullmatch(r"host-(?:review|code-review-reuse):.+:[0-9a-f]{64}:request:ESC-[^:]+:approver:web:session:.+", evidence)):
+        local_only = evidence.startswith(LOCAL_EVIDENCE_PREFIX)
+        if row.get("scope") not in ("merge", "local_merge") or row.get("head_sha") != head:
+            return None
+        if local_only:
+            if not allow_local_validation:
+                return None
+            proof = self._local_proof(lane)
+            if (proof is None or row.get("reviewer") != LOCAL_VALIDATOR
+                    or not evidence.startswith(f"{LOCAL_EVIDENCE_PREFIX}{LOCAL_VALIDATOR}:{proof['digest']}:")):
+                return None
+        elif (row.get("reviewer") not in self._reviewer_models
+              or not re.fullmatch(r"host-(?:review|code-review-reuse):.+:[0-9a-f]{64}:request:ESC-[^:]+:approver:web:session:.+", evidence)):
             return None
         entry = {"lane_id": lane_id, "base_main_sha": base, "head_sha": head, "verify_ref": ref}
         if check_verify_covers_base(entry, receipts).get("verdict") != "pass":
             return None
         return {"accepted": True, "lane_id": lane_id, "verify_ref": ref,
-                "existing_receipt": True, "base_sha": base, "head_sha": head,
+                "existing_receipt": True, "local_validation_only": local_only, "base_sha": base, "head_sha": head,
                 "model": row["reviewer"], "created_at": row["created_at"], "ttl_s": row["ttl_s"]}
+
+    @staticmethod
+    def _local_proof(lane: dict) -> dict | None:
+        from llm_loop.tools.review_host_admission import _git as git_bytes
+
+        return local_validation_proof(git_bytes, Path(lane["worktree"]), lane["base_main_sha"], lane["head_sha"])
+
+    def start_local_validation(self, lane_id: str) -> dict:
+        """Reuse the existing approval flow for deterministic local-only checks."""
+        parent = str(current_session_id.get() or "")
+        if not parent:
+            raise HostVerifyError("parent_session_required")
+        lane, _, diff = self._lane(lane_id)
+        if lane.get("owner_session_id") and lane["owner_session_id"] != parent:
+            raise HostVerifyError("local_validation_lane_owner_mismatch")
+        key = (lane_id, lane["base_main_sha"], lane["head_sha"])
+        with self._lock:
+            if key in self._starting:
+                raise HostVerifyError("review_start_in_progress_same_candidate")
+            self._starting.add(key)
+        try:
+            with self._lock:
+                if any((row.lane_id, row.base, row.head) == key and not row.validation_digest
+                       for row in self._reviews.values()):
+                    raise HostVerifyError("existing_independent_review_must_settle")
+            existing = self._issued_merge_receipt(lane, allow_local_validation=True)
+            if existing is not None:
+                current, _, current_diff = self._lane(lane_id)
+                if current_diff != diff or any(current.get(k) != lane.get(k) for k in (
+                    "base_main_sha", "head_sha", "branch", "worktree", "owner_session_id",
+                )):
+                    raise HostVerifyError("lane_changed_after_review")
+                return existing
+            proof = self._local_proof(lane)
+            if proof is None:
+                raise HostVerifyError("local_validation_proof_unavailable_review_required")
+            current, _, current_diff = self._lane(lane_id)
+            if current_diff != diff or any(current.get(k) != lane.get(k) for k in (
+                "base_main_sha", "head_sha", "branch", "worktree", "owner_session_id",
+            )):
+                raise HostVerifyError("lane_changed_after_review")
+            with self._lock:
+                for child, frozen in self._reviews.items():
+                    if (frozen.lane_id, frozen.base, frozen.head) != key:
+                        continue
+                    if not frozen.validation_digest:
+                        raise HostVerifyError("existing_independent_review_must_settle")
+                    if frozen.parent == parent and frozen.validation_digest == proof["digest"] and time.monotonic() - frozen.created <= _REVIEW_TTL_S:
+                        return {"child_id": child, "model": LOCAL_VALIDATOR, "lane_id": lane_id,
+                                "review_expires_at": frozen.expires_at, "local_validation_only": True,
+                                "proof": proof}
+                child = "local-validation:" + uuid.uuid4().hex
+                expires = (system_local_now() + timedelta(seconds=_REVIEW_TTL_S)).isoformat()
+                self._reviews[child] = _FrozenReview(
+                    parent=parent, lane_id=lane_id, base=key[1], head=key[2], branch=lane["branch"],
+                    worktree=lane["worktree"], model=LOCAL_VALIDATOR,
+                    diff_sha256=hashlib.sha256(diff.encode()).hexdigest(), created=time.monotonic(),
+                    expires_at=expires, validation_digest=proof["digest"],
+                )
+            return {"child_id": child, "model": LOCAL_VALIDATOR, "lane_id": lane_id,
+                    "review_expires_at": expires, "local_validation_only": True, "proof": proof}
+        finally:
+            with self._lock:
+                self._starting.discard(key)
 
     def start_review(self, lane_id: str) -> dict:
         parent = str(current_session_id.get() or "")
@@ -455,7 +535,17 @@ class HostVerifyAuthority:
             frozen = self._reviews.get(child_id)
         if frozen is None or frozen.parent != parent or time.monotonic() - frozen.created > _REVIEW_TTL_S:
             raise HostVerifyError("review_not_host_owned_or_expired")
-        if frozen.reused_from:
+        if frozen.validation_digest:
+            with self._lock:
+                if any((row.lane_id, row.base, row.head) == (frozen.lane_id, frozen.base, frozen.head)
+                       and not row.validation_digest for row in self._reviews.values()):
+                    raise HostVerifyError("existing_independent_review_must_settle")
+            lane, _, _ = self._lane(frozen.lane_id)
+            proof = self._local_proof(lane)
+            if proof is None or proof["digest"] != frozen.validation_digest:
+                raise HostVerifyError("local_validation_proof_changed")
+            answer_digest = proof["digest"]
+        elif frozen.reused_from:
             if self.code_review_authority is None:
                 raise HostVerifyError("reused_code_review_authority_unavailable")
             lane, changed, _ = self._lane(frozen.lane_id)
@@ -494,6 +584,8 @@ class HostVerifyAuthority:
         if frozen.lane_id != lane_id:
             raise HostVerifyError("review_lane_mismatch")
         scope = str(scope or "").strip()[:400]
+        if frozen.validation_digest and scope != "local_merge":
+            raise HostVerifyError("local_validation_scope_required")
         command = (
             f"[host-verify-receipt] lane={lane_id} base={frozen.base} "
             f"head={frozen.head} child={child_id} review_sha256={digest} scope={scope}"
@@ -505,9 +597,10 @@ class HostVerifyAuthority:
         return self.escalation_store.create(
             tool_name="verify_receipt_issue", command=command,
             justification=(
-                (f"复用同一精确候选的独立代码审查 PASS（模型 {frozen.model}，来源 {frozen.reused_from}）；"
+                ("Host 已独立重算确定性本地验证证据（仅纯文本/格式等价；非 Reviewer PASS，非发布资格）；"
+                 if frozen.validation_digest else (f"复用同一精确候选的独立代码审查 PASS（模型 {frozen.model}，来源 {frozen.reused_from}）；"
                  "Host 已重新核验 lane/base/head/tree。" if frozen.reused_from else
-                 f"独立只读 merge Reviewer（模型 {frozen.model}）已 PASS；")
+                 f"独立只读 merge Reviewer（模型 {frozen.model}）已 PASS；"))
                 + "请求浏览器人工批准 Host 签发验证凭证，不授予审计账本通用写权限。"
                 f"审查有效期至 {frozen.expires_at}，过期后批准也无法签发，需重做审查。"
             ),
@@ -541,13 +634,16 @@ class HostVerifyAuthority:
             frozen_request.get("host_reviewer_model") != frozen.model,
         )):
             raise HostVerifyError("verify_request_binding_mismatch")
+        if frozen.validation_digest and frozen_request.get("host_scope") != "local_merge":
+            raise HostVerifyError("local_validation_scope_required")
         row = issue_verify_receipt(
             self.audit_dir / "verify_receipts.jsonl",
             lane_id=frozen.lane_id, base_sha=frozen.base, head_sha=frozen.head,
             scope=str(frozen_request.get("host_scope") or ""),
             reviewer=frozen.model,
             evidence=(
-                f"host-code-review-reuse:{frozen.reused_from}:{digest}:"
+                f"{LOCAL_EVIDENCE_PREFIX}{LOCAL_VALIDATOR}:{digest}:request:{rec.get('id', '')}:approver:{approver}"
+                if frozen.validation_digest else f"host-code-review-reuse:{frozen.reused_from}:{digest}:"
                 f"request:{rec.get('id', '')}:approver:{approver}"
                 if frozen.reused_from else
                 f"host-review:{child_id}:{digest}:request:{rec.get('id', '')}:approver:{approver}"
@@ -569,11 +665,11 @@ class MergeReviewStartTool:
         "由 Host 冻结 lane/base/head，启动独立只读 Reviewer（模型取自运营者配置 "
         "LFL_REVIEWER_MODELS，未配置即拒绝、不派子代理）；完成后使用 "
         "verify_receipt_request 请求人工签发。action=plan 仅核对冻结候选并返回本地风险/测试范围，"
-        "不启动 Reviewer、不签发资格；默认 start，若已有精确且有效的 Host merge 凭证，直接返回 verify_ref，不重复审查或批准。"
+        "不启动 Reviewer、不签发资格；action=validate 仅对 Host 可独立重算的纯文本/格式等价证据开放原 local_merge 人工审批，非独审或发布资格；默认 start，若已有精确且有效的 Host merge 凭证，直接返回 verify_ref，不重复审查或批准。"
     )
     parameters = {
         "type": "object", "properties": {"lane_id": {"type": "string"},
-            "action": {"type": "string", "enum": ["plan", "start"], "default": "start"}},
+            "action": {"type": "string", "enum": ["plan", "start", "validate"], "default": "start"}},
         "required": ["lane_id"],
     }
 
@@ -587,15 +683,22 @@ class MergeReviewStartTool:
             if action == "plan":
                 plan = self.authority.plan_local_validation(lane_id)
                 return _result(self.name, json.dumps(plan, ensure_ascii=False), True)
-            if action != "start":
+            if action == "validate":
+                out = self.authority.start_local_validation(lane_id)
+            elif action == "start":
+                out = self.authority.start_review(lane_id)
+            else:
                 raise HostVerifyError("invalid_action")
-            out = self.authority.start_review(lane_id)
         except (HostVerifyError, OSError, ValueError) as exc:
             return _result(self.name, f"[拒绝] {exc}", False)
         if out.get("existing_receipt"):
             return _result(self.name, "[已存在有效 Host 合并凭证；未重审、未续期、未重新签发] "
                            + json.dumps(out, ensure_ascii=False)
                            + "；直接使用原 verify_ref 走现有 lane_queue_submit/合并机检；不代表已合并。", True)
+        if out.get("local_validation_only"):
+            return _result(self.name, "[Host 确定性本地验证；非独审 PASS、非发布资格] "
+                           + json.dumps(out, ensure_ascii=False)
+                           + "；使用 verify_receipt_request(scope=local_merge) 申请原有人工批准。", True)
         return _result(
             self.name,
             ("[已接续原独立审查] " if out.get("resumed_terminal") or out.get("resumed_running") else
@@ -611,7 +714,7 @@ class MergeReviewStartTool:
 
 class VerifyReceiptRequestTool:
     name = "verify_receipt_request"
-    description = "独立 Reviewer PASS 后向浏览器人工申请 Host 专用 verify_ref 签发；绝不提供审计目录通用写权限。"
+    description = "独立 Reviewer PASS 或 Host 确定性本地验证后向浏览器人工申请 Host 专用 verify_ref 签发；绝不提供审计目录通用写权限。"
     parameters = {
         "type": "object",
         "properties": {

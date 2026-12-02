@@ -63,3 +63,9 @@ CI fallback 原 `items[:16]` 会被长期 running 首批永久占据。复用原
 独立 dev Host `inspect_repo` 原错误遍历全部 append-only Lane 历史行：同 Lane 多次更新被当成多个当前 Lane，已关闭 Lane 的旧 open/active 仍误阻断；反之 verifying/merging 的真实冲突漏判。改为按 Lane ID 取严格递增 version 的最新行，终态不得复活，坏行/逆序/重复/非法状态 fail closed；当前四种 live 状态均保留路径冲突检查。真实账本只读验证 266 个 Lane，0 非法/逆序记录；237 个终态、29 个 live。`sess-94892-1938` 91 passed（Host+dev gate）；Pyright 首轮类型收窄2错误，显式收窄后 `sess-94892-1944` 0 errors/warnings，11项新增回归复验通过。未更新独立宿主安装件，须最终受审安装后实机验收。
 
 `r9_commit.sh --dev` 原从进入起占用 common lock 直至定向测试结束，导致独立 worktree 互相排队。复用原 worktree 锁覆盖各自检查，common lock 缩至 Host 消费和原生提交；取锁后、消费后均核对 exact HEAD/ref/tree、本地 main base、无未暂存/未跟踪文件，保留原 Host 签名/期限/单次消费/路径保护和 hook。`sess-94892-1941` 19 passed（真实锁函数两独立工作树同时进入检查、提交临界区串行、同工作树互斥、原 R9 证据回归）；bash -n/Ruff PASS。该测试不冒充独立 Host 真实签发/消费。未启动新独审/完整 R9/Push/部署。低中风险 shadow 分类尚不能独立签发 merge 资格；不能以路径标签或 agent 测试报告替代可信证据，正式非阻断集成仍待收口。
+
+### 5.6 可信低中风险本地验证入口（首批确定性范围）
+
+在现有 `merge_review_start` 增加显式 validate，复用原 Host 冻结、短 mutex、verify_receipt_request、浏览器人工批准、受保护账本和合并机检。风险标签、agent 自报 PASS、可写日志、计划均不签发资格。Host 对真实 base/head 及每个中间提交重算确定性证据：普通 README 已有纯文本段落替换（CommonMark 解析，拒绝代码/链接/HTML/结构变更），已知中风险 Python 路径仅 AST、注解、token、注释和行位置一致的格式变化，已知 CSS 路径仅无引号/转义的行尾空白等价；任何解析不明、实际行为变化、保护路径、敏感/二进制/结构变化均保留独审。验证摘要绑定原始 blob、commit、base/head、检查版本；申请及人工签发重算，旧 pending 不因重试复活。scope 固定 local_merge，receipt 明示 host-local-validation 而非 Reviewer PASS，原 TTL/精确 head/审批接续/队列检查保留，禁止 carryover。显式 start 仍走独立审查，不把本地验证凭证当独审；同进程已启动的独审不能被 validate 替换。原独立 Host 签发的 local_merge 凭证也可按原 TTL 发现复用。远端发布与高风险规则不变。
+
+本入口仅覆盖确定性可证的低中风险子集，不把真正性能、缓存、路由、并发或 UI 行为变化降级为格式等价；这些仍需可信影响面测试执行证据及必要审查，未完成通用非阻断审计。未新增调度器、权限层、全局锁或账本。实际联合回归 `sess-94892-1969` 217 passed，`sess-94892-1977` 17 passed（重叠，含过期 pending 不复活和显式独审不替换），`sess-94892-1981` 1 passed（实际 Host 人工签发、真实队列 claim 与幂等）；changed Python Pyright/Ruff PASS。未部署，正式验收仍需最终候选独审、完整 R9、受管集成和实机验证。

@@ -118,3 +118,48 @@ def test_local_validation_plan_unknown_range_requires_full_r9(repo):
     root, base = repo
     plan = local_validation_plan(_git, root, "HEAD", base)
     assert plan["full_r9"] == "required" and not plan["execution_qualified"]
+
+
+@pytest.mark.parametrize(("path", "old", "new", "allowed"), [
+    ("README.md", "Original documentation.\n", "Updated documentation.\n", True),
+    ("README.md", "```sh\nold command\n```\n", "```sh\nnew command\n```\n", False),
+    ("README.md", "Original text.\n", "[New text](https://example.org)\n", False),
+    ("README.md", "Original text.\n", "New text.\n\nMore text.\n", False),
+    ("README.md", "Original text.\n", "<script>new text</script>\n", False),
+    ("src/llm_loop/llm/pool.py", "x=1\n", "x = 1\n", True),
+    ("src/llm_loop/llm/pool.py", "x=1\n", "x = 2\n", False),
+    ("src/llm_loop/llm/pool.py", "x: int = 1\n", "x: str = 1\n", False),
+    ("src/llm_loop/llm/pool.py", "x=1 # noqa\n", "x=1 # changed\n", False),
+    ("webui/src/tokens/app.css", "a { margin: 1px; }  \n", "a { margin: 1px; }\n", True),
+    ("webui/src/tokens/app.css", "a { margin: 1px; }\n", "a { margin: 2px; }\n", False),
+    ("webui/src/tokens/app.css", "a { content: 'a'; }  \n", "a { content: 'a'; }\n", False),
+])
+def test_local_validation_proof_is_not_a_risk_label(repo, path, old, new, allowed):
+    from llm_loop.tools.review_risk import local_validation_proof
+
+    root, _ = repo
+    _write(root, path, old)
+    base = _commit(root, "proof base")
+    _write(root, path, new)
+    head = _commit(root, "proof candidate")
+    proof = local_validation_proof(_git, root, base, head)
+    assert bool(proof) is allowed
+    if proof:
+        assert proof["base_sha"] == base and proof["head_sha"] == head
+        assert not proof["release_qualified"] and not proof["independent_review"]
+        assert proof == local_validation_proof(_git, root, base, head)
+
+
+def test_local_validation_proof_rejects_intermediate_behavior_change(repo):
+    from llm_loop.tools.review_risk import local_validation_proof
+
+    root, _ = repo
+    path = "src/llm_loop/llm/pool.py"
+    _write(root, path, "x=1\n")
+    base = _commit(root, "base")
+    _write(root, path, "x=2\n")
+    _commit(root, "behavior change")
+    _write(root, path, "x = 1\n")
+    head = _commit(root, "format only final delta")
+    assert classify_commit_risk(_git, root, base, head)["tier"] == "medium"
+    assert local_validation_proof(_git, root, base, head) is None
