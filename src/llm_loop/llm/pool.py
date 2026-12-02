@@ -151,6 +151,18 @@ class ModelClientPool:
                 for ref in self.role_candidates(role, registry=registry)
             )
 
+    def fallback_client_snapshot(self) -> tuple[tuple[str, LLMClient], ...]:
+        """Resolve the existing operator fallback policy against one live registry."""
+        with self._guard:
+            registry = self.registry
+            clients: list[tuple[str, LLMClient]] = []
+            for ref in self.fallback_candidates(registry=registry):
+                try:
+                    clients.append((ref, self.get_resolved_client(ref, registry=registry)[0]))
+                except ValueError:
+                    logger.warning("fallback client unavailable ref=%s", ref)
+            return tuple(clients)
+
     def registry_generation(self) -> int:
         """Registry 热重载代数（每次 replace_registry +1；观测用，不参与路由）."""
         with self._guard:

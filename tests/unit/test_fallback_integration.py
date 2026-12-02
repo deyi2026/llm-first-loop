@@ -260,3 +260,69 @@ def test_default_model_availability_failover_returns_truthful_receipt(
     assert result.fallback_receipt["from"] == "primary/fake-model"
     assert result.fallback_receipt["to"] == "fb/fb-model"
     assert backup.calls
+
+
+def test_parent_and_child_429_recover_without_cancelling_active_child(
+    build_test_engine, fake_settings, monkeypatch,
+):
+    """An availability failure is not a terminal parent exit while fallback can recover."""
+    import re
+    import threading
+
+    from llm_loop.core.message import ToolCall
+    from llm_loop.core.run_context import current_model_fallback_allowed
+
+    child_entered = threading.Event()
+    release_child = threading.Event()
+
+    def parent_busy(_calls):
+        assert child_entered.wait(3)
+        raise LLMHTTPError("parent limited", status_code=429, provider="primary")
+
+    engine, primary = build_test_engine([
+        LLMResponse(content="", tool_calls=[ToolCall(id="spawn-429", name="spawn_subagent", arguments={"task": "bounded read-only check"})], provider="fake"),
+        parent_busy, parent_busy,
+    ])
+    backup, _ = _wire_fallback_pool(engine, primary, fake_settings, monkeypatch)
+    runner = engine.registry.get("spawn_subagent")._runner
+
+    def child_busy(_calls):
+        assert current_model_fallback_allowed.get() is True
+        child_entered.set()
+        raise LLMHTTPError("child busy", status_code=429, provider="glm", provider_code="1305")
+
+    def child_backup_tool(_calls):
+        assert release_child.wait(3)
+        return LLMResponse(content="", tool_calls=[ToolCall(id="child-read-429", name="read_file", arguments={"path": "/nonexistent-fallback-regression"})], provider="fake")
+
+    child_primary = FakeLLM([child_busy])
+    child_backup = FakeLLM([child_backup_tool, LLMResponse(content="child-429-recovered", tool_calls=[], provider="fake")])
+    runner._llm_resolver = lambda _: child_primary
+    runner._fallback_clients_resolver = lambda: (("fb/fb-model", child_backup),)
+
+    def await_child(calls):
+        receipt = next(m["content"] for m in calls[-1]["messages"] if m.get("role") == "tool" and "child_id=" in str(m.get("content", "")))
+        match = re.search(r"child_id=(subagent_[0-9a-f]+)", receipt)
+        assert match
+        release_child.set()
+        return LLMResponse(content="", tool_calls=[ToolCall(id="await-429", name="subagent_result", arguments={"child_id": match.group(1), "wait_seconds": 3})], provider="fake")
+
+    def parent_final(calls):
+        assert any("child-429-recovered" in str(m.get("content", "")) for m in calls[-1]["messages"] if m.get("role") == "tool")
+        return LLMResponse(content="parent-and-child-recovered", tool_calls=[], provider="fake")
+
+    backup._responses = [await_child, parent_final]
+    sid = engine.session.create()
+    try:
+        result = engine.run(sid, "complete delegated check despite temporary rate limit")
+    finally:
+        release_child.set()
+    assert result.final_answer == "parent-and-child-recovered"
+    assert result.fallback_receipt["to"] == "fb/fb-model"
+    assert len(child_primary.calls) == 1
+    assert len(child_backup.calls) == 2, "successful fallback stays active for subsequent child round"
+    with runner._children_guard:
+        handles = [h for h in runner._handles.values() if h.parent_id == sid]
+    assert len(handles) == 1 and handles[0].state == "completed"
+    assert not handles[0].cancel_requested
+    assert current_model_fallback_allowed.get() is False

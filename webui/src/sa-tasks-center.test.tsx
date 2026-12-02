@@ -473,7 +473,7 @@ describe("TasksCenter 本地、远端跟踪与运行身份分离", () => {
     comparison: { basis: "local_tracking_only", relation: "local_ahead", local_only_commits: 2, tracking_only_commits: 0 }, degraded: [] };
   it("shows local pending changes without claiming remote publication or runtime acceptance", async () => {
     await mountTasks();
-    act(() => h.push(board({ main_head: local, delivery, runtime_convergence: { desired_generation: 480, desired_git_head: desired,
+    act(() => h.push(board({ main_head: tracking, delivery, runtime_convergence: { desired_generation: 480, desired_git_head: desired,
       services: { web: { state: "artifact_matches", git_head: desired, pid: 42, inferred: true }, feishu: { state: "update_required", git_head: tracking, pid: 43, inferred: true } } } })));
     const view = screen.getByTestId("tasks-delivery-overview");
     expect(view).toHaveTextContent("本地有待发布增量（相对跟踪引用）");
@@ -488,12 +488,23 @@ describe("TasksCenter 本地、远端跟踪与运行身份分离", () => {
     expect(screen.queryByTestId("tasks-delivery-overview")).toBeNull();
     expect(screen.getByTestId("tasks-delivery-stale")).toHaveTextContent("待刷新");
   });
-  it("does not claim a coherent comparison when main moved or tracking is absent", async () => {
+  it("shows deployed local main ahead of tracking without treating the legacy main_head as local main", async () => {
+    await mountTasks();
+    act(() => h.push(board({ main_head: tracking, delivery: { ...delivery, comparison: { ...delivery.comparison, local_only_commits: 9 } },
+      runtime_convergence: { desired_generation: 481, desired_git_head: local } })));
+    const view = screen.getByTestId("tasks-delivery-overview");
+    expect(view).toHaveTextContent("本地有待发布增量（相对跟踪引用）");
+    expect(view).toHaveTextContent("本地独有提交 9 · 跟踪独有提交 0");
+    expect(view).toHaveTextContent("本地 main 与部署目标一致");
+    expect(view).not.toHaveTextContent("发布差异待核对");
+  });
+  it("does not claim a coherent comparison when the tracking ref moved or is absent", async () => {
     await mountTasks();
     act(() => h.push(board({ main_head: desired, delivery })));
     expect(screen.getByTestId("tasks-delivery-overview")).toHaveTextContent("发布差异待核对");
     expect(screen.getByTestId("tasks-delivery-overview")).not.toHaveTextContent("本地独有提交 2");
-    act(() => h.push(board({ main_head: local, delivery: { ...delivery, remote_tracking: { head: "" } } })));
+    act(() => h.push(board({ main_head: tracking, delivery: { ...delivery, remote_tracking: { head: "" } }, runtime_convergence: { desired_git_head: local } })));
+    expect(screen.getByTestId("tasks-delivery-overview")).toHaveTextContent("本地 main 与部署目标一致");
     expect(screen.getByTestId("tasks-delivery-overview")).toHaveTextContent("发布差异待核对");
     expect(screen.getByTestId("tasks-delivery-overview")).not.toHaveTextContent("本地独有提交 2");
   });

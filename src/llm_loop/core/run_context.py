@@ -85,6 +85,11 @@ current_workspace_root: contextvars.ContextVar[str] = contextvars.ContextVar(
 current_model_label: contextvars.ContextVar[str] = contextvars.ContextVar(
     "llm_loop_current_model_label", default=""
 )
+# Only a mechanically automatic route may inherit the operator fallback chain.
+# Explicit session/request/child model choices remain strict.
+current_model_fallback_allowed: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "llm_loop_current_model_fallback_allowed", default=False
+)
 
 # 当前请求推理等级 override。只存 request-local 值，不写共享 LLMClient 实例属性；
 # 空串表示使用该 provider client 自身的装配默认。

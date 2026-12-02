@@ -129,13 +129,14 @@ function DeliveryOverview({ data, stale }: { data: BoardResp | null; stale: bool
   const local = refs?.local_main?.head;
   const tracking = refs?.remote_tracking?.head;
   const comparison = refs?.comparison;
-  // A concurrent main change between the two backend observations is not a
-  // confirmed comparison. Wait for the next shared snapshot, never refetch here.
-  const coherent = isFullSha(local) && isFullSha(tracking) && local === data?.main_head && comparison?.basis === "local_tracking_only";
+  // The legacy board main_head is the local origin/main tracking ref, not
+  // refs/heads/main. Compare like with like to detect a tracking-ref race.
+  // The delivery counts are already computed from the two exact observed SHAs.
+  const coherent = isFullSha(local) && isFullSha(tracking) && tracking === data?.main_head && comparison?.basis === "local_tracking_only";
   const relation = coherent ? (DELIVERY_RELATION[comparison?.relation || "unknown"] ?? DELIVERY_RELATION.unknown) : DELIVERY_RELATION.unknown;
   const count = (n: number | null | undefined) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : "未知";
   const desired = runtime?.desired_git_head;
-  const targetRelation = isFullSha(local) && local === data?.main_head && isFullSha(desired)
+  const targetRelation = isFullSha(local) && isFullSha(desired)
     ? local === desired ? "本地 main 与部署目标一致" : "本地 main 与部署目标不同" : "本地与部署目标关系待核验";
   return <details className="v2-task-meta" data-testid="tasks-delivery-overview" style={{ padding: "6px 8px", whiteSpace: "normal", overflowWrap: "anywhere" }}>
     <summary style={{ cursor: "pointer", minHeight: 32 }}><strong>交付状态</strong> · {relation}</summary>

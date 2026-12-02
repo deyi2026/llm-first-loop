@@ -3019,6 +3019,7 @@ def build_engine(
         provider_call_coordinator=provider_call_coordinator,
         llm_resolver=model_pool.get_client,
         role_clients_resolver=model_pool.role_client_snapshot,
+        fallback_clients_resolver=model_pool.fallback_client_snapshot,
         context_limits_resolver=_child_context_limits,
         archive_store=archive,
         parent_session_provider=_subagent_parent_session,

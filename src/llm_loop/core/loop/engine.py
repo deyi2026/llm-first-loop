@@ -81,9 +81,9 @@ from llm_loop.core.message import Message, MessageSource
 from llm_loop.core.prompt_eligibility import LEGACY_PROGRAM_FINAL_MARKER
 from llm_loop.core.recent_continuity import attach_recent_continuity_anchor
 from llm_loop.core.reference_injection import is_active_run_ingress_message
+from llm_loop.core.run_context import current_model_fallback_allowed, current_round_no
 from llm_loop.core.run_context import current_reasoning_effort as _current_reasoning_effort
 from llm_loop.core.run_context import current_reasoning_mode as _current_reasoning_mode
-from llm_loop.core.run_context import current_round_no
 from llm_loop.core.session import SessionStore, first_human_ingress_channel
 from llm_loop.core.trace_leak import leak_events
 from llm_loop.core.trace_leak.invariant import (
@@ -1171,6 +1171,9 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
             llm_client = routing.llm_client
             model_used = routing.model_used
             chat_model_arg = routing.chat_model_arg
+            current_model_fallback_allowed.set(
+                model is None and sess.model_override is None and chat_model_arg is None
+            )
             _response_context_limit = routing.context_limit
             _response_chars_per_token = routing.chars_per_token
             _response_max_output_tokens = max(0, int(getattr(llm_client, "max_tokens", 0) or 0))
@@ -2462,6 +2465,7 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
                         resp = fallback_resp
                         if fallback_ref:
                             model_used = fallback_ref  # M51: 如实标注为降级后的模型
+                            self._set_model_label_ctx(fallback_ref)
                         _model_route_source = "fallback"
                         _model_route_authority = "runtime_fallback_policy"
                         _response_context_limit, _response_chars_per_token = (
