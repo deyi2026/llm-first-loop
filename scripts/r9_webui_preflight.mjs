@@ -67,7 +67,41 @@ function probeExistingResult(file) {
   fs.closeSync(fd);
 }
 
+// Vitest's default discovery traverses webui, including unexpected symlinked
+// temp directories. Inspect directory entries without following any symlink.
+// The shared dependency cache and generated dist are excluded by discovery;
+// never traverse them. A bounded scan failure is an environment failure.
+function probeTestTree(dir) {
+  let info;
+  try { info = fs.lstatSync(dir); } catch (err) {
+    if (err.code === 'ENOENT') return;
+    throw err;
+  }
+  if (!info.isDirectory()) {
+    throw Object.assign(new Error('unsafe test root'), { code: 'UNSAFE_PATH', path: dir });
+  }
+  const pending = [dir];
+  let visited = 0;
+  while (pending.length) {
+    const current = pending.pop();
+    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+      if (++visited > 50000) {
+        throw Object.assign(new Error('test tree scan limit'), { code: 'SCAN_LIMIT', path: current });
+      }
+      if (['node_modules', 'dist', '.git'].includes(entry.name)) continue;
+      const item = path.join(current, entry.name);
+      if (entry.isSymbolicLink()) {
+        // Do not resolve or access the target. Source-tree links are not
+        // needed for test discovery and can lead outside the candidate.
+        throw Object.assign(new Error('symlink in test discovery tree'), { code: 'UNSAFE_PATH', path: item });
+      }
+      if (entry.isDirectory()) pending.push(item);
+    }
+  }
+}
+
 try {
+  probeTestTree(path.join(root, 'webui'));
   const data = path.join(root, 'data');
   const home = path.join(data, '.ci-test-home');
   const tmp = path.join(home, 'tmp');

@@ -1,0 +1,107 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261202-r9-gate-streamline",
+  "summary": "Remove duplicate R9 execution, preserve real failure evidence, refuse incomplete review materials and contaminated WebUI discovery before expensive review. High-risk gate changes require independent review and full R9 before activation. Risk downgrade, trusted resume and automatic follow-up activation are not claimed by this candidate.",
+  "components": [
+    {
+      "component_id": "gate-execution",
+      "paths": [
+        "scripts/ci_gate.sh",
+        "scripts/r9_commit.sh",
+        "eval/rules/red_reconciliation.py",
+        "tests/unit/test_ci_gate_conclusion_line.py",
+        "tests/unit/test_red_reconciliation.py",
+        "tests/unit/test_r9_parallel_gate.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "host-governance",
+      "disposition": "modify",
+      "evidence": [
+        "117 prior focused regressions passed; full Python selection 18011 with 342 tier0, zero missing and zero overlap.",
+        "Wrapper regression confirms nonzero execution cannot be overridden by legacy registry."
+      ],
+      "verification_level": "isolated candidate; independent review and complete R9 pending",
+      "model_evidence_veto_recovery_exit": "Unknown or incomplete evidence fails closed. No new authorization or release qualification.",
+      "rollback_route": "Revert candidate via existing managed delivery; no schema migration.",
+      "declaration_id": "decl-r9-gate-streamline"
+    },
+    {
+      "component_id": "environment-and-material",
+      "paths": [
+        "scripts/r9_webui_preflight.mjs",
+        "src/llm_loop/tools/review_host_admission.py",
+        "tests/unit/test_r9_webui_preflight.py",
+        "tests/unit/test_review_host_admission.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "host-governance",
+      "disposition": "modify",
+      "evidence": [
+        "Actual RBF candidate four previously disputed paths all have nonempty patch sections (7924, 3414, 5101, 701 bytes).",
+        "Candidate trusted pins match new script bytes; deployed pins unchanged until reviewed delivery."
+      ],
+      "verification_level": "isolated candidate; independent review and complete R9 pending",
+      "model_evidence_veto_recovery_exit": "Unknown or incomplete evidence fails closed. No new authorization or release qualification.",
+      "rollback_route": "Revert candidate via existing managed delivery; no schema migration.",
+      "declaration_id": "decl-r9-gate-streamline"
+    },
+    {
+      "component_id": "advisory-shape",
+      "paths": [
+        "tests/unit/test_arch_guards.py",
+        "docs/ai_rules.md"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "host-governance",
+      "disposition": "modify",
+      "evidence": [
+        "Function size findings are warnings; baseline tamper and security/behavior guards remain hard."
+      ],
+      "verification_level": "isolated candidate; independent review and complete R9 pending",
+      "model_evidence_veto_recovery_exit": "Unknown or incomplete evidence fails closed. No new authorization or release qualification.",
+      "rollback_route": "Revert candidate via existing managed delivery; no schema migration.",
+      "declaration_id": "decl-r9-gate-streamline"
+    },
+    {
+      "component_id": "manifest",
+      "paths": [
+        "docs/governance/submissions/20261202-r9-gate-streamline.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "host-governance",
+      "disposition": "add",
+      "evidence": [
+        "A.5 exact staged path coverage."
+      ],
+      "verification_level": "isolated candidate; independent review and complete R9 pending",
+      "model_evidence_veto_recovery_exit": "Unknown or incomplete evidence fails closed. No new authorization or release qualification.",
+      "rollback_route": "Revert candidate via existing managed delivery; no schema migration."
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "decl-r9-gate-streamline",
+      "g1": {
+        "necessity": "Repeated tier0 and report collection, shape-only blockers, environment failures and incomplete reviewer material waste time; duplicate wrapper red handling can mask execution failures."
+      },
+      "g2": {
+        "authority_owner": "Existing ci_gate, r9_commit, HostReviewAdmission and independent Host issuers.",
+        "relationship": "reuse",
+        "non_duplication": "No new signer, authorization, ledger, scheduler or risk downgrade. Remove duplicate execution and wrapper allowlist; retain existing authorization, security, full coverage and release checks."
+      },
+      "g3": {
+        "model_evidence": [
+          "Previous focused regression 117 PASS; exact Python collection 18011, 342 tier0, zero missing/overlap.",
+          "Real RBF snapshot includes four disputed file patches. This proves acquisition on the inspected current tree, not the historical model input."
+        ],
+        "recovery_or_reason": "Incomplete material refuses before reviewer spawn; invalid preflight refuses before test; nonzero gate propagates without wrapper override; no false CLEAN or release receipt."
+      },
+      "g4": {
+        "rollback": "Revert exact candidate and use existing managed deployment; prior trusted pins restored with prior code.",
+        "verification": [
+          "Focused negative and positive regressions; A.5 exact staged paths; independent reviewer; complete R9; managed delivery and actual environment acceptance."
+        ]
+      }
+    }
+  ]
+}

@@ -562,3 +562,25 @@ def test_ci_holder_parallel_slots_and_phases_under_readonly_seatbelt(tmp_path):
     finally:
         for proc in holders:
             _stop_holder(proc)
+
+def test_wrapper_never_overrides_failed_gate_with_legacy_registry(checkouts, tmp_path):
+    first, _ = checkouts
+    registry = first / "tests/guards/external_red_registry.json"
+    registry.parent.mkdir(parents=True)
+    registry.write_text('["tests/unit/test_sample.py::test_failure"]')
+    gate = first / "scripts/ci_gate.sh"
+    gate.write_text(
+        '#!/bin/bash\n'
+        'echo "═══ [5/5] tests"\n'
+        'echo "FAILED tests/unit/test_sample.py::test_failure"\n'
+        'exit 2\n'
+    )
+    _git(first, "add", "scripts/ci_gate.sh", "tests/guards/external_red_registry.json")
+    _git(first, "commit", "--only", "-qm", "fixture gate",
+         "scripts/ci_gate.sh", "tests/guards/external_red_registry.json")
+    head = _git(first, "rev-parse", "HEAD")
+    proc, output = _start(first, tmp_path, "failed")
+    assert proc.wait(timeout=20) == 2, output.read_text()
+    assert "R9 gate failed (exit=2)" in output.read_text()
+    assert _git(first, "rev-parse", "HEAD") == head
+    assert _git(first, "show", ":seed") == f"candidate-{first.name}"
