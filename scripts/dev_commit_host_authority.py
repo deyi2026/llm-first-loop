@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Frozen, independent Host authority for one-use LOCAL development commits.
+"""Frozen, independent Host authority for one-use LOCAL commits.
+
+R9 resume is separately activated and binds an explicit root-owned Owner
+attestation to the exact candidate and evidence digest. It never creates a
+full-test, merge, push or release qualification.
 
 Install root-owned outside the repository; execute with Python -I -S as the
 dedicated Host issuer UID. Never use the premerge or Task Lease signing key.
@@ -29,6 +33,7 @@ BASE = Path("/Library/Application Support/LFL-HostIssuer")
 HOST_UID = 462
 WEB_UID = 501
 DOMAIN = "lfl.dev_commit.grant.v1"
+RECOVERY_DOMAIN = "lfl.r9_resume.grant.v1"
 REPO = "deyi2026/llm-first-loop"
 SITE = Path("/Library/Application Support/LFL-DualAgent/runtime/site")
 HEX40 = re.compile(r"[0-9a-f]{40}\Z")
@@ -133,7 +138,8 @@ def _git(root: Path, *args: str) -> str:
 
 
 def _verified_protected_tree_unchanged(
-    *, base: str, candidate: str, git_cmd: list[str], env: dict[str, str]
+    *, base: str, candidate: str, git_cmd: list[str], env: dict[str, str],
+    recovery_paths: list[str] | None = None,
 ) -> None:
     """Compare protected Git entries using hash-verified object bytes.
 
@@ -221,11 +227,45 @@ def _verified_protected_tree_unchanged(
             tree_oid = oid
         return None
 
+    if recovery_paths is not None:
+        # The resume authority is narrower than ordinary development: the
+        # staged tree must be a single delta from current main. Derive its
+        # changed paths from hash-verified trees, not owner-controlled diff
+        # output. Verify both sides of every changed blob/subtree.
+        def changed(before: str | None, after: str | None, prefix: str = "") -> set[str]:
+            if before == after:
+                return set()
+            old = {e[0]: e for e in entries(before)} if before else {}
+            new = {e[0]: e for e in entries(after)} if after else {}
+            result: set[str] = set()
+            for name in old.keys() | new.keys():
+                left, right = old.get(name), new.get(name)
+                if left == right:
+                    continue
+                path = prefix + name
+                left_tree = left is not None and left[1] in ("40000", "040000")
+                right_tree = right is not None and right[1] in ("40000", "040000")
+                if left_tree or right_tree:
+                    result |= changed(left[2] if left_tree and left else None,
+                                      right[2] if right_tree and right else None,
+                                      path + "/")
+                if (left is not None and not left_tree) or (right is not None and not right_tree):
+                    result.add(path)
+                    if not left_tree:
+                        verify_subtree(left)
+                    if not right_tree:
+                        verify_subtree(right)
+            return result
+        require(changed(base_tree, candidate) == set(recovery_paths),
+                "host_r9_resume_paths_mismatch")
+
     for protected in DENIED_PREFIXES:
         old_entry = entry_at(base_tree, protected)
         new_entry = entry_at(candidate, protected)
-        require(old_entry == new_entry,
-                "protected_change_requires_full_r9")
+        if recovery_paths is None:
+            require(old_entry == new_entry, "protected_change_requires_full_r9")
+        else:
+            verify_subtree(new_entry)
         # Identical tree OIDs are not enough: an owner can replace a loose
         # subtree or blob under its old filename. Verify the full protected
         # object closure, not only the root/ancestor trees.
@@ -233,7 +273,8 @@ def _verified_protected_tree_unchanged(
 
 
 def _staged_tree_readonly(root: Path, *, owner_uid: int,
-                          base: str | None = None) -> tuple[str, list[str]]:
+                          base: str | None = None,
+                          recovery: bool = False) -> tuple[str, list[str]]:
     """Derive staged paths and tree from one Host-private index snapshot.
 
     `git write-tree` creates `.git/index.lock` even for a read-only inspection.
@@ -347,6 +388,7 @@ def _staged_tree_readonly(root: Path, *, owner_uid: int,
                 # insufficient: Git accepts a replaced loose object by name.
                 _verified_protected_tree_unchanged(
                     base=base, candidate=tree, git_cmd=git_cmd, env=env,
+                    recovery_paths=paths if recovery else None,
                 )
             after = os.fstat(fd)
             current = os.stat(index, follow_symlinks=False)
@@ -396,11 +438,15 @@ def _latest_lane_rows(raw: bytes) -> list[dict[str, Any]]:
 
 
 def inspect_repo(root: Path, *, goal: str, req: str, base: str,
-                 message_sha256: str, owner_uid: int = WEB_UID) -> dict[str, Any]:
+                 message_sha256: str, owner_uid: int = WEB_UID,
+                 recovery_evidence_sha256: str | None = None) -> dict[str, Any]:
     """Re-derive context from Git and the independent Lane ledger."""
     require(bool(GOAL_ID.fullmatch(goal)) and bool(REQ_ID.fullmatch(req))
             and bool(HEX40.fullmatch(base))
             and bool(HEX64.fullmatch(message_sha256)), "commit_request_invalid")
+    recovery = recovery_evidence_sha256 is not None
+    require(not recovery or bool(HEX64.fullmatch(recovery_evidence_sha256 or "")),
+            "r9_resume_evidence_digest_invalid")
     root = root.resolve(strict=True)
     st = root.lstat()
     require(stat.S_ISDIR(st.st_mode) and st.st_uid == owner_uid,
@@ -422,10 +468,14 @@ def inspect_repo(root: Path, *, goal: str, req: str, base: str,
     require(not _git(root, "diff", "--name-only")
             and not _git(root, "ls-files", "--others", "--exclude-standard"),
             "worktree_not_staged_clean")
-    tree, paths = _staged_tree_readonly(root, owner_uid=owner_uid, base=base)
-    require(bool(paths) and not any(
+    require(not recovery or head == base, "r9_resume_requires_exact_main_parent")
+    if recovery:
+        tree, paths = _staged_tree_readonly(root, owner_uid=owner_uid, base=base, recovery=True)
+    else:
+        tree, paths = _staged_tree_readonly(root, owner_uid=owner_uid, base=base)
+    require(bool(paths) and (recovery or not any(
         _protected_path(path) for path in paths
-    ), "protected_change_requires_full_r9")
+    )), "protected_change_requires_full_r9")
     require(_git(root, "symbolic-ref", "--short", "HEAD") == branch
             and _git(root, "rev-parse", "HEAD") == head
             and _git(root, "rev-parse", "refs/heads/main") == base
@@ -441,12 +491,13 @@ def inspect_repo(root: Path, *, goal: str, req: str, base: str,
         row for row in lanes
         if row.get("goal_id") == goal and row.get("branch") == branch
         and row.get("worktree") == str(root)
-        and row.get("status") in ("open", "active")
+        and row.get("status") in (("verifying",) if recovery else ("open", "active"))
     ]
     require(len(mine) == 1, "lane_identity_missing_or_ambiguous")
     lane = mine[0]
     require(lane.get("base_main_sha") == base
-            and set(paths) <= set(lane.get("paths") or []),
+            and (set(paths) == set(lane.get("paths") or []) and lane.get("head_sha") == head
+                 if recovery else set(paths) <= set(lane.get("paths") or [])),
             "lane_scope_or_base_changed")
     for row in lanes:
         if row.get("lane_id") == lane.get("lane_id") or row.get("status") not in ("open", "active", "verifying", "merging"):
@@ -454,6 +505,7 @@ def inspect_repo(root: Path, *, goal: str, req: str, base: str,
         require(not set(paths) & set(row.get("paths") or []),
                 "cross_lane_path_conflict")
     return {
+        **({"r9_evidence_sha256": recovery_evidence_sha256} if recovery else {}),
         "repo": REPO, "worktree": str(root), "branch": branch,
         "head": head, "tree": tree, "base": base,
         "goal": goal, "req": req, "lane_id": lane["lane_id"],
@@ -527,7 +579,19 @@ def _ledger_transaction(path: Path, event: dict[str, Any], *,
 def issue_grant(*, approval: dict[str, Any], context: dict[str, Any],
                 private_pem: bytes, ledger: Path, receipts: Path,
                 now: float, ledger_owner: int = HOST_UID) -> dict[str, Any]:
-    require(approval.get("schema") == "lfl.dev_commit.approval.v1"
+    recovery = "r9_evidence_sha256" in context
+    if recovery:
+        evidence_sha = context["r9_evidence_sha256"]
+        evidence = approval.get("evidence")
+        require(isinstance(evidence_sha, str) and bool(HEX64.fullmatch(evidence_sha))
+                and isinstance(evidence, dict)
+                and set(evidence) == {"sha256", "owner_verified", "release_qualified"}
+                and evidence.get("sha256") == evidence_sha
+                and evidence.get("owner_verified") is True
+                and evidence.get("release_qualified") is False,
+                "r9_resume_owner_evidence_attestation_required")
+    schema = "lfl.r9_resume.approval.v1" if recovery else "lfl.dev_commit.approval.v1"
+    require(approval.get("schema") == schema
             and type(approval.get("context")) is dict
             and approval["context"] == context
             and type(approval.get("expires_at")) in (float, int)
@@ -538,7 +602,7 @@ def issue_grant(*, approval: dict[str, Any], context: dict[str, Any],
             "approval_id_invalid")
     assert isinstance(grant_id, str)
     payload = {
-        "domain": DOMAIN, "grant_id": grant_id, "context": context,
+        "domain": RECOVERY_DOMAIN if recovery else DOMAIN, "grant_id": grant_id, "context": context,
         "issued_at": now, "expires_at": min(approval["expires_at"], now + 300),
     }
     envelope = _sign(payload, private_pem)
@@ -564,7 +628,8 @@ def consume_grant(*, grant_id: str, context: dict[str, Any],
                   ledger_owner: int = HOST_UID) -> dict[str, Any]:
     require(bool(GRANT_ID.fullmatch(grant_id)), "grant_id_invalid")
     payload = _verify(envelope, public_pem)
-    require(payload.get("domain") == DOMAIN
+    recovery = "r9_evidence_sha256" in context
+    require(payload.get("domain") == (RECOVERY_DOMAIN if recovery else DOMAIN)
             and payload.get("grant_id") == grant_id
             and payload.get("context") == context
             and type(payload.get("issued_at")) in (float, int)
@@ -572,37 +637,44 @@ def consume_grant(*, grant_id: str, context: dict[str, Any],
             and payload["issued_at"] <= now < payload["expires_at"]
             and payload["expires_at"] - payload["issued_at"] <= 300,
             "dev_grant_context_or_expiry_invalid")
-    require(
-        receipt.get("schema") == "lfl.dev_gate.v1"
-        and receipt.get("status") == "PASS"
-        and receipt.get("release_qualified") is False
-        and receipt.get("goal_id") == context["goal"]
-        and receipt.get("req_id") == context["req"]
-        and receipt.get("base") == context["base"]
-        and receipt.get("head") == context["head"]
-        and receipt.get("staged_tree") == context["tree"]
-        and not receipt.get("blockers")
-        and bool(receipt.get("selected_tests"))
-        and bool(HEX64.fullmatch(str(receipt.get("input_fingerprint") or "")))
-        and type(receipt.get("completed_at")) in (float, int)
-        and 0 <= now - receipt["completed_at"] <= 120
-        and bool(receipt.get("checks"))
-        and all(
-            type(c) is dict and c.get("exit_code") == 0
-            and type(c.get("argv")) is list
-            for c in receipt["checks"]
+    if recovery:
+        require(receipt == {"schema": "lfl.r9_resume.v1",
+                            "evidence_sha256": context["r9_evidence_sha256"],
+                            "release_qualified": False}
+                and receipt.get("release_qualified") is False,
+                "r9_resume_evidence_receipt_mismatch")
+    else:
+        require(
+            receipt.get("schema") == "lfl.dev_gate.v1"
+            and receipt.get("status") == "PASS"
+            and receipt.get("release_qualified") is False
+            and receipt.get("goal_id") == context["goal"]
+            and receipt.get("req_id") == context["req"]
+            and receipt.get("base") == context["base"]
+            and receipt.get("head") == context["head"]
+            and receipt.get("staged_tree") == context["tree"]
+            and not receipt.get("blockers")
+            and bool(receipt.get("selected_tests"))
+            and bool(HEX64.fullmatch(str(receipt.get("input_fingerprint") or "")))
+            and type(receipt.get("completed_at")) in (float, int)
+            and 0 <= now - receipt["completed_at"] <= 120
+            and bool(receipt.get("checks"))
+            and all(
+                type(c) is dict and c.get("exit_code") == 0
+                and type(c.get("argv")) is list
+                for c in receipt["checks"]
+            )
+            and {"pytest", *(
+                ("ruff", "pyright")
+                if any(str(path).endswith(".py") for path in context["paths"])
+                else ()
+            )} <= {
+                str(check["argv"][1])
+                for check in receipt["checks"]
+                if len(check["argv"]) >= 2 and check["argv"][0] == "-m"
+            },
+            "dev_test_receipt_invalid",
         )
-        and {"pytest", *(
-            ("ruff", "pyright")
-            if any(str(path).endswith(".py") for path in context["paths"])
-            else ()
-        )} <= {
-            str(check["argv"][1])
-            for check in receipt["checks"]
-            if len(check["argv"]) >= 2 and check["argv"][0] == "-m"
-        },
-        "dev_test_receipt_invalid",
-    )
     digest = hashlib.sha256(canonical(envelope)).hexdigest()
     _ledger_transaction(ledger, {
         "event": "consumed", "grant_id": grant_id, "approval_id": grant_id,
@@ -610,6 +682,7 @@ def consume_grant(*, grant_id: str, context: dict[str, Any],
     }, grant_id=grant_id, approval_id=grant_id, expected_digest=digest,
        ledger_owner=ledger_owner)
     return {"decision": "CONSUMED", "grant_id": grant_id, "tree": context["tree"],
+            **({"evidence_sha256": context["r9_evidence_sha256"]} if recovery else {}),
             "release_qualified": False}
 
 
@@ -640,6 +713,7 @@ def main() -> int:
     parser.add_argument("--message-sha256")
     parser.add_argument("--approval-id")
     parser.add_argument("--grant-id")
+    parser.add_argument("--recovery-evidence-sha256")
     args = parser.parse_args()
     try:
         _require_installed()
@@ -668,15 +742,19 @@ def main() -> int:
         context = inspect_repo(
             args.worktree, goal=args.goal, req=args.req, base=args.base,
             message_sha256=args.message_sha256,
+            recovery_evidence_sha256=args.recovery_evidence_sha256,
         )
         if args.mode == "inspect":
             print(json.dumps({"decision": "INSPECT_ONLY", "context": context,
                               "release_qualified": False}, sort_keys=True))
             return 0
-        config = json_object(secure_file(BASE / "config" / "dev-commit-enabled.json", 0))
-        require(config == {"schema": "lfl.dev_commit.activation.v1", "enabled": True,
+        recovery = args.recovery_evidence_sha256 is not None
+        config_name = "r9-resume-enabled.json" if recovery else "dev-commit-enabled.json"
+        config_schema = "lfl.r9_resume.activation.v1" if recovery else "lfl.dev_commit.activation.v1"
+        config = json_object(secure_file(BASE / "config" / config_name, 0))
+        require(config == {"schema": config_schema, "enabled": True,
                            "host_uid": HOST_UID, "repo": REPO},
-                "dev_commit_not_activated")
+                "r9_resume_not_activated" if recovery else "dev_commit_not_activated")
         if args.mode == "issue":
             require(bool(args.approval_id) and bool(GRANT_ID.fullmatch(args.approval_id)),
                     "approval_id_invalid")
