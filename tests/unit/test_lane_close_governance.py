@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import subprocess
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -97,26 +98,81 @@ def test_close_if_live_reports_missing_lane(tmp_path: Path) -> None:
 # ---- 2. queue done 顺手收敛 lane --------------------------------------------
 
 
-def test_queue_confirm_done_autocloses_lane(tmp_path: Path) -> None:
+def _merged_candidate(tmp_path: Path):
+    from llm_loop.introspection.merge_queue import MergeQueueStore
+
     audit = tmp_path / "audit"
     audit.mkdir()
-    host = _Host(audit)
-    lane = _mk_lane(audit)
-    LaneStore(str(audit)).update(lane["lane_id"], expected_version=1, status="verifying")
-    _write_queue_row(audit, lane, status="merging")
+    repo = tmp_path / "repo"
+    repo.mkdir()
 
-    result = run_lane_queue_confirm(None, host, {
-        "action": "done",
-        "lane_id": lane["lane_id"],
-        "expected_version": 1,
-        "merge_commit": "f" * 40,
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+    git("init", "-q", "-b", "main")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.invalid")
+    git("commit", "--allow-empty", "-qm", "base")
+    base = git("rev-parse", "HEAD")
+    git("switch", "-qc", "feat/probe")
+    (repo / "candidate.txt").write_text("candidate")
+    git("add", "candidate.txt")
+    git("commit", "-qm", "candidate")
+    head = git("rev-parse", "HEAD")
+    git("update-ref", "refs/heads/main", head, base)
+    lanes = LaneStore(str(audit))
+    lane = lanes.create(branch="feat/probe", worktree=str(repo), base_main_sha=base,
+                        goal_id="GOAL-TEST", owner_session_id="sess-A", lane_role="sub",
+                        paths=["candidate.txt"], contract_changes=[], priority="normal")
+    row = lanes.update(lane.lane_id, expected_version=1, status="verifying", head_sha=head)
+    queue = MergeQueueStore(str(audit), repo_root=str(repo))
+    entry = queue.enqueue(lane_id=lane.lane_id, lane_record=row)
+    entry["status"] = "merging"
+    (audit / "merge_queue.jsonl").write_text(json.dumps(entry) + "\n")
+    host = _Host(audit)
+    host.repo_root = str(repo)
+    return host, lanes, row, entry, repo
+
+
+def _done(host, lane, entry, merge_commit):
+    return run_lane_queue_confirm(None, host, {
+        "action": "done", "lane_id": lane["lane_id"],
+        "expected_version": entry["version"], "merge_commit": merge_commit,
     })
+
+
+def test_queue_confirm_done_autocloses_lane(tmp_path: Path) -> None:
+    host, lanes, lane, entry, _ = _merged_candidate(tmp_path)
+    result = _done(host, lane, entry, lane["head_sha"])
     assert result.status.value == "success", result.content
     assert "lane 已自动落终态" in result.content
+    row = lanes.get(lane["lane_id"])
+    assert row["status"] == "merged"
+    assert entry["queue_id"] in row["close_reason"]
 
-    row = LaneStore(str(audit)).get(lane["lane_id"])
-    assert row is not None and row["status"] == "merged"
-    assert "mq-test-1" in str(row.get("close_reason") or "")
+
+def test_old_queue_does_not_close_resumed_lane(tmp_path: Path) -> None:
+    host, lanes, lane, entry, _ = _merged_candidate(tmp_path)
+    resumed = lanes.update(lane["lane_id"], expected_version=lane["version"], status="active")
+    result = _done(host, lane, entry, lane["head_sha"])
+    assert result.status.value == "success"
+    assert lanes.get(lane["lane_id"]) == resumed
+
+
+def test_done_without_real_merge_does_not_close_lane(tmp_path: Path) -> None:
+    host, lanes, lane, entry, _ = _merged_candidate(tmp_path)
+    result = _done(host, lane, entry, "f" * 40)
+    assert result.status.value == "success"
+    assert lanes.get(lane["lane_id"])["status"] == "verifying"
+
+
+def test_done_preserves_new_uncommitted_work(tmp_path: Path) -> None:
+    host, lanes, lane, entry, repo = _merged_candidate(tmp_path)
+    (repo / "new-work.txt").write_text("uncommitted")
+    result = _done(host, lane, entry, lane["head_sha"])
+    assert result.status.value == "success"
+    assert lanes.get(lane["lane_id"])["status"] == "verifying"
+    assert (repo / "new-work.txt").read_text() == "uncommitted"
 
 
 def test_queue_confirm_done_survives_missing_lane_ledger_entry(tmp_path: Path) -> None:
@@ -222,3 +278,21 @@ def test_close_by_owner_or_unowned_lane_not_gated(tmp_path: Path, monkeypatch) -
         "status": "merged", "reason": "属主本人收口",
     })
     assert r2.status.value == "success", r2.content
+
+
+def test_merge_autoclose_cas_never_retries(tmp_path, monkeypatch):
+    host, lanes, lane, entry, _ = _merged_candidate(tmp_path)
+    original = LaneStore.close
+    calls = []
+
+    def resume_then_close(self, lane_id, **kwargs):
+        calls.append(kwargs['expected_version'])
+        if len(calls) == 1:
+            self.update(lane_id, expected_version=lane['version'], status='active')
+        return original(self, lane_id, **kwargs)
+
+    monkeypatch.setattr(LaneStore, 'close', resume_then_close)
+    result = _done(host, lane, entry, lane['head_sha'])
+    assert result.status.value == 'success'
+    assert calls == [lane['version']]
+    assert lanes.get(lane['lane_id'])['status'] == 'active'

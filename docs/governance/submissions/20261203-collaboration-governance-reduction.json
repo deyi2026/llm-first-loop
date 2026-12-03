@@ -1,0 +1,80 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261203-collaboration-governance-reduction",
+  "summary": "Reduce collaboration overhead by reusing existing Lane, queue, Host and session identity authorities. Preserve isolated writes, actual merge serialization and review requirements; integrate the delegated guard fix without raising the function-size baseline.",
+  "components": [
+    {
+      "component_id": "existing-collaboration-governance",
+      "paths": [
+        "scripts/premerge_host_snapshot_issuer.py",
+        "src/llm_loop/core/lane_main_write_guard.py",
+        "src/llm_loop/introspection/goal_coordination.py",
+        "src/llm_loop/introspection/lane.py",
+        "src/llm_loop/introspection/merge_queue.py",
+        "src/llm_loop/introspection/tools_lane.py",
+        "src/llm_loop/introspection/tools_merge_queue.py"
+      ],
+      "control_machinery": true,
+      "declaration_id": "evidence-bound-reduction",
+      "owning_subsystem": "Existing LaneStore, MergeQueueStore, Host snapshot issuer, SessionStore and main write guard",
+      "disposition": "Parallelize read-only preflight, retain one actual merge slot, bind automatic Lane closure to exact candidate evidence and CAS, use durable deletion tombstones, project superseded failures as history, correct guard wrapper/fd classification and exact worktree evidence.",
+      "evidence": [
+        "Original queue had 53 historical failures and no actual pending merge after reconciliation.",
+        "Original guard delegation 204989905e81: 12 delegated behavior assertions failed on current baseline; two additional stale-worktree regressions failed before repair.",
+        "Existing isolated stage3 checks 113 targeted, 64 integration, 3 architecture passed; guard suite 194 passed, combined guard/architecture 246 passed with one deselected and two warnings, final affected guard subset 24 passed. Counts overlap."
+      ],
+      "verification_level": "Targeted regression and existing architecture gates; independent review, one full R9, Host approval and real deployment acceptance pending.",
+      "model_evidence_veto_recovery_exit": "Unknown liveness, dirty or unreadable worktree, changed Lane version, stale main or legacy slot evidence must not silently release protected resources. No bypass of Host or review. Independent Reviewer may veto delivery.",
+      "rollback_route": "Governed revert of this isolated candidate; retain old branch, backup, audit and all historical queue facts."
+    },
+    {
+      "component_id": "regressions-and-submission",
+      "paths": [
+        "docs/governance/submissions/20261203-collaboration-governance-reduction.json",
+        "tests/unit/test_collaboration_governance_reduction.py",
+        "tests/unit/test_lane_close_governance.py",
+        "tests/unit/test_lane_main_write_guard.py",
+        "tests/unit/test_lane_reap.py",
+        "tests/unit/test_merge_queue.py",
+        "tests/unit/test_premerge_host_snapshot_issuer.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "Existing tests and A.5 submission gate",
+      "disposition": "Add targeted regressions for exact cleanup, 1/4/8 parallel preflight, slot exclusivity, old queue projection, Host snapshot and main write guard; preserve existing baseline and tests.",
+      "evidence": [
+        "Original handoff patch and receipt retained outside candidate; existing update-ref tests retained.",
+        "No new coordinator Agent, scheduler, or lifecycle ledger."
+      ],
+      "verification_level": "Exact path coverage, focused tests and final complete R9.",
+      "model_evidence_veto_recovery_exit": "Tests use isolated fixtures; real Mac/Deepin acceptance still required.",
+      "rollback_route": "Revert with candidate."
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "evidence-bound-reduction",
+      "g1": {
+        "necessity": "Historical state and read-only preflight were unnecessarily occupying shared governance resources; stale candidate evidence could close a resumed Lane, and opaque wrapper handling falsely classified read-only commands."
+      },
+      "g2": {
+        "authority_owner": "LaneStore CAS owns Lane lifecycle; MergeQueueStore owns merge slot; Host remains merge authority; SessionStore owns durable identity; existing main guard owns command classification.",
+        "relationship": "reuse",
+        "non_duplication": "No second coordination system, lifecycle ledger, reviewer or approval authority."
+      },
+      "g3": {
+        "model_evidence": [
+          "Review candidate identity, CAS, concurrent preflight and legacy slot compatibility, actual merge authorization, dirty and unknown worktree behavior, wrapper safety, and historical projection.",
+          "Prior tests are evidence, not independent PASS or production acceptance."
+        ],
+        "recovery_or_reason": "Fail closed on missing proof; preserve original worktrees and historical evidence; no automatic deletion or stale-evidence retry."
+      },
+      "g4": {
+        "rollback": "Governed revert; retain old candidate and audit facts; validate active queue and Host snapshot compatibility before service cutover.",
+        "verification": [
+          "One independent Reviewer and one complete R9 on frozen candidate.",
+          "Host approval, managed integration, necessary deployment, and real 1/4/8 parallel acceptance."
+        ]
+      }
+    }
+  ]
+}

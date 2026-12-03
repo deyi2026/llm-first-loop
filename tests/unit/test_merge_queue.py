@@ -113,30 +113,41 @@ def _enqueue(
     )
 
 
-def test_preflight_serialized_second_rejected(store: MergeQueueStore, repo: Path) -> None:
+def test_preflight_parallel_but_merge_serialized(store: MergeQueueStore, repo: Path) -> None:
     head = _head(repo)
     a = _enqueue(store, "lane-a", head=head, base=head, paths=["src/a.py"], verify_ref="vr-a")
-    _enqueue(store, "lane-b", head=head, base=head, paths=["src/b.py"], verify_ref="vr-b")
-
+    b = _enqueue(store, "lane-b", head=head, base=head, paths=["src/b.py"], verify_ref="vr-b")
+    _write_receipt(store, "vr-a", "lane-a", head)
+    _write_receipt(store, "vr-b", "lane-b", head)
     first = store.request_preflight("lane-a", expected_version=a["version"])
-    assert first["ok"] is True
-    assert first["entry"]["status"] == "preflight"
+    second = store.request_preflight("lane-b", expected_version=b["version"])
+    assert first["ok"] and second["ok"]
+    assert store.slot_holder() is None
+    with pytest.raises(MergeQueueConstraintError):
+        store.complete_merged("lane-a", expected_version=first["entry"]["version"], merge_sha=head)
+    with pytest.raises(MergeQueueConstraintError, match="not_ready_for_confirm"):
+        store.enter_merging("lane-a", expected_version=first["entry"]["version"])
+    for lid, started in [("lane-a", first), ("lane-b", second)]:
+        assert store.run_preflight(lid, expected_version=started["entry"]["version"])["verdict"] == "pass"
+    first = store.request_merge("lane-a", expected_version=store.get("lane-a")["version"])
+    assert first["ok"] and store.slot_holder()["lane_id"] == "lane-a"
+    second = store.request_merge("lane-b", expected_version=store.get("lane-b")["version"])
+    assert not second["ok"] and second["reason_code"] == "merge_slot_busy"
+    assert store.get("lane-b")["status"] == "ready_for_confirm"
+    store.abort("lane-a", expected_version=first["entry"]["version"], reason="test release")
+    assert store.request_merge("lane-b", expected_version=store.get("lane-b")["version"])["ok"]
 
-    second = store.request_preflight("lane-b", expected_version=1)
-    assert second["ok"] is False
-    assert second["reason_code"] == "merge_slot_busy"
-    assert second["holder"]["lane_id"] == "lane-a"
-    # 被拒方保持在 queued，不降级、不删除
-    assert store.get("lane-b")["status"] == "queued"
-    # slot 持有者跨进程可见（由 state 文件推导，非内存）
-    assert store.slot_holder()["lane_id"] == "lane-a"
 
-    # 释放路径: 持有者 abort 后，第二位可进入
-    holder = store.get("lane-a")
-    store.abort("lane-a", expected_version=holder["version"], reason="人工撤回")
-    retry = store.request_preflight("lane-b", expected_version=1)
-    assert retry["ok"] is True
-    assert store.slot_holder()["lane_id"] == "lane-b"
+def test_parallel_preflight_requires_fresh_main_at_confirm(store: MergeQueueStore, repo: Path) -> None:
+    head = _head(repo)
+    a = _enqueue(store, "lane-a", head=head, base=head, paths=["src/a.py"], verify_ref="vr-a")
+    _write_receipt(store, "vr-a", "lane-a", head)
+    started = store.request_preflight("lane-a", expected_version=a["version"])
+    assert store.run_preflight("lane-a", expected_version=started["entry"]["version"])["verdict"] == "pass"
+    _advance_main(repo, "new.md", "changed main")
+    result = store.request_merge("lane-a", expected_version=store.get("lane-a")["version"])
+    assert not result["ok"] and result["reason_code"] == "preflight_baseline_changed"
+    assert store.slot_holder() is None
 
 
 def test_main_advance_marks_queued_stale_and_keeps(store: MergeQueueStore, repo: Path) -> None:
@@ -343,7 +354,7 @@ def test_preflight_pass_releases_slot_for_next_lane(
     # 后续 lane 立刻可进机检，无需先 abort 掉前一个全过项
     second = store.request_preflight("lane-b", expected_version=b["version"])
     assert second["ok"] is True
-    assert store.slot_holder()["lane_id"] == "lane-b"
+    assert store.slot_holder() is None
 
 
 def test_request_merge_and_mark_merged_cycle(
@@ -613,3 +624,66 @@ def test_preflight_unparsable_lane_row_fails_closed(
     result = store.run_preflight("lane-b", expected_version=2)
     assert result["verdict"] == "fail"
     assert result["reason_codes"] == ["paths_overlap"]
+
+
+def test_partial_corrupt_lane_ledger_cannot_exempt_overlap(store: MergeQueueStore, repo: Path) -> None:
+    head = _head(repo)
+    _enqueue(store, "lane-old", head=head, base=head, paths=["a.py"], verify_ref="old")
+    _write_receipt(store, "vr-new", "lane-new", head)
+    _enqueue(store, "lane-new", head=head, base=head, paths=["a.py"], verify_ref="vr-new")
+    _write_lane_row(store, "lane-old", "closed")
+    with (Path(store.receipts_path).parent / "lanes.jsonl").open("a") as fh:
+        fh.write("not-json\n")
+    store.request_preflight("lane-new", expected_version=1)
+    assert store.run_preflight("lane-new", expected_version=2)["reason_codes"] == ["paths_overlap"]
+
+
+@pytest.mark.parametrize("count", [1, 4, 8])
+def test_independent_preflights_run_concurrently(store: MergeQueueStore, repo: Path, count: int) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    head = _head(repo)
+    ids = [f"lane-{i}" for i in range(count)]
+    for lid in ids:
+        _write_receipt(store, "vr-" + lid, lid, head)
+        _enqueue(store, lid, head=head, base=head, paths=[lid + ".py"], verify_ref="vr-" + lid)
+    def check(lid):
+        start = store.request_preflight(lid, expected_version=1)
+        assert start["ok"]
+        return store.run_preflight(lid, expected_version=start["entry"]["version"])
+    with ThreadPoolExecutor(max_workers=count) as pool:
+        results = list(pool.map(check, ids))
+    assert all(r["verdict"] == "pass" for r in results)
+    assert store.slot_holder() is None
+    def confirm(lid):
+        return store.request_merge(lid, expected_version=store.get(lid)["version"])
+    with ThreadPoolExecutor(max_workers=count) as pool:
+        confirmations = list(pool.map(confirm, ids))
+    assert sum(r["ok"] for r in confirmations) == 1
+    assert all(r["ok"] or r["reason_code"] == "merge_slot_busy" for r in confirmations)
+
+
+def test_legacy_preflight_slot_is_not_silently_released(store: MergeQueueStore, repo: Path) -> None:
+    head = _head(repo)
+    a = _enqueue(store, "lane-a", head=head, base=head, paths=["a.py"], verify_ref="vr-a")
+    _write_receipt(store, "vr-a", "lane-a", head)
+    started = store.request_preflight("lane-a", expected_version=a["version"])
+    assert store.run_preflight("lane-a", expected_version=started["entry"]["version"])["verdict"] == "pass"
+    _enqueue(store, "lane-b", head=head, base=head, paths=["b.py"], verify_ref="vr-b")
+    path = Path(store.receipts_path).parent / "merge_queue.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    rows[-1].update(status="preflight", slot_acquired_at=system_local_now().isoformat())
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    assert store.slot_holder()["lane_id"] == "lane-b"
+    assert store.request_merge("lane-a", expected_version=store.get("lane-a")["version"])["reason_code"] == "merge_slot_busy"
+
+
+def test_queue_lock_failure_never_writes(store, repo, monkeypatch):
+    import fcntl
+
+    def unavailable(*args):
+        raise OSError('lock unavailable')
+
+    monkeypatch.setattr(fcntl, 'flock', unavailable)
+    with pytest.raises(OSError):
+        store.enqueue(lane_id='lane-lock', branch='feat/lock', head_sha=_head(repo), base_main_sha=_head(repo))
+    assert store.list(include_terminal=True) == []

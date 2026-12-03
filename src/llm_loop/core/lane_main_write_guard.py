@@ -144,6 +144,27 @@
   ``;;``/``esac`` 仅命令位识别（数据词 ``echo ";;"`` 不参与状态机），单行
   case 的 esac 漏识别只会延续降级（过拦方向）。
 
+2026-11-25（EVO-20261125-dd29a9e1，人工批准 2026-11-25 15:47；本机探针实测，
+修前/修后对照见 ``tests/unit/test_lane_main_write_guard.py`` 的 EVO-dd29a9e1 分组）：
+- **wrapper 载荷扫描豁免 fd 重定向算子**：命令位 wrapper 类词（``timeout``/
+  ``env``/``nohup``…，``_CMD_POS_CWD_UNKNOWABLE``）之后用 ``[\\s&;|]`` 扫描引号
+  折叠的不透明载荷，但 fd 重定向算子 ``2>&1``（及 ``2>&2``、``&>``、
+  「算子+目标词」粘合形 ``&>log``）经 shlex 标点合并后是含 ``&`` 的单 token，
+  同样命中——``timeout 20 git rev-parse HEAD 2>&1``、``timeout 25 gh pr view
+  123 … 2>&1`` 这类只读命令被判成保守哨兵（回执误报「命令含 git commit
+  目标 main」）；``nohup git push origin main 2>&1`` 这类 push 也被报成 commit
+  哨兵。现扫描跳过「重定向算子前缀 + 不含段界标点/空白的目标词」token（算子
+  不可能携带 git 动词）：其后真实出现的 ``git`` 仍由主循环识别、cwd 未知按
+  main 判——拦截面不变，判定回到与不带前缀/重定向时一致；含空白的不透明载荷
+  （``sh -c 'cd x && git commit'``）与命令替换仍是哨兵。已知残留（保守方向，
+  本批未改）：fd 重定向算子落在**命令位**（``a; 2>&1 git commit``）仍按命令位
+  不透明词哨兵处理。
+- **拒绝回执三档如实表述**：``check_git_main_write`` 的 commit 拒绝明细区分
+  「确定命中写动词（目标已解析为 main）」/「动词已解析但目标仓库不可解析
+  （保守按 main）」/「未解析出动词的保守哨兵」；哨兵档给出原因码与触发片段，
+  回执另附 ``judgment``/``sentinel_code``/``trigger`` 字段。``reason``/
+  ``reason_code``/``operation`` 保持不变（既有消费方与断言零改动）。
+
 无法判定（无 audit_dir / 无法解析分支 / 读账本失败 / 无法证明闲置可回收）→
 放行或按 live 计，不把"无法判定"伪造成"无冲突"（fail-open，与命令闸的错误处理
 一致：拒绝必须基于已证事实）。
@@ -165,7 +186,7 @@ import shlex
 import subprocess
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 _MAIN_BRANCHES = frozenset({"main", "master"})
 _LANE_ACTIVE = frozenset({"open", "active", "verifying", "merging"})
@@ -188,6 +209,13 @@ CLOSING_BLOCK_MAX_S = 30 * 60.0
 # （review subagent_cde453f77b91 P1-3）。`>|`/`2>|`（clobber 重定向）
 # 同理（review subagent_f8b3178c6f57 P1-3）。
 _FD_REDIRECT_RE = re.compile(r"^(?:[0-9]*[<>]{1,2}&?[0-9]*|&(?:>>|>)|[0-9]*>[|]|<{3})$")
+# fd 重定向「算子前缀」（EVO-20261125-dd29a9e1）：算子集与 _FD_REDIRECT_RE
+# 同形但不锚定结尾——识别「算子 + 目标词」粘合 token（shlex 把 `&>log` 读成
+# 单 token）。算子及其目标词是重定向数据（文件名/fd 号），不可能是命令；目标词
+# 含段界标点/空白的（引号折叠或转义产物）不在此列，见 _is_fd_redirect_token。
+_FD_REDIRECT_PREFIX_RE = re.compile(
+    r"^(?:[0-9]*[<>]{1,2}&?[0-9]*|&(?:>>|>)|[0-9]*>[|]|<{3})"
+)
 # 操作数边界 token 集：cd 落点判定与 git refs 切片共用（含 here-string
 # `<<<`，review subagent_02c9e0493bb0 P1-2——`[<>]{1,2}` 匹配不了三个 `<`）；
 # `;;` 为 case 分支结束符（cd3f526623bf 轮补充：refs 不再吞 `;;`/`esac`，
@@ -216,17 +244,69 @@ _PUSH_FLAGS_WITH_VALUE = frozenset(
 )
 
 
-def _git_verbs(
-    command: str, workdir: str | None = None
-) -> list[tuple[str, list[str], str | None]]:
-    """抽出 ``(verb, refspec_tokens, 目标仓库路径)``；动词识别 commit/push/update-ref。
+class _Sentinel(NamedTuple):
+    """保守哨兵的可观测说明（EVO-20261125-dd29a9e1）。
 
-    ``-C`` 按 git 语义**顺序链式**解析（后段相对前段）；无法解析时返回哨兵
-    ``""``（调用方按"目标仓库不明"保守当 main 处理，不静默放行）。
-    EVO-20261119-0fa86cab：token 化启用 ``punctuation_chars``（``;``/``&&``/``|``
-    独立成 token，粘写不再逃过动词识别），并跟踪 shell 层段首 ``cd`` 链——
-    无重定向的动词以 cd 链落点为判定 cwd（无 cd 段时仍为 workdir 参数，历史
-    行为不变）；``|``/``&``/``||`` 子壳/异步语义按未知（""）fail-closed。
+    ``code``：原因码（文案见 ``_SENTINEL_REASONS``）；``fragment``：触发片段
+    （原文限长截断，仅用于拒绝回执——命令文本是调用方自己提交的，回显到
+    回执不引入新信息）。
+    """
+
+    code: str
+    fragment: str
+
+
+class _Parsed(NamedTuple):
+    """``_parse_git_verbs`` 结果：动词列表 + 保守哨兵说明（无哨兵为 None）。"""
+
+    verbs: list[tuple[str, list[str], str | None]]
+    sentinel: _Sentinel | None = None  # 无哨兵时可省略（正常解析 ``_Parsed(out)``）
+
+
+def _sentinel(
+    code: str, fragment: str, evidence: list[_Sentinel] | None
+) -> list[tuple[str, list[str], str | None]]:
+    """保守哨兵：动词形与「目标仓库不明的真实 commit」同形（调用方按 main 判）。"""
+    if evidence is not None:
+        evidence.append(_Sentinel(code, fragment))
+    return [("commit", [], "")]
+
+
+# 触发片段窗口（回执可读性；不参与判定）。
+_SENTINEL_FRAGMENT_MAX = 80
+_SENTINEL_FRAGMENT_LEAD = 24
+
+
+def _sentinel_fragment(text: str, around: str | None = None) -> str:
+    """触发片段：折叠空白、限长；给 ``around`` 时以其首次出现处为中心取窗口
+    （命令替换跨 token，单报首个 token 会截在空白处）。窗口非自起首时前缀 ``…``。"""
+    start = 0
+    if around:
+        hit = text.find(around)
+        if hit > 0:
+            start = max(0, hit - _SENTINEL_FRAGMENT_LEAD)
+    flat = " ".join(text[start:].split())
+    lead = "…" if start > 0 else ""
+    room = _SENTINEL_FRAGMENT_MAX - len(lead)
+    if len(flat) > room:
+        return lead + flat[: room - 1] + "…"
+    return lead + flat
+
+
+def _parse_git_verbs(command: str, workdir: str | None = None) -> _Parsed:
+    """Collect diagnostic evidence without changing the legacy verb projection."""
+    evidence: list[_Sentinel] = []
+    verbs = _git_verbs(command, workdir, _sentinel_out=evidence)
+    return _Parsed(verbs, evidence[0] if evidence else None)
+
+
+def _git_verbs(
+    command: str, workdir: str | None = None, *, _sentinel_out: list[_Sentinel] | None = None
+) -> list[tuple[str, list[str], str | None]]:
+    """Extract commit/push/update-ref verbs; opaque input remains a conservative sentinel.
+
+    Optional per-call diagnostic sink is used only by _parse_git_verbs; the legacy
+    list result and all existing callers remain unchanged. Cwd resolution is conservative.
     """
     try:
         from llm_loop.core.command_scope_guard import _strip_heredocs
@@ -236,7 +316,7 @@ def _git_verbs(
             # 剥离后为空（如引号未闭合被判"跨行延续到命令末尾"）：命令的真实
             # 执行形态不可解析（bash 对未闭合引号是语法错误、不执行任何命令）
             # → 保守哨兵，不盲放行（ecc9877d2e93 P2-3 真实机制）。
-            return [("commit", [], "")]
+            return _sentinel("unparsable_command", _sentinel_fragment(command), _sentinel_out)
         text = stripped
     except Exception:  # noqa: BLE001 — 剥离失败不阻断（按原串保守解析）
         text = command
@@ -254,7 +334,7 @@ def _git_verbs(
                 # 词中未加引号 #（review subagent_89ba9fb91a5f P2-1 实测升级）：
                 # shlex 截断整行余部致 git 动词对判定不可见（fail-open）→
                 # 保守哨兵，与词法失败同级。
-                return [("commit", [], "")]
+                return _sentinel("midword_hash", _sentinel_fragment(_line), _sentinel_out)
             if _li and tokens:
                 tokens.append(";")
             _tok_start = len(tokens)
@@ -285,7 +365,7 @@ def _git_verbs(
     except ValueError:
         # 词法失败（引号不配对等，bash 语法错误本就不执行任何命令）→ 保守哨兵：
         # 按 "" 目标上的 commit 判定（调用方当 main），不盲放行（ecc9877d2e93 P2-3）。
-        return [("commit", [], "")]
+        return _sentinel("lexer_error", _sentinel_fragment(command), _sentinel_out)
     # 数字 fd 重定向合并（18c9ecb809a5 P1-1）：`2>/dev/null` → ["2", ">", "/dev/null"]
     # → ["2>", "/dev/null"]，段边界判定不再把裸数字误当操作数。
     merged: list[str] = []
@@ -346,7 +426,7 @@ def _git_verbs(
     # 进程替换（review subagent_c50061b2c402 P0-1）：`<(`/`>(`（含 `2>(` fd 形）
     # 的子 shell 会真实执行且内部 cd/git 对判定不可见 → 同入哨兵（保守当 main）。
     if any("$(" in _tok or "`" in _tok or "<(" in _tok or ">(" in _tok for _tok in tokens):
-        return [("commit", [], "")]
+        return _sentinel("command_substitution", _subst_fragment(text, tokens), _sentinel_out)
     out: list[tuple[str, list[str], str | None]] = []
     # EVO-20261119-0fa86cab：shell 层 ``cd`` 链跟踪。None=未见 cd（沿用 workdir
     # 参数判定，行为与历史一致）；""=不可解析/子壳语义（调用方保守当 main）。
@@ -499,16 +579,15 @@ def _git_verbs(
             # 若其载荷（同段内后续 token）含不透明词（引号折叠的空白/段界
             # 标点，如 eval "cd wt && git commit"），可能携带隐藏 git 动词 →
             # 升级为保守哨兵（审查 subagent_3eab63eb5e61 P2-2）。
-            _k = i + 1
-            while (
-                _k < len(tokens)
-                and tokens[_k] not in _SEG_PERSIST
-                and tokens[_k] not in _SEG_SUBSHELL
-                and tokens[_k] not in ("(", ")")
-            ):
-                if _OPAQUE_CMDPOS_RE.search(tokens[_k]):
-                    return [("commit", [], "")]
-                _k += 1
+            # fd 重定向算子的豁免与不透明载荷判定见 _wrapper_opaque
+            # （EVO-20261125-dd29a9e1）；触发片段带上 wrapper 词，便于回执定位。
+            _opaque = _wrapper_opaque(tokens, i + 1)
+            if _opaque is not None:
+                return _sentinel(
+                    "opaque_word_after_wrapper",
+                    _sentinel_fragment(f"{tokens[i]} … {_opaque}"),
+                    _sentinel_out,
+                )
             seg_start = False
             shell_cwd = ""
             i += 1
@@ -523,7 +602,7 @@ def _git_verbs(
             # 命令位不透明词（审查 subagent_3eab63eb5e61 P2-2）：含空白/段界
             # 标点的单 token（引号折叠产物，如 eval "cd wt && git commit"）
             # 可能携带隐藏 git 动词 → 保守哨兵（当 main 上的 commit 判定）。
-            return [("commit", [], "")]
+            return _sentinel("opaque_command_word", _sentinel_fragment(tokens[i]), _sentinel_out)
         if seg_start and tokens[i] == "cd":
             # bash cd 选项处理（review subagent_f8b3178c6f57 P1-2、
             # subagent_02c9e0493bb0 P1-1、subagent_36174c1824ec P1-1）：
@@ -548,7 +627,7 @@ def _git_verbs(
                 and len(tokens[_opt]) > 1
             ):
                 # 有效性不明的选项形：cd 语义不可静态裁决 → 保守哨兵
-                return [("commit", [], "")]
+                return _sentinel("unknown_cd_option", _sentinel_fragment(tokens[_opt]), _sentinel_out)
             else:
                 nxt = tokens[_opt] if _opt < len(tokens) else ""
                 extra = tokens[_opt + 1] if _opt + 1 < len(tokens) else ""
@@ -693,6 +772,53 @@ _ASSIGN_WORD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 # 单 token 是引号折叠产物（eval "cd wt && git commit"），可能携带隐藏
 # git 动词 → 命令位出现即保守哨兵。bash 命令名不可能含未引号空白。
 _OPAQUE_CMDPOS_RE = re.compile(r"[\s&;|]")
+
+
+def _is_fd_redirect_token(tok: str) -> bool:
+    """纯 fd 重定向算子，或「算子 + 不含段界标点/空白的目标词」粘合 token。
+
+    EVO-20261125-dd29a9e1：``2>&1``/``2>&2``/``&>`` 等算子与 ``&>log`` 这类粘合
+    形含 ``&``，会被 ``_OPAQUE_CMDPOS_RE`` 当成引号折叠的不透明词；算子不可能
+    携带 git 动词，目标词是重定向数据（文件名/fd 号）。目标词含空白/段界标点
+    的（引号折叠或转义产物，如 ``>"a b"``）不在此列——仍按不透明处理。
+    """
+    _m = _FD_REDIRECT_PREFIX_RE.match(tok)
+    return _m is not None and not _OPAQUE_CMDPOS_RE.search(tok[_m.end() :])
+
+
+# 命令替换/进程替换标记（与 _parse_git_verbs 的哨兵条件同一集合）。
+_SUBST_MARKS = ("$(", "`", "<(", ">(")
+
+
+def _subst_fragment(text: str, tokens: list[str]) -> str:
+    """命令替换/进程替换的触发片段。
+
+    命令替换跨 token（未加引号时 ``$(git rev-parse HEAD)`` 被拆成多个 token），
+    单报首个 token 会截在空白处——以首个触发标记的首次出现处为中心取窗口。
+    """
+    _mark = next(m for m in _SUBST_MARKS if any(m in _tok for _tok in tokens))
+    return _sentinel_fragment(text, around=_mark)
+
+
+def _wrapper_opaque(tokens: list[str], start: int) -> str | None:
+    """wrapper 之后本段载荷里的首个不透明词；无则 None。
+
+    EVO-20261125-dd29a9e1：``2>&1``/``&>log`` 等含 ``&`` 的 fd 重定向算子
+    token 不是不透明载荷（算子不可能携带 git 动词），跳过——修前这类 token 被
+    ``_OPAQUE_CMDPOS_RE`` 命中，``timeout 20 git rev-parse HEAD 2>&1`` 落保守
+    哨兵。wrapper 之后真实出现的 ``git`` 仍由主循环的动词分支识别（cwd 未知
+    按 main 判），拦截面不变。遇段界/子壳/括号即止。
+    """
+    for _tok in tokens[start:]:
+        if _tok in _SEG_PERSIST or _tok in _SEG_SUBSHELL or _tok in ("(", ")"):
+            return None
+        if _is_fd_redirect_token(_tok):
+            continue
+        if _OPAQUE_CMDPOS_RE.search(_tok):
+            return _tok
+    return None
+
+
 _CMD_POS_TRANSPARENT = frozenset({
     "builtin",
     "command",
@@ -1258,34 +1384,64 @@ def _main_repo_root(workdir: str | None) -> str | None:
     return _repo_root(workdir)
 
 
-def _worktree_clean(worktree: str, workdir: str | None) -> bool | None:
-    """lane worktree 无未提交改动（含 untracked）→ True；有改动 False；无法判定 None。"""
+def _lane_worktree_path(worktree: str, workdir: str | None) -> Path | None:
     if not worktree:
         return None
-    path = Path(worktree)
-    if not path.is_absolute():
-        base = _main_repo_root(workdir) or workdir
-        if not base:
+    try:
+        path = Path(worktree).expanduser()
+        if not path.is_absolute():
+            base = _main_repo_root(workdir) or workdir
+            if not base:
+                return None
+            path = Path(base) / path
+        return path.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _worktree_clean(worktree: str, workdir: str | None) -> bool | None:
+    """Only an exact worktree root can prove cleanliness; include all untracked files."""
+    path = _lane_worktree_path(worktree, workdir)
+    if path is None or not path.is_dir():
+        return None
+    root = _repo_root(str(path))
+    try:
+        if not root or Path(root).resolve() != path:
             return None
-        path = Path(base) / path
-    if not path.is_dir():
+    except (OSError, RuntimeError, ValueError):
         return None
-    out = _git_out(["status", "--porcelain"], str(path), timeout=10)
-    if out is None:
-        return None
-    return out == ""
+    out = _git_out(["--no-optional-locks", "status", "--porcelain", "--untracked-files=all"], str(path), timeout=10)
+    return None if out is None else out == ""
 
 
 def _reclaim_basis(
     row: dict[str, Any], workdir: str | None, main_sha: str | None
 ) -> str:
-    """失效回收依据：merged / clean_worktree / ""（不可回收）。"""
+    """Reclaim only guard occupancy, never delete or close a Lane here."""
+    worktree = str(row.get("worktree") or "")
+    clean = _worktree_clean(worktree, workdir)
+    if clean is False:
+        return ""  # a recorded merged HEAD does not cover new local changes
+    path = _lane_worktree_path(worktree, workdir)
+    # Preserve legacy merged-history exemption for an actually absent path;
+    # an existing but unreadable or mismatched root is not evidence of absence.
+    if clean is None:
+        if path is None:
+            return ""
+        try:
+            path.stat()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return ""
+        else:
+            return ""
     head = str(row.get("head_sha") or "").strip()
+    if clean is True and _git_out(["rev-parse", "HEAD"], str(path)) != head:
+        return "clean_worktree"  # do not describe a different actual HEAD as merged
     if head and main_sha and _is_ancestor(head, main_sha, workdir) is True:
         return "merged"
-    if _worktree_clean(str(row.get("worktree") or ""), workdir) is True:
-        return "clean_worktree"
-    return ""
+    return "clean_worktree" if clean is True else ""
 
 
 def _split_stale_lanes(
@@ -1478,6 +1634,8 @@ def _deny(
     blockers: list[dict[str, Any]],
     stale: list[dict[str, Any]],
     detail: str,
+    *,
+    extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     return {
         "reason": "lane_main_write_conflict",
@@ -1486,6 +1644,7 @@ def _deny(
         "detail": detail + _stale_note(stale),
         "lanes": blockers[:5],
         "stale_lanes": _stale_payload(stale),
+        **(extra or {}),
     }
 
 
@@ -1700,6 +1859,90 @@ def _push_lane_denial(
     )
 
 
+# 保守哨兵原因码 → 回执文案（EVO-20261125-dd29a9e1）。
+_SENTINEL_REASONS = {
+    "unparsable_command": "引号未闭合、剥离后无命令（该形态 bash 不执行）",
+    "lexer_error": "词法错误、引号不配对（该形态 bash 不执行）",
+    "midword_hash": "词中未加引号的 #（shlex 在词中截断，其后动词不可见）",
+    "command_substitution": "命令替换/进程替换 $(…)、反引号、<(…)、>(…)",
+    "opaque_word_after_wrapper": "wrapper 词（timeout/env/eval…）后存在引号折叠的不透明载荷",
+    "opaque_command_word": "命令位存在引号折叠的不透明词",
+    "unknown_cd_option": "cd 的选项形有效性随 bash 版本变化",
+}
+
+
+def _commit_denial(
+    parsed: _Parsed, live: list[dict[str, Any]], stale: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """commit 拒绝回执，三档如实表述（EVO-20261125-dd29a9e1）。
+
+    确定命中：写动词已解析且目标为 main。目标不可解析：动词已解析但目标仓库
+    无法静态判定（-C 链/cd 落点不可判定、wrapper 置未知），保守按 main 判。
+    保守哨兵：未解析出 commit/push 动词、命令形态无法判定，仍按 main 上的
+    commit 拒绝，并给出原因码与触发片段。三档的 reason/reason_code/operation
+    一致，另附 judgment（哨兵档带 sentinel_code/trigger）。
+    """
+    if parsed.sentinel is not None:
+        # 未解析出动词的保守哨兵（EVO-20261125-dd29a9e1）：回执如实说明
+        # 「形态无法判定」，不再写成「命令含 git commit 目标 main」；给
+        # 原因码与触发片段。判定不变（仍按 main 上的 commit 拒绝）。
+        _why = _SENTINEL_REASONS.get(parsed.sentinel.code, parsed.sentinel.code)
+        return _deny(
+            "main_commit_other_lane",
+            "commit",
+            live,
+            stale,
+            "命令形态无法静态判定，保守按「main 上的 git commit」处理"
+            "（未解析出 commit/push 动词；"
+            f"触发原因：{_why}；"
+            f"触发片段：`{parsed.sentinel.fragment}`），"
+            f"且存在他人 live lane：{_lanes_note(live)}。"
+            "保守哨兵只表示命令形态无法判定，不代表命令含提交。"
+            "建议: 命令若确不含 commit/push，去掉上述触发形态后重试"
+            "（如命令替换先单独求值再代入、引号折叠载荷拆成独立命令）；"
+            "确需提交则先 lane_open 登记并在分支提交，或等对方 lane "
+            "合并后再动 main；合并建议可用 lane_merge_advice。",
+            extra={
+                "judgment": "sentinel",
+                "sentinel_code": parsed.sentinel.code,
+                "trigger": parsed.sentinel.fragment,
+            },
+        )
+    if all(cwd == "" for _verb, _refs, cwd in parsed.verbs):
+        # 动词已解析但目标仓库不可解析（-C 链/cd 落点不可判定、wrapper
+        # 置未知）：命令确实含 git commit，只是目标按 main 保守判定。
+        return _deny(
+            "main_commit_other_lane",
+            "commit",
+            live,
+            stale,
+            "命令含 git commit，目标仓库无法静态解析、保守按 main 判定，"
+            f"且存在他人 live lane：{_lanes_note(live)}。"
+            "并行会话期间 main 直写会与他人合并闸竞争（2026-11-05/06 两次事故）。"
+            "建议: 先 lane_open 登记并在分支提交，或等对方 lane 合并后再动 main；"
+            "合并建议可用 lane_merge_advice。"
+            "（仅 `git commit -m <msg> -- docs/governance/receipts/...` 这类显式"
+            "回执/证据路径提交可豁免：receipts/、review-receipts/、verification/；"
+            "路径按 git 命令 cwd 归一后判定。）",
+            extra={"judgment": "conservative_target"},
+        )
+    return _deny(
+        "main_commit_other_lane",
+        "commit",
+        live,
+        stale,
+        "命令含 git commit 目标 main，且存在他人 live lane："
+        f"{_lanes_note(live)}。"
+        "并行会话期间 main 直写会与他人合并闸竞争（2026-11-05/06 两次事故）。"
+        "建议: 先 lane_open 登记并在分支提交，或等对方 lane 合并后再动 main；"
+        "合并建议可用 lane_merge_advice。"
+        "（仅 `git commit -m <msg> -- docs/governance/receipts/...` 这类显式"
+        "回执/证据路径提交可豁免：receipts/、review-receipts/、verification/；"
+        "路径按 git 命令 cwd 归一后判定。）",
+        extra={"judgment": "verb_resolved"},
+    )
+
+
 def check_git_main_write(
     command: str,
     *,
@@ -1710,11 +1953,16 @@ def check_git_main_write(
     """判定命令是否构成「他人 live lane 存在时直写 main」。
 
     返回 None=放行；返回 dict={reason, reason_code, operation, detail, lanes,
-    stale_lanes} 表示拒绝事实。
+    stale_lanes} 表示拒绝事实。commit 拒绝另附 ``judgment``（``verb_resolved``
+    确定命中 / ``conservative_target`` 目标仓库不可解析、保守按 main /
+    ``sentinel`` 未解析出动词的保守哨兵，后者带 ``sentinel_code`` 与
+    ``trigger``）；三档的 ``reason``/``reason_code``/``operation`` 一致
+    （EVO-20261125-dd29a9e1）。
     """
     if not command or not audit_dir:
         return None
-    verbs = _git_verbs(command, workdir)
+    parsed = _parse_git_verbs(command, workdir)
+    verbs = parsed.verbs
     if not verbs:
         return None
     commit_hits, pushes, push_all, push_delete_main, basis_workdir = (
@@ -1747,20 +1995,7 @@ def check_git_main_write(
                 _lanes_note(live),
             )
         else:
-            return _deny(
-                "main_commit_other_lane",
-                "commit",
-                live,
-                stale,
-                "命令含 git commit 目标 main，且存在他人 live lane："
-                f"{_lanes_note(live)}。"
-                "并行会话期间 main 直写会与他人合并闸竞争（2026-11-05/06 两次事故）。"
-                "建议: 先 lane_open 登记并在分支提交，或等对方 lane 合并后再动 main；"
-                "合并建议可用 lane_merge_advice。"
-                "（仅 `git commit -m <msg> -- docs/governance/receipts/...` 这类显式"
-                "回执/证据路径提交可豁免：receipts/、review-receipts/、verification/；"
-                "路径按 git 命令 cwd 归一后判定。）",
-            )
+            return _commit_denial(parsed, live, stale)
     if pushes:
         denial = _push_lane_denial(
             pushes, push_all, push_delete_main, live, stale, now
