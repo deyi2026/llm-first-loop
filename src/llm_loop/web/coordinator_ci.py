@@ -11,8 +11,9 @@ import json
 import logging
 import re
 import time
-from collections.abc import Callable
 from typing import Any
+
+from llm_loop.core.run_context import CIObserverRegistration
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +44,7 @@ def ci_wait_spec(card: dict[str, Any]) -> dict[str, Any] | None:
             "command_sha256": hashlib.sha256(command.encode()).hexdigest()}
 
 
-def registration_callback(queue: Any, claim: dict[str, Any], generation: str) -> Callable[[str, str, str], bool] | None:
+def registration_callback(queue: Any, claim: dict[str, Any], generation: str) -> CIObserverRegistration | None:
     # review 第四轮 P2-3：message 非法 JSON/标量 → 不构造 callback（admission
     # 在 binding 之后不得因未验证载荷 abort）
     try:
@@ -62,7 +63,7 @@ def registration_callback(queue: Any, claim: dict[str, Any], generation: str) ->
         queue.register_ci_wait(claim, generation, job_id, workspace, spec)
         return True
 
-    return register
+    return CIObserverRegistration(spec["command"], str(claim.get("workspace_scope") or ""), register)
 
 
 def settle_ci_wait(queue: Any, item: dict[str, Any], registry: Any, scope: str) -> dict[str, Any]:

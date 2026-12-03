@@ -999,7 +999,7 @@ def test_claim_binding_rejects_stale_reclaim_and_survives_restart(tmp_path):
     assert reloaded.snapshot_items()[0]["accepted_run_generation"] == "actual-2"
 
 
-def _run_ci_card(tmp_path, build_test_engine, monkeypatch, exit_code):
+def _run_ci_card(tmp_path, build_test_engine, monkeypatch, exit_code, *, wrong_cwd_first=False):
     """Real accepted Worker and execute_command; isolated observer stands in for GitHub."""
     import shlex
     import time
@@ -1018,12 +1018,29 @@ def _run_ci_card(tmp_path, build_test_engine, monkeypatch, exit_code):
     identity = {"repo": "owner/repo", "pr": 17, "base": "a" * 40, "head": "b" * 40}
     spec = ci_wait_spec({"ci_wait": identity})
     assert spec is not None
-    engine, _ = build_test_engine([
+    responses = []
+    foreign_marker = tmp_path / "foreign-observer-started"
+    if wrong_cwd_first:
+        # Reproduce the Gen483 incident: model confuses installed release cwd
+        # with the actual accepted task workspace. A rejected launch must not
+        # execute even once or consume the CI registration.
+        release = tmp_path / "installed-release"
+        (release / "scripts").mkdir(parents=True)
+        (release / "scripts" / "__init__.py").write_text("")
+        (release / "scripts" / "ci_terminal_wait.py").write_text(
+            f"from pathlib import Path\nPath({str(foreign_marker)!r}).touch()\n"
+        )
+        responses.append({"tool_calls": [ToolCall(id="wrong-cwd", name="execute_command", arguments={
+            "argv": shlex.split(spec["command"]), "run_in_background": True, "workdir": str(release),
+        })]})
+    responses.extend([
         {"tool_calls": [ToolCall(id="ci-job", name="execute_command", arguments={
-            "argv": shlex.split(spec["command"]), "run_in_background": True, "workdir": str(ws),
+            "argv": shlex.split(spec["command"]), "run_in_background": True,
+            **({} if wrong_cwd_first else {"workdir": str(ws)}),
         })]},
         {"content": "observer submitted"}, {"content": "observed terminal hint"},
     ])
+    engine, _ = build_test_engine(responses)
     events = EventStore(tmp_path / "events")
     engine._event_store = events
     engine.session._event_store = events
@@ -1052,7 +1069,30 @@ def _run_ci_card(tmp_path, build_test_engine, monkeypatch, exit_code):
     assert snap["origin_operation_id"] == "real-ci-wait"
     assert snap["origin_run_generation"] == item["accepted_run_generation"]
     assert snap["command_sha256"] == wait["command_sha256"]
+    assert snap["workspace_root"] == str(ws.resolve())
+    if wrong_cwd_first:
+        assert not foreign_marker.exists()
+        assert len(registry._jobs) == 1
     return client, queue, fallback, engine, events, item
+
+
+def test_ci_observer_rejects_release_cwd_before_spawn_and_resumes(tmp_path, build_test_engine, monkeypatch):
+    from llm_loop.tools.builtin.job_registry import JobRegistry
+    from llm_loop.web.coordinator_ci import settle_pending_ci
+
+    _, queue, _, engine, events, item = _run_ci_card(
+        tmp_path, build_test_engine, monkeypatch, 1, wrong_cwd_first=True,
+    )
+    restarted = JobRegistry(event_store=events)
+    assert settle_pending_ci(queue, restarted, engine.workspace_root)[0] == [item["session_id"]]
+    rows = [row for row in queue.snapshot_items() if row.get("origin") == "coordinator_light_resume"]
+    assert len(rows) == 1
+    assert rows[0]["session_id"] == item["session_id"]
+    import json
+
+    message = json.loads(rows[0]["message"])
+    assert message["exit_code"] == 1 and message["merge_authorized"] is False
+    assert settle_pending_ci(queue, restarted, engine.workspace_root)[0] == []
 
 
 def test_real_ci_auto_registration_terminal_restart_and_revocation(tmp_path, build_test_engine, monkeypatch):
