@@ -1051,8 +1051,9 @@ def _scan_merge_queue_failed(
     terminal_total = 0
     malformed = 0
     recs: list[dict] = []
+    latest: dict[str, int] = {}
     with path.open("r", encoding="utf-8") as fh:
-        for line in fh:
+        for line_no, line in enumerate(fh):
             raw = line.strip()
             if not raw:
                 continue
@@ -1061,7 +1062,12 @@ def _scan_merge_queue_failed(
             except json.JSONDecodeError:
                 malformed += 1
                 continue
-            if not isinstance(entry, dict) or str(entry.get("status")) != "failed":
+            if not isinstance(entry, dict):
+                malformed += 1
+                continue
+            if entry.get("lane_id"):
+                latest[str(entry["lane_id"])] = line_no
+            if str(entry.get("status")) != "failed":
                 continue
             failed_total += 1
             try:
@@ -1077,6 +1083,7 @@ def _scan_merge_queue_failed(
             recs.append(
                 {
                     "entry": entry,
+                    "line_no": line_no,
                     "diag": diag,
                     "lid": lid,
                     "lane_state": lane_state,
@@ -1087,6 +1094,9 @@ def _scan_merge_queue_failed(
                     ),
                 }
             )
+    for record in recs:
+        if record["classification"] == "actionable" and latest.get(record["lid"]) != record["line_no"]:
+            record["classification"] = "superseded"
     return recs, failed_total, terminal_total, malformed
 
 
@@ -1111,6 +1121,7 @@ def _merge_queue_degraded_block(
             "actionable_buckets": actionable_buckets,
             "actionable_bucket_sum": 0,
             "unknown_total": 0,
+            "superseded_total": 0,
             "source_complete": False,
             "parsed_closure_ok": True,
             "overall_view_ok": False,
@@ -1167,6 +1178,8 @@ def _project_queue_item(
     cls = r["classification"]
     if not overall_view_ok or cls == "unknown":
         next_command = _degraded_queue_hint(lid, qid)
+    elif cls == "superseded":
+        next_command = f"# 历史项：{qid} 已被后续队列记录取代，无需动作"
     else:
         next_command = _queue_next_command(entry, diag, r["lane_state"])
     if len(buckets[bucket]["items"]) < limit_per_bucket:
@@ -1213,7 +1226,7 @@ def _collect_merge_queue(
     actionable_total/actionable_buckets（只收当前活待办）/unknown_total/
     source_complete/parsed_closure_ok/overall_view_ok==(source_complete and
     parsed_closure_ok)。新恒等式只作用 actionable 轨: actionable_bucket_sum ==
-    failed_total − terminal_total − unknown_total；legacy closure_ok 原值不动。
+    failed_total − terminal_total − unknown_total − superseded_total；legacy closure_ok 原值不动。
 
     BUG-10（v1.3 勘误，安全例外）: legacy next_command 仅结构兼容——
     overall_view_ok=false 或该项归 unknown/降级时必须降级为「人工核对账本/权威
@@ -1245,13 +1258,14 @@ def _collect_merge_queue(
 
     lane_h, source_complete = _lane_source_health(lane_health, malformed)
     unknown_total = sum(1 for r in recs if r["classification"] == "unknown")
+    superseded_total = sum(1 for r in recs if r["classification"] == "superseded")
     actionable_total = 0
     for r in recs:
         if r["classification"] == "actionable":
             actionable_buckets[r["bucket"]]["count"] += 1
             actionable_total += 1
     # 新恒等式只作用 actionable 轨（legacy closure_ok 原恒等式原值不动）
-    parsed_closure_ok = actionable_total == failed_total - terminal_total - unknown_total
+    parsed_closure_ok = actionable_total == failed_total - terminal_total - unknown_total - superseded_total
     overall_view_ok = source_complete and parsed_closure_ok
 
     actionable_cmds: list[str] = []
@@ -1288,6 +1302,7 @@ def _collect_merge_queue(
                 "actionable_buckets": actionable_buckets,
                 "actionable_bucket_sum": actionable_total,
                 "unknown_total": unknown_total,
+                "superseded_total": superseded_total,
                 "source_complete": source_complete,
                 "parsed_closure_ok": parsed_closure_ok,
                 "overall_view_ok": overall_view_ok,
@@ -1444,6 +1459,7 @@ def _render_merge_queue(lines: list[str], mq: dict) -> None:
     actionable_n = mq.get("actionable_total", 0)
     terminal_n = mq.get("terminal_total", 0)
     unknown_n = mq.get("unknown_total", 0)
+    superseded_n = mq.get("superseded_total", 0)
     lane_h = mq.get("lane_health") or {}
     bad_rows = int(mq.get("mq_bad_rows") or 0) + int(lane_h.get("bad_rows") or 0)
     if bool(mq.get("overall_view_ok")):
@@ -1454,7 +1470,7 @@ def _render_merge_queue(lines: list[str], mq: dict) -> None:
         trust_txt = f"视图降级(source_complete={sc_txt} parsed_closure_ok={pc_txt})"
     lines.append(
         f"  队列分诊三分 failed={failed_n} | 当前待办={actionable_n} 历史={terminal_n}"
-        f" 来源未知={unknown_n} 坏行={bad_rows} | {trust_txt}"
+        f" 已取代={superseded_n} 来源未知={unknown_n} 坏行={bad_rows} | {trust_txt}"
         " 快照=best-effort（非事务；任何动作前须权威重查）"
     )
     bt = mq.get("buckets") or {}

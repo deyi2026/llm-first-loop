@@ -228,3 +228,54 @@ def test_tool_remove_worktree_with_confirm(tmp_path):
     assert rows[0]["status"] == "abandoned"
     events = (path.parent / "lane_events.jsonl").read_text(encoding="utf-8")
     assert "lane.worktree_kept" in events or "已回收工作树" in _msg(res)
+
+
+def test_reap_does_not_close_lane_resumed_after_scan(tmp_path, monkeypatch):
+    wt = _clean_repo(tmp_path)
+    store, path = _store(tmp_path, [_entry("lane-a", status="active", worktree=str(wt))])
+    original = LaneStore.reap_candidates
+
+    def scan_then_resume(self, **kwargs):
+        result = original(self, **kwargs)
+        self.update("lane-a", expected_version=1, status="verifying")
+        return result
+
+    monkeypatch.setattr(LaneStore, "reap_candidates", scan_then_resume)
+    host = SimpleNamespace(audit_dir=str(path.parent), lane_liveness_probe=lambda s: "dead")
+    res = run_lane_reap(None, host, {"dry_run": False, "ttl_hours": 24})
+    assert "version_conflict" in _msg(res)
+    assert store.get("lane-a")["status"] == "verifying"
+    assert wt.exists()
+
+
+def test_reap_rechecks_owner_liveness_before_close(tmp_path):
+    wt = _clean_repo(tmp_path)
+    store, path = _store(tmp_path, [_entry("lane-a", status="active", worktree=str(wt))])
+    states = iter(["dead", "alive"])
+    host = SimpleNamespace(audit_dir=str(path.parent), lane_liveness_probe=lambda s: next(states))
+    res = run_lane_reap(None, host, {"dry_run": False, "ttl_hours": 24})
+    assert "evidence_changed" in _msg(res)
+    assert store.get("lane-a")["status"] == "active"
+
+
+def test_reap_rechecks_tree_before_close(tmp_path, monkeypatch):
+    wt = _clean_repo(tmp_path)
+    store, path = _store(tmp_path, [_entry("lane-a", status="active", worktree=str(wt))])
+    states = iter(["clean", "dirty"])
+    monkeypatch.setattr("llm_loop.introspection.tools_lane._probe_tree_state", lambda w: next(states))
+    host = SimpleNamespace(audit_dir=str(path.parent), lane_liveness_probe=lambda s: "dead")
+    res = run_lane_reap(None, host, {"dry_run": False, "ttl_hours": 24})
+    assert "evidence_changed" in _msg(res)
+    assert store.get("lane-a")["status"] == "active"
+
+
+def test_reap_keeps_lane_with_live_merge_queue(tmp_path):
+    wt = _clean_repo(tmp_path)
+    store, path = _store(tmp_path, [_entry('lane-a', status='active', worktree=str(wt))])
+    (path.parent / 'merge_queue.jsonl').write_text(json.dumps({
+        'queue_id': 'mq-live', 'lane_id': 'lane-a', 'status': 'merging', 'version': 1,
+    }) + '\n')
+    host = SimpleNamespace(audit_dir=str(path.parent), lane_liveness_probe=lambda s: 'dead')
+    res = run_lane_reap(None, host, {'dry_run': False, 'ttl_hours': 24})
+    assert 'queue_inflight' in _msg(res)
+    assert store.get('lane-a')['status'] == 'active'

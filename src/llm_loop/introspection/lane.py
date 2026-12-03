@@ -1027,6 +1027,7 @@ class LaneStore:
             out.append(
                 {
                     "lane_id": entry.get("lane_id"),
+                    "version": self.version_of(entry),
                     "status": entry.get("status"),
                     "owner_session_id": owner,
                     "worktree": entry.get("worktree"),

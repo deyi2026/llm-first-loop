@@ -2498,3 +2498,314 @@ def test_ff_merge_updates_index_and_worktree_unlike_update_ref(tmp_path):
     assert _repo_git(clone, "rev-parse", "HEAD") == head
     assert _repo_git(clone, "status", "--porcelain") == "M  a.txt"
     assert (clone / "a.txt").read_text() == "x"
+
+
+# 建议所列 8 组对照（⭐ = 修前落保守哨兵；其中两条是 2026-11-25 14:45/14:46 的真实误拒形态）
+_EVO_DD29A9E1_READONLY = (
+    "timeout 20 echo ok",
+    "timeout 20 echo ok 2>&1",  # ⭐
+    "env X=1 echo ok 2>&1",  # ⭐
+    "echo ok 2>&1",
+    "gh pr view 1 2>&1",
+    "sh -c 'echo hi' 2>&1",
+    "timeout 20 git rev-parse HEAD refs/heads/main 2>&1",  # ⭐ 真实误拒
+    "timeout 25 gh pr view 123 --json state,mergeCommit 2>&1; echo ---; "
+    "timeout 25 gh run list --limit 3 --json conclusion 2>&1",  # ⭐ 真实误拒
+)
+
+
+def test_evo_dd29a9e1_readonly_wrapper_fd_redirect_no_longer_sentinel():
+    """目标场景已放：只读命令带 wrapper 前缀/末尾 2>&1 不再落保守哨兵。"""
+    for cmd in _EVO_DD29A9E1_READONLY:
+        parsed = guard_module._parse_git_verbs(cmd, "/tmp")
+        assert parsed.verbs == [], cmd
+        assert parsed.sentinel is None, cmd
+        assert guard_module._git_verbs(cmd, "/tmp") == [], cmd
+
+
+def test_evo_dd29a9e1_other_fd_redirect_forms_no_longer_sentinel():
+    """同一分支的其它 fd 形（&>log 粘合目标词、2>&2、>&2、2>/dev/null）同样放行。"""
+    for cmd in (
+        "timeout 5 echo ok &>log",
+        "nohup echo ok &>>out.log",
+        "timeout 5 echo ok 2>&2",
+        "timeout 5 echo ok >&2",
+        "timeout 5 echo ok 2>/dev/null",
+        "env X=1 echo ok &>log",
+    ):
+        assert guard_module._git_verbs(cmd, "/tmp") == [], cmd
+
+
+def test_evo_dd29a9e1_real_write_after_wrapper_and_redirect_still_parsed():
+    """应拦仍拦①：wrapper/重定向之后真实出现的 git commit/push 仍被解析为写动词
+    （cwd 未知 → 目标 ""，调用方按 main 判）；不再是「未解析出动词」的哨兵形。"""
+    cases = {
+        "timeout 20 git commit -m x": [("commit", ["-m", "x"], "")],
+        "timeout 5 git commit -m x 2>&1": [("commit", ["-m", "x"], "")],
+        "env X=1 git commit -m x 2>&1": [("commit", ["-m", "x"], "")],
+        "nohup git push origin main 2>&1": [("push", ["origin", "main"], "")],
+        "timeout 5 x 2>&1 && git commit -m x": [("commit", ["-m", "x"], "")],
+        "timeout 5 x 2>&1; git push origin main": [("push", ["origin", "main"], "")],
+        "timeout 5 x &>log; git commit -m x": [("commit", ["-m", "x"], "")],
+        "timeout 5 x 2>&1 && git commit --dry-run -m probe": [
+            ("commit", ["--dry-run", "-m", "probe"], "")
+        ],
+        "env -C /tmp/main git commit -m x 2>&1": [("commit", ["-m", "x"], "")],
+        "timeout 5 x 2>&1; cd /tmp/wt && git commit -m x": [("commit", ["-m", "x"], "")],
+    }
+    for cmd, expected in cases.items():
+        parsed = guard_module._parse_git_verbs(cmd, "/tmp")
+        assert parsed.sentinel is None, cmd
+        assert parsed.verbs == expected, cmd
+        assert guard_module._git_verbs(cmd, "/tmp") == expected, cmd
+
+
+def test_evo_dd29a9e1_opaque_payload_and_substitution_still_sentinel():
+    """应拦仍拦②：引号折叠的不透明载荷/命令替换不因豁免算子而放行，仍是保守哨兵。"""
+    for cmd in (
+        "timeout 5 sh -c 'cd /tmp && git commit' 2>&1",
+        "timeout 5 eval 'git commit' 2>&1",
+        'env X=1 eval "cd wt && git commit" 2>&1',
+        'timeout 5 sh -c "cd $HOME && git commit -m x" 2>&1',
+        'timeout 5 echo "$(git rev-parse HEAD)" 2>&1',
+        'timeout 5 x 2>&1; eval "cd wt && git commit"',
+        'timeout 5 sh -c "git commit" 2>&1',
+        # 目标词含段界标点/空白的粘合形不是重定向算子 token（>"a b"）：
+        'timeout 5 echo ok >"a b && git commit"',
+        # 已知残留（保守方向，本批未改）：算子落在命令位仍按命令位不透明词哨兵。
+        "timeout 5 x 2>&1; 2>&1 git commit",
+    ):
+        parsed = guard_module._parse_git_verbs(cmd, "/tmp")
+        assert parsed.verbs == [("commit", [], "")], cmd
+        assert parsed.sentinel is not None, cmd
+
+
+def test_evo_dd29a9e1_sentinel_codes_and_fragments():
+    """哨兵原因码/触发片段（拒绝回执的可观测说明）。"""
+    cases = {
+        # 命令替换跨 token：片段以触发标记首次出现处为中心取窗口
+        'echo "$(git rev-parse HEAD)"': (
+            "command_substitution",
+            'echo "$(git rev-parse HEAD)"',
+        ),
+        "echo `git rev-parse HEAD`": (
+            "command_substitution",
+            "echo `git rev-parse HEAD`",
+        ),
+        # eval 自身属 wrapper 集：走 wrapper 分支（载荷不透明），片段带 wrapper 词
+        'eval "cd wt && git commit"': (
+            "opaque_word_after_wrapper",
+            "eval … cd wt && git commit",
+        ),
+        # 命令位本身就是引号折叠的不透明词（引号里的整串当命令名）
+        '"cd wt && git commit"': ("opaque_command_word", "cd wt && git commit"),
+        "cd -e /tmp && git commit": ("unknown_cd_option", "-e"),
+        "cd wt#note && git commit": ("midword_hash", "cd wt#note && git commit"),
+        "echo 'unterminated": ("unparsable_command", "echo 'unterminated"),
+        "timeout 5 sh -c 'cd /tmp && git commit' 2>&1": (
+            "opaque_word_after_wrapper",
+            "timeout … cd /tmp && git commit",
+        ),
+    }
+    for cmd, (code, fragment) in cases.items():
+        parsed = guard_module._parse_git_verbs(cmd, "/tmp")
+        assert parsed.sentinel is not None, cmd
+        assert parsed.sentinel.code == code, cmd
+        assert parsed.sentinel.fragment == fragment, cmd
+
+
+def test_evo_dd29a9e1_sentinel_fragment_is_bounded():
+    payload = "x" * 300
+    cmd = f"timeout 5 sh -c '{payload} && git commit' 2>&1"
+    parsed = guard_module._parse_git_verbs(cmd, "/tmp")
+    assert parsed.sentinel is not None
+    assert len(parsed.sentinel.fragment) <= guard_module._SENTINEL_FRAGMENT_MAX
+    assert "\n" not in parsed.sentinel.fragment
+
+
+def test_evo_dd29a9e1_substitution_fragment_is_windowed_and_bounded():
+    """长命令里靠后的命令替换：片段是触发点附近的窗口（前导 … 标截断）且限长。"""
+    cmd = "echo " + "y" * 120 + '; echo "$(git rev-parse HEAD)"'
+    parsed = guard_module._parse_git_verbs(cmd, "/tmp")
+    assert parsed.sentinel is not None
+    assert parsed.sentinel.code == "command_substitution"
+    frag = parsed.sentinel.fragment
+    assert frag.startswith("…"), frag
+    assert frag.endswith('echo "$(git rev-parse HEAD)"'), frag
+    assert len(frag) <= guard_module._SENTINEL_FRAGMENT_MAX, frag
+
+
+def test_evo_dd29a9e1_git_verbs_projection_contract():
+    """投影契约：``_git_verbs`` 恒返回 list（哨兵形 = ``[("commit", [], "")]``）。
+    ``check_push_lane_block`` 依赖 ``not verbs`` 判放行——返回 None 会静默放行
+    （fail-open）。"""
+    for cmd in ("echo ok", "timeout 5 echo ok 2>&1", "git push origin main", 'echo "$(x)"'):
+        assert isinstance(guard_module._git_verbs(cmd, "/tmp"), list), cmd
+
+
+def test_evo_dd29a9e1_readonly_not_denied_with_other_live_lane(tmp_path):
+    """目标场景已放（判定层）：他人 live lane 在场，只读命令不再被拒。"""
+    repo = _git_repo(tmp_path / "repo", "main")
+    audit = _ledger(tmp_path / "audit", [_lane("lane-a", "active", "sess-other")])
+    for cmd in _EVO_DD29A9E1_READONLY + (
+        "timeout 5 echo ok &>log",
+        "nohup gh run list --limit 3 2>&1",
+    ):
+        out = check_git_main_write(
+            cmd, audit_dir=audit, session_id="sess-me", workdir=str(repo)
+        )
+        assert out is None, cmd
+
+
+def test_evo_dd29a9e1_real_write_still_denied_for_every_live_status(tmp_path):
+    """应拦仍拦③（判定层）：任意 live 状态的他人 lane 在场，wrapper+重定向形态的
+    commit 一律拒绝；reason_code/operation 与既有拒绝一致。"""
+    repo = _git_repo(tmp_path / "repo", "main")
+    for status in ("open", "active", "verifying", "merging"):
+        audit = _ledger(
+            tmp_path / f"audit-{status}", [_lane("lane-a", status, "sess-other")]
+        )
+        for cmd in (
+            "timeout 20 git commit -m x",
+            "timeout 5 git commit -m x 2>&1",
+            "env X=1 git commit -m x 2>&1",
+            "timeout 5 x 2>&1 && git commit -m x",
+            "timeout 5 x &>log; git commit -m x",
+            "timeout 5 x 2>&1 && git commit --dry-run -m probe",
+            "timeout 5 sh -c 'cd /tmp && git commit' 2>&1",
+            'timeout 5 echo "$(git rev-parse HEAD)" 2>&1',
+        ):
+            out = check_git_main_write(
+                cmd, audit_dir=audit, session_id="sess-me", workdir=str(repo)
+            )
+            assert out is not None, (status, cmd)
+            assert out["reason"] == "lane_main_write_conflict", (status, cmd)
+            assert out["reason_code"] == "main_commit_other_lane", (status, cmd)
+            assert out["operation"] == "commit", (status, cmd)
+            assert "lane-a" in out["detail"], (status, cmd)
+
+
+def test_evo_dd29a9e1_wrapped_push_follows_same_rule_as_bare_push(tmp_path):
+    """与无前缀形态一致：``timeout 5 git push origin main 2>&1`` 的判定与
+    ``git push origin main`` 相同（走 push 判据：只被收口 lane 挡），不再升格为
+    commit 哨兵，也不比裸形态更宽松。"""
+    repo = _git_repo(tmp_path / "repo", "main")
+    for status in ("active", "verifying", "merging"):
+        audit = _ledger(
+            tmp_path / f"audit-{status}", [_lane("lane-a", status, "sess-other")]
+        )
+        bare = check_git_main_write(
+            "git push origin main", audit_dir=audit, session_id="sess-me", workdir=str(repo)
+        )
+        wrapped = check_git_main_write(
+            "timeout 5 git push origin main 2>&1",
+            audit_dir=audit,
+            session_id="sess-me",
+            workdir=str(repo),
+        )
+        assert (bare is None) == (wrapped is None), status
+        if bare is not None:
+            assert wrapped["reason_code"] == bare["reason_code"], status
+
+
+def test_evo_dd29a9e1_push_precheck_sees_wrapped_push(tmp_path):
+    """``check_push_lane_block``（走 ``_git_verbs`` 投影）对 wrapper+重定向的 push
+    同样生效：修前该形态落 commit 哨兵，push 预检看不到 push。"""
+    repo = _git_repo(tmp_path / "repo", "main")
+    audit = _ledger(tmp_path / "audit", [_lane("lane-a", "merging", "sess-other")])
+    out = check_push_lane_block(
+        "timeout 5 git push origin main 2>&1",
+        audit_dir=audit,
+        session_id="sess-me",
+        workdir=str(repo),
+    )
+    assert out is not None and out["reason_code"] == "main_push_closing_lane"
+
+
+def test_evo_dd29a9e1_commit_denial_three_tiers(tmp_path):
+    """拒绝回执三档如实表述；reason/reason_code/operation 三档一致。"""
+    main_repo = _git_repo(tmp_path / "main", "main")
+    feat_repo = _git_repo(tmp_path / "feat", "feat/me")
+    audit = _ledger(tmp_path / "audit", [_lane("lane-a", "active", "sess-other")])
+
+    def run(cmd: str, repo: Path) -> dict:
+        out = check_git_main_write(
+            cmd, audit_dir=audit, session_id="sess-me", workdir=str(repo)
+        )
+        assert out is not None, cmd
+        return out
+
+    definite = run("git commit -m x", main_repo)
+    assert definite["judgment"] == "verb_resolved"
+    assert definite["detail"].startswith("命令含 git commit 目标 main")
+    assert "sentinel_code" not in definite and "trigger" not in definite
+
+    conservative = run("env X=1 git commit -m x", feat_repo)
+    assert conservative["judgment"] == "conservative_target"
+    assert conservative["detail"].startswith("命令含 git commit，目标仓库无法静态解析")
+
+    sentinel = run("env X=1 sh -c 'cd /tmp && git commit'", feat_repo)
+    assert sentinel["judgment"] == "sentinel"
+    assert sentinel["sentinel_code"] == "opaque_word_after_wrapper"
+    assert sentinel["trigger"] == "env … cd /tmp && git commit"
+    assert sentinel["detail"].startswith(
+        "命令形态无法静态判定，保守按「main 上的 git commit」处理"
+    )
+    assert "未解析出 commit/push 动词" in sentinel["detail"]
+    assert "命令含 git commit" not in sentinel["detail"]
+    assert "触发片段：`env … cd /tmp && git commit`" in sentinel["detail"]
+
+    for out in (definite, conservative, sentinel):
+        assert out["reason"] == "lane_main_write_conflict"
+        assert out["reason_code"] == "main_commit_other_lane"
+        assert out["operation"] == "commit"
+        assert "lane-a" in out["detail"]
+
+
+def test_evo_dd29a9e1_tool_gate_readonly_passes_write_denied(tmp_path, monkeypatch):
+    """接线级（RULE-AI-35 实测，最近真实入口的可测点）：他人 live lane 在场时，
+    ExecuteCommandTool._lane_main_write_gate 对只读形态返回 None（放行），对
+    wrapper+重定向的 commit 返回 lane_main_write_denied，且哨兵档回执如实表述。"""
+    from types import SimpleNamespace
+
+    from llm_loop.tools.builtin.execute_command import ExecuteCommandTool
+
+    repo = _git_repo(tmp_path / "repo", "main")
+    audit = _ledger(tmp_path / "audit", [_lane("lane-wire-evo", "active", "other")])
+    monkeypatch.setattr(
+        "llm_loop.config.load_settings",
+        lambda: SimpleNamespace(audit_dir=Path(audit)),
+    )
+    tool = ExecuteCommandTool()
+    for cmd in _EVO_DD29A9E1_READONLY:
+        assert tool._lane_main_write_gate(cmd, str(repo)) is None, cmd
+
+    denied = tool._lane_main_write_gate("timeout 20 git commit -m x 2>&1", str(repo))
+    assert denied is not None
+    assert denied.error_type == "lane_main_write_denied"
+
+    conservative = tool._lane_main_write_gate(
+        "timeout 5 sh -c 'cd /tmp && git commit' 2>&1", str(repo)
+    )
+    assert conservative is not None
+    assert conservative.error_type == "lane_main_write_denied"
+    assert "命令形态无法静态判定" in (conservative.content or "")
+    assert "触发片段：`timeout … cd /tmp && git commit`" in (conservative.content or "")
+
+
+def test_stale_recorded_merged_head_does_not_hide_dirty_worktree(tmp_path):
+    repo = _git_repo(tmp_path / 'repo', 'main')
+    wt = repo / '.worktrees' / 'other'
+    subprocess.run(['git', '-C', str(repo), 'worktree', 'add', '-q', '-b', 'feat/other', str(wt)], check=True)
+    head = subprocess.check_output(['git', '-C', str(wt), 'rev-parse', 'HEAD'], text=True).strip()
+    (wt / 'uncommitted.txt').write_text('preserve me')
+    audit = _ledger(tmp_path / 'audit', [_stale('lane-dirty', str(wt), head_sha=head, branch='feat/other')])
+    out = check_git_main_write('git commit -m x', audit_dir=audit, session_id='sess-me', workdir=str(repo))
+    assert out is not None and not out['stale_lanes']
+
+
+def test_stale_nested_directory_is_not_a_clean_worktree(tmp_path):
+    repo = _git_repo(tmp_path / 'repo', 'main')
+    nested = repo / 'nested'
+    nested.mkdir()
+    assert guard_module._worktree_clean(str(nested), str(repo)) is None

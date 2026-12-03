@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import subprocess
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from llm_loop.core.lane_main_write_guard import STALE_AFTER_S
@@ -671,17 +672,37 @@ def run_lane_merge_request(ctx: Any, host: Any, args: dict) -> ToolResult:
 # ---------------- lane 生命周期收尾（P2，DESIGN-20261114 §4.3） ----------------
 
 
-def _probe_tree_state(worktree: str) -> str:
-    """工作树状态：clean / dirty / unknown。只读，不动工作树。"""
+def _resolve_lane_worktree(worktree: str, repo_root: str = "") -> str:
+    """Resolve legacy ~/ and relative paths without using the Agent's cwd."""
+    if not worktree:
+        return ""
     try:
-        proc = subprocess.run(
-            ["git", "-C", worktree, "status", "--porcelain"],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
+        path = Path(worktree).expanduser()
+        if not path.is_absolute():
+            if not repo_root:
+                return ""
+            path = Path(repo_root).expanduser() / path
+        return str(path.resolve(strict=True)) if path.is_dir() else ""
+    except (OSError, RuntimeError):
+        return ""
+
+
+def _probe_tree_state(worktree: str) -> str:
+    """Only the exact Git worktree root can prove clean; never a parent repo."""
+    if not worktree:
+        return "unknown"
+    try:
+        top = subprocess.run(
+            ["git", "--no-optional-locks", "-C", worktree, "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, timeout=5, check=False,
         )
-    except (OSError, subprocess.SubprocessError):
+        if top.returncode != 0 or Path(top.stdout.strip()).resolve() != Path(worktree).resolve():
+            return "unknown"
+        proc = subprocess.run(
+            ["git", "--no-optional-locks", "-C", worktree, "status", "--porcelain", "--untracked-files=all"],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+    except (OSError, RuntimeError, subprocess.SubprocessError):
         return "unknown"
     if proc.returncode != 0:
         return "unknown"
@@ -689,9 +710,39 @@ def _probe_tree_state(worktree: str) -> str:
 
 
 def _liveness_probe(host: Any):
-    """取宿主注入的 liveness 探针；未注入 → None（不可用 → 一律不收口）。"""
+    """Prefer durable global deletion evidence; metadata alone proves only life.
+
+    Archived/missing/unreadable sessions and an idle run lock are not death.
+    Reuse the existing recovery SessionStore rather than another watcher.
+    """
     probe = getattr(host, "lane_liveness_probe", None)
-    return probe if callable(probe) else None
+    if callable(probe):
+        return probe
+    store = getattr(host, "recovery_session_store", None)
+    presence = getattr(store, "global_presence_state", None)
+    if callable(presence):
+        def global_liveness(owner: str) -> str:
+            try:
+                state = presence(owner)
+                if not isinstance(state, str):
+                    return "unknown"
+                return {"deleted": "dead", "present": "alive"}.get(state, "unknown")
+            except Exception:  # noqa: BLE001 - corrupt or unavailable identity
+                return "unknown"
+
+        return global_liveness
+    get_meta = getattr(store, "get_meta", None)
+    if not callable(get_meta):
+        return None
+
+    def session_liveness(owner: str) -> str:
+        try:
+            meta = get_meta(owner)
+            return "alive" if getattr(meta, "status", None) == "active" else "unknown"
+        except Exception:  # noqa: BLE001 - no proof of death
+            return "unknown"
+
+    return session_liveness
 
 
 def _remove_worktree(worktree: str) -> tuple[bool, str]:
@@ -739,12 +790,16 @@ def run_lane_reap(ctx: Any, host: Any, args: dict) -> ToolResult:
     except (TypeError, ValueError):
         return _fail("limit 必须是整数", "lane_reap", "invalid_param")
     probe = _liveness_probe(host)
+    repo_root = str(getattr(host, "lane_repo_root", "") or "")
+    def tree_probe(worktree: str) -> str:
+        return _probe_tree_state(_resolve_lane_worktree(worktree, repo_root))
+
     try:
         result = store.reap_candidates(
             ttl_hours=ttl_hours,
             limit=limit,
             liveness_probe=probe,
-            tree_probe=_probe_tree_state,
+            tree_probe=tree_probe,
         )
     except LaneStoreCorruptionError as exc:
         return _fail(str(exc), "lane_reap", "store_corruption")
@@ -792,37 +847,57 @@ def run_lane_reap(ctx: Any, host: Any, args: dict) -> ToolResult:
         verdict = str(cand.get("verdict") or "")
         if verdict == "conclusive":
             reason = f"reaped:idle={cand.get('idle_hours')}h;liveness=dead;tree=clean"
+            # The verdict belongs to the scanned version, not to whichever
+            # version happens to exist when a retry reads the ledger. A resumed
+            # owner must never be closed on stale idle/death/clean evidence.
+            worktree = _resolve_lane_worktree(str(cand.get("worktree") or ""), repo_root)
+            owner = str(cand.get("owner_session_id") or "")
             try:
-                res = store.close_if_live(lane_id, status="abandoned", reason=reason)
+                still_dead = bool(owner and probe and str(probe(owner)).strip().lower() == "dead")
+                still_clean = _probe_tree_state(worktree) == "clean"
+            except Exception:  # noqa: BLE001 - unavailable evidence is not death
+                still_dead = still_clean = False
+            if not (still_dead and still_clean):
+                conflicts.append({"lane_id": lane_id, "result": "evidence_changed"})
+                continue
+            try:
+                # Reuse the existing queue lock: a concurrent confirmation
+                # cannot acquire a merge slot between this check and closure.
+                from llm_loop.introspection.merge_queue import MergeQueueStore
+
+                queue = MergeQueueStore(store._dir, create=False)
+                with queue._file_lock():
+                    if any(row.get("lane_id") == lane_id for row in queue.list()):
+                        conflicts.append({"lane_id": lane_id, "result": "queue_inflight"})
+                        continue
+                    store.close(
+                        lane_id, expected_version=int(cand["version"]),
+                        status="abandoned", reason=reason,
+                    )
+            except LaneVersionConflictError:
+                conflicts.append({"lane_id": lane_id, "result": "version_conflict"})
+                continue
             except LaneConstraintError as exc:
                 conflicts.append(
                     {"lane_id": lane_id, "result": "constraint_violation", "detail": str(exc)}
                 )
                 continue
-            except (OSError, LaneStoreCorruptionError) as exc:
+            except (OSError, RuntimeError, ValueError, TypeError, AttributeError) as exc:
+                # Corrupt/unavailable queue or Lane evidence cannot authorize closure.
                 conflicts.append({"lane_id": lane_id, "result": "io_error", "detail": str(exc)})
                 continue
-            if res.get("closed"):
-                closed.append(lane_id)
-                worktree = str(cand.get("worktree") or "")
-                if remove_worktree and confirm and worktree:
-                    ok, detail = _remove_worktree(worktree)
-                    if ok:
-                        removed.append(lane_id)
-                    else:
-                        store.append_lane_event(
-                            "lane.worktree_kept", lane_id=lane_id, detail=detail
-                        )
-                        kept.append({"lane_id": lane_id, "detail": detail})
+            closed.append(lane_id)
+            if remove_worktree and confirm and worktree:
+                ok, detail = _remove_worktree(worktree)
+                if ok:
+                    removed.append(lane_id)
                 else:
-                    pending_remove.append({"lane_id": lane_id, "worktree": worktree})
+                    store.append_lane_event(
+                        "lane.worktree_kept", lane_id=lane_id, detail=detail
+                    )
+                    kept.append({"lane_id": lane_id, "detail": detail})
             else:
-                result_kind = (
-                    "conflict"
-                    if res.get("conflict")
-                    else str(res.get("already") or res.get("missing") or "unknown")
-                )
-                conflicts.append({"lane_id": lane_id, "result": result_kind})
+                pending_remove.append({"lane_id": lane_id, "worktree": worktree})
         elif verdict == "suspect":
             store.append_lane_event(
                 "lane.stale_suspected",
