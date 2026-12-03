@@ -17,6 +17,7 @@ import contextvars
 import threading
 from collections.abc import Callable
 from contextlib import contextmanager
+from dataclasses import dataclass
 
 from llm_loop.core.write_scope import WriteScope
 
@@ -36,6 +37,18 @@ current_run_generation: contextvars.ContextVar[str] = contextvars.ContextVar(
 # Server-accepted dispatch provenance, not a capability grant. A mutable holder
 # survives the lifecycle's per-yield context restoration. Never populate from
 # user metadata, model arguments, or the dispatch payload.
+@dataclass(frozen=True)
+class CIObserverRegistration:
+    """Server-bound exact observer command and queue workspace; not a grant."""
+
+    command: str
+    workspace: str
+    register: Callable[[str, str, str], bool]
+
+    def __call__(self, job_id: str, command: str, workspace: str) -> bool:
+        return self.register(job_id, command, workspace)
+
+
 DispatchBinding = tuple[str, str, str, Callable[[str, str, str], bool] | None]
 current_dispatch_binding: contextvars.ContextVar[list[DispatchBinding] | None] = (
     contextvars.ContextVar("llm_loop_current_dispatch_binding", default=None)
@@ -56,6 +69,17 @@ def dispatch_operation_id() -> str:
     if binding and binding[0][:2] == (current_session_id.get(), current_run_generation.get()):
         return binding[0][2]
     return ""
+
+
+def dispatch_ci_workspace(command: str) -> str | None:
+    """Only the current accepted dispatch can bind its exact CI observer cwd."""
+    binding = current_dispatch_binding.get()
+    if not binding or not dispatch_operation_id():
+        return None
+    registration = binding[0][3]
+    if isinstance(registration, CIObserverRegistration) and registration.command == command:
+        return registration.workspace
+    return None
 
 
 def register_dispatch_job(job_id: str, command: str, workspace: str) -> bool | None:

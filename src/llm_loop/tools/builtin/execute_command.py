@@ -29,6 +29,7 @@ from llm_loop.core.run_context import (
     current_session_id,
     current_task_execution,
     current_write_scope,
+    dispatch_ci_workspace,
     dispatch_operation_id,
     register_dispatch_job,
     workspace_base,
@@ -1786,6 +1787,23 @@ class ExecuteCommandTool:
         if isinstance(flags, ToolResult):
             return flags
         workdir, run_bg, fail_fast, isolation, launch_command = flags
+        # The installed release directory is not the accepted task workspace.
+        # Bind the exact observer before any sandbox/authorization checks or spawn.
+        # An explicit foreign cwd is rejected, never silently redirected or relabelled.
+        ci_workspace = dispatch_ci_workspace(command if exec_argv is not None else launch_command) if run_bg else None
+        if ci_workspace is not None:
+            expected = os.path.realpath(os.path.expanduser(ci_workspace)) if ci_workspace else ""
+            actual = os.path.realpath(workdir or workspace_base())
+            if (not expected or not os.path.isdir(expected)
+                    or os.path.realpath(workspace_base()) != expected or actual != expected):
+                return ToolResult(
+                    status=ToolResultStatus.FAILURE,
+                    content=(f"[CI观察器工作区不匹配] 请使用派工绑定目录 {expected or '(unbound)'}；"
+                             "未启动进程，未登记Job。"),
+                    error_type="ci_observer_workspace_mismatch",
+                    tool_call_id="", tool_name=self.name,
+                )
+            workdir = expected
         # ── P0-1（2026-11-14，独立 Reviewer P0）: workdir 账本禁区——
         # bwrap --bind workdir workdir / sandbox-exec 可写根以 workdir 为界，
         # workdir 落在授权账本内（或为其祖先）= 模型可改写 grants/audit。
