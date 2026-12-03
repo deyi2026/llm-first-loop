@@ -158,9 +158,9 @@ class ScheduleTool:
                     "先到者触发唤醒，后到者只记录不重放。要求 wake=true（谓词不携带授权语义，"
                     "授权仍由当前真人 run 的 wake_grant 链独占）且不可用于周期条目。"
                     "示例：后台 job 完成即唤醒，最多等 after 秒兜底。"
-                    "可用性（终审 P2-7 留痕）：当前生产装配登记 job_terminal 与 review_terminal "
-                    "（EVO-20261108-13d53b9c，审查 child 终态即唤醒）求值器；"
-                    "generation_reached/action_settled 尚无生产求值器，登记前会回退为纯超时唤醒（一次性告警）。"
+                    "生产装配登记 job_terminal、review_terminal、action_settled 求值器；"
+                    "action_settled 读取当前数据目录内精确 action_id 的 succeeded/failed 终态，"
+                    "不代表成功或授权。generation_reached 尚无生产求值器，回退为纯超时唤醒。"
                 ),
             },
             "predicate_ref": {

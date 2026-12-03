@@ -813,8 +813,17 @@ class ScheduleStore:
 
         def _mark(entries: dict[str, ScheduleEntry]) -> None:
             e = entries.get(sid)
-            if owner and (e is None or e.lease_owner != owner or e.lease_until <= now or e.scheduled_trigger_at > now):
-                raise ValueError("wake claim cancelled, replaced or expired before admission")
+            if owner:
+                if e is None or e.lease_owner != owner or e.lease_until <= now:
+                    raise ValueError("wake claim cancelled, replaced or expired before admission")
+                if e.scheduled_trigger_at > now and not (
+                    e.event_won == "event"
+                    and 0 < e.event_fired_at <= now
+                    and e.trigger_at <= now
+                    and self._authority.event_bound(e.to_dict())
+                    and _predicate_satisfied(e)
+                ):
+                    raise ValueError("wake event not authorized or not satisfied before admission")
             if e is not None and e.wake and e.wake_started_at <= 0.0:
                 used = self._authority.consume(e.to_dict(), occurrence=e.count + 1)
                 e.wake_started_at = now
@@ -1160,15 +1169,6 @@ class ScheduleStore:
                 # 即焚，事件后到只记录不唤醒。竞速判定= flock 内字段翻转（CAS
                 # 语义），不比较墙钟（D3）；armed 一次性即焚：事件重放/重复求值
                 # 不会造成二次唤醒。
-                if e.armed and _predicate_satisfied(e):
-                    e.event_won = e.event_won or "event"
-                    e.event_fired_at = e.event_fired_at or now
-                    e.armed = False
-                elif e.trigger_at > now:
-                    continue
-                elif e.armed:
-                    e.armed = False
-                    e.event_won = e.event_won or "timeout"
                 if e.lease_owner and e.lease_until > now:
                     continue
                 if (
@@ -1178,6 +1178,25 @@ class ScheduleStore:
                     and _pid_alive(e.wake_owner_pid)
                 ):
                     continue
+                if e.armed and _predicate_satisfied(e) and (
+                    self._authority.event_bound(e.to_dict())
+                    or (
+                        self.wake_grant(e.sid) is not None
+                        and self._authority.state(e.to_dict()) == "missing"
+                    )
+                ):
+                    e.event_won = e.event_won or "event"
+                    e.event_fired_at = e.event_fired_at or now
+                    e.armed = False
+                    # Persist the effective due time, not a second queue. The
+                    # signed original timeout remains unchanged; lease expiry
+                    # and normal retry backoff can reclaim the same occurrence.
+                    e.trigger_at = min(e.trigger_at, now)
+                elif e.trigger_at > now:
+                    continue
+                elif e.armed:
+                    e.armed = False
+                    e.event_won = e.event_won or "timeout"
                 e.lease_owner = owner
                 e.lease_until = now + max(1.0, lease_s)
                 claimed.append(e)

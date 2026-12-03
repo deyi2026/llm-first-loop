@@ -1,0 +1,71 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261203-event-wake-authority",
+  "summary": "Bind early event wake admission to the existing signed predicate identity; preserve legacy timer fallback; use the existing managed service action terminal fact. No new scheduler, authority ledger, worker, or approval route. Frozen five-file candidate v3 SHA256 73b3f00c3bfe5fa92539cf6938b71d85065cbb91f934df226212a75a8c76aa37 (v2 d569df04fcbc38e46bbeaccac00c09a85b2f8f62d783babcc3414d66da161023 was the 54-test baseline; v3 fixes only W293/I001 in the test, AST unchanged); lane-700de89b, current base 534e564f352bd912472d27740ec810adfbbe986d.",
+  "components": [
+    {
+      "component_id": "existing-event-wake-admission",
+      "paths": [
+        "src/llm_loop/core/scheduler.py",
+        "src/llm_loop/core/trace_leak/wake_authority.py",
+        "src/llm_loop/factory.py",
+        "src/llm_loop/tools/builtin/schedule.py",
+        "tests/unit/test_event_wake_regression.py"
+      ],
+      "control_machinery": true,
+      "declaration_id": "existing-signed-wake-scope",
+      "owning_subsystem": "Existing ScheduleStore, WakeAuthorizationStore and managed service action store",
+      "disposition": "Reuse the existing signed wake scope and event predicate registry. Bind event kind/ref, preserve the signed original timeout and persist effective due time for safe reclaim; add read-only exact action_settled terminal evaluator. Leave generation_reached timeout-only.",
+      "evidence": [
+        "Frozen isolated candidate previously passed 54 targeted tests; no production deployment or independent PASS is claimed.",
+        "Synthetic pre-fix scope comparison showed predicate kind/ref changes did not change the signed scope; this is a binding defect, not evidence of an actual production exploit.",
+        "Candidate applies cleanly to current main 534e564f; the five candidate paths did not change from 3ff48d5b."
+      ],
+      "verification_level": "Isolated targeted regression and current-base patch preflight; independent review, full R9 and production acceptance pending.",
+      "model_evidence_veto_recovery_exit": "Reject early admission without valid event binding and satisfied predicate; legacy signed timer cannot gain event authority by mutable fields or automatic re-arm. Unknown action or unavailable store remains false. Terminal action does not imply success or grant authority. Independent review may veto delivery.",
+      "rollback_route": "Revert the isolated candidate through the governed integration path. Preserve existing signed records and audit; do not reissue legacy grants from mutable fields. Verify pending timer/event recovery before rollback deployment."
+    },
+    {
+      "component_id": "architecture-submission-manifest",
+      "paths": [
+        "docs/governance/submissions/20261203-event-wake-authority.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "Existing A.5 architecture submission gate",
+      "disposition": "Add one mandatory mechanical coverage declaration, without modifying the frozen five-file candidate.",
+      "evidence": [
+        "Existing .github/workflows/architecture-review.yml calls scripts/check_architecture_submission.py for PR changed-path coverage."
+      ],
+      "verification_level": "Mechanical manifest structure and exact six-path coverage; final candidate review pending.",
+      "model_evidence_veto_recovery_exit": "Fail closed on missing or mismatched path coverage; do not broaden code scope.",
+      "rollback_route": "Revert with the isolated candidate."
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "existing-signed-wake-scope",
+      "g1": {
+        "necessity": "Existing event identity was not included in signed wake scope; early event claims must remain bounded by the original authorization and support recovery without duplicate wake."
+      },
+      "g2": {
+        "authority_owner": "WakeAuthorizationStore remains sole signed wake authority; ScheduleStore owns occurrence/lease state; ManagedServiceDeploymentStore owns action terminal fact.",
+        "relationship": "reuse",
+        "non_duplication": "No second authorization ledger, scheduler, event daemon, or approval authority. Predicate result is a fact, not a permission."
+      },
+      "g3": {
+        "model_evidence": [
+          "Prior isolated 54-test regression result; current base unchanged on the five paths.",
+          "Independent Reviewer must inspect compatibility, scope tampering, re-arm, revocation, lease recovery and exact action identity before integration."
+        ],
+        "recovery_or_reason": "Unknown/legacy event binding falls back to original signed timeout; no automatic privilege extension. Existing lease/retry mechanism reclaims the same occurrence."
+      },
+      "g4": {
+        "rollback": "Use governed revert and verify old/new pending signed records, timeout fallback, and no duplicate wake before service cutover.",
+        "verification": [
+          "One necessary independent Reviewer and one complete R9 on the final frozen candidate.",
+          "Verify real action terminal and wake continuation after coordinated deployment; no extra deployment for this document."
+        ]
+      }
+    }
+  ]
+}
