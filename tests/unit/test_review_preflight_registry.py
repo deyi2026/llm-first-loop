@@ -2,6 +2,8 @@
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from llm_loop.core.message import ToolCall, ToolResultStatus
 from llm_loop.tools.registry import ToolRegistry
 from llm_loop.tools.review_host_admission import HostReviewAdmission, review_preflight_args
@@ -12,9 +14,58 @@ def test_preflight_uses_pinned_probe_and_actual_workdir():
     args = review_preflight_args({"action": "start", "kind": "full_test", "workdir": str(root),
                                   "command": "bash scripts/ci_gate.sh"})
     assert args is not None
-    assert args["argv"] == ["node", str(root / "scripts/r9_webui_preflight.mjs"), "--cwd"]
+    assert Path(args["argv"][0]).is_absolute()
+    assert Path(args["argv"][0]).name == "node"
+    assert args["argv"][1:] == [str(root / "scripts/r9_webui_preflight.mjs"), "--cwd"]
     assert args["workdir"] == str(root) and not args["run_in_background"] and not args["isolation"]
     assert review_preflight_args({"action": "status", "kind": "full_test"}) is None
+
+
+@pytest.mark.parametrize("installed", [False, True])
+def test_deployed_probe_layout_and_hash(tmp_path, monkeypatch, installed):
+    import llm_loop.tools.review_host_admission as admission
+
+    root = Path(__file__).resolve().parents[2]
+    source = (root / "scripts/r9_webui_preflight.mjs").read_bytes()
+    package = tmp_path / ("site-packages/llm_loop" if installed else "src/llm_loop")
+    monkeypatch.setattr(admission, "__file__", str(package / "tools/review_host_admission.py"))
+    probe = ((package / "_bundled") if installed else tmp_path) / "scripts/r9_webui_preflight.mjs"
+    probe.parent.mkdir(parents=True)
+    probe.write_bytes(source)
+    assert admission._resolve_pinned_preflight_probe() == probe
+    probe.write_bytes(b"modified")
+    with pytest.raises(ValueError, match="trusted_r9_preflight_probe_unavailable"):
+        admission._resolve_pinned_preflight_probe()
+    probe.unlink()
+    other = tmp_path / "untrusted.mjs"
+    other.write_bytes(source)
+    probe.symlink_to(other)
+    with pytest.raises(ValueError, match="trusted_r9_preflight_probe_unavailable"):
+        admission._resolve_pinned_preflight_probe()
+    probe.unlink()
+    with pytest.raises(ValueError, match="trusted_r9_preflight_probe_unavailable"):
+        admission._resolve_pinned_preflight_probe()
+
+
+def test_preflight_node_managed_runtime_and_absolute_path(tmp_path, monkeypatch):
+    import llm_loop.tools.review_host_admission as admission
+
+    monkeypatch.setenv("LFL_RUNTIME_ROOT", str(tmp_path))
+    monkeypatch.delenv("LFL_HOME", raising=False)
+    monkeypatch.setenv("PATH", "relative-bin:")
+    node = tmp_path / ".tools/node22/bin/node"
+    node.parent.mkdir(parents=True)
+    node.write_text("#!/bin/sh\n")
+    node.chmod(0o755)
+    assert admission._resolve_preflight_node() == str(node)
+    node.unlink()
+    with pytest.raises(ValueError, match="trusted_r9_preflight_node_unavailable"):
+        admission._resolve_preflight_node()
+    monkeypatch.setenv("PATH", str(node.parent))
+    node.write_text("#!/bin/sh\n")
+    node.chmod(0o755)
+    monkeypatch.delenv("LFL_RUNTIME_ROOT")
+    assert admission._resolve_preflight_node() == str(node)
 
 
 def test_authority_without_probe_capability_is_blocked_fail_closed():

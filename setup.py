@@ -19,6 +19,8 @@ EXCLUDED = {"__pycache__", "node_modules"}
 def resource_files():
     for name in DOCS:
         yield ROOT / "docs" / name, Path("docs") / name
+    probe = Path("scripts/r9_webui_preflight.mjs")
+    yield ROOT / probe, probe
     for name in ("skills", "methods", "webui/dist"):
         base = ROOT / name
         if not base.is_dir():
