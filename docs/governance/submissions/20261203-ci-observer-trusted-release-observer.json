@@ -1,0 +1,86 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261203-ci-observer-trusted-release-observer",
+  "summary": "Pin the CI observer code source to the trusted running service tree. ci_wait_spec derives the observer entry from the loaded llm_loop package location (never request- or model-controlled, fail-closed when absent) and binds command_sha256 over the exact absolute-path command; ci_terminal_wait.py self-roots its companion import so direct-script execution ignores caller cwd and PYTHONPATH. Task-cwd binding, the pre-spawn ci_observer_workspace_mismatch guard, dispatch command identity and Job receipt semantics are unchanged. Base 9c60603bb2026749068d44eecd3a09b0d483b8d9, lane-a2ac65a7, Goal GOAL-20261203-504b615f.",
+  "components": [
+    {
+      "component_id": "coordinator-ci-trusted-entry",
+      "paths": [
+        "src/llm_loop/web/coordinator_ci.py"
+      ],
+      "control_machinery": true,
+      "declaration_id": "trusted-observer-entry-binding",
+      "owning_subsystem": "Existing coordinator light acceptance and HumanTurnQueue CI wait registration",
+      "disposition": "Reuse the existing ci_wait_spec identity validation and acceptance-side spec overwrite (payload ci_wait replaced by the resolved spec). Only the command construction changes: the observer entry is pinned to the running service tree and quoted into the digest-bound command. No new authority, queue, worker or approval route.",
+      "evidence": [
+        "Production incident (two jobs exit=1 ModuleNotFoundError) showed the cwd-relative -m command couples observer code source to the task workspace, which the stale root checkout violates.",
+        "Release dir and candidate worktree both carry the identical observer script (SHA256 84fc41161d75ef772c1be2165a491bb908998f6dd36ede99f0b2e6e7c412aebc), and no existing managed entry loads it from the trusted release while keeping cwd binding.",
+        "PYTHONPATH anti-shadow pinning and the registration scope check make release-cwd or env loading impossible by design; the trusted path must therefore be pinned by the service itself."
+      ],
+      "verification_level": "Targeted regression on the affected coordinator/observer tests, one necessary independent Reviewer and one complete R9 on the final frozen candidate; production observation acceptance pending coordinated deployment.",
+      "model_evidence_veto_recovery_exit": "observer_entry_missing rejects the ci_wait card at acceptance (fail-closed HOLD). Command digest still binds the full dispatched string; wrong-cwd launches stay rejected pre-spawn; cross-release restart between acceptance and dispatch degrades to binding-unverifiable HOLD, never to a false wake.",
+      "rollback_route": "Revert the increment through the governed lane path; the previous cwd-relative command form remains valid wherever the bound workspace carries the observer script."
+    },
+    {
+      "component_id": "observer-self-rooting-script",
+      "paths": [
+        "scripts/ci_terminal_wait.py"
+      ],
+      "control_machinery": true,
+      "declaration_id": "trusted-observer-entry-binding",
+      "owning_subsystem": "Existing bounded read-only GitHub CI wait observer",
+      "disposition": "Add a self-rooting sys.path preamble so direct-script execution imports the companion module from the script own project tree, independent of caller cwd or PYTHONPATH. No behavior change for the existing -m invocation form.",
+      "evidence": [
+        "Direct-script execution sets sys.path[0] to the script directory, so scripts.premerge_host must be resolved from the script own root."
+      ],
+      "verification_level": "Subprocess targeted test proves argparse usage path from an unrelated cwd without ModuleNotFoundError.",
+      "model_evidence_veto_recovery_exit": "Import failure remains a HOLD-class exit, never a false CI result.",
+      "rollback_route": "Revert with the increment."
+    },
+    {
+      "component_id": "targeted-tests-and-governance-docs",
+      "paths": [
+        "tests/web/test_light_coordinator_live.py",
+        "tests/unit/test_ci_terminal_wait.py",
+        "docs/governance/requests/REQUEST-20261203-owner-activation-dev-host.md",
+        "docs/governance/submissions/20261203-ci-observer-trusted-release-observer.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "Existing web live coordinator tests, observer unit tests and governance request/submission gates",
+      "disposition": "Update the isolated E2E to pin the observer entry to its task-workspace stub; add spec-shape, fail-closed-entry and self-rooting subprocess tests; add the Owner activation request and this A.5 manifest.",
+      "evidence": [
+        "Affected test surface is limited to the two files importing ci_wait_spec or executing the observer script; all other suites are untouched."
+      ],
+      "verification_level": "Targeted run of both affected test files; full suite runs inside the R9 gate.",
+      "model_evidence_veto_recovery_exit": "Test stubs never touch the real GitHub API; the fail-closed entry test proves no silent fallback to arbitrary trees.",
+      "rollback_route": "Revert with the increment."
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "trusted-observer-entry-binding",
+      "g1": {
+        "necessity": "The observer code source was coupled to the task workspace content; a stale bound workspace produced false module-failure exits, and no existing managed entry could load the trusted release copy without violating the cwd binding."
+      },
+      "g2": {
+        "authority_owner": "HumanTurnQueue stays sole CI wait registration authority; coordinator_ci stays sole spec identity; execute_command stays sole dispatch guard; JobRegistry stays sole receipt authority.",
+        "relationship": "reuse",
+        "non_duplication": "No second observer loader, no model-controlled code source, no new registration route; the pinned entry is derived server-side from the running service itself."
+      },
+      "g3": {
+        "model_evidence": [
+          "Two production exit=1 ModuleNotFoundError jobs with correct hint-only resumes.",
+          "Independent Reviewer must inspect that identity, cwd binding, digest and receipt guards are unchanged and that the pinned path cannot be influenced by request payloads or model arguments."
+        ],
+        "recovery_or_reason": "observer_entry_missing, command mismatch, wrong cwd, restart drift and expiry all degrade to HOLD; none can produce a false terminal CI observation or a merge authority."
+      },
+      "g4": {
+        "rollback": "Governed lane revert; bound workspaces carrying the observer script keep working under the previous command form.",
+        "verification": [
+          "One necessary independent Reviewer and one complete R9 on the final frozen candidate.",
+          "Real GitHub CI observation E2E after coordinated deployment; no extra deployment for this document."
+        ]
+      }
+    }
+  ]
+}

@@ -10,12 +10,22 @@ import argparse
 import base64
 import http.client
 import json
+import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any
 
-from scripts.premerge_host import (  # review P2-2：公共门面，不再触私有名
+# Direct-script execution (`python3 <root>/scripts/ci_terminal_wait.py`, the
+# form pinned by coordinator_ci.ci_wait_spec) has sys.path[0] = this script's
+# directory, so the companion import must self-root to the script's own
+# project tree — never to the caller's cwd or PYTHONPATH. The observer is
+# cwd-bound to the accepted task workspace by design; its code source must
+# stay pinned to the trusted running version.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from scripts.premerge_host import (  # noqa: E402  # review P2-2：公共门面，不再触私有名
     REPO_ID,
     HostHoldError,
     NoRedirectHandler,

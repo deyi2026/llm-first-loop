@@ -10,7 +10,9 @@ import hashlib
 import json
 import logging
 import re
+import shlex
 import time
+from pathlib import Path
 from typing import Any
 
 from llm_loop.core.run_context import CIObserverRegistration
@@ -19,6 +21,23 @@ logger = logging.getLogger(__name__)
 
 _SHA = re.compile(r"[0-9a-f]{40}")
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+
+
+def _observer_entry() -> str:
+    """Trusted observer entry, pinned to the running service's own tree.
+
+    Derived from the loaded llm_loop package location — never from request
+    payloads or model arguments — so a Worker cannot point the digest-bound
+    command at an arbitrary tree while the task-cwd binding stays intact.
+    Fail-closed when the entry is absent (e.g. installed-wheel deployments
+    without a scripts/ tree): the ci_wait card is rejected at acceptance.
+    """
+    import llm_loop
+
+    entry = Path(llm_loop.__file__).resolve().parents[2] / "scripts" / "ci_terminal_wait.py"
+    if not entry.is_file():
+        raise ValueError("observer_entry_missing")
+    return str(entry)
 
 
 def ci_wait_spec(card: dict[str, Any]) -> dict[str, Any] | None:
@@ -37,7 +56,8 @@ def ci_wait_spec(card: dict[str, Any]) -> dict[str, Any] | None:
             or type(timeout) is not int or not 1 <= timeout <= 1800
             or type(interval) is not int or not 60 <= interval <= 300):
         raise ValueError("invalid ci_wait identity or bounds")
-    command = (f"python3 -m scripts.ci_terminal_wait --repo {repo} --pr {pr} "
+    entry = _observer_entry()
+    command = (f"python3 {shlex.quote(entry)} --repo {repo} --pr {pr} "
                f"--base {base} --head {head} --timeout {timeout} --interval {interval}")
     return {"repo": repo, "pr": pr, "base": base, "head": head, "timeout": timeout,
             "interval": interval, "command": command,
