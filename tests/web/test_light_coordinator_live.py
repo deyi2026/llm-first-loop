@@ -1016,6 +1016,12 @@ def _run_ci_card(tmp_path, build_test_engine, monkeypatch, exit_code, *, wrong_c
     (scripts / "__init__.py").write_text("")
     (scripts / "ci_terminal_wait.py").write_text(f"raise SystemExit({exit_code})\n")
     identity = {"repo": "owner/repo", "pr": 17, "base": "a" * 40, "head": "b" * 40}
+    # The production spec pins the trusted observer entry; the isolated test
+    # pins it to the task-workspace stub so no real network is touched.
+    from llm_loop.web import coordinator_ci as coordinator_ci_module
+
+    monkeypatch.setattr(coordinator_ci_module, "_observer_entry",
+                        lambda: str(scripts / "ci_terminal_wait.py"))
     spec = ci_wait_spec({"ci_wait": identity})
     assert spec is not None
     responses = []
@@ -1230,6 +1236,20 @@ def test_ci_registration_refuses_wrong_command_scope_and_duplicate(tmp_path):
     assert queue.pending_ci_waits() == []
     assert queue.mark_resumed_once(qid, "job-real", expected_generation="actual",
                                    continuation_message="must not enqueue", require_ci_registration=True)["conflict"]
+
+
+def test_ci_wait_spec_pins_trusted_observer_entry(monkeypatch):
+    """Digest identity covers the exact pinned entry; worker cannot retarget it."""
+    import hashlib
+
+    from llm_loop.web import coordinator_ci
+
+    monkeypatch.setattr(coordinator_ci, "_observer_entry", lambda: "/trusted tree/scripts/ci_terminal_wait.py")
+    spec = coordinator_ci.ci_wait_spec(
+        {"ci_wait": {"repo": "owner/repo", "pr": 1, "base": "a" * 40, "head": "b" * 40}})
+    assert spec is not None
+    assert spec["command"].startswith("python3 '/trusted tree/scripts/ci_terminal_wait.py' ")
+    assert spec["command_sha256"] == hashlib.sha256(spec["command"].encode()).hexdigest()
 
 
 def test_ci_bounded_scan_rotates_past_running_first_page(monkeypatch):
