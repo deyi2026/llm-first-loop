@@ -9,11 +9,18 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from llm_loop.core.message import ToolResult, ToolResultStatus
 from llm_loop.core.run_context import current_task_execution
-from llm_loop.introspection.lane import LaneStore, LaneStoreConfigError
+from llm_loop.introspection.lane import (
+    TERMINAL_STATUSES,
+    LaneStore,
+    LaneStoreConfigError,
+    LaneVersionConflictError,
+    _normalize_paths,
+)
 from llm_loop.introspection.lane_gate import (
     GateConfig,
     S1Evidence,
@@ -27,7 +34,11 @@ from llm_loop.introspection.merge_queue import (
     MergeQueueVersionConflictError,
     build_merge_advice,
 )
-from llm_loop.introspection.tools_lane import lane_store_from_host
+from llm_loop.introspection.tools_lane import (
+    _probe_tree_state,
+    _resolve_lane_worktree,
+    lane_store_from_host,
+)
 from llm_loop.tools.review_continuation import ReviewContinuationExecution
 from llm_loop.tools.task_execution import TaskExecutionError
 
@@ -100,8 +111,8 @@ TOOL_LANE_QUEUE_SUBMIT_DEF: dict[str, Any] = {
     "description": (
         "把已登记 lane 提交到合并队列并立即跑四条机检（S0）。何时用: lane 本地验证完成、"
         "要排队合入 main 时。何时不用: 只想看队列用 lane_queue_status。硬约束: 只排队与"
-        "机检, 不执行任何 git 合并/推送; 机检全过 → ready_for_confirm（交还全局串行槽,"
-        "等人工确认）。失败对策: merge_slot_busy 表示他人正占用, 看 holder 后重试;"
+        "机检, 不执行任何 git 合并/推送; 只读机检可并行；全过 → ready_for_confirm（不占合并槽,"
+        "等人工确认）。真实合并仍需独占槽；"
         "机检不过返回 failed 与 reason_codes, 修复后重新 submit。"
         "注意 reason_code=verify_layer_not_enabled 时不要盲目重试: 该码表示层内"
         "尚无任何凭证——先使用 merge_review_start 启动受管只读审查，"
@@ -287,7 +298,7 @@ def run_lane_queue_submit(ctx: Any, host: Any, args: dict) -> ToolResult:
         "verify_ref": str(args.get("verify_ref") or lane.get("verify_ref") or ""),
     }
     try:
-        entry = store.enqueue(**payload)
+        entry = store.enqueue(**payload, lane_record=lane)
     except MergeQueueVersionConflictError as exc:
         # CAS 冲突（并发入队/并发改状态）：渲染成可自愈的 FAILURE，而不是冒泡成异常。
         return _fail(
@@ -422,42 +433,60 @@ def run_lane_merge_advice(ctx: Any, host: Any, args: dict) -> ToolResult:
     return _ok(card, tool, summary)
 
 
-def _autosweep_lane_after_merge(host: Any, queue_entry: dict) -> dict:
-    """queue.merged ⇒ lane 落 merged（收口治理③，2026-11-10）。
+def _verified_merge_lane(lane: dict, entry: dict, store: MergeQueueStore) -> bool:
+    """Read-only proof that this exact Lane candidate is integrated and clean."""
+    from llm_loop.core.lane_main_write_guard import _git_out, _is_ancestor
 
-    2026-11-09 实测反例：queue.merged 已落、lane 停在 merging 卡住所有 main push
-    一夜。合并事实由队列给出，lane 的在途状态是同一事实的滞后投影——登记
-    merged 时顺手收敛它，reason 引用队列事实（queue_id/merge_commit）可归因。
-    lane 账本不可用/找不到 lane/冲突时**不阻断** done 本身，把事实带回执交人工
-    lane_close 兜底（拒绝必须基于已证事实，但 done 已是事实，不回滚）。
-    """
+    version = entry.get("lane_version")
+    if (entry.get("status") != "merged" or type(version) is not int
+            or version != lane.get("version")
+            or lane.get("status") not in ("verifying", "merging")
+            or any(entry.get(k) != lane.get(k) for k in (
+                "lane_id", "branch", "head_sha", "base_main_sha"))
+            or _normalize_paths(entry.get("paths")) != _normalize_paths(lane.get("paths"))):
+        return False
+    head = str(entry.get("head_sha") or "")
+    merged = str(entry.get("merge_commit") or "")
+    if not all(re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", sha) for sha in (head, merged)):
+        return False
+    root = store.repo_root
+    main = _git_out(["rev-parse", "--verify", "refs/heads/main"], root)
+    if not main or _is_ancestor(head, merged, root) is not True or _is_ancestor(merged, main, root) is not True:
+        return False
+    worktree = _resolve_lane_worktree(str(lane.get("worktree") or ""), root)
+    if _probe_tree_state(worktree) != "clean":
+        return False
+    common_args = ["rev-parse", "--path-format=absolute", "--git-common-dir"]
+    common = _git_out(common_args, root)
+    return bool(common and _git_out(common_args, worktree) == common
+                and _git_out(["rev-parse", "--verify", "HEAD"], worktree) == head
+                and _git_out(["symbolic-ref", "--short", "HEAD"], worktree) == lane.get("branch"))
+
+
+def _autosweep_lane_after_merge(host: Any, queue_entry: dict, store: MergeQueueStore | None = None) -> dict:
+    """Release only the frozen, actually merged Lane; never retry stale CAS."""
     try:
         lanes = _lanes(host)
-    except LaneStoreConfigError as exc:
-        # P1-B: 宿主 strict/enforce 配置非法 → 如实回执不关闭；done 既成事实
-        # 不可回滚，也不静默降级为默认 warn 绕过严格锁（fail-closed 不谎称）。
-        return {"closed": False, "note": f"lane store 配置非法（不降级）: {exc}"}
-    if lanes is None:
-        return {"closed": False, "note": "lane 账本不可用"}
-    lane_id = str((queue_entry or {}).get("lane_id") or "")
-    queue_id = str((queue_entry or {}).get("queue_id") or "")
-    merge_commit = str((queue_entry or {}).get("merge_commit") or "")
-    try:
-        result = lanes.close_if_live(
-            lane_id,
-            status="merged",
-            reason=(
-                f"queue.merged 自动收口（{queue_id or 'queue_id 未记'}；"
-                f"merge_commit={merge_commit or 'unrecorded'}）——收口治理③"
-                "（2026-11-10）：队列已完成合并，lane 状态滞后投影由登记方收敛，"
-                "避免 verifying/merging 僵尸占用 push 门。"
-            ),
+        if lanes is None:
+            return {"closed": False, "note": "lane 账本不可用"}
+        lane_id = str(queue_entry.get("lane_id") or "")
+        lane = lanes.get(lane_id)
+        if lane is None:
+            return {"closed": False, "missing": True}
+        if lane.get("status") in TERMINAL_STATUSES:
+            return {"closed": False, "already": lane["status"]}
+        store = store or _store(host, create=False)
+        if store is None or not _verified_merge_lane(lane, queue_entry, store):
+            return {"closed": False, "note": "merge/Lane identity or clean worktree not proven"}
+        closed = lanes.close(
+            lane_id, expected_version=queue_entry["lane_version"], status="merged",
+            reason=f"queue.merged {queue_entry['queue_id']} commit={queue_entry['merge_commit']}",
         )
-    except Exception as exc:  # noqa: BLE001 — 自动收口失败不连坐 done
-        return {"closed": False, "note": f"close_if_live 异常: {exc}"}
-    if result.get("conflict"):
-        return {"closed": False, "conflict": True, "note": "CAS 冲突重试用尽（并发写者）"}
-    return result
+        return {"closed": True, "entry": closed}
+    except LaneVersionConflictError:
+        return {"closed": False, "conflict": True, "note": "Lane changed; stale evidence not retried"}
+    except Exception as exc:  # noqa: BLE001 — queue fact remains durable
+        return {"closed": False, "note": f"Lane close unavailable: {exc}"}
 
 
 def run_lane_queue_confirm(ctx: Any, host: Any, args: dict) -> ToolResult:
@@ -514,7 +543,7 @@ def run_lane_queue_confirm(ctx: Any, host: Any, args: dict) -> ToolResult:
                 except Exception as exc:  # noqa: BLE001 — report actual queue fact
                     sweep = {"closed": False, "note": f"Lane CAS close failed: {exc}"}
             else:
-                sweep = _autosweep_lane_after_merge(host, entry)
+                sweep = _autosweep_lane_after_merge(host, entry, store)
             summary = f"[已登记 merged] lane={lane_id}"
             if sweep.get("closed"):
                 summary += "；lane 已自动落终态 merged"

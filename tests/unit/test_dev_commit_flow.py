@@ -93,13 +93,19 @@ receipt=json.load(sys.stdin)
 args=sys.argv[1:]
 grant=args[args.index("--grant-id")+1]
 tree=subprocess.check_output(["git","write-tree"],text=True).strip()
-if receipt.get("status")!="PASS":
+recovery = "--recovery-evidence-sha256" in args
+if recovery:
+    evidence=args[args.index("--recovery-evidence-sha256")+1]
+    if receipt != {"schema":"lfl.r9_resume.v1","evidence_sha256":evidence,"release_qualified":False}:
+        sys.exit(78)
+elif receipt.get("status")!="PASS":
     sys.exit(78)
 if os.environ.get("FAKE_HOST_BAD_REPLY"):
     tree="0"*40
 if os.environ.get("FAKE_HOST_LOCAL_MAIN_DRIFT"):
     subprocess.run(["git", "update-ref", "-d", "refs/heads/main"], check=True)
 print(json.dumps({"decision":"CONSUMED","grant_id":grant,"tree":tree,
+                  **({"evidence_sha256": "0"*64 if os.environ.get("FAKE_HOST_BAD_EVIDENCE") else evidence} if recovery else {}),
                   "release_qualified":False}))
 ' "$@"
 ''',
@@ -276,3 +282,35 @@ def test_alternate_git_index_is_rejected_before_commit(flow):
     assert "unsafe Git/shell environment: GIT_INDEX_FILE" in result.stderr
     assert not events
     assert _git(repo, "rev-list", "--count", "HEAD") == "1"
+
+
+def _resume_options(base):
+    return ["--resume-r9", "--goal", "GOAL-20261120-022593f7", "--req", "REQ-FLOW-004",
+            "--base", base, "--evidence-sha256", "e" * 64, "--grant-id", GRANT,
+            "fix(r9): resume reviewed local candidate"]
+
+
+def test_r9_resume_publishes_exact_tree_without_running_gate_again(flow):
+    repo, base, _ = flow
+    tree = _git(repo, "write-tree")
+    result, events = _run(flow, options=_resume_options(base))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "[R9_RESUME_LOCAL_ONLY]" in result.stdout
+    assert _git(repo, "rev-parse", "HEAD^{tree}") == tree
+    assert _git(repo, "rev-parse", "HEAD^") == base
+    assert "SCAN" in events and "HOST" in events and "CHECK" in events
+    assert "CI_CALLED" not in events and "DEV_GATE" not in events
+    assert not (repo / ".git" / "r9_gate_last.json").exists()
+
+
+@pytest.mark.parametrize("extra_env", [{"FAKE_HOST_DENY": "1"}, {"FAKE_HOST_BAD_EVIDENCE": "1"},
+                                      {"FAKE_HOST_LOCAL_MAIN_DRIFT": "1"}])
+def test_r9_resume_host_denial_or_drift_never_publishes(flow, extra_env):
+    repo, base, _ = flow
+    tree = _git(repo, "write-tree")
+    result, events = _run(flow, options=_resume_options(base), extra_env=extra_env)
+    assert result.returncode != 0
+    assert "HOST" in events
+    assert _git(repo, "rev-parse", "HEAD") == base
+    assert _git(repo, "write-tree") == tree
+    assert "CI_CALLED" not in events and "DEV_GATE" not in events

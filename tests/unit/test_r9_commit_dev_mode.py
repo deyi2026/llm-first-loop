@@ -119,3 +119,19 @@ def test_normal_r9_rejects_inherited_repo_binding_before_any_write(repo: Path, v
     assert _git(repo, "rev-parse", "HEAD") == before_head
     assert _git(repo, "write-tree") == before_tree
     assert not (repo / ".git" / "r9-commit.lock").exists()
+
+
+@pytest.mark.parametrize("argv", [
+    ["--resume-r9", "fix(r9): missing grant"],
+    ["fix(r9): misplaced resume", "--resume-r9"],
+    ["--resume-r9=1", "fix(r9): invalid mode"],
+])
+def test_r9_resume_missing_or_misplaced_authority_denied_before_lock(repo, argv):
+    before_head = _git(repo, "rev-parse", "HEAD")
+    before_tree = _git(repo, "write-tree")
+    result = subprocess.run(["bash", "scripts/r9_commit.sh", *argv], cwd=repo,
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 78
+    assert _git(repo, "rev-parse", "HEAD") == before_head
+    assert _git(repo, "write-tree") == before_tree
+    assert not (repo / ".git" / "r9-commit.lock").exists()

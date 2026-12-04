@@ -1,0 +1,72 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261203-r9-receipt-continuation",
+  "summary": "Reuse the existing independent local-commit Host authority and exact publication wrapper for an explicitly Owner-attested prior R9 evidence bundle, without rerunning the full gate or minting release qualification. Preserve the original frozen collaboration-governance candidate. New Lane lane-f33e12be, Goal GOAL-20261203-52959eed.",
+  "components": [
+    {
+      "component_id": "existing-host-and-wrapper-resume",
+      "paths": [
+        "scripts/dev_commit_host_authority.py",
+        "scripts/r9_commit.sh"
+      ],
+      "control_machinery": true,
+      "declaration_id": "exact-r9-resume",
+      "owning_subsystem": "Existing dev_commit_host_authority and r9_commit.sh",
+      "disposition": "Add a separately activated, one-use, exact-tree local resume mode using the same independent issuer, signature key, approval directory and consumption ledger with distinct signature domain. Keep original gate, fixture, scan, hooks and CAS. No automatic release authority from local observations.",
+      "evidence": [
+        "Original canonical ci_gate job-5103298bfe8145e8aa16 completed exit=0; 17972 passed, 208 skipped, 3 xfailed. Original frozen tree 1baf5b6fefaf0f8cc755dd3801b6005c8f0b1ea8.",
+        "The direct R9 admission explicitly recorded release_qualified=false; current wrapper has no trusted receipt consumer. New mode requires independently verified Owner evidence attestation."
+      ],
+      "verification_level": "Targeted real Git and Ed25519 tests, wrapper fixture positive and negative execution; independent review and real installed Host approval required before use.",
+      "model_evidence_veto_recovery_exit": "Missing activation/approval, invalid signature, replay, evidence or candidate drift, corrupt object, unsafe tree or scope => HOLD; preserve original evidence and never auto-repeat full R9.",
+      "rollback_route": "Disable root-owned resume activation; retain original evidence and existing ledger; revert the isolated increment."
+    },
+    {
+      "component_id": "rules-and-regressions",
+      "paths": [
+        "docs/ai_rules.md",
+        "docs/governance/dev-commit-host-activation.md",
+        "docs/governance/submissions/20261203-r9-receipt-continuation.json",
+        "tests/unit/test_dev_commit_host_authority.py",
+        "tests/unit/test_dev_commit_flow.py",
+        "tests/unit/test_r9_commit_dev_mode.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "Existing RULE-AI-28, Host activation docs and focused regression tests",
+      "disposition": "Document local-only recovery authority and unchanged quality/merge/release boundaries; test exact tree, scope, evidence, one-use grant and no repeated gate.",
+      "evidence": [
+        "The original full-test candidate is unchanged and its historical observations remain non-authorizing."
+      ],
+      "verification_level": "Targeted regression and static checks; real Host and merge acceptance pending.",
+      "model_evidence_veto_recovery_exit": "Test-only fixtures cannot claim production Host or merge acceptance.",
+      "rollback_route": "Revert with isolated increment."
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "exact-r9-resume",
+      "g1": {
+        "necessity": "A genuine successful full R9 was executed outside the wrapper; the wrapper cannot consume the historical evidence, forcing a redundant full test if no safe exact-candidate recovery is available."
+      },
+      "g2": {
+        "authority_owner": "Existing independent local-commit Host issuer, one-use ledger and r9_commit exact publication CAS; existing merge Host remains sole merge authority.",
+        "relationship": "reuse",
+        "non_duplication": "No new coordinator, signing key, queue or ledger; separate explicit activation and signature domain prevent accidental dev/release authority."
+      },
+      "g3": {
+        "model_evidence": [
+          "Original job terminal and review qualification audit, frozen tree and evidence bundle; independently verify exact source and scope before Owner attestation.",
+          "Targeted real Git/Ed25519 and wrapper fixture regressions; do not treat a model statement or mutable log as authority."
+        ],
+        "recovery_or_reason": "HOLD on missing evidence/activation, scope or CAS mismatch, unknown outcome; never forge test or merge receipt."
+      },
+      "g4": {
+        "rollback": "Disable resume activation and revert through governed Lane; preserve all evidence and ledger.",
+        "verification": [
+          "Independent review of this new security-sensitive increment and necessary validation; no repetition of original candidate full R9.",
+          "Owner installation and actual signed consume, exact local commit and existing merge acceptance."
+        ]
+      }
+    }
+  ]
+}

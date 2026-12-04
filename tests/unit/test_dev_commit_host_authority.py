@@ -620,3 +620,97 @@ def test_host_refuses_invalid_or_terminal_current_lane_history(live_repo, change
     with pytest.raises(host.HostHoldError):
         host.inspect_repo(root, goal=GOAL, req=REQ, base=base,
                           message_sha256="d" * 64, owner_uid=os.geteuid())
+
+
+RECOVERY_SHA = "e" * 64
+
+
+def _recovery_context() -> dict:
+    return {**_context(), "r9_evidence_sha256": RECOVERY_SHA}
+
+
+def _recovery_approval(ctx: dict, now: float) -> dict:
+    return {
+        **_approval(ctx, now),
+        "schema": "lfl.r9_resume.approval.v1",
+        "evidence": {"sha256": RECOVERY_SHA, "owner_verified": True,
+                     "release_qualified": False},
+    }
+
+
+def _recovery_receipt(ctx: dict) -> dict:
+    return {"schema": "lfl.r9_resume.v1", "evidence_sha256": ctx["r9_evidence_sha256"],
+            "release_qualified": False}
+
+
+def test_r9_resume_requires_explicit_owner_attestation_and_is_one_use(keys, store):
+    now = time.time()
+    ctx = _recovery_context()
+    private, _ = keys
+    ledger, receipts = store
+    for approval in (_approval(ctx, now), {**_recovery_approval(ctx, now), "evidence": {}}):
+        with pytest.raises(host.HostHoldError):
+            host.issue_grant(approval=approval, context=ctx, private_pem=private,
+                             ledger=ledger, receipts=receipts, now=now, ledger_owner=os.geteuid())
+    host.issue_grant(approval=_recovery_approval(ctx, now), context=ctx, private_pem=private,
+                     ledger=ledger, receipts=receipts, now=now, ledger_owner=os.geteuid())
+    envelope = json.loads((receipts / f"{GRANT}.json").read_text())
+    assert envelope["payload"]["domain"] == "lfl.r9_resume.grant.v1"
+    for receipt in (_receipt(ctx, now), {**_recovery_receipt(ctx), "evidence_sha256": "f" * 64},
+                    {**_recovery_receipt(ctx), "release_qualified": True}):
+        with pytest.raises(host.HostHoldError):
+            _consume(keys, store, ctx, receipt, envelope, now)
+    result = _consume(keys, store, ctx, _recovery_receipt(ctx), envelope, now)
+    assert result["decision"] == "CONSUMED"
+    assert result["release_qualified"] is False
+    assert result["evidence_sha256"] == RECOVERY_SHA
+    with pytest.raises(host.HostHoldError, match="dev_grant_replayed"):
+        _consume(keys, store, ctx, _recovery_receipt(ctx), envelope, now)
+
+
+def test_r9_resume_rederives_protected_candidate_and_verifying_lane(live_repo):
+    root, base = live_repo
+    protected = root / "scripts" / "ci_gate.sh"
+    protected.parent.mkdir()
+    protected.write_text("echo reviewed\n")
+    _git(root, "add", "scripts/ci_gate.sh")
+    ledger = root / "data/audit/lanes.jsonl"
+    lane = json.loads(ledger.read_text())
+    lane.update(status="verifying", head_sha=base, paths=[*lane["paths"], "scripts/ci_gate.sh"])
+    ledger.write_text(json.dumps(lane) + "\n")
+    kwargs = dict(goal=GOAL, req=REQ, base=base, message_sha256="d" * 64,
+                  owner_uid=os.geteuid())
+    with pytest.raises(host.HostHoldError, match="protected_change_requires_full_r9"):
+        host.inspect_repo(root, **kwargs)
+    ctx = host.inspect_repo(root, **kwargs, recovery_evidence_sha256=RECOVERY_SHA)
+    assert ctx["tree"] == _git(root, "write-tree")
+    assert ctx["r9_evidence_sha256"] == RECOVERY_SHA
+    assert ctx["paths"] == sorted(lane["paths"])
+    lane["paths"].append("unrelated.py")
+    ledger.write_text(json.dumps(lane) + "\n")
+    with pytest.raises(host.HostHoldError, match="lane_scope_or_base_changed"):
+        host.inspect_repo(root, **kwargs, recovery_evidence_sha256=RECOVERY_SHA)
+
+
+def test_r9_resume_rejects_corrupt_changed_blob(live_repo):
+    root, base = live_repo
+    candidate = _git(root, "write-tree")
+    changed_oid = _git(root, "rev-parse", f"{candidate}:src/llm_loop/pkg/feature.py")
+    old_oid = _git(root, "rev-parse", f"{base}:src/llm_loop/pkg/feature.py")
+    objects = root / ".git" / "objects"
+    path = objects / changed_oid[:2] / changed_oid[2:]
+    original = path.read_bytes()
+    mode = path.stat().st_mode & 0o777
+    try:
+        path.chmod(0o644)
+        path.write_bytes((objects / old_oid[:2] / old_oid[2:]).read_bytes())
+        with pytest.raises(host.HostHoldError, match="host_git_object_integrity_failed"):
+            host._verified_protected_tree_unchanged(
+                base=base, candidate=candidate,
+                git_cmd=["/usr/bin/git", "-C", str(root)],
+                env={"PATH": "/usr/bin:/bin", "HOME": "/var/empty"},
+                recovery_paths=["src/llm_loop/pkg/feature.py"],
+            )
+    finally:
+        path.write_bytes(original)
+        path.chmod(mode)
