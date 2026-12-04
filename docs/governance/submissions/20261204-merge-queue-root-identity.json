@@ -1,0 +1,26 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261204-merge-queue-root-identity",
+  "summary": "Fix actual merge confirmation false baseline drift when absolute submit root and inherited ~/ host root name the same repository. Preserve existing CAS, preflight, slot and Host checks.",
+  "components": [
+    {
+      "component_id": "merge-queue-root-identity",
+      "paths": [
+        "src/llm_loop/introspection/merge_queue.py",
+        "tests/unit/test_merge_queue.py",
+        "docs/governance/submissions/20261204-merge-queue-root-identity.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "Existing merge queue Git observation and confirmation",
+      "disposition": "Normalize configured root at store construction; distinguish failed Git observation from observed baseline change, leaving queue and slot untouched.",
+      "evidence": [
+        "Actual mq-7b05b6c0 preflight passed; inherited literal ~/ path produced Git rc128 and false preflight_baseline_changed; same absolute root confirm/done succeeded.",
+        "Real temporary Git regressions reproduce both failures before fix."
+      ],
+      "verification_level": "Targeted real Git positive and negative regressions plus existing merge queue/Host gate tests; formal delivery gates remain required.",
+      "model_evidence_veto_recovery_exit": "Return existing main_head_unknown reason with actual probe; caller may correct root and retry the same unchanged preflight. Existing stale-main, CAS, terminal lane and Host guards remain authoritative.",
+      "rollback_route": "Revert only this isolated change; no persisted schema or authority changes."
+    }
+  ],
+  "declarations": []
+}

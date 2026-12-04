@@ -1058,7 +1058,11 @@ class MergeQueueStore:
         # 命名与 lanes 账本一致：无后缀 = 当前态（读的唯一权威源），_events = 只追加事件。
         self._state_path = self._dir / "merge_queue.jsonl"
         self._event_path = self._dir / "merge_queue_events.jsonl"
-        self.repo_root = str(repo_root or "")
+        # Submit may supply an absolute root while confirm/done inherit the
+        # host's ~/ workspace. Normalize once for every existing Git check.
+        # Keep an unconfigured root empty: never fall back to process cwd.
+        root = str(repo_root or "")
+        self.repo_root = os.path.realpath(os.path.expanduser(root)) if root else ""
         self.main_ref = str(main_ref or "main")
         self.receipts_path = (
             Path(receipts_path) if receipts_path is not None else self._dir / "verify_receipts.jsonl"
@@ -1377,9 +1381,16 @@ class MergeQueueStore:
             # Parallel preflight is only a snapshot. Never acquire the actual
             # merge slot on an obsolete or unproven main baseline. The Host
             # still rechecks the real main/ref under its protected merge gate.
-            current_main = self.probe_main_head()
+            probe = self.probe_main_head_detail()
+            current_main = str(probe.get("head") or "")
+            if not current_main:
+                return {
+                    "ok": False, "reason_code": "main_head_unknown",
+                    "entry": entry, "holder": None, "probe": probe,
+                    "detail": "无法探测当前 main；检查仓库路径或 Git 错误，保留原预检和队列版本。",
+                }
             preflight = entry.get("last_preflight") or {}
-            if (not current_main or preflight.get("verdict") != "pass"
+            if (preflight.get("verdict") != "pass"
                     or preflight.get("main_head") != current_main
                     or entry.get("base_main_sha") != current_main
                     or entry.get("stale")):

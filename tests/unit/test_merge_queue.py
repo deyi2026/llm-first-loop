@@ -150,6 +150,51 @@ def test_parallel_preflight_requires_fresh_main_at_confirm(store: MergeQueueStor
     assert store.slot_holder() is None
 
 
+def test_confirm_and_done_reuse_preflight_with_home_relative_host_root(
+    store: MergeQueueStore, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Absolute submit and default ~/ host root must observe the same repository."""
+    from types import SimpleNamespace
+
+    from llm_loop.introspection.tools_merge_queue import run_lane_queue_confirm
+
+    head = _head(repo)
+    entry = _enqueue(store, "lane-home", head=head, base=head, paths=["src/a.py"], verify_ref="vr-home")
+    _write_receipt(store, "vr-home", "lane-home", head)
+    started = store.request_preflight("lane-home", expected_version=entry["version"])
+    assert store.run_preflight("lane-home", expected_version=started["entry"]["version"])["verdict"] == "pass"
+    ready = store.get("lane-home")
+    monkeypatch.setenv("HOME", str(repo.parent))
+    host = SimpleNamespace(audit_dir=str(store._dir), workspace_root="~/repo", ctx=None)
+    result = run_lane_queue_confirm(None, host, {
+        "lane_id": "lane-home", "action": "confirm", "expected_version": ready["version"],
+    })
+    assert store.get("lane-home")["status"] == "merging", result.content
+    result = run_lane_queue_confirm(None, host, {
+        "lane_id": "lane-home", "action": "done", "expected_version": store.get("lane-home")["version"],
+        "merge_commit": head,
+    })
+    assert store.get("lane-home")["status"] == "merged", result.content
+    assert store.slot_holder() is None
+
+
+def test_confirm_reports_unavailable_main_probe_without_mutating_queue(
+    store: MergeQueueStore, repo: Path
+) -> None:
+    head = _head(repo)
+    entry = _enqueue(store, "lane-probe", head=head, base=head, paths=["src/a.py"], verify_ref="vr-probe")
+    _write_receipt(store, "vr-probe", "lane-probe", head)
+    started = store.request_preflight("lane-probe", expected_version=entry["version"])
+    assert store.run_preflight("lane-probe", expected_version=started["entry"]["version"])["verdict"] == "pass"
+    ready = store.get("lane-probe")
+    broken = MergeQueueStore(store._dir, repo_root=str(repo / "missing"))
+    result = broken.request_merge("lane-probe", expected_version=ready["version"])
+    assert not result["ok"] and result["reason_code"] == "main_head_unknown"
+    assert result["probe"]["rc"] != 0
+    assert store.get("lane-probe") == ready
+    assert store.slot_holder() is None
+
+
 def test_main_advance_marks_queued_stale_and_keeps(store: MergeQueueStore, repo: Path) -> None:
     h0 = _head(repo)
     lane_head = _branch_commit(repo, "fix/cla", "lane_note.md", "lane change\n")
