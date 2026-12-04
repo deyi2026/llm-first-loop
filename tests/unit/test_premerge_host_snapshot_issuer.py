@@ -496,3 +496,17 @@ def test_review_resume_issuer_requires_exact_tree_pass_and_separate_operator(tmp
     assert envelope["payload"]["operator_reauthorized"] is True
     with pytest.raises(FileExistsError):
         issuer.issue_review_resume(**args)
+
+
+def test_parallel_read_only_preflight_does_not_block_host_but_legacy_slot_does(tmp_path):
+    audit, lane, queue, board, write = state_fixture(tmp_path)
+    other = dict(queue, lane_id="other", status="preflight", slot_acquired_at="")
+    write("merge_queue.jsonl", [queue, other])
+    _, signed_queue = local_state(LANE, MAIN, CANDIDATE, audit_dir=audit,
+                                  owner=os.geteuid(), board=board)
+    assert signed_queue["slot_held"]
+    for legacy in (dict(other, slot_acquired_at=queue["slot_acquired_at"]),
+                   {k: v for k, v in other.items() if k != "slot_acquired_at"}):
+        write("merge_queue.jsonl", [queue, legacy])
+        with pytest.raises(IssuerHoldError, match="merge_slot_not_exclusive"):
+            local_state(LANE, MAIN, CANDIDATE, audit_dir=audit, owner=os.geteuid(), board=board)

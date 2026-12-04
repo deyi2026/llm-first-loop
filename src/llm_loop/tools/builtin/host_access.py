@@ -184,6 +184,7 @@ class HostAccessRequestTool:
         rid = rec.get("id", "")
 
         if wait_s <= 0:
+            managed = self._store.register_managed_wait(rid)
             return ToolResult(
                 status=ToolResultStatus.SUCCESS,
                 content=(
@@ -193,6 +194,7 @@ class HostAccessRequestTool:
                     f"命令文本 {extra['host_command_sha256'][:16]}…；有效期 {ttl_s}s）\n"
                     f"web 审批面板（需**已登录**浏览器会话）批准后，"
                     f"用 escalation_wait(request_id='{rid}') 获取 grant_id。"
+                    + ("已登记原 Goal 的审批接续。" if managed else "")
                 ),
                 tool_call_id="",
                 tool_name=self.name,
@@ -203,11 +205,13 @@ class HostAccessRequestTool:
             return _fail(f"[未找到] 提权申请不存在: {rid}")
         status = decided.get("status", "")
         if status == "pending":
+            managed = self._store.register_managed_wait(rid)
             return ToolResult(
                 status=ToolResultStatus.SUCCESS,
                 content=(
                     f"[等待超时] request_id={rid} 仍为 pending（人工未处理）。"
                     f"可用 escalation_wait(request_id='{rid}') 继续等待。"
+                    + ("已登记原 Goal 的审批接续。" if managed else "")
                 ),
                 tool_call_id="",
                 tool_name=self.name,

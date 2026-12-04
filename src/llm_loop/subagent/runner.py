@@ -36,6 +36,7 @@ from llm_loop.core.run_context import (
     WaitBudget,
     child_cancel_event,
     child_wait_budget_used,
+    current_model_fallback_allowed,
     current_model_label,
     current_run_generation,
     current_session_id,
@@ -443,6 +444,7 @@ class SubAgentRunner:
         provider_call_coordinator: ProviderCallCoordinator | None = None,
         llm_resolver: Callable[[str], LLMClient] | None = None,
         role_clients_resolver: Callable[[str], tuple[tuple[str, LLMClient], ...]] | None = None,
+        fallback_clients_resolver: Callable[[], tuple[tuple[str, LLMClient], ...]] | None = None,
         context_limits_resolver: Callable[[str], tuple[int, int | None, float] | None] | None = None,
         archive_store: ArchiveStore | None = None,
         parent_session_provider: Callable[[str], Session | None] | None = None,
@@ -460,6 +462,7 @@ class SubAgentRunner:
         self.llm = llm
         self._llm_resolver = llm_resolver
         self._role_clients_resolver = role_clients_resolver
+        self._fallback_clients_resolver = fallback_clients_resolver
         # Optional model-registry facts and existing ArchiveStore; fake/legacy
         # runners without a qualified window retain their exact original wire.
         self._context_limits_resolver = context_limits_resolver
@@ -1418,6 +1421,7 @@ class SubAgentRunner:
         model_label: str = "",
         startup_event: threading.Event | None = None,
         startup_state: dict[str, object] | None = None,
+        allow_fallback: bool = False,
         model_role: str = "",
         role_clients: tuple[tuple[str, LLMClient], ...] = (),
         role_attempts: list[dict] | None = None,
@@ -1431,7 +1435,8 @@ class SubAgentRunner:
         # 递归 spawn 的合法性由 runner.start 的 _compute_child_tool_scope 统一裁决。
         old_ctx_sid = current_session_id.get()
         _depth_tok = _CURRENT_SUBAGENT_DEPTH.set(depth)
-        _model_tok = current_model_label.set(model_label) if model_label else None
+        _model_tok = current_model_label.set(model_label or current_model_label.get())
+        _fallback_tok = current_model_fallback_allowed.set(allow_fallback)
         try:
             current_session_id.set(sid)
             # Child execution has the same whole-run ownership invariant as LoopEngine.
@@ -1571,8 +1576,8 @@ class SubAgentRunner:
                     )
                     self._refresh_topology_state(sid)
         finally:
-            if _model_tok is not None:
-                current_model_label.reset(_model_tok)
+            current_model_fallback_allowed.reset(_fallback_tok)
+            current_model_label.reset(_model_tok)
             _CURRENT_SUBAGENT_DEPTH.reset(_depth_tok)
             current_session_id.set(old_ctx_sid)
 
@@ -2117,6 +2122,9 @@ class SubAgentRunner:
                             startup_state=startup_state,
                             llm_client=child_llm,
                             model_label=child_model_label,
+                            allow_fallback=(current_model_fallback_allowed.get()
+                                            and not model and not model_role and not review_isolated
+                                            and not is_canary),
                             **({"model_role": model_role, "role_clients": role_clients,
                                 "role_attempts": role_attempts} if model_role else {}),
                         )
@@ -2949,6 +2957,7 @@ class SubAgentRunner:
                 cancel_event=cancel_event,
                 llm_client=child_llm,
                 model_label=child_model_label,
+                allow_fallback=current_model_fallback_allowed.get() and not model,
             )
             if worktree_lease is not None:
                 from llm_loop.workspace.worktree_isolation import (
@@ -3436,6 +3445,13 @@ class SubAgentRunner:
         last_error_signature = ""
         same_error_streak = 0
         active_llm = llm_client or self.llm
+        # Lazy, bounded snapshot; never retry a failed route in this child run.
+        fallback_clients: list[tuple[str, LLMClient]] | None = None
+        attempted_models: set[str] = set()
+        from llm_loop.resources.task_budget_dispatch import active_task_budget
+        allow_fallback = (current_model_fallback_allowed.get() and not role_clients
+                          and self._fallback_clients_resolver is not None
+                          and active_task_budget() is None)
         archived_once: set[int] = set()
         convergence_reminder_sent = False  # EVO-20261108-b5fead21 ①: 只注入一次
         while rounds < effective_rounds:
@@ -3575,20 +3591,66 @@ class SubAgentRunner:
                 if _provider_call_coordinator is not None
                 else None
             )
+            fallback_exhausted = False
             try:
-                resp = subagent_provider_chat(
-                    self,
-                    active_llm,
-                    lambda _msgs=msgs, _schemas=sub_schemas, _llm=active_llm: _llm.chat(
-                        _msgs, tools=_schemas
-                    ),
-                    {},
-                    owner_ref=f"subagent:{sess.session_id}:round:{rounds}",
-                    provider_call=_provider_call,
-                    attempt_kind=(ProviderAttemptKind.FALLBACK if role_clients and rounds > 1
-                                  else ProviderAttemptKind.PRIMARY),
-                    site_index=0,
-                )
+                site_index = 0
+                while True:
+                    attempted_models.add(model_label)
+                    try:
+                        resp = subagent_provider_chat(
+                            self,
+                            active_llm,
+                            lambda _msgs=msgs, _schemas=sub_schemas, _llm=active_llm: _llm.chat(
+                                _msgs, tools=_schemas
+                            ),
+                            {},
+                            owner_ref=f"subagent:{sess.session_id}:round:{rounds}",
+                            provider_call=_provider_call,
+                            attempt_kind=(ProviderAttemptKind.FALLBACK if site_index or
+                                          (role_clients and rounds > 1)
+                                          else ProviderAttemptKind.PRIMARY),
+                            site_index=site_index,
+                        )
+                        break
+                    except LLMError as exc:
+                        semantics = classify_llm_error(exc)
+                        if (not allow_fallback or not semantics.fallback_eligible
+                                or semantics.kind not in {"rate_limit", "provider_busy", "period_quota"}
+                                or (cancel_event is not None and cancel_event.is_set())):
+                            raise
+                        if fallback_clients is None:
+                            try:
+                                assert self._fallback_clients_resolver is not None
+                                fallback_clients = list(self._fallback_clients_resolver())
+                            except Exception:  # noqa: BLE001 - no unqualified fallback
+                                logging.getLogger(__name__).warning("child fallback resolution failed")
+                                fallback_clients = []
+                        while fallback_clients:
+                            candidate_label, candidate = fallback_clients.pop(0)
+                            if candidate_label in attempted_models or candidate is active_llm:
+                                continue
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise exc
+                            candidate_msgs, failure = self._bounded_child_wire(
+                                sess, llm=candidate, model_label=candidate_label,
+                                tools=sub_schemas, archived_once=archived_once,
+                            )
+                            if failure:
+                                logging.getLogger(__name__).warning(
+                                    "child fallback wire rejected: session=%s model=%s", sess.session_id, candidate_label,
+                                )
+                                continue
+                            logging.getLogger(__name__).info(
+                                "child availability fallback: session=%s from=%s to=%s reason=%s",
+                                sess.session_id, model_label, candidate_label, semantics.kind,
+                            )
+                            active_llm, model_label, msgs = candidate, candidate_label, candidate_msgs
+                            current_model_label.set(model_label)
+                            site_index += 1
+                            break
+                        else:
+                            fallback_exhausted = True
+                            raise
                 self._record_observed_model(sess.session_id, resp)
                 if _provider_call_coordinator is not None:
                     _provider_call_coordinator.settle_shadow_call(
@@ -3617,6 +3679,14 @@ class SubAgentRunner:
                         outcome="failed", rounds=rounds, depth=depth,
                         tokens_in=int(getattr(exc, "prompt_tokens", 0) or 0),
                         tokens_out=int(getattr(exc, "completion_tokens", 0) or 0),
+                    )
+                if fallback_exhausted:
+                    return SubAgentResult(
+                        final_answer=(f"[状态: failure] 子代理模型 {model_label} "
+                                      f"（{classify_llm_error(exc).label if isinstance(exc, LLMError) else type(exc).__name__}）"
+                                      "且已无可用的配置替补模型；保留原会话历史。"),
+                        outcome="failed", rounds=rounds, tool_calls=tool_trace,
+                        depth=depth, tokens_in=tokens_in, tokens_out=tokens_out,
                     )
                 # LLM 调用失败时根本没有 assistant tool declaration，因此不能伪造
                 # role=tool 错误帧；否则下一轮会形成 orphan tool protocol。失败事实

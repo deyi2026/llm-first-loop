@@ -1,0 +1,108 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261202-v4-trusted-local-validation",
+  "summary": "Host deterministic exact-range local-only validation with existing human approval and merge queue; retain independent review for all uncertain or behavior-changing changes.",
+  "components": [
+    {
+      "component_id": "deterministic-local-proof",
+      "paths": [
+        "src/llm_loop/tools/review_risk.py",
+        "tests/unit/test_review_risk.py"
+      ],
+      "control_machinery": true,
+      "declaration_id": "decl-deterministic-local-proof",
+      "owning_subsystem": "existing risk classifier",
+      "disposition": "modify",
+      "evidence": [
+        "sess-94892-1969 217 passed; real Git range and intermediate history negative cases."
+      ],
+      "verification_level": "real Git and Host approval regression",
+      "model_evidence_veto_recovery_exit": "Only exact deterministic plain prose or format-equivalent proof; missing/unknown/behavior-changing evidence requires existing review.",
+      "rollback_route": "Revert candidate delta; existing independent review path remains."
+    },
+    {
+      "component_id": "host-local-validation-receipt",
+      "paths": [
+        "src/llm_loop/introspection/host_verify_issuer.py",
+        "src/llm_loop/introspection/merge_queue.py",
+        "src/llm_loop/tools/escalation.py",
+        "src/llm_loop/tools/review_continuation.py",
+        "tests/unit/test_host_verify_issuer.py"
+      ],
+      "control_machinery": true,
+      "declaration_id": "decl-host-local-validation-receipt",
+      "owning_subsystem": "existing HostVerifyAuthority, EscalationStore and MergeQueueStore",
+      "disposition": "modify",
+      "evidence": [
+        "sess-94892-1977 17 passed; sess-94892-1981 1 passed actual issue and queue claim; Pyright/Ruff clean."
+      ],
+      "verification_level": "real Git and Host approval regression",
+      "model_evidence_veto_recovery_exit": "Existing exact Lane/base/head/TTL/approval; re-evaluate proof, local_merge only, no independent/release PASS or carryover; explicit review remains independent.",
+      "rollback_route": "Revert candidate delta; existing independent review path remains."
+    },
+    {
+      "component_id": "local-proof-design",
+      "paths": [
+        "docs/design/DESIGN-20261202-local-first-delivery-task-center-v4.1.md",
+        "docs/governance/submissions/20261202-v4-trusted-local-validation.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "existing V4 design and A.5 metadata",
+      "disposition": "modify",
+      "evidence": [
+        "Actual focused receipts and explicit scope limitations."
+      ],
+      "verification_level": "mechanical coverage",
+      "model_evidence_veto_recovery_exit": "No production activation or release claim.",
+      "rollback_route": "Revert candidate documentation."
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "decl-deterministic-local-proof",
+      "g1": {
+        "necessity": "Risk label alone cannot qualify local integration."
+      },
+      "g2": {
+        "authority_owner": "existing risk classifier",
+        "relationship": "reuse",
+        "non_duplication": "Existing classifier, Host, approval, queue and ledger; no new authority or scheduler."
+      },
+      "g3": {
+        "model_evidence": [
+          "sess-94892-1969 217 passed; real Git range and intermediate history negative cases."
+        ],
+        "recovery_or_reason": "Only exact deterministic plain prose or format-equivalent proof; missing/unknown/behavior-changing evidence requires existing review."
+      },
+      "g4": {
+        "rollback": "Revert candidate delta; do not reinterpret local-only receipts as independent review.",
+        "verification": [
+          "Final combined independent review/full R9 and real deployed acceptance."
+        ]
+      }
+    },
+    {
+      "declaration_id": "decl-host-local-validation-receipt",
+      "g1": {
+        "necessity": "Connect trusted evidence without a new reviewer or authorization layer."
+      },
+      "g2": {
+        "authority_owner": "existing HostVerifyAuthority, EscalationStore and MergeQueueStore",
+        "relationship": "reuse",
+        "non_duplication": "Existing classifier, Host, approval, queue and ledger; no new authority or scheduler."
+      },
+      "g3": {
+        "model_evidence": [
+          "sess-94892-1977 17 passed; sess-94892-1981 1 passed actual issue and queue claim; Pyright/Ruff clean."
+        ],
+        "recovery_or_reason": "Existing exact Lane/base/head/TTL/approval; re-evaluate proof, local_merge only, no independent/release PASS or carryover; explicit review remains independent."
+      },
+      "g4": {
+        "rollback": "Revert candidate delta; do not reinterpret local-only receipts as independent review.",
+        "verification": [
+          "Final combined independent review/full R9 and real deployed acceptance."
+        ]
+      }
+    }
+  ]
+}

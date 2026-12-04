@@ -190,8 +190,8 @@ def test_first_slice_timeout_with_budget_exhausted_terminates(monkeypatch):
     assert calls==["a/b"]
 
 
-def test_invalid_plan_does_not_retry(monkeypatch):
-    """invalid_plan 不换候选重试（迟到/非法不接受；同一 prompt 换模型不作为）。"""
+def test_unexpected_tool_calls_do_not_retry(monkeypatch):
+    """Tool-free contract violations are not eligible for fallback."""
     calls=[]
     def call(client,messages,timeout):
         calls.append(client)
@@ -201,6 +201,42 @@ def test_invalid_plan_does_not_retry(monkeypatch):
     with pytest.raises(sr.RouterError,match="invalid_plan"):
         sr.plan_goal(pool("a/first","b/backup"),"goal",[("a","label")])
     assert calls==["a/first"]
+
+
+@pytest.mark.parametrize("content,reason", [("not json", "invalid_json"),
+    (raw(task(target="foreign")), "invalid_task_id_or_target"),
+    (raw(task(deps=["T1"])), "invalid_dependencies"),
+    (raw({**task(), "acceptance": []}), "invalid_acceptance")])
+def test_invalid_preview_falls_back_only_to_configured_candidate(monkeypatch, content, reason):
+    monkeypatch.setattr(sr, "_resolve_budget_s", lambda: 15.0)
+    calls = []
+    def call(client, messages, timeout):
+        calls.append(client)
+        assert 0 < timeout <= 15
+        return LLMResponse(content=content if len(calls) == 1 else raw(task()), tool_calls=[])
+    monkeypatch.setattr(sr, "_call", call)
+    result = sr.plan_goal(pool("a/first", "b/backup", "c/unused"), "goal", [("a", "label")])
+    assert calls == ["a/first", "b/backup"]
+    assert result["attempts"][0]["reason"] == reason
+    assert result["attempts"][1]["result"] == "planned"
+    assert result["tasks"][0]["target_session"] == "a"
+
+
+def test_all_invalid_previews_remain_rejected(monkeypatch):
+    monkeypatch.setattr(sr, "_call", lambda *a: LLMResponse(content="not json", tool_calls=[]))
+    with pytest.raises(sr.RouterError, match="invalid_plan") as exc:
+        sr.plan_goal(pool("a/first", "b/backup", "c/unused"), "goal", [("a", "label")])
+    assert len(exc.value.attempts) == 2
+    assert all(a["reason"] == "invalid_json" for a in exc.value.attempts)
+
+
+def test_truncated_preview_uses_backup(monkeypatch):
+    replies = iter([LLMResponse(content=raw(task()), tool_calls=[], truncated=True),
+                    LLMResponse(content=raw(task()), tool_calls=[])])
+    monkeypatch.setattr(sr, "_call", lambda *a: next(replies))
+    result = sr.plan_goal(pool("a/first", "b/backup"), "goal", [("a", "label")])
+    assert result["attempts"][0]["reason"] == "truncated_response"
+    assert result["attempts"][1]["result"] == "planned"
 
 
 def test_budget_clamped_to_hard_cap(monkeypatch):

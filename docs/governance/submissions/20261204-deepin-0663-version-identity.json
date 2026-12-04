@@ -1,0 +1,31 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261204-deepin-0663-version-identity",
+  "summary": "Version identity only: reserve 0.6.63 for the managed Deepin upgrade from merged local main 52eb1c99273f. Existing 0.6.62 generation 24 has different wheel bytes; retain immutable version and rollback. No behavior or authority changes.",
+  "components": [
+    {
+      "component_id": "deepin-0663-version-identity",
+      "paths": [
+        "CHANGELOG.md",
+        "README.en.md",
+        "README.md",
+        "pyproject.toml",
+        "src/llm_loop/web/routes.py",
+        "uv.lock",
+        "docs/governance/submissions/20261204-deepin-0663-version-identity.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "Existing package version, lockfile, Web service version, bilingual README and CHANGELOG identity surfaces",
+      "disposition": "Synchronize version 0.6.63 across the existing identity surfaces; retain installer same-version different-bytes rejection.",
+      "evidence": [
+        "Deepin live desired generation 24 wheel digest 80330f0b2187 differs from merged candidate 7679ce3fa182.",
+        "Merged candidate passed fresh isolated installation on Deepin with 411 resources verified and Web health/UI HTTP 200.",
+        "Version-only candidate qualification and managed cutover pending."
+      ],
+      "verification_level": "Existing candidate evidence preserved; targeted version consistency and final identity qualification required.",
+      "model_evidence_veto_recovery_exit": "Existing installer, review and managed deployment gates remain authoritative; no trust, compatibility or release qualification synthesized.",
+      "rollback_route": "Retain existing 0.6.62 release and use existing managed rollback; no data migration."
+    }
+  ],
+  "declarations": []
+}

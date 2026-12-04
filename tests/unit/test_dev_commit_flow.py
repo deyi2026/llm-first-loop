@@ -93,11 +93,19 @@ receipt=json.load(sys.stdin)
 args=sys.argv[1:]
 grant=args[args.index("--grant-id")+1]
 tree=subprocess.check_output(["git","write-tree"],text=True).strip()
-if receipt.get("status")!="PASS":
+recovery = "--recovery-evidence-sha256" in args
+if recovery:
+    evidence=args[args.index("--recovery-evidence-sha256")+1]
+    if receipt != {"schema":"lfl.r9_resume.v1","evidence_sha256":evidence,"release_qualified":False}:
+        sys.exit(78)
+elif receipt.get("status")!="PASS":
     sys.exit(78)
 if os.environ.get("FAKE_HOST_BAD_REPLY"):
     tree="0"*40
+if os.environ.get("FAKE_HOST_LOCAL_MAIN_DRIFT"):
+    subprocess.run(["git", "update-ref", "-d", "refs/heads/main"], check=True)
 print(json.dumps({"decision":"CONSUMED","grant_id":grant,"tree":tree,
+                  **({"evidence_sha256": "0"*64 if os.environ.get("FAKE_HOST_BAD_EVIDENCE") else evidence} if recovery else {}),
                   "release_qualified":False}))
 ' "$@"
 ''',
@@ -107,6 +115,8 @@ print(json.dumps({"decision":"CONSUMED","grant_id":grant,"tree":tree,
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "seed")
     base = _git(repo, "rev-parse", "HEAD")
+    # Local development is bound to the real local main, not a fetch ref.
+    _git(repo, "branch", "main", base)
     _git(repo, "update-ref", "refs/remotes/origin/main", base)
     _write(repo / "feature.py", "value = 2\n")
     _git(repo, "add", "feature.py")
@@ -139,8 +149,15 @@ def _run(flow, *, options=None, allowlist="feature.py", extra_env=None):
     return result, events
 
 
-def test_dev_commit_success_uses_probe_scan_gate_host_and_exact_tree(flow):
-    repo, _, _ = flow
+@pytest.mark.parametrize("tracking", ["aligned", "missing", "diverged"])
+def test_dev_commit_success_uses_probe_scan_gate_host_and_exact_tree(flow, tracking):
+    repo, base, _ = flow
+    if tracking == "missing":
+        _git(repo, "update-ref", "-d", "refs/remotes/origin/main")
+    elif tracking == "diverged":
+        unrelated = _git(repo, "commit-tree", f"{base}^{{tree}}", "-m", "unrelated remote")
+        _git(repo, "update-ref", "refs/remotes/origin/main", unrelated)
+    assert _git(repo, "rev-parse", "refs/heads/main") == base
     tree = _git(repo, "write-tree")
     result, events = _run(flow)
     assert result.returncode == 0, result.stderr + result.stdout
@@ -171,6 +188,29 @@ def test_dev_failure_never_commits(flow, failure, expected):
     assert "CI_CALLED" not in events
     assert _git(repo, "rev-list", "--count", "HEAD") == "1"
     assert _git(repo, "write-tree") == before
+
+
+@pytest.mark.parametrize("when", ["before_host", "after_host"])
+def test_local_main_drift_refuses_commit_even_with_aligned_remote(flow, when):
+    repo, base, _ = flow
+    tree = _git(repo, "write-tree")
+    env = {}
+    if when == "before_host":
+        _git(repo, "update-ref", "-d", "refs/heads/main")
+    else:
+        env["FAKE_HOST_LOCAL_MAIN_DRIFT"] = "1"
+    result, events = _run(flow, extra_env=env)
+    assert result.returncode == 78
+    if when == "before_host":
+        assert "base or staged worktree changed during incremental gate" in result.stderr
+        assert "HOST" not in events
+    else:
+        assert "candidate changed after Host consumption" in result.stderr
+        assert "HOST" in events
+    assert "CI_CALLED" not in events
+    assert _git(repo, "rev-parse", "refs/remotes/origin/main") == base
+    assert _git(repo, "rev-parse", "HEAD") == base
+    assert _git(repo, "write-tree") == tree
 
 
 def test_allowlist_mismatch_denied_before_scan_or_lock(flow):
@@ -242,3 +282,35 @@ def test_alternate_git_index_is_rejected_before_commit(flow):
     assert "unsafe Git/shell environment: GIT_INDEX_FILE" in result.stderr
     assert not events
     assert _git(repo, "rev-list", "--count", "HEAD") == "1"
+
+
+def _resume_options(base):
+    return ["--resume-r9", "--goal", "GOAL-20261120-022593f7", "--req", "REQ-FLOW-004",
+            "--base", base, "--evidence-sha256", "e" * 64, "--grant-id", GRANT,
+            "fix(r9): resume reviewed local candidate"]
+
+
+def test_r9_resume_publishes_exact_tree_without_running_gate_again(flow):
+    repo, base, _ = flow
+    tree = _git(repo, "write-tree")
+    result, events = _run(flow, options=_resume_options(base))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "[R9_RESUME_LOCAL_ONLY]" in result.stdout
+    assert _git(repo, "rev-parse", "HEAD^{tree}") == tree
+    assert _git(repo, "rev-parse", "HEAD^") == base
+    assert "SCAN" in events and "HOST" in events and "CHECK" in events
+    assert "CI_CALLED" not in events and "DEV_GATE" not in events
+    assert not (repo / ".git" / "r9_gate_last.json").exists()
+
+
+@pytest.mark.parametrize("extra_env", [{"FAKE_HOST_DENY": "1"}, {"FAKE_HOST_BAD_EVIDENCE": "1"},
+                                      {"FAKE_HOST_LOCAL_MAIN_DRIFT": "1"}])
+def test_r9_resume_host_denial_or_drift_never_publishes(flow, extra_env):
+    repo, base, _ = flow
+    tree = _git(repo, "write-tree")
+    result, events = _run(flow, options=_resume_options(base), extra_env=extra_env)
+    assert result.returncode != 0
+    assert "HOST" in events
+    assert _git(repo, "rev-parse", "HEAD") == base
+    assert _git(repo, "write-tree") == tree
+    assert "CI_CALLED" not in events and "DEV_GATE" not in events

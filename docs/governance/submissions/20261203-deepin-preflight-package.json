@@ -1,0 +1,57 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261203-deepin-preflight-package",
+  "summary": "Package the existing hash-pinned R9 preflight resource and resolve the installed Node interpreter in managed runtime layouts. Preserve existing review admission, exact probe hash, and fail-closed behavior. No new gate or authority.",
+  "components": [
+    {
+      "component_id": "existing-review-preflight-package",
+      "paths": [
+        "MANIFEST.in",
+        "setup.py",
+        "src/llm_loop/tools/review_host_admission.py",
+        "tests/unit/test_owner_finality_host.py",
+        "tests/unit/test_review_preflight_registry.py",
+        "docs/governance/submissions/20261203-deepin-preflight-package.json"
+      ],
+      "control_machinery": true,
+      "declaration_id": "existing-preflight-resource-resolution",
+      "owning_subsystem": "Existing HostReviewAdmission preflight selector, setuptools application resource bundle and source manifest",
+      "disposition": "Reuse existing probe and Registry execution; include the exact pinned script in wheel and sdist, select the installed resource and absolute runtime Node/PATH. No new approval, daemon, or trust source.",
+      "evidence": [
+        "Observed installed wheel omitted the preflight script; one installed Python member differed from the original wheel. Existing field repair preserved separately.",
+        "Targeted tests: 10 passed; Ruff and WebUI build passed. Candidate wheel and sdist contain exact pinned probe; unpacked wheel selector and real preflight command passed.",
+        "No independent review, release qualification, or deployment claimed."
+      ],
+      "verification_level": "Targeted source and installed-layout regression, actual candidate package verification; formal qualification pending.",
+      "model_evidence_veto_recovery_exit": "Missing, modified or symlinked probe and missing executable Node remain rejected. Existing review and managed release authorities retain veto. No receipt is synthesized.",
+      "rollback_route": "Governed revert and rebuild; retain prior immutable release and runtime data. Do not patch installed members or rewrite their identity."
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "existing-preflight-resource-resolution",
+      "g1": {
+        "necessity": "Installed wheel lacks the trusted script and managed PATH omits the bundled Node. Correct resource and executable resolution within the existing gate rather than bypassing it."
+      },
+      "g2": {
+        "authority_owner": "Existing HostReviewAdmission and Registry; immutable package resource manifest and managed runtime environment.",
+        "relationship": "reuse",
+        "non_duplication": "No new gate, reviewer, approval, or release ledger."
+      },
+      "g3": {
+        "model_evidence": [
+          "10 targeted tests, source and wheel resource hash checks, actual unpacked-wheel preflight success.",
+          "Formal independent review and qualification must bind the final candidate; prior base evidence is not an automatic new-candidate PASS."
+        ],
+        "recovery_or_reason": "Fail closed on missing or invalid trusted resource; repair packaging and use the existing managed deployment recovery."
+      },
+      "g4": {
+        "rollback": "Retain immutable prior release and restore via existing managed rollback; preserve config and failed-action audit.",
+        "verification": [
+          "Verify wheel and sdist exact script digest, installed selector, node resolution and negative cases.",
+          "Use existing trusted qualification and managed upgrade; verify desired/live/stable identity and M4 effective state."
+        ]
+      }
+    }
+  ]
+}

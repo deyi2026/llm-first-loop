@@ -1,0 +1,29 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261129-knowledge-batch-tooling",
+  "summary": "Knowledge batch tooling: inventory/snapshot modes for knowledge_flush plus new knowledge_batch splitter; unit coverage. Unblocks 207-card+batched knowledge asset delivery.",
+  "components": [
+    {
+      "component_id": "knowledge-batch-tooling",
+      "paths": [
+        "docs/governance/submissions/20261129-knowledge-batch-tooling.json",
+        "scripts/knowledge_batch.py",
+        "scripts/knowledge_flush.py",
+        "tests/unit/test_knowledge_batch.py",
+        "tests/unit/test_knowledge_flush.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "Existing knowledge_flush CLI surface. No new service, no execution authority change, no durable store beyond existing audit files.",
+      "disposition": "knowledge_flush gains read-only --inventory (classification stats) and --snapshot (private snapshot, no commit/push) modes with fail-closed checks preserved; new knowledge_batch.py splits frozen batches (208 originals verified, batch-4 redacted manifest) into per-batch payloads; unit tests pin classification, hashing and boundary behavior. No deletion of production audit data; no gate bypass.",
+      "evidence": [
+        "27 targeted tests pass on base 7054d738 (tests/unit/test_knowledge_batch.py + tests/unit/test_knowledge_flush.py).",
+        "Patch sha256=40d39ad51403299f93833513a357f3c2d33611ec8861eeac1a46c23db2ae1990 (handoff-v3.json candidate-v3.patch, byte-verified).",
+        "Base realigned: 3b168bae (original) -> 7054d738 (current origin/main); knowledge_flush.py untouched between bases, patch applies clean."
+      ],
+      "verification_level": "Local targeted tests green; independent review and remote CI pending (ChatGPT continuation).",
+      "model_evidence_veto_recovery_exit": "Inventory/snapshot are read-only/private-snapshot paths; authoritative knowledge Flush semantics unchanged; errors never imply completion.",
+      "rollback_route": "Revert the 4-file patch; knowledge_flush returns to prior CLI surface with no data migration."
+    }
+  ],
+  "declarations": []
+}

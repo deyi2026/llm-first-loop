@@ -120,6 +120,7 @@ class QueueServerFallback:
         # 不放大生产者。
         self._wake: _queue.Queue[str] = _queue.Queue(maxsize=_WAKE_MAX)
         self._plan_cursor = ""
+        self._ci_cursor = ""
         # A05 单目标失败隔离：连续启动失败 → 有界指数退避（不阻塞其他目标）；
         # 派发成功即解除；工作区切换竞态不计入失败（见 _execute_claimed）。
         self._fail_streak: dict[str, int] = {}
@@ -320,7 +321,7 @@ class QueueServerFallback:
     def _settle_approval_resumes(self, settings: Any) -> None:
         """审批→接续的重启恢复补扫（复用同一 bounded tick，无新循环/账本）。
 
-        候选仅限受管等待登记（origin_goal_id 来源快照）且令牌未真实过期的
+        候选仅限受管等待登记（原 Goal/代次/工作区快照）且各类凭证仍有效的
         approved；唤醒经单一可信 helper（resume_enqueue_once：来源 Goal
         active + owner 未切换 + 队列幂等），拒绝/过期/签名不可核/owner 切换
         均 held 不入队。唤醒消息不含执行授权，不得自动消费一次性令牌或
@@ -348,7 +349,10 @@ class QueueServerFallback:
         from llm_loop.tools.builtin.job_registry import JobRegistry
         from llm_loop.web.coordinator_ci import settle_pending_ci
 
-        for sid in settle_pending_ci(self._hq, JobRegistry.instance(), self._current_workspace_scope() or ""):
+        owners, self._ci_cursor = settle_pending_ci(
+            self._hq, JobRegistry.instance(), self._current_workspace_scope() or "", cursor=self._ci_cursor,
+        )
+        for sid in owners:
             self.poke_session(sid)
 
     def _reap_orphan_interjects(self, runner: Any) -> None:

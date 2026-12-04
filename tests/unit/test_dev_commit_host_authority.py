@@ -230,6 +230,7 @@ def live_repo(tmp_path: Path):
     _git(root, "add", "-A")
     _git(root, "commit", "-qm", "initial")
     base = _git(root, "rev-parse", "HEAD")
+    _git(root, "update-ref", "refs/heads/main", base)
     _git(root, "update-ref", "refs/remotes/origin/main", base)
     source.write_text("x = 2\n")
     _git(root, "add", "src/llm_loop/pkg/feature.py")
@@ -536,8 +537,8 @@ def test_host_rejects_untrusted_git_or_lane_state(live_repo, change):
         script.write_text("echo case bypass\n")
         _git(root, "add", "ScRiPtS/ci_gate.sh")
     elif change == "base":
-        _git(root, "commit", "--allow-empty", "-qm", "remote main advanced")
-        _git(root, "update-ref", "refs/remotes/origin/main", "HEAD")
+        _git(root, "commit", "--allow-empty", "-qm", "local main advanced")
+        _git(root, "update-ref", "refs/heads/main", "HEAD")
     elif change == "origin":
         _git(root, "remote", "set-url", "origin", "https://example.com/evil.git")
     elif change == "lane":
@@ -554,3 +555,162 @@ def test_uninstalled_runtime_denied_without_host_uid():
     if os.geteuid() != host.HOST_UID:
         with pytest.raises(host.HostHoldError, match="independent_host_runtime_required"):
             host._require_installed()
+
+
+@pytest.mark.parametrize("tracking", ["advanced", "missing"])
+def test_host_dev_commit_uses_local_main_not_remote_tracking(live_repo, tracking):
+    root, base = live_repo
+    if tracking == "advanced":
+        tree = _git(root, "rev-parse", f"{base}^{{tree}}")
+        remote = _git(root, "commit-tree", tree, "-p", base, "-m", "unrelated remote advance")
+        _git(root, "update-ref", "refs/remotes/origin/main", remote)
+    else:
+        _git(root, "update-ref", "-d", "refs/remotes/origin/main")
+    ctx = host.inspect_repo(root, goal=GOAL, req=REQ, base=base,
+                            message_sha256="d" * 64, owner_uid=os.geteuid())
+    assert ctx["base"] == base and ctx["paths"] == ["src/llm_loop/pkg/feature.py"]
+    assert _git(root, "rev-parse", "refs/heads/main") == base
+
+
+def test_host_uses_latest_lane_version_and_ignores_terminal_historical_claim(live_repo):
+    root, base = live_repo
+    path = root / "data/audit/lanes.jsonl"
+    row = json.loads(path.read_text())
+    other = {**row, "lane_id": "lane-other", "branch": "fix/other", "goal_id": "GOAL-other-test"}
+    rows = [row, {**row, "version": 2, "status": "active"}, other,
+            {**other, "version": 2, "status": "closed"}]
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    ctx = host.inspect_repo(root, goal=GOAL, req=REQ, base=base,
+                            message_sha256="d" * 64, owner_uid=os.geteuid())
+    assert ctx["lane_version"] == 2
+
+
+@pytest.mark.parametrize("status", ["open", "active", "verifying", "merging"])
+def test_host_refuses_all_current_overlapping_live_claims(live_repo, status):
+    root, base = live_repo
+    path = root / "data/audit/lanes.jsonl"
+    row = json.loads(path.read_text())
+    with path.open("a") as f:
+        f.write(json.dumps({**row, "lane_id": "lane-other", "branch": "fix/other",
+                            "goal_id": "GOAL-other-test", "status": status}) + "\n")
+    with pytest.raises(host.HostHoldError, match="cross_lane_path_conflict"):
+        host.inspect_repo(root, goal=GOAL, req=REQ, base=base,
+                          message_sha256="d" * 64, owner_uid=os.geteuid())
+
+
+@pytest.mark.parametrize("change", ["terminal", "duplicate", "backwards", "bad_status", "bad_paths", "reopen"])
+def test_host_refuses_invalid_or_terminal_current_lane_history(live_repo, change):
+    root, base = live_repo
+    path = root / "data/audit/lanes.jsonl"
+    row = json.loads(path.read_text())
+    rows = [row]
+    if change == "terminal":
+        rows.append({**row, "version": 2, "status": "merged"})
+    elif change == "duplicate":
+        rows.append(row)
+    elif change == "backwards":
+        rows.extend([{**row, "version": 3}, {**row, "version": 2}])
+    elif change == "bad_status":
+        rows.append({**row, "version": 2, "status": "unknown"})
+    elif change == "bad_paths":
+        rows.append({**row, "version": 2, "paths": "src/llm_loop/pkg/feature.py"})
+    else:
+        rows.extend([{**row, "version": 2, "status": "closed"}, {**row, "version": 3}])
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    with pytest.raises(host.HostHoldError):
+        host.inspect_repo(root, goal=GOAL, req=REQ, base=base,
+                          message_sha256="d" * 64, owner_uid=os.geteuid())
+
+
+RECOVERY_SHA = "e" * 64
+
+
+def _recovery_context() -> dict:
+    return {**_context(), "r9_evidence_sha256": RECOVERY_SHA}
+
+
+def _recovery_approval(ctx: dict, now: float) -> dict:
+    return {
+        **_approval(ctx, now),
+        "schema": "lfl.r9_resume.approval.v1",
+        "evidence": {"sha256": RECOVERY_SHA, "owner_verified": True,
+                     "release_qualified": False},
+    }
+
+
+def _recovery_receipt(ctx: dict) -> dict:
+    return {"schema": "lfl.r9_resume.v1", "evidence_sha256": ctx["r9_evidence_sha256"],
+            "release_qualified": False}
+
+
+def test_r9_resume_requires_explicit_owner_attestation_and_is_one_use(keys, store):
+    now = time.time()
+    ctx = _recovery_context()
+    private, _ = keys
+    ledger, receipts = store
+    for approval in (_approval(ctx, now), {**_recovery_approval(ctx, now), "evidence": {}}):
+        with pytest.raises(host.HostHoldError):
+            host.issue_grant(approval=approval, context=ctx, private_pem=private,
+                             ledger=ledger, receipts=receipts, now=now, ledger_owner=os.geteuid())
+    host.issue_grant(approval=_recovery_approval(ctx, now), context=ctx, private_pem=private,
+                     ledger=ledger, receipts=receipts, now=now, ledger_owner=os.geteuid())
+    envelope = json.loads((receipts / f"{GRANT}.json").read_text())
+    assert envelope["payload"]["domain"] == "lfl.r9_resume.grant.v1"
+    for receipt in (_receipt(ctx, now), {**_recovery_receipt(ctx), "evidence_sha256": "f" * 64},
+                    {**_recovery_receipt(ctx), "release_qualified": True}):
+        with pytest.raises(host.HostHoldError):
+            _consume(keys, store, ctx, receipt, envelope, now)
+    result = _consume(keys, store, ctx, _recovery_receipt(ctx), envelope, now)
+    assert result["decision"] == "CONSUMED"
+    assert result["release_qualified"] is False
+    assert result["evidence_sha256"] == RECOVERY_SHA
+    with pytest.raises(host.HostHoldError, match="dev_grant_replayed"):
+        _consume(keys, store, ctx, _recovery_receipt(ctx), envelope, now)
+
+
+def test_r9_resume_rederives_protected_candidate_and_verifying_lane(live_repo):
+    root, base = live_repo
+    protected = root / "scripts" / "ci_gate.sh"
+    protected.parent.mkdir()
+    protected.write_text("echo reviewed\n")
+    _git(root, "add", "scripts/ci_gate.sh")
+    ledger = root / "data/audit/lanes.jsonl"
+    lane = json.loads(ledger.read_text())
+    lane.update(status="verifying", head_sha=base, paths=[*lane["paths"], "scripts/ci_gate.sh"])
+    ledger.write_text(json.dumps(lane) + "\n")
+    kwargs = dict(goal=GOAL, req=REQ, base=base, message_sha256="d" * 64,
+                  owner_uid=os.geteuid())
+    with pytest.raises(host.HostHoldError, match="protected_change_requires_full_r9"):
+        host.inspect_repo(root, **kwargs)
+    ctx = host.inspect_repo(root, **kwargs, recovery_evidence_sha256=RECOVERY_SHA)
+    assert ctx["tree"] == _git(root, "write-tree")
+    assert ctx["r9_evidence_sha256"] == RECOVERY_SHA
+    assert ctx["paths"] == sorted(lane["paths"])
+    lane["paths"].append("unrelated.py")
+    ledger.write_text(json.dumps(lane) + "\n")
+    with pytest.raises(host.HostHoldError, match="lane_scope_or_base_changed"):
+        host.inspect_repo(root, **kwargs, recovery_evidence_sha256=RECOVERY_SHA)
+
+
+def test_r9_resume_rejects_corrupt_changed_blob(live_repo):
+    root, base = live_repo
+    candidate = _git(root, "write-tree")
+    changed_oid = _git(root, "rev-parse", f"{candidate}:src/llm_loop/pkg/feature.py")
+    old_oid = _git(root, "rev-parse", f"{base}:src/llm_loop/pkg/feature.py")
+    objects = root / ".git" / "objects"
+    path = objects / changed_oid[:2] / changed_oid[2:]
+    original = path.read_bytes()
+    mode = path.stat().st_mode & 0o777
+    try:
+        path.chmod(0o644)
+        path.write_bytes((objects / old_oid[:2] / old_oid[2:]).read_bytes())
+        with pytest.raises(host.HostHoldError, match="host_git_object_integrity_failed"):
+            host._verified_protected_tree_unchanged(
+                base=base, candidate=candidate,
+                git_cmd=["/usr/bin/git", "-C", str(root)],
+                env={"PATH": "/usr/bin:/bin", "HOME": "/var/empty"},
+                recovery_paths=["src/llm_loop/pkg/feature.py"],
+            )
+    finally:
+        path.write_bytes(original)
+        path.chmod(mode)

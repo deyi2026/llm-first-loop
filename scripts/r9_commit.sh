@@ -97,6 +97,8 @@ fi
 # REQ-FLOW-004: no env var can enable --dev. The installed independent Host
 # authority is root-owned, separately activated and one-use; absent => deny.
 DEV_MODE=0
+RESUME_MODE=0
+RESUME_EVIDENCE=""
 DEV_GOAL=""
 DEV_REQ=""
 DEV_BASE=""
@@ -104,12 +106,13 @@ DEV_DESIGN=""
 DEV_GRANT=""
 MSG=""
 HOST_DEV_AUTH="/Library/Application Support/LFL-HostIssuer/bin/dev_commit_host_authority.py"
-if [[ "${1:-}" == --dev ]]; then
+if [[ "${1:-}" == --dev || "${1:-}" == --resume-r9 ]]; then
   DEV_MODE=1
+  if [[ "$1" == --resume-r9 ]]; then RESUME_MODE=1; fi
   shift
   while [[ "$#" -gt 0 ]]; do
     case "$1" in
-      --goal|--req|--base|--design|--grant-id)
+      --goal|--req|--base|--design|--grant-id|--evidence-sha256)
         [[ "$#" -ge 2 ]] || { echo "[DEV_COMMIT_DISABLED] missing option value" >&2; exit 78; }
         case "$1" in
           --goal) DEV_GOAL="$2";;
@@ -117,6 +120,7 @@ if [[ "${1:-}" == --dev ]]; then
           --base) DEV_BASE="$2";;
           --design) DEV_DESIGN="$2";;
           --grant-id) DEV_GRANT="$2";;
+          --evidence-sha256) RESUME_EVIDENCE="$2";;
         esac
         shift 2;;
       --) shift; break;;
@@ -126,10 +130,15 @@ if [[ "${1:-}" == --dev ]]; then
     esac
   done
   [[ "$#" -eq 0 && -n "$MSG" && -n "$DEV_GOAL" && -n "$DEV_REQ" &&
-     -n "$DEV_BASE" && -n "$DEV_DESIGN" && -n "$DEV_GRANT" ]] ||
-    { echo "[DEV_COMMIT_DISABLED] incomplete dev request" >&2; exit 78; }
-  [[ "$DEV_DESIGN" == docs/design/*.md && "$DEV_DESIGN" != *..* ]] ||
-    { echo "[DEV_COMMIT_DISABLED] design path invalid" >&2; exit 78; }
+     -n "$DEV_BASE" && -n "$DEV_GRANT" ]] ||
+    { echo "[DEV_COMMIT_DISABLED] incomplete local commit request" >&2; exit 78; }
+  if [[ "$RESUME_MODE" -eq 1 ]]; then
+    [[ -z "$DEV_DESIGN" && "$RESUME_EVIDENCE" =~ ^[0-9a-f]{64}$ ]] ||
+      { echo "[R9_RESUME_DISABLED] exact evidence digest required; no dev design argument" >&2; exit 78; }
+  else
+    [[ -z "$RESUME_EVIDENCE" && "$DEV_DESIGN" == docs/design/*.md && "$DEV_DESIGN" != *..* ]] ||
+      { echo "[DEV_COMMIT_DISABLED] design path invalid or recovery evidence supplied" >&2; exit 78; }
+  fi
   [[ -f "$HOST_DEV_AUTH" && -x /usr/bin/sudo && -x /usr/bin/python3 ]] ||
     { echo "[DEV_COMMIT_DISABLED] independent Host authority not installed" >&2; exit 78; }
   [[ -n "${R9_STAGED_ALLOW:-}" ]] ||
@@ -140,7 +149,8 @@ if [[ "${1:-}" == --dev ]]; then
   done
 else
   for _r9_arg in "$@"; do
-    if [[ "$_r9_arg" == --dev || "$_r9_arg" == --dev=* ]]; then
+    if [[ "$_r9_arg" == --dev || "$_r9_arg" == --dev=* ||
+          "$_r9_arg" == --resume-r9 || "$_r9_arg" == --resume-r9=* ]]; then
       echo "[DEV_COMMIT_DISABLED] dev mode must be explicit and Host-authorized" >&2
       exit 78
     fi
@@ -275,7 +285,7 @@ r9_acquire_lock() {
   echo "R9 lock acquired ($(date +%H:%M:%S) · ${LOCK_MODE} @ ${lock_file})"
 }
 # Idempotent in both flock and fcntl modes; a second fcntl holder would
-# deadlock against the first. Dev keeps its original full-lock contract.
+# deadlock against the first. Both paths acquire it only for publication.
 r9_acquire_global_lock() {
   if [ "$GLOBAL_LOCK_ACQUIRED" -eq 1 ]; then return 0; fi
   r9_acquire_lock "$COMMON_LOCK_FILE" 9 || return 1
@@ -305,7 +315,6 @@ trap 'r9_release_locks' EXIT
 r9_acquire_lock "$WORKTREE_LOCK_FILE" 8
 WORKTREE_LOCK_HOLDER_PID="$LOCK_HOLDER_PID"
 LOCK_HOLDER_PID=""
-if [ "$DEV_MODE" -eq 1 ]; then r9_acquire_global_lock; fi
 
 # 队头 ff 再检（排队语义）：等待期间他人已提交（HEAD ≠ 取锁前观测基线）→ 在新
 # 队头基线重跑机检/门禁；暂存触碰面与前驱提交重叠 = stale 暂存基线 → 中止人工处置
@@ -515,10 +524,12 @@ r9_publish_checked_commit() {
   r9_assert_candidate || return 1
   original_hooks="$(git rev-parse --path-format=absolute --git-path hooks)" || return 1
   COMMIT_HOOKS="$(mktemp -d "$R9_PROBE_BASE/r9hooks.XXXXXX")" || return 1
-  python3 - "$original_hooks" "$COMMIT_HOOKS" "$HEAD_NOW" "$HEAD_REF" "$TREE" "$CHECK" <<'R9_HOOKS_PY' || return 1
+  local required_main=""
+  if [[ "$RESUME_MODE" -eq 1 ]]; then required_main="$DEV_BASE"; fi
+  python3 - "$original_hooks" "$COMMIT_HOOKS" "$HEAD_NOW" "$HEAD_REF" "$TREE" "$CHECK" "$required_main" <<'R9_HOOKS_PY' || return 1
 import os, pathlib, re, shlex, subprocess, sys
 original, target = map(pathlib.Path, sys.argv[1:3])
-base, ref, tree, check = sys.argv[3:]
+base, ref, tree, check, required_main = sys.argv[3:]
 version = re.search(r"git version (\d+)\.(\d+)", subprocess.check_output(["git", "--version"], text=True))
 if not version or tuple(map(int, version.groups())) < (2, 29):
     sys.exit("R9 requires Git reference-transaction support (>=2.29)")
@@ -532,7 +543,7 @@ original_ref = original / "reference-transaction"
 if not original_ref.is_file() or not os.access(original_ref, os.X_OK):
     original_ref = None
 hook = target / "reference-transaction"
-hook.write_text("#!/usr/bin/env python3\n" + f"BASE={base!r}\nREF={ref!r}\nTREE={tree!r}\nCHECK={check!r}\nORIGINAL={str(original_ref) if original_ref else ''!r}\n" + '''import subprocess, sys
+hook.write_text("#!/usr/bin/env python3\n" + f"BASE={base!r}\nREF={ref!r}\nTREE={tree!r}\nCHECK={check!r}\nREQUIRED_MAIN={required_main!r}\nORIGINAL={str(original_ref) if original_ref else ''!r}\n" + '''import subprocess, sys
 payload = sys.stdin.buffer.read()
 phase = sys.argv[1]
 if ORIGINAL:
@@ -542,6 +553,8 @@ if ORIGINAL:
 if phase == "prepared":
     def git(*args):
         return subprocess.check_output(["git", *args], text=True).strip()
+    if REQUIRED_MAIN and git("rev-parse", "refs/heads/main") != REQUIRED_MAIN:
+        sys.exit("[R9_CANDIDATE_STALE] main changed before publication")
     for line in payload.decode("utf-8", "surrogateescape").splitlines():
         old, new, name = line.split(" ", 2)
         if name != "HEAD" and not name.startswith("refs/heads/"):
@@ -564,7 +577,9 @@ R9_HOOKS_PY
   fi
 }
 
-# Dev-only local commit: same global lock, exact staged PROBE, fixture
+# Dev-only local commit: also supports separately authorized R9 evidence resume.
+# Worktree lock during checks, short common lock for exact Host consumption
+# and publication; exact staged PROBE, fixture
 # verification, machine checks, staged scan and Git hooks. No R9 receipt,
 # no release qualification and no Host review/PR bypass. Any missing trusted
 # Host installation/activation/one-use grant is a hard refusal.
@@ -579,37 +594,60 @@ if [[ "$DEV_MODE" -eq 1 ]]; then
   DEV_RECEIPT="$(mktemp /tmp/lfl-dev-commit.XXXXXXXX)"
   COMMON_DIR="$(git rev-parse --path-format=absolute --git-common-dir)"
   AUDIT_DIR="$(dirname "$COMMON_DIR")/data/audit"
-  env -u LFL_PYTHON -u PYTHONPATH -u PYTHONHOME -u PYTEST_ADDOPTS \
-    -u PYTEST_PLUGINS -u PYTEST_DISABLE_PLUGIN_AUTOLOAD \
-    -u PYTHONSTARTUP -u PYTHONINSPECT bash scripts/dev_gate.sh \
-    --goal "$DEV_GOAL" --req "$DEV_REQ" --base "$DEV_BASE" \
-    --design "$DEV_DESIGN" --audit-dir "$AUDIT_DIR" \
-    --receipt "$DEV_RECEIPT"
-  [[ "$(git write-tree)" == "$TREE" && "$(git rev-parse HEAD)" == "$HEAD_NOW" ]] ||
-    { echo "[DEV_COMMIT_DISABLED] candidate changed during incremental gate" >&2; exit 78; }
+  if [[ "$RESUME_MODE" -eq 1 ]]; then
+    [[ "$HEAD_NOW" == "$DEV_BASE" ]] ||
+      { echo "[R9_RESUME_DISABLED] exact main parent required" >&2; exit 78; }
+    # This is only a request to consume a separately signed Owner grant.
+    # It is NOT a test receipt, and cannot establish release qualification.
+    printf '{"schema":"lfl.r9_resume.v1","evidence_sha256":"%s","release_qualified":false}\n' \
+      "$RESUME_EVIDENCE" > "$DEV_RECEIPT"
+    (cd "$PROBE_WT" && node scripts/r9_webui_preflight.mjs)
+  else
+    env -u LFL_PYTHON -u PYTHONPATH -u PYTHONHOME -u PYTEST_ADDOPTS \
+      -u PYTEST_PLUGINS -u PYTEST_DISABLE_PLUGIN_AUTOLOAD \
+      -u PYTHONSTARTUP -u PYTHONINSPECT bash scripts/dev_gate.sh \
+      --goal "$DEV_GOAL" --req "$DEV_REQ" --base "$DEV_BASE" \
+      --design "$DEV_DESIGN" --audit-dir "$AUDIT_DIR" \
+      --receipt "$DEV_RECEIPT"
+  fi
+  # Distinct worktrees may test concurrently. Only the final Host check,
+  # one-use consumption and native commit serialize on the common lock.
+  r9_acquire_global_lock
+  r9_assert_candidate || exit 78
+  [[ "$(git rev-parse refs/heads/main)" == "$DEV_BASE" &&
+     -z "$(git diff --name-only)" && -z "$(git ls-files --others --exclude-standard)" ]] ||
+    { echo "[DEV_COMMIT_DISABLED] base or staged worktree changed during incremental gate" >&2; exit 78; }
   MSG_SHA="$(printf '%s' "$MSG" | /usr/bin/python3 -I -S -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')"
+  HOST_ARGS=(--worktree "$PWD" --goal "$DEV_GOAL" --req "$DEV_REQ"
+    --base "$DEV_BASE" --message-sha256 "$MSG_SHA" --grant-id "$DEV_GRANT")
+  if [[ "$RESUME_MODE" -eq 1 ]]; then
+    HOST_ARGS+=(--recovery-evidence-sha256 "$RESUME_EVIDENCE")
+  fi
   HOST_REPLY="$(/usr/bin/sudo -n -u _lfl_dual_witness /usr/bin/python3 -I -S \
-    "$HOST_DEV_AUTH" consume \
-    --worktree "$PWD" --goal "$DEV_GOAL" --req "$DEV_REQ" \
-    --base "$DEV_BASE" --message-sha256 "$MSG_SHA" \
-    --grant-id "$DEV_GRANT" < "$DEV_RECEIPT")" ||
+    "$HOST_DEV_AUTH" consume "${HOST_ARGS[@]}" < "$DEV_RECEIPT")" ||
     { echo "[DEV_COMMIT_DISABLED] Host refused one-use grant" >&2; exit 78; }
   printf '%s' "$HOST_REPLY" | /usr/bin/python3 -I -S -c '
 import json,sys
 try:
     d=json.load(sys.stdin)
     ok=(d.get("decision")=="CONSUMED" and d.get("grant_id")==sys.argv[1]
-        and d.get("tree")==sys.argv[2] and d.get("release_qualified") is False)
+        and d.get("tree")==sys.argv[2] and d.get("release_qualified") is False
+        and (d.get("evidence_sha256")==sys.argv[3] if sys.argv[3] else "evidence_sha256" not in d))
 except (ValueError,TypeError,AttributeError):
     ok=False
 sys.exit(0 if ok else 1)
-' "$DEV_GRANT" "$TREE" ||
+' "$DEV_GRANT" "$TREE" "$RESUME_EVIDENCE" ||
     { echo "[DEV_COMMIT_DISABLED] Host consumption response invalid" >&2; exit 78; }
-  [[ "$(git write-tree)" == "$TREE" && "$(git rev-parse HEAD)" == "$HEAD_NOW" &&
-     -z "$(git diff --name-only)" ]] ||
+  r9_assert_candidate || exit 78
+  [[ "$(git rev-parse refs/heads/main)" == "$DEV_BASE" &&
+     -z "$(git diff --name-only)" && -z "$(git ls-files --others --exclude-standard)" ]] ||
     { echo "[DEV_COMMIT_DISABLED] candidate changed after Host consumption" >&2; exit 78; }
   r9_publish_checked_commit || exit 78
-  echo "[DEV_COMMIT_ONLY] Local commit created; no R9, Host review, push or release qualification."
+  if [[ "$RESUME_MODE" -eq 1 ]]; then
+    echo "[R9_RESUME_LOCAL_ONLY] Exact candidate committed under one-use Host approval; original test evidence preserved; no new R9, merge, push or release qualification."
+  else
+    echo "[DEV_COMMIT_ONLY] Local commit created; no R9, Host review, push or release qualification."
+  fi
   exit 0
 fi
 

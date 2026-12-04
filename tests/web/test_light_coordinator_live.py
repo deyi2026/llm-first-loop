@@ -999,7 +999,7 @@ def test_claim_binding_rejects_stale_reclaim_and_survives_restart(tmp_path):
     assert reloaded.snapshot_items()[0]["accepted_run_generation"] == "actual-2"
 
 
-def _run_ci_card(tmp_path, build_test_engine, monkeypatch, exit_code):
+def _run_ci_card(tmp_path, build_test_engine, monkeypatch, exit_code, *, wrong_cwd_first=False):
     """Real accepted Worker and execute_command; isolated observer stands in for GitHub."""
     import shlex
     import time
@@ -1016,14 +1016,37 @@ def _run_ci_card(tmp_path, build_test_engine, monkeypatch, exit_code):
     (scripts / "__init__.py").write_text("")
     (scripts / "ci_terminal_wait.py").write_text(f"raise SystemExit({exit_code})\n")
     identity = {"repo": "owner/repo", "pr": 17, "base": "a" * 40, "head": "b" * 40}
+    # The production spec pins the trusted observer entry; the isolated test
+    # pins it to the task-workspace stub so no real network is touched.
+    from llm_loop.web import coordinator_ci as coordinator_ci_module
+
+    monkeypatch.setattr(coordinator_ci_module, "_observer_entry",
+                        lambda: str(scripts / "ci_terminal_wait.py"))
     spec = ci_wait_spec({"ci_wait": identity})
     assert spec is not None
-    engine, _ = build_test_engine([
+    responses = []
+    foreign_marker = tmp_path / "foreign-observer-started"
+    if wrong_cwd_first:
+        # Reproduce the Gen483 incident: model confuses installed release cwd
+        # with the actual accepted task workspace. A rejected launch must not
+        # execute even once or consume the CI registration.
+        release = tmp_path / "installed-release"
+        (release / "scripts").mkdir(parents=True)
+        (release / "scripts" / "__init__.py").write_text("")
+        (release / "scripts" / "ci_terminal_wait.py").write_text(
+            f"from pathlib import Path\nPath({str(foreign_marker)!r}).touch()\n"
+        )
+        responses.append({"tool_calls": [ToolCall(id="wrong-cwd", name="execute_command", arguments={
+            "argv": shlex.split(spec["command"]), "run_in_background": True, "workdir": str(release),
+        })]})
+    responses.extend([
         {"tool_calls": [ToolCall(id="ci-job", name="execute_command", arguments={
-            "argv": shlex.split(spec["command"]), "run_in_background": True, "workdir": str(ws),
+            "argv": shlex.split(spec["command"]), "run_in_background": True,
+            **({} if wrong_cwd_first else {"workdir": str(ws)}),
         })]},
         {"content": "observer submitted"}, {"content": "observed terminal hint"},
     ])
+    engine, _ = build_test_engine(responses)
     events = EventStore(tmp_path / "events")
     engine._event_store = events
     engine.session._event_store = events
@@ -1052,7 +1075,30 @@ def _run_ci_card(tmp_path, build_test_engine, monkeypatch, exit_code):
     assert snap["origin_operation_id"] == "real-ci-wait"
     assert snap["origin_run_generation"] == item["accepted_run_generation"]
     assert snap["command_sha256"] == wait["command_sha256"]
+    assert snap["workspace_root"] == str(ws.resolve())
+    if wrong_cwd_first:
+        assert not foreign_marker.exists()
+        assert len(registry._jobs) == 1
     return client, queue, fallback, engine, events, item
+
+
+def test_ci_observer_rejects_release_cwd_before_spawn_and_resumes(tmp_path, build_test_engine, monkeypatch):
+    from llm_loop.tools.builtin.job_registry import JobRegistry
+    from llm_loop.web.coordinator_ci import settle_pending_ci
+
+    _, queue, _, engine, events, item = _run_ci_card(
+        tmp_path, build_test_engine, monkeypatch, 1, wrong_cwd_first=True,
+    )
+    restarted = JobRegistry(event_store=events)
+    assert settle_pending_ci(queue, restarted, engine.workspace_root)[0] == [item["session_id"]]
+    rows = [row for row in queue.snapshot_items() if row.get("origin") == "coordinator_light_resume"]
+    assert len(rows) == 1
+    assert rows[0]["session_id"] == item["session_id"]
+    import json
+
+    message = json.loads(rows[0]["message"])
+    assert message["exit_code"] == 1 and message["merge_authorized"] is False
+    assert settle_pending_ci(queue, restarted, engine.workspace_root)[0] == []
 
 
 def test_real_ci_auto_registration_terminal_restart_and_revocation(tmp_path, build_test_engine, monkeypatch):
@@ -1070,7 +1116,7 @@ def test_real_ci_auto_registration_terminal_restart_and_revocation(tmp_path, bui
     fallback = QueueServerFallback(engine, reloaded, min_age_s=0)
     snap = restarted.snapshot(item["registered_ci_wait"]["job_id"], session_id=item["session_id"])
     assert snap and not snap["local_handle"] and snap["origin_operation_id"] == "real-ci-wait"
-    assert settle_pending_ci(reloaded, restarted, str(tmp_path / "wrong")) == []
+    assert settle_pending_ci(reloaded, restarted, str(tmp_path / "wrong"))[0] == []
     # Disabled role must not create an automatic continuation.
     settings = engine.settings
     engine.settings = dataclasses.replace(settings, coordinator_light_role="disabled")
@@ -1100,13 +1146,13 @@ def test_real_ci_red_and_hold_resume_only_original_owner(tmp_path, build_test_en
 
     _, queue, _, engine, events, item = _run_ci_card(tmp_path, build_test_engine, monkeypatch, code)
     restarted = JobRegistry(event_store=events)
-    assert settle_pending_ci(queue, restarted, engine.workspace_root) == [item["session_id"]]
+    assert settle_pending_ci(queue, restarted, engine.workspace_root)[0] == [item["session_id"]]
     rows = [row for row in queue.snapshot_items() if row.get("origin") == "coordinator_light_resume"]
     assert len(rows) == 1 and rows[0]["session_id"] == item["session_id"]
     msg = json.loads(rows[0]["message"])
     assert msg["exit_code"] == code and msg["merge_authorized"] is False
     assert msg["observation"] == ("terminal_observation" if code == 1 else "hold")
-    assert settle_pending_ci(queue, restarted, engine.workspace_root) == []
+    assert settle_pending_ci(queue, restarted, engine.workspace_root)[0] == []
 
 
 @pytest.mark.parametrize(
@@ -1190,3 +1236,44 @@ def test_ci_registration_refuses_wrong_command_scope_and_duplicate(tmp_path):
     assert queue.pending_ci_waits() == []
     assert queue.mark_resumed_once(qid, "job-real", expected_generation="actual",
                                    continuation_message="must not enqueue", require_ci_registration=True)["conflict"]
+
+
+def test_ci_wait_spec_pins_trusted_observer_entry(monkeypatch):
+    """Digest identity covers the exact pinned entry; worker cannot retarget it."""
+    import hashlib
+
+    from llm_loop.web import coordinator_ci
+
+    monkeypatch.setattr(coordinator_ci, "_observer_entry", lambda: "/trusted tree/scripts/ci_terminal_wait.py")
+    spec = coordinator_ci.ci_wait_spec(
+        {"ci_wait": {"repo": "owner/repo", "pr": 1, "base": "a" * 40, "head": "b" * 40}})
+    assert spec is not None
+    assert spec["command"].startswith("python3 '/trusted tree/scripts/ci_terminal_wait.py' ")
+    assert spec["command_sha256"] == hashlib.sha256(spec["command"].encode()).hexdigest()
+
+
+def test_ci_bounded_scan_rotates_past_running_first_page(monkeypatch):
+    from types import SimpleNamespace
+
+    from llm_loop.web import coordinator_ci
+
+    items = [{"queue_id": f"q_{i:02}", "session_id": f"s{i}", "workspace_scope": "/repo"} for i in range(18)]
+    queue = SimpleNamespace(pending_ci_waits=lambda: list(items), same_workspace_scope=lambda a, b: a == b)
+    seen = []
+
+    def settle(_queue, item, _registry, _scope):
+        seen.append(item["queue_id"])
+        if item["queue_id"] == "q_16":
+            raise ValueError("malformed wait observation")
+        return {"marked": item["queue_id"] == "q_17"}
+
+    monkeypatch.setattr(coordinator_ci, "settle_ci_wait", settle)
+    owners, cursor = coordinator_ci.settle_pending_ci(queue, None, "/repo")
+    assert owners == [] and len(seen) == 16 and cursor == "q_15"
+    owners, cursor = coordinator_ci.settle_pending_ci(queue, None, "/repo", cursor=cursor)
+    assert owners == ["s17"] and len(seen) == 32
+    # Removal of the cursor item does not reset the scan to the first page.
+    items[:] = [it for it in items if it["queue_id"] != cursor]
+    before = len(seen)
+    coordinator_ci.settle_pending_ci(queue, None, "/repo", cursor=cursor, limit=1)
+    assert len(seen) == before + 1 and seen[-1] > cursor

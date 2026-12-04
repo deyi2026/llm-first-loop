@@ -3,7 +3,7 @@ import { api, fetchRead } from "../../core/api";
 
 type Candidate = { session_id: string; title?: string };
 type PlannedTask = { id: string; title: string; instruction: string; acceptance: string[]; depends_on: string[]; target_session: string };
-type Attempt = { requested_model: string; observed_model?: string; result: string; elapsed_ms: number };
+type Attempt = { requested_model: string; observed_model?: string; result: string; reason?: string; elapsed_ms: number };
 type Preview = { state: "preview"; tasks: PlannedTask[]; attempts: Attempt[]; elapsed_ms: number; scope_token?: string };
 type Confirmation = {state:"confirmed";goal_id:string;goal_status:string;dispatch?:{state:string;reason?:string;wake_requested?:boolean}};
 
@@ -19,6 +19,7 @@ export function GoalPlanner({candidates, openSession}: {candidates: Candidate[];
   const [receipt,setReceipt] = useState<Confirmation|null>(null);
   const [confirmAttempted,setConfirmAttempted] = useState(false);
   const [error,setError] = useState("");
+  const [failedAttempts,setFailedAttempts] = useState<Attempt[]>([]);
   const [busy,setBusy] = useState(false);
   const [refresh,setRefresh] = useState(0);
   const active = useRef<AbortController|null>(null);
@@ -39,7 +40,7 @@ export function GoalPlanner({candidates, openSession}: {candidates: Candidate[];
   const validSelection=selected.length>0&&selected.every(id=>candidates.some(c=>c.session_id===id));
   const submit=async()=>{
     if(sending.current||confirmAttempted||!available||!objective.trim()||!validSelection||selected.length>8)return;
-    const controller=new AbortController();active.current=controller;sending.current=true;setBusy(true);setPreview(null);setError("");
+    const controller=new AbortController();active.current=controller;sending.current=true;setBusy(true);setPreview(null);setError("");setFailedAttempts([]);
     try {
       const r=await api<Preview & {detail?: string|{code?:string;attempts?:Attempt[]}}>("/api/v1/task-center/planner/preview",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({objective:objective.trim(),session_ids:selected}),signal:controller.signal});
       if(controller.signal.aborted)return;
@@ -49,6 +50,7 @@ export function GoalPlanner({candidates, openSession}: {candidates: Candidate[];
       }
       else {
         const detail=typeof r.data.detail==="string"?r.data.detail:r.data.detail?.code;
+        setFailedAttempts(typeof r.data.detail==="object"&&Array.isArray(r.data.detail?.attempts)?r.data.detail.attempts:[]);
         setError(detail==="router_busy"?"短 Router 正在处理另一项规划，请稍后重试。":`未生成计划（${detail||"网络或服务异常"}），未派工。`);
       }
     }finally{sending.current=false;if(!controller.signal.aborted)setBusy(false);}
@@ -58,7 +60,7 @@ export function GoalPlanner({candidates, openSession}: {candidates: Candidate[];
   const manual=()=>{
     if(!manualScope||!validSelection||!objective.trim()||busy||confirmAttempted)return;
     setPreview({state:"preview",tasks:[blankTask(1)],attempts:[],elapsed_ms:0,scope_token:manualScope});
-    setEditing(true);setReceipt(null);setError("");setOperation(newOperation());
+    setEditing(true);setReceipt(null);setError("");setFailedAttempts([]);setOperation(newOperation());
   };
   const editTask=(id:string,patch:Partial<PlannedTask>)=>setPreview(p=>p?{...p,tasks:p.tasks.map(t=>t.id===id?{...t,...patch}:t)}:p);
   const validTasks=!!preview?.tasks.length&&preview.tasks.every((t,i)=>t.title.trim()&&t.instruction.trim()&&t.acceptance.length&&t.acceptance.every(a=>a.trim())&&selected.includes(t.target_session)&&candidates.some(c=>c.session_id===t.target_session)&&t.depends_on.filter(Boolean).every(d=>preview.tasks.slice(0,i).some(p=>p.id===d))&&new Set(t.depends_on.filter(Boolean)).size===t.depends_on.filter(Boolean).length);
@@ -84,9 +86,10 @@ export function GoalPlanner({candidates, openSession}: {candidates: Candidate[];
     <button type="button" className="v2-btn ghost" style={{minHeight:44}} disabled={!available||busy||confirmAttempted||!objective.trim()||!validSelection||selected.length>8} onClick={()=>void submit()}>{busy?"正在规划…（尚未派工）":"生成任务计划"}</button>
     <button type="button" className="v2-btn ghost" style={{minHeight:44}} disabled={!manualScope||busy||confirmAttempted||!objective.trim()||!validSelection} onClick={manual}>手动编排任务（无需模型）</button>
     {error?<p role="alert">{error}</p>:null}
+    {error&&failedAttempts.length>0?<div data-testid="goal-plan-failed-attempts">{failedAttempts.map((a,i)=><p key={i}>{a.requested_model}{a.observed_model?` → ${a.observed_model}`:""} · {a.result}{a.reason?` (${a.reason})`:""} · {a.elapsed_ms}ms</p>)}</div>:null}
     {preview?<div data-testid="goal-plan-preview">
       <p>计划草案 · {preview.tasks.length} 项 · {preview.elapsed_ms}ms · {receipt?"计划已确认，查看正式 Goal 进度":confirmAttempted?"确认回执待核对":"未派工"}</p>
-      {preview.attempts.map((a,i)=><p key={i}>{a.requested_model}{a.observed_model?` → ${a.observed_model}`:""} · {a.result} · {a.elapsed_ms}ms</p>)}
+      {preview.attempts.map((a,i)=><p key={i}>{a.requested_model}{a.observed_model?` → ${a.observed_model}`:""} · {a.result}{a.reason?` (${a.reason})`:""} · {a.elapsed_ms}ms</p>)}
       {!confirmAttempted&&!editing?<button type="button" className="v2-btn ghost" onClick={()=>setEditing(true)}>编辑或补充验收任务</button>:null}
       {preview.tasks.map(t=><article key={t.id} data-testid="goal-plan-task" style={{padding:"8px 0",borderTop:"1px solid var(--v2-border, #8884)",overflowWrap:"anywhere"}}>
         <strong>{t.id} · {t.title}</strong>

@@ -19,6 +19,7 @@ from llm_loop.core.run_context import (
     DispatchBinding,
     WaitBudget,
     bind_dispatch_context,
+    current_model_fallback_allowed,
     current_wait_budget,
     current_wait_cancel_check,
 )
@@ -219,6 +220,7 @@ class _RunEntrypointMixin:
         if run_reasoning_mode not in {"auto", "off", "on"}:
             run_reasoning_mode = "auto"
         run_model_label = ""
+        run_model_fallback_allowed = False
         # BackgroundRunner seeds the exact public RunHandle generation.  Direct/sync runs
         # have no external handle, so mint an equally strong internal generation once and
         # replay it into every generator-resume Context for the whole admitted run.
@@ -259,6 +261,7 @@ class _RunEntrypointMixin:
             effort_token = _current_reasoning_effort.set(run_effort)
             reasoning_mode_token = _current_reasoning_mode.set(run_reasoning_mode)
             model_token = _current_model_label.set(run_model_label)
+            fallback_token = current_model_fallback_allowed.set(run_model_fallback_allowed)
             bound_ingress = ingress if isinstance(ingress, IngressToken) else None
             ingress_token = _current_ingress_token.set(bound_ingress)
             ingress_sid_token = _current_ingress_session_id.set(
@@ -285,6 +288,7 @@ class _RunEntrypointMixin:
             finally:
                 _current_ingress_session_id.reset(ingress_sid_token)
                 _current_ingress_token.reset(ingress_token)
+                current_model_fallback_allowed.reset(fallback_token)
                 _current_model_label.reset(model_token)
                 _current_reasoning_mode.reset(reasoning_mode_token)
                 _current_reasoning_effort.reset(effort_token)
@@ -430,6 +434,7 @@ class _RunEntrypointMixin:
                     run_effort = _current_reasoning_effort.get()
                     run_reasoning_mode = _current_reasoning_mode.get() or run_reasoning_mode
                     run_model_label = _current_model_label.get()
+                    run_model_fallback_allowed = current_model_fallback_allowed.get()
                 try:
                     yield delta
                 except GeneratorExit:

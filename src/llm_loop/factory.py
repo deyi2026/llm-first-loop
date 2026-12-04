@@ -264,10 +264,26 @@ def _configure_review_admission(registry: Any, event_store: Any, settings: Setti
     return authority
 
 
-def _register_runtime_event_predicates() -> None:
-    """Register the existing job and review completion predicates together."""
+def action_settled_predicate(action_id: str, *, data_dir: str | Path) -> bool:
+    """Read the exact managed action's terminal fact; never approve or mutate it."""
+    try:
+        action = ManagedServiceDeploymentStore(data_dir).read_action(action_id)
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+    return (
+        action is not None
+        and action.action_id == action_id
+        and action.status in {"succeeded", "failed"}
+    )
+
+
+def _register_runtime_event_predicates(data_dir: str | Path) -> None:
+    """Register read-only completion facts in this runtime's data directory."""
     register_event_predicate("job_terminal", job_terminal_predicate)
     register_event_predicate("review_terminal", review_terminal_predicate)
+    register_event_predicate(
+        "action_settled", lambda ref: action_settled_predicate(ref, data_dir=data_dir),
+    )
 
 
 logger = logging.getLogger(__name__)
@@ -1292,7 +1308,7 @@ def build_engine(
     # M3 测试显式对齐（M0 报告审查修订版 §4「装配一致性」项）。
     SideEffectRegistry.instance().configure(str(settings.data_dir))
 
-    _register_runtime_event_predicates()
+    _register_runtime_event_predicates(settings.data_dir)
 
     # ERC v1.1 rollout: explicit opt-in only.  Default ``off`` creates no Evidence store
     # and installs no hook.  ``shadow`` dual-writes legacy bytes; ``enforce`` performs
@@ -3019,6 +3035,7 @@ def build_engine(
         provider_call_coordinator=provider_call_coordinator,
         llm_resolver=model_pool.get_client,
         role_clients_resolver=model_pool.role_client_snapshot,
+        fallback_clients_resolver=model_pool.fallback_client_snapshot,
         context_limits_resolver=_child_context_limits,
         archive_store=archive,
         parent_session_provider=_subagent_parent_session,

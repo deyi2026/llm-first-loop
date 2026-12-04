@@ -258,6 +258,8 @@ def test_wheel_resource_list_includes_skill_manifest_without_other_dotfiles(
     exec(compile(ast.Module(body=[functions[0]], type_ignores=[]), str(setup_path), "exec"), scope)
     names = [str(relative) for _source, relative in scope["resource_files"]()]
     assert "skills/.manifest.json" in names
+    assert "scripts/r9_webui_preflight.mjs" in names
+    assert "include scripts/r9_webui_preflight.mjs" in (REPO / "MANIFEST.in").read_text()
     assert "skills/owner-finality-verify/SKILL.md" in names
     assert "skills/.secret" not in names
     assert "webui/dist/.hidden" not in names

@@ -584,3 +584,64 @@ def test_wrapper_never_overrides_failed_gate_with_legacy_registry(checkouts, tmp
     assert "R9 gate failed (exit=2)" in output.read_text()
     assert _git(first, "rev-parse", "HEAD") == head
     assert _git(first, "show", ":seed") == f"candidate-{first.name}"
+
+
+def test_dev_checks_parallel_across_worktrees_and_publication_serial(tmp_path):
+    script = (ROOT / "scripts/r9_commit.sh").read_text()
+    locks = script[script.index('LOCK_PROG='):script.index('# 队头 ff 再检')]
+    # Check actual production ordering; exercise the exact lock functions, not
+    # a fake Host grant or a mock successful incremental gate.
+    assert 'if [ "$DEV_MODE" -eq 1 ]; then r9_acquire_global_lock' not in locks
+    dev = script[script.index('# Dev-only local commit:'):script.index('GATE_LOG="$(mktemp /tmp/r9_gate.')]
+    assert dev.index('bash scripts/dev_gate.sh') < dev.index('r9_acquire_global_lock') < dev.index('"$HOST_DEV_AUTH" consume')
+    assert dev.index('r9_acquire_global_lock') < dev.index('r9_assert_candidate') < dev.index('"$HOST_DEV_AUTH" consume')
+    assert dev.count('git rev-parse refs/heads/main') == 2
+    setup = '''
+COMMON_LOCK_FILE="$COMMON"
+WORKTREE_LOCK_FILE="$WORKTREE"
+LOCK_TIMEOUT=8
+LOCK_HOLDER_PID=""
+WORKTREE_LOCK_HOLDER_PID=""
+GLOBAL_LOCK_HOLDER_PID=""
+GLOBAL_LOCK_ACQUIRED=0
+DEV_MODE=1
+'''
+    body = setup + locks + '''
+echo ready > "$READY"
+while [ ! -f "$GO" ]; do sleep 0.05; done
+r9_acquire_global_lock
+echo publishing > "$PUBLISH"
+while [ ! -f "$RELEASE" ]; do sleep 0.05; done
+'''
+    procs = []
+    def await_file(path):
+        deadline = time.monotonic() + 6
+        while not path.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert path.exists()
+    try:
+        for i in (0, 1):
+            paths = {key: tmp_path / f"{key}-{i}" for key in ("WORKTREE", "READY", "GO", "PUBLISH", "RELEASE")}
+            proc = subprocess.Popen(["bash", "-euo", "pipefail", "-c", body],
+                                    env={**os.environ, "COMMON": str(tmp_path / "common.lock"),
+                                         **{k: str(v) for k, v in paths.items()}},
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            procs.append((proc, paths))
+        for _, paths in procs:
+            await_file(paths["READY"])
+        procs[0][1]["GO"].touch()
+        await_file(procs[0][1]["PUBLISH"])
+        procs[1][1]["GO"].touch()
+        time.sleep(0.5)
+        assert procs[1][0].poll() is None and not procs[1][1]["PUBLISH"].exists()
+        procs[0][1]["RELEASE"].touch()
+        assert procs[0][0].wait(timeout=10) == 0
+        await_file(procs[1][1]["PUBLISH"])
+        procs[1][1]["RELEASE"].touch()
+        assert procs[1][0].wait(timeout=10) == 0
+    finally:
+        for proc, paths in procs:
+            paths["GO"].touch()
+            paths["RELEASE"].touch()
+            if proc.poll() is None:
+                proc.wait(timeout=15)

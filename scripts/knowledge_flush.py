@@ -30,6 +30,8 @@
     python scripts/knowledge_flush.py --dry-run      # 只报告会提交什么
     python scripts/knowledge_flush.py --check        # 发布前置闸：有待入库资产 → 退出码 3
     python scripts/knowledge_flush.py --json         # 机器可读回执
+    python scripts/knowledge_flush.py --inventory    # 分类统计（只读）
+    python scripts/knowledge_flush.py --snapshot     # 私有快照（不提交、不推送）
 
 退出码：0 = 已入库或无事可做；2 = 环境/校验错误（未提交）；3 = ``--check`` 有待入库资产。
 """
@@ -37,16 +39,25 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import stat
 import subprocess
 import sys
+import tempfile
 from datetime import date, datetime, timezone
 from pathlib import Path
 
 MIN_CARD_BYTES = 40
 KNOWLEDGE_PATHS = ("data/methods", "experiences")
-IN_PROGRESS_MARKERS = ("MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD")
+IN_PROGRESS_MARKERS = (
+    "MERGE_HEAD",
+    "rebase-merge",
+    "rebase-apply",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+)
 
 
 class FlushError(RuntimeError):
@@ -79,6 +90,7 @@ def _pending(root: Path) -> list[tuple[str, str]]:
     """返回 [(status, relpath)]；status 为 porcelain 的 XY 两字符。"""
     proc = _git(
         root,
+        "--no-optional-locks",
         "status",
         "--porcelain",
         "-z",
@@ -86,7 +98,10 @@ def _pending(root: Path) -> list[tuple[str, str]]:
         "--",
         *KNOWLEDGE_PATHS,
     )
-    out = proc.stdout
+    return _status_rows(proc.stdout)
+
+
+def _status_rows(out: str) -> list[tuple[str, str]]:
     rows: list[tuple[str, str]] = []
     i = 0
     while i < len(out):
@@ -97,7 +112,7 @@ def _pending(root: Path) -> list[tuple[str, str]]:
             end = len(out)
         path = out[i:end]
         i = end + 1
-        if status[:1] in {"R", "C"}:
+        if status[0] in "RC" or status[1] in "RC":
             # 重命名/复制条目后跟原路径，跳过
             nxt = out.find("\0", i)
             i = len(out) if nxt < 0 else nxt + 1
@@ -127,7 +142,9 @@ def collect(root: Path) -> dict[str, object]:
             cards.append(path)
         elif path.startswith("experiences/") and path.endswith(".md"):
             experiences.append(path)
-        elif path.startswith("experiences/") and path.count("/") == 1 and "." not in Path(path).name:
+        elif (
+            path.startswith("experiences/") and path.count("/") == 1 and "." not in Path(path).name
+        ):
             # 目录级未跟踪条目（unlikely with -uall，兜底）
             other.append(path)
         else:
@@ -152,6 +169,144 @@ def collect(root: Path) -> dict[str, object]:
         "incomplete": sorted(set(incomplete)),
         "too_small": sorted(too_small),
     }
+
+
+def inventory(root: Path) -> dict[str, object]:
+    """Read-only classification; never changes the raw Git clean/dirty fact."""
+    rows = _status_rows(
+        _git(
+            root,
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=normal",
+        ).stdout
+    )
+    # Git may collapse a whole untracked parent directory. Scope both projections
+    # explicitly instead of assuming the displayed parent is a knowledge path.
+    knowledge = _status_rows(
+        _git(
+            root,
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=normal",
+            "--",
+            *KNOWLEDGE_PATHS,
+        ).stdout
+    )
+    other = _status_rows(
+        _git(
+            root,
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=normal",
+            "--",
+            ".",
+            ":(exclude)data/methods",
+            ":(exclude)experiences",
+        ).stdout
+    )
+    found = collect(root)
+    return {
+        "git_status_entries": len(rows),
+        "git_clean": not rows,
+        "knowledge_status_entries": len(knowledge),
+        "method_cards_pending": len(found["cards"]),
+        "experience_cards_pending": len(found["experiences"]),
+        "knowledge_extra_files": len(found["other"]),
+        "incomplete_card_dirs": len(found["incomplete"]),
+        "too_small_cards": len(found["too_small"]),
+        "other_tracked_entries": sum(xy != "??" for xy, _ in other),
+        "other_untracked_entries": sum(xy == "??" for xy, _ in other),
+        "ownership_verified": False,
+        "counts_may_differ_from_raw_due_to_directory_collapsing": len(knowledge) + len(other)
+        != len(rows),
+    }
+
+
+def _stable_bytes(root: Path, rel: str) -> bytes:
+    path = root / rel
+    if path.resolve(strict=True) != path or path.is_symlink():
+        raise FlushError(f"refusing symlink or noncanonical knowledge path: {rel}")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as f:
+        before = os.fstat(f.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise FlushError(f"not a regular file: {rel}")
+        if before.st_size > 1024 * 1024:
+            raise FlushError(f"knowledge file exceeds snapshot size bound: {rel}")
+        data = f.read(1024 * 1024 + 1)
+        if len(data) > 1024 * 1024:
+            raise FlushError(f"knowledge file exceeds snapshot size bound: {rel}")
+        after = os.fstat(f.fileno())
+
+    def identity(info: os.stat_result) -> tuple[int, ...]:
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    if identity(before) != identity(after) or identity(after) != identity(path.lstat()):
+        raise FlushError(f"knowledge changed during snapshot: {rel}")
+    return data
+
+
+def snapshot_new_cards(root: Path) -> dict[str, object]:
+    """Preserve new complete cards independently; never commit, push or delete originals.
+
+    Modified/deleted cards and cards with pending attachments are left for explicit
+    reconciliation. A private snapshot is not a reviewed or published batch.
+    """
+    root = root.resolve(strict=True)
+    found = collect(root)
+    new = {p for xy, p in _pending(root) if xy == "??"}
+    attached = {str(Path(p).parent) for p in found["other"]}
+    ready = sorted(
+        p
+        for p in [*found["cards"], *found["experiences"]]
+        if p in new and str(Path(p).parent) not in attached
+    )
+    base = root / "data" / "knowledge-batches"
+    if _git(root, "check-ignore", str(base / "probe"), check=False).returncode:
+        raise FlushError("private knowledge snapshot directory is not ignored")
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if base.resolve() != base:
+        raise FlushError("private knowledge snapshot directory is a symlink")
+    dest = Path(tempfile.mkdtemp(prefix=".pending-", dir=base))
+    entries = []
+    for rel in ready:
+        content = _stable_bytes(root, rel)
+        out = dest / rel
+        out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with out.open("xb") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        entries.append(
+            {"path": rel, "sha256": hashlib.sha256(content).hexdigest(), "bytes": len(content)}
+        )
+    receipt = {
+        "schema": "lfl.knowledge_snapshot.v1",
+        "source_head": _git(root, "rev-parse", "HEAD").stdout.strip(),
+        "entries": entries,
+        "preserved": len(entries),
+        "deferred": len(found["cards"])
+        + len(found["experiences"])
+        + len(found["other"])
+        - len(entries),
+        "committed": False,
+        "pushed": False,
+    }
+    with (dest / "manifest.json").open("x", encoding="utf-8") as f:
+        os.fchmod(f.fileno(), 0o600)
+        json.dump(receipt, f, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    final = base / ("batch-" + dest.name.removeprefix(".pending-"))
+    dest.rename(final)
+    return {**receipt, "snapshot": str(final.relative_to(root))}
 
 
 def _in_progress(root: Path) -> str | None:
@@ -259,9 +414,7 @@ def _lane_is_stale(
     return run.returncode == 0 and not run.stdout.strip()
 
 
-def _live_other_lanes(
-    rows: list[object], root: Path, *, session_id: str
-) -> list[str]:
+def _live_other_lanes(rows: list[object], root: Path, *, session_id: str) -> list[str]:
     """返回阻塞 flush 的他人 live lane 标识；账本结构不可读 → fail-closed。"""
     now = datetime.now(timezone.utc)  # noqa: UP017 — hook 跑系统 python3（3.9）
     # 账本 append-only：同一 lane 有多行，只认最新 version（否则历史 open 行会
@@ -327,9 +480,7 @@ def _lane_gate(root: Path, *, session_id: str = "") -> None:
             if line.strip()
         ]
     except (OSError, json.JSONDecodeError) as exc:
-        raise FlushError(
-            f"lane 账本不可读/损坏，按 fail-closed 拒绝入库: {ledger}: {exc}"
-        ) from exc
+        raise FlushError(f"lane 账本不可读/损坏，按 fail-closed 拒绝入库: {ledger}: {exc}") from exc
     blockers = _live_other_lanes(rows, root, session_id=session_id)
     if blockers:
         raise FlushError(
@@ -417,6 +568,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", default=".", help="仓库内任意路径（默认当前目录）")
     parser.add_argument("--dry-run", action="store_true", help="只报告，不提交")
     parser.add_argument("--check", action="store_true", help="有待入库资产时退出码 3（发布前置闸）")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--inventory", action="store_true", help="分类统计，不改变 Git 状态")
+    mode.add_argument("--snapshot", action="store_true", help="独立保全新增卡，不提交或推送")
     parser.add_argument("--json", action="store_true", help="输出 JSON 回执")
     parser.add_argument("--quiet", action="store_true", help="无事可做时不输出")
     parser.add_argument(
@@ -425,15 +579,21 @@ def main(argv: list[str] | None = None) -> int:
         help="当前会话 id（lane 自检时排除自己的 lane；默认取 LFL_SESSION_ID）",
     )
     args = parser.parse_args(argv)
+    if (args.inventory or args.snapshot) and (args.dry_run or args.check):
+        parser.error("--inventory/--snapshot cannot be combined with --check/--dry-run")
 
     try:
         root = repo_root(Path(args.root).resolve())
+        if args.inventory or args.snapshot:
+            result = inventory(root) if args.inventory else snapshot_new_cards(root)
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
         receipt = flush(
             root,
             dry_run=args.dry_run or args.check,
             session_id=args.session_id,
         )
-    except FlushError as exc:
+    except (FlushError, OSError) as exc:
         print(f"❌ knowledge_flush: {exc}", file=sys.stderr)
         return 2
 

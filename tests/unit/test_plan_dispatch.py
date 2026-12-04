@@ -58,7 +58,7 @@ def confirm(engine,tasks=None,op=OP):
     return confirm_plan(engine,op,"overall",tasks or [task(1,"a"),task(2,"b"),task(3,"a",["T1","T2"])],scope_token(engine))
 
 
-def finish(engine,goal,planned,*,wrong_acceptance=False):
+def finish(engine,goal,planned,*,wrong_acceptance=False,evidence_required=True):
     audit=engine.settings.data_dir+"/audit"
     root=engine.settings.data_dir+"/evidence"
     blobs=BlobStore(root+"/blobs")
@@ -68,7 +68,7 @@ def finish(engine,goal,planned,*,wrong_acceptance=False):
     ref=EvidenceCapture(blobs,ledger).capture(req).evidence_ref.ref
     verifier=TaskEvidenceVerifier(blobs,ledger,owner_resolver=lambda:owner)
     store=TaskStore(audit,evidence_verifier=verifier)
-    t=store.create(goal["id"],planned["title"],acceptance=["wrong"] if wrong_acceptance else planned["acceptance"],evidence_required=True)
+    t=store.create(goal["id"],planned["title"],acceptance=["wrong"] if wrong_acceptance else planned["acceptance"],evidence_required=evidence_required)
     store.update(goal["id"],t.task_id,status="in_progress")
     store.update(goal["id"],t.task_id,status="done",evidence_refs=[ref])
     token=current_session_id.set(goal["session_id"])
@@ -632,23 +632,62 @@ def test_followup_delivered_then_owner_verifies_no_further_attempt(env):
     assert len(followups)==1  # 只有 attempt1，无新增
 
 
-def test_failed_followup_receipt_resends_same_attempt(env):
-    """P2-3 语义锁定：failed 跟进条目 → 同 attempt 幂等恢复（重发，不丢、不新增额度）。"""
+def test_failed_followup_receipt_uses_new_bounded_attempt_after_backoff(env, monkeypatch):
+    from llm_loop.introspection.task_center_projection import task_center_goal_detail
+    from llm_loop.web import plan_dispatch as pd
     engine,queue,goals,_=env
     parent=confirm(engine,[task(1,"a")])
     settle_plan(engine,queue,parent,lambda sid:None)
-    goals.get(parent["id"]+"-T1")
     claim=queue.dispatch_claim("a",expected_workspace_scope=engine.workspace_root)
     queue.mark_terminal("a",claim["queue_id"],"completed")
-    r1=settle_plan(engine,queue,parent,lambda sid:None)
-    assert r1["tasks"][0]["state"]=="followup_sent"
-    # 把已送达的跟进条目置为 failed（模拟投递失败）→ 下轮巡查同 attempt 恢复。
-    fu_items=[it for it in queue.snapshot_items() if it.get("origin")=="task_center_plan_followup"]
-    for it in fu_items:
-        queue.mark_terminal("a",it["queue_id"],"failed","run_incomplete:transport")
-    r2=settle_plan(engine,queue,parent,lambda sid:None)
-    # followup receipt failed → _followup_attempt 返回 prev → enqueue_once 同键
-    # 幂等恢复（该 attempt 不丢失、不新增额度）。
-    assert r2["tasks"][0]["state"] in {"followup_sent","followup_deduped"}
-    followups=[it for it in queue.snapshot_items() if it.get("origin")=="task_center_plan_followup"]
-    assert len(followups)>=1
+    assert settle_plan(engine,queue,parent,lambda sid:None)["tasks"][0]["state"]=="followup_sent"
+    claim=queue.dispatch_claim("a",expected_workspace_scope=engine.workspace_root)
+    assert claim["origin"]==pd.FOLLOWUP_ORIGIN
+    assert queue.mark_terminal("a",claim["queue_id"],"failed","run_incomplete:transport")
+    queue.compact(keep_n=0)
+    queue=HumanTurnQueue(engine.settings.data_dir,workspace_scope=engine.workspace_root)
+    parent=goals.get(parent["id"])
+    detail=task_center_goal_detail(engine.settings.data_dir+"/audit",parent["id"],allowed_session_ids={"a"},plan_scope=parent["dispatch_binding"]["scope"],queue=queue)
+    row=detail["dispatch_plan"][0]
+    assert row["state"]=="followup_retry_due" and row["followup_attempt"]==1 and row["next_due"]
+    assert row["blocked_reason"]=="transport"
+    monkeypatch.setattr(pd.time,"time",lambda:row["next_due"]-1)
+    settle_plan(engine,queue,parent,lambda sid:None)
+    assert queue.snapshot_items()==[]
+    monkeypatch.setattr(pd.time,"time",lambda:row["next_due"]+1)
+    assert settle_plan(engine,queue,parent,lambda sid:None)["tasks"][0]["state"]=="followup_sent"
+    settle_plan(engine,queue,parent,lambda sid:None)
+    items=queue.snapshot_items()
+    assert len(items)==1 and items[0]["origin_operation_id"].endswith(":followup:2")
+    assert items[0]["queue_id"]!=claim["queue_id"]
+
+
+@pytest.mark.parametrize("receipt,attempt", [({"status":"failed","run_reason":"revoked","terminal_at":1},1),
+    ({"status":"cancelled","terminal_at":1},1), ({"status":"failed","run_reason":"transport"},1),
+    ({"status":"failed","run_reason":"transport","terminal_at":1},3),
+    ({"status":"completed","terminal_at":"nan"},1)])
+def test_followup_does_not_retry_unknown_cancelled_or_exhausted(receipt, attempt):
+    assert plan_goal_gate.followup_next_due(receipt,attempt,60) is None
+
+
+def test_confirmed_acceptance_verified_even_if_model_omits_optional_hint(env):
+    engine,queue,goals,_=env
+    parent=confirm(engine,[task(1,"a"),task(2,"b",["T1"])])
+    settle_plan(engine,queue,parent,lambda sid:None)
+    child=goals.get(parent["id"]+"-T1")
+    assert finish(engine,child,task(1,"a"),evidence_required=False).status==ToolResultStatus.SUCCESS
+    result=settle_plan(engine,queue,parent,lambda sid:None)
+    assert result["tasks"][0]["state"]=="verified"
+    assert goals.get(parent["id"]+"-T2") is not None
+
+
+def test_confirmed_acceptance_without_hint_still_requires_verified_evidence(env):
+    engine,queue,goals,_=env
+    parent=confirm(engine,[task(1,"a")])
+    settle_plan(engine,queue,parent,lambda sid:None)
+    gid=parent["id"]+"-T1"
+    store=TaskStore(engine.settings.data_dir+"/audit")
+    t=store.create(gid,"task 1",acceptance=["evidence 1"],evidence_required=False)
+    store.update(gid,t.task_id,status="in_progress")
+    store.update(gid,t.task_id,status="done")
+    assert plan_goal_gate.dispatch_completion_reason(engine.settings.data_dir+"/audit",gid)=="plan_task_evidence_missing"

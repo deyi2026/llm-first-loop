@@ -153,7 +153,7 @@ class ReviewContinuationExecution(TrustedTaskExecution):
                 receipt.get("scope") != "local_merge"
                 or receipt.get("head_sha") != head
                 or not str(receipt.get("evidence") or "").startswith(
-                    ("host-review:", "host-code-review-reuse:")
+                    ("host-review:", "host-code-review-reuse:", "host-local-validation:")
                 )
                 or check_verify_covers_base(identity, receipts)["verdict"] != "pass"
             ):

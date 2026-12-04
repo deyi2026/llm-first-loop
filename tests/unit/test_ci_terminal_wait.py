@@ -140,3 +140,36 @@ def test_real_job_terminal_wakes_authorized_schedule_once(tmp_path, monkeypatch,
     assert snap and snap["exit_code"] == exit_code
     store.mark_triggered(entry["sid"], owner="ci-test-worker")
     assert store.claim_due("ci-test-worker-2") == []
+
+
+def test_direct_script_execution_self_roots_imports(tmp_path):
+    """`python3 <root>/scripts/ci_terminal_wait.py` imports from its own tree.
+
+    The production ci_wait command pins the absolute script path (trusted
+    running tree); sys.path[0] is then the script dir, so the companion
+    import must self-root instead of relying on the caller's cwd or
+    PYTHONPATH. Prove the module loads and argparse runs from an unrelated
+    cwd (exit 2 = usage error for missing --base/--head; a failed import
+    would exit 1 with ModuleNotFoundError).
+    """
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    script = Path(__file__).resolve().parents[2] / "scripts" / "ci_terminal_wait.py"
+    proc = subprocess.run(
+        [sys.executable, str(script), "--repo", "owner/repo", "--pr", "1"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=30,
+    )
+    assert proc.returncode == 2, (proc.returncode, proc.stdout, proc.stderr)
+    assert "ModuleNotFoundError" not in proc.stderr
+    assert "usage:" in proc.stderr
+
+
+def test_observer_entry_fails_closed_when_absent(monkeypatch, tmp_path):
+    import llm_loop
+    from llm_loop.web import coordinator_ci
+
+    monkeypatch.setattr(llm_loop, "__file__", str(tmp_path / "nowhere" / "llm_loop" / "__init__.py"))
+    with pytest.raises(ValueError, match="observer_entry_missing"):
+        coordinator_ci._observer_entry()

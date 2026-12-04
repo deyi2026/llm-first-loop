@@ -1,13 +1,19 @@
-"""Conservative shadow classification of the actual frozen push commit range.
+"""Conservative classification of actual frozen commit ranges.
 
-This module is observation only: no review permit, merge permission or PASS.
-Unknown surfaces and incomplete evidence are high risk. A future trusted
-consumer must independently recompute against the actual remote base and SHA.
+Push classification remains shadow-only. The local validation plan is read-only
+planning from the same conservative classifier, not a review permit, merge
+permission or PASS. Unknown surfaces and incomplete evidence are high risk.
 """
 from __future__ import annotations
 
+import ast
+import difflib
+import hashlib
+import io
+import json
 import re
 import subprocess
+import tokenize
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -79,3 +85,131 @@ def classify_commit_risk(git: Callable[..., bytes], root: Path, base: str, candi
         return {**result, "tier": tier, "reason": "bounded_known_surface", "path_count": len(paths)}
     except (OSError, ValueError, RuntimeError, UnicodeError, subprocess.TimeoutExpired):
         return {**result, "reason": "incomplete_or_unclassifiable_evidence"}
+
+
+def local_validation_plan(git: Callable[..., bytes], root: Path, base: str, candidate: str) -> dict[str, Any]:
+    """Plan the minimum local test scope; never mint an execution qualification.
+
+    The Host caller must bind the real current local main and clean Lane HEAD.
+    The remote publish gate continues to require its own exact evidence.
+    """
+    risk = classify_commit_risk(git, root, base, candidate)
+    tier = risk["tier"]
+    return {
+        **risk,
+        "mode": "local_validation_plan",
+        "scope": "local_integrate",
+        "test_scope": {"low": "focused", "medium": "focused_and_dependencies"}.get(tier, "full_r9"),
+        "full_r9": {"low": "not_default", "medium": "impact_dependent"}.get(tier, "required"),
+        "review_required": True,
+        "host_approval_required": True,
+        "release_qualified": False,
+        "execution_qualified": False,
+        "remote_publish_full_r9": True,
+    }
+
+
+LOCAL_VALIDATOR = "host-local-validation-v1"
+LOCAL_EVIDENCE_PREFIX = "host-local-validation:"
+
+
+def _plain_paragraph_lines(source: str) -> set[int]:
+    # Use the installed CommonMark parser, not a regex guess about fenced
+    # examples, HTML, links or list context. Missing parser => no qualification.
+    from markdown_it import MarkdownIt
+
+    tokens = MarkdownIt("commonmark", {"html": True}).parse(source)
+    lines = source.splitlines()
+    eligible: set[int] = set()
+    for i, token in enumerate(tokens[:-1]):
+        inline = tokens[i + 1]
+        if (token.type != "paragraph_open" or token.level != 0 or not token.map
+                or inline.type != "inline" or not inline.children
+                or any(child.type not in ("text", "softbreak") for child in inline.children)):
+            continue
+        start, end = token.map
+        if all(re.fullmatch(r"[\w .,;:!?，。！？、；：…（）()’'\-]+", line)
+               and line == line.strip() for line in lines[start:end]):
+            eligible.update(range(start, end))
+    return eligible
+
+
+def _prose_only(before: str, after: str) -> bool:
+    old, new = before.splitlines(), after.splitlines()
+    if max(len(old), len(new)) > 2000:
+        return False
+    left, right = _plain_paragraph_lines(before), _plain_paragraph_lines(after)
+    # Replacements within existing plain prose only; no insertion/deletion of
+    # paragraph boundaries, reference definitions, code, links or commands.
+    return all(tag == "equal" or (tag == "replace" and j-i == n-m
+               and set(range(i, j)) <= left and set(range(m, n)) <= right)
+               for tag, i, j, m, n in difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes())
+
+
+def _python_format_only(before: str, after: str) -> bool:
+    # Preserve annotations, AST, comment/directive tokens and line positions.
+    # Unlike annotation-only advisory review, this cannot change runtime types.
+    def tokens(source: str) -> list[tuple]:
+        return [(t.type, t.string, t.start[0], t.end[0])
+                for t in tokenize.generate_tokens(io.StringIO(source).readline)]
+    return ast.dump(ast.parse(before, type_comments=True)) == ast.dump(ast.parse(after, type_comments=True)) and tokens(before) == tokens(after)
+
+
+def _css_format_only(before: str, after: str) -> bool:
+    # Only horizontal whitespace at line ends in unescaped, unquoted CSS.
+    # No value/selector/declaration change and no escaped-newline ambiguity.
+    if any(c in before or c in after for c in ("\\", "'", '"')):
+        return False
+    return [s.rstrip(" \t") for s in before.splitlines(keepends=False)] == [s.rstrip(" \t") for s in after.splitlines(keepends=False)]
+
+
+def local_validation_proof(git: Callable[..., bytes], root: Path, base: str, candidate: str) -> dict[str, Any] | None:
+    """Host-only deterministic proof for a narrow subset of low/medium risk.
+
+    Never execute candidate code, trust a supplied report or turn a risk label
+    into PASS. Behavior-changing medium changes still require existing review
+    until a trusted affected-test execution attestation is available.
+    """
+    risk = classify_commit_risk(git, root, base, candidate)
+    if risk["tier"] not in ("low", "medium"):
+        return None
+    try:
+        git(root, "diff", "--check", base, candidate, "--")
+        commits = git(root, "rev-list", "--reverse", f"{base}..{candidate}").decode("ascii").splitlines()
+        if not commits or len(commits) > 32 or commits[-1] != candidate:
+            return None
+        facts = []
+        previous = base
+        for head in commits:
+            if git(root, "rev-parse", f"{head}^").decode("ascii").strip() != previous:
+                return None
+            paths = _regular_modified_paths(git(root, "diff", "--raw", "-z", "--no-renames", previous, head, "--"))
+            if not paths or not paths <= (_LOW | _MEDIUM):
+                return None
+            for path in sorted(paths):
+                old = git(root, "show", f"{previous}:{path}")
+                new = git(root, "show", f"{head}:{path}")
+                if max(len(old), len(new)) > 256_000 or not old.endswith(b"\n") or not new.endswith(b"\n") or b"\r" in old or b"\r" in new:
+                    return None
+                before, after = old.decode("utf-8", "strict"), new.decode("utf-8", "strict")
+                if any(not c.isprintable() and c not in "\n\t" for c in before + after):
+                    return None
+                if path in _LOW:
+                    kind, ok = "plain_prose", _prose_only(before, after)
+                elif path.endswith(".py"):
+                    kind, ok = "python_same_ast_and_tokens", _python_format_only(before, after)
+                elif path.endswith(".css"):
+                    kind, ok = "css_trailing_whitespace_only", _css_format_only(before, after)
+                else:
+                    return None
+                if not ok:
+                    return None
+                facts.append({"commit": head, "path": path, "check": kind,
+                              "before": hashlib.sha256(old).hexdigest(), "after": hashlib.sha256(new).hexdigest()})
+            previous = head
+        proof = {"validator": LOCAL_VALIDATOR, "base_sha": base, "head_sha": candidate,
+                 "tier": risk["tier"], "checks": facts, "release_qualified": False,
+                 "independent_review": False}
+        return {**proof, "digest": hashlib.sha256(json.dumps(proof, sort_keys=True, separators=(",", ":")).encode()).hexdigest()}
+    except (ImportError, OSError, ValueError, RuntimeError, UnicodeError, SyntaxError, tokenize.TokenError, subprocess.TimeoutExpired):
+        return None

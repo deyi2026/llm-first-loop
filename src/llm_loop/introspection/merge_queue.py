@@ -20,9 +20,9 @@
    绝不从事件回放"猜"当前态（事件不参与正确性判定）。
 
 == 串行化（验收 A4）==
-同一时刻全局至多一条队列项处于 preflight|merging:
+同一时刻全局至多一条队列项处于 merging；只读 preflight 可并行:
 - check-and-set（"是否已有 slot 占用" + 改状态）在 flock 内原子完成;
-- 持有者落盘 = state 文件里 status ∈ {preflight, merging} 的那条记录
+- 持有者落盘 = state 文件里 status = merging 的那条记录
   （含 slot_acquired_at / slot_owner），跨进程可见，不依赖任何进程内内存;
 - 第二个请求回执 ok=False + reason_code=merge_slot_busy + holder 详情，其队列项保持 queued 不降级。
 
@@ -32,10 +32,8 @@ note_main_advanced(new_sha) 只把 **status=queued** 的项标 stale（保留在
 绝不静默删除、绝不直接判 failed——stale 项刷新 base 后 requeue + 再次 preflight 可继续。
 
 == slot 生命周期 ==
-占用: request_preflight 成功、request_merge 成功; 释放: run_preflight 判 fail（自动转
-failed）、run_preflight 判 pass（转 ready_for_confirm，交还 slot）、abort（人工）、
-mark_merged（登记完成）。ready_for_confirm 不占槽是 S0 的关键设计：无执行器推进时，
-若机检全过项继续持槽，人不在场就会用一条项卡死整个队列。
+占用: request_merge 成功；释放: abort（人工）、mark_merged（登记完成）。
+preflight 与 ready_for_confirm 不占槽；确认时重新核验当前 main 与预检基线。
 
 == 可一步 revert 性（§4.4.1 机检第 10 条，父代理补充要求）==
 S0 阶段 merge commit 尚不存在，无法对真实提交做事后核对，因此建议卡按政策**预判**:
@@ -52,7 +50,6 @@ import logging
 import os
 import stat
 import subprocess
-import threading
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -67,17 +64,14 @@ from llm_loop.timekeeping import system_local_now, system_local_now_iso
 
 logger = logging.getLogger(__name__)
 
-_FALLBACK_LOCK = threading.Lock()
-
 QUEUE_STATUSES = ("queued", "preflight", "ready_for_confirm", "merging", "merged", "failed", "aborted")
 QUEUE_TERMINAL_STATUSES = ("merged", "failed", "aborted")
 # lane 账本终态（与 goal_coordination._TERMINAL_LANE_STATUSES 同口径；刻意本地
 # 定义——goal_coordination 反向依赖本模块，顶层互 import 会新增 runtime 环，
 # R9-P2-06a 恒 0 终态：环计数只减不增）。
 _LANE_TERMINAL_STATUSES = frozenset({"merged", "closed", "abandoned"})
-# 全局串行：同一时刻至多一条。ready_for_confirm 不占槽——S0 无执行器推进，
-# 若让"机检全过待人工确认"继续持槽，人不在场时整个队列会被一个项卡死。
-SLOT_STATUSES = ("preflight", "merging")
+# 全局串行仅保护实际 merging；只读 preflight 与待确认项不占槽。
+SLOT_STATUSES = ("merging",)
 
 # 四条机检的 check 名（run_preflight 逐项返回 {check, verdict, reason_code, evidence}）
 CHECK_BASE = "base_main_current"
@@ -121,6 +115,7 @@ class QueueEntry:
     base_main_sha: str
     paths: list[str] = field(default_factory=list)
     verify_ref: str = ""
+    lane_version: int | None = None  # exact Lane snapshot, not queue version
     status: str = "queued"  # queued|preflight|ready_for_confirm|merging|merged|failed|aborted
     stale: bool = False
     stale_reasons: list[str] = field(default_factory=list)
@@ -501,7 +496,7 @@ def _read_lane_statuses(audit_dir: str) -> dict[str, str]:
 
     口径与 goal_coordination._lane_status_map 一致（刻意不 import——两模块
     顶层互依赖会新增 runtime 环，R9-P2-06a 恒 0 终态）。文件缺失/读失败/
-    坏行返回空或部分映射：调用方对「查不到状态」的行一律保留（fail-closed），
+    坏行返回空映射：调用方对「查不到状态」的行一律保留（fail-closed），
     不把「读不到」冒充「已判定终态」。
     """
     path = Path(audit_dir) / "lanes.jsonl"
@@ -517,9 +512,14 @@ def _read_lane_statuses(audit_dir: str) -> dict[str, str]:
                 try:
                     row = json.loads(raw)
                 except json.JSONDecodeError:
-                    continue
-                if isinstance(row, dict) and row.get("lane_id"):
-                    out[str(row["lane_id"])] = str(row.get("status") or "")
+                    return {}
+                if not isinstance(row, dict) or not row.get("lane_id"):
+                    return {}
+                lid = str(row["lane_id"])
+                status = str(row.get("status") or "")
+                if lid in out or status not in {"open", "active", "verifying", "merging", *_LANE_TERMINAL_STATUSES}:
+                    return {}
+                out[lid] = status
     except OSError:
         return {}
     return out
@@ -650,7 +650,19 @@ def check_verify_covers_base(
     # with a missing or changed candidate head.
     rhead = str(receipt.get("head_sha") or "").strip()
     head = str(entry.get("head_sha") or "").strip()
-    host_issued = str(receipt.get("evidence") or "").startswith(("host-review:", "host-code-review-reuse:"))
+    evidence = str(receipt.get("evidence") or "")
+    import re
+
+    from llm_loop.tools.review_risk import LOCAL_EVIDENCE_PREFIX, LOCAL_VALIDATOR
+
+    local_validation = evidence.startswith(LOCAL_EVIDENCE_PREFIX)
+    if local_validation and (
+        receipt.get("scope") != "local_merge" or receipt.get("reviewer") != LOCAL_VALIDATOR
+        or receipt.get("carryover_of")
+        or not re.fullmatch(r"host-local-validation:host-local-validation-v1:[0-9a-f]{64}:request:ESC-[^:]+:approver:web:session:.+", evidence)
+    ):
+        return _check(CHECK_VERIFY, False, "verify_invalid", {"verify_ref": ref, "detail": "invalid local validation receipt"})
+    host_issued = local_validation or evidence.startswith(("host-review:", "host-code-review-reuse:"))
     # Host 回执必须绑定完整 candidate：缺 rhead 或 entry 缺 head 都判 stale，
     # 不留「回执带 head、entry 空 head」的静默放行窗口。legacy（非 Host）行只有
     # base 契约，entry 不带 head 照旧通过；但双方都有值时不一致仍判 stale。
@@ -889,6 +901,8 @@ def _validate_carryover(
     src = load_receipts(Path(receipts_path)).get(str(carryover_of))
     if src is None or str(src.get("lane_id") or "") != str(lane_id):
         raise ValueError(f"carryover 源凭证不存在或不属于该 lane: {carryover_of}")
+    if str(src.get("evidence") or "").startswith("host-local-validation:"):
+        raise ValueError("local_validation_requires_exact_candidate_recheck")
     if str(src.get("result") or "").strip().lower() != "pass":
         raise ValueError(f"carryover 源凭证不是 pass: {carryover_of}")
     if str(src.get("base_sha") or "") != str(old_base):
@@ -1044,7 +1058,11 @@ class MergeQueueStore:
         # 命名与 lanes 账本一致：无后缀 = 当前态（读的唯一权威源），_events = 只追加事件。
         self._state_path = self._dir / "merge_queue.jsonl"
         self._event_path = self._dir / "merge_queue_events.jsonl"
-        self.repo_root = str(repo_root or "")
+        # Submit may supply an absolute root while confirm/done inherit the
+        # host's ~/ workspace. Normalize once for every existing Git check.
+        # Keep an unconfigured root empty: never fall back to process cwd.
+        root = str(repo_root or "")
+        self.repo_root = os.path.realpath(os.path.expanduser(root)) if root else ""
         self.main_ref = str(main_ref or "main")
         self.receipts_path = (
             Path(receipts_path) if receipts_path is not None else self._dir / "verify_receipts.jsonl"
@@ -1081,6 +1099,14 @@ class MergeQueueStore:
         if not base:
             raise MergeQueueConstraintError("base_main_sha 必填（无法判定 stale）")
 
+        # A model-supplied override may describe a different candidate. Such
+        # a queue entry cannot authorize automatic closure of the Lane.
+        lane_version = rec.get("version")
+        if (type(lane_version) is not int or lane_version < 1
+                or rec.get("lane_id") != lane_id or rec.get("branch") != branch
+                or rec.get("head_sha") != head_sha or rec.get("base_main_sha") != base
+                or _normalize_paths(rec.get("paths")) != _normalize_paths(paths)):
+            lane_version = None
         now = system_local_now().isoformat()
         entry = QueueEntry(
             queue_id=f"mq-{uuid.uuid4().hex[:8]}",
@@ -1090,6 +1116,7 @@ class MergeQueueStore:
             base_main_sha=base,
             paths=_normalize_paths(paths),
             verify_ref=verify_ref,
+            lane_version=lane_version,
             slot_owner=str(slot_owner or "").strip(),
             version=1,
             created_at=now,
@@ -1111,7 +1138,7 @@ class MergeQueueStore:
         return entry.to_dict()
 
     def request_preflight(self, lane_id: str, *, expected_version: int, slot_owner: str = "") -> dict:
-        """申请进入 preflight（串行闸）。回执 {ok, reason_code, entry, holder}，拒绝时队列项保持 queued。"""
+        """申请进入只读 preflight，不占 main 合并槽；同一队列项仍由 CAS 防重复。"""
         with self._file_lock():
             rows = self._read_rows()
             idx = self._find_index(rows, lane_id)
@@ -1125,18 +1152,9 @@ class MergeQueueStore:
                     "holder": self._holder_view(self._holder_row(rows)),
                     "detail": f"当前 status={entry.get('status')}（仅 queued 可申请）",
                 }
-            holder = self._holder_row(rows)
-            if holder is not None:
-                return {
-                    "ok": False,
-                    "reason_code": "merge_slot_busy",
-                    "entry": entry,
-                    "holder": self._holder_view(holder),
-                    "detail": "全局串行：已有队列项处于 preflight|merging",
-                }
             now = system_local_now().isoformat()
             entry["status"] = "preflight"
-            entry["slot_acquired_at"] = now
+            entry["slot_acquired_at"] = ""
             if slot_owner:
                 entry["slot_owner"] = str(slot_owner).strip()
             entry["version"] = self.version_of(entry) + 1
@@ -1147,11 +1165,11 @@ class MergeQueueStore:
                 {"event": "queue.preflight_started", "queue_id": entry.get("queue_id"),
                  "lane_id": lane_id, "ts": now, "version": entry["version"]}
             )
-            return {"ok": True, "reason_code": "", "entry": entry, "holder": self._holder_view(entry)}
+            return {"ok": True, "reason_code": "", "entry": entry, "holder": self._holder_view(self._holder_row(rows))}
 
     def run_preflight(self, lane_id: str, *, expected_version: int, main_head: str = "") -> dict:
-        """执行四条机检并落账。全过 → ready_for_confirm（交还 slot，等人工确认）;
-        任一不过 → failed（释放 slot，requeue 可重试）。paths 交叉以请求时点的队列快照为准。"""
+        """执行四条机检并落账。全过 → ready_for_confirm（等人工确认）;
+        任一不过 → failed（requeue 可重试）。paths 交叉以请求时点的队列快照为准。"""
         with self._file_lock():
             rows = self._read_rows()
             idx = self._find_index(rows, lane_id)
@@ -1312,6 +1330,8 @@ class MergeQueueStore:
                 refreshed.append("paths")
             now = system_local_now().isoformat()
             entry["status"] = "queued"
+            if refreshed:
+                entry["lane_version"] = None  # changed candidate needs a fresh Lane snapshot
             entry["stale"] = False
             entry["stale_reasons"] = []
             entry["stale_since_main"] = ""
@@ -1356,7 +1376,34 @@ class MergeQueueStore:
                     "reason_code": "merge_slot_busy",
                     "entry": entry,
                     "holder": self._holder_view(holder),
-                    "detail": "全局串行：已有队列项处于 preflight|merging",
+                    "detail": "全局串行：已有队列项处于 merging",
+                }
+            # Parallel preflight is only a snapshot. Never acquire the actual
+            # merge slot on an obsolete or unproven main baseline. The Host
+            # still rechecks the real main/ref under its protected merge gate.
+            probe = self.probe_main_head_detail()
+            current_main = str(probe.get("head") or "")
+            if not current_main:
+                return {
+                    "ok": False, "reason_code": "main_head_unknown",
+                    "entry": entry, "holder": None, "probe": probe,
+                    "detail": "无法探测当前 main；检查仓库路径或 Git 错误，保留原预检和队列版本。",
+                }
+            preflight = entry.get("last_preflight") or {}
+            if (preflight.get("verdict") != "pass"
+                    or preflight.get("main_head") != current_main
+                    or entry.get("base_main_sha") != current_main
+                    or entry.get("stale")):
+                return {
+                    "ok": False, "reason_code": "preflight_baseline_changed",
+                    "entry": entry, "holder": None,
+                    "detail": "当前 main 与通过的预检基线不一致；刷新基线并重新预检。",
+                }
+            if _read_lane_statuses(str(self._dir)).get(lane_id) in _LANE_TERMINAL_STATUSES:
+                return {
+                    "ok": False, "reason_code": "lane_terminal",
+                    "entry": entry, "holder": None,
+                    "detail": "Lane 已终态，遗留队列项不能取得合并槽。",
                 }
             now = system_local_now().isoformat()
             entry["status"] = "merging"
@@ -1434,30 +1481,14 @@ class MergeQueueStore:
             return entry
 
     def enter_merging(self, lane_id: str, *, expected_version: int) -> dict:
-        """preflight → merging（P2b 执行器钩子；S0 无调用方，本模块不执行 merge 本身）。"""
-        with self._file_lock():
-            rows = self._read_rows()
-            idx = self._find_index(rows, lane_id)
-            entry = rows[idx]
-            self._assert_version(entry, expected_version)
-            if str(entry.get("status")) != "preflight":
-                raise MergeQueueConstraintError(
-                    f"enter_merging 仅接受 preflight 态（当前 {entry.get('status')}）"
-                )
-            now = system_local_now().isoformat()
-            entry["status"] = "merging"
-            entry["version"] = self.version_of(entry) + 1
-            entry["updated_at"] = now
-            rows[idx] = entry
-            self._atomic_rewrite([json.dumps(r, ensure_ascii=False) for r in rows])
-            self._append_event(
-                {"event": "queue.merging", "queue_id": entry.get("queue_id"), "lane_id": lane_id,
-                 "ts": now, "version": entry["version"]}
-            )
-            return entry
+        """Legacy executor hook: use the same verified, exclusive merge admission."""
+        result = self.request_merge(lane_id, expected_version=expected_version)
+        if not result.get("ok"):
+            raise MergeQueueConstraintError(str(result.get("reason_code") or "merge_admission_failed"))
+        return result["entry"]
 
     def complete_merged(self, lane_id: str, *, expected_version: int, merge_sha: str) -> dict:
-        """preflight|merging → merged（P2b 执行器在真实 merge 后回写；merge_sha 必填以便一步 revert）。"""
+        """merging → merged（P2b 执行器在真实 merge 后回写；merge_sha 必填以便一步 revert）。"""
         merge_sha = str(merge_sha or "").strip()
         if not merge_sha:
             raise MergeQueueConstraintError("complete_merged 必须提供 merge_sha（可归因/可 revert）")
@@ -1466,9 +1497,9 @@ class MergeQueueStore:
             idx = self._find_index(rows, lane_id)
             entry = rows[idx]
             self._assert_version(entry, expected_version)
-            if str(entry.get("status")) not in ("preflight", "merging"):
+            if str(entry.get("status")) != "merging":
                 raise MergeQueueConstraintError(
-                    f"complete_merged 仅接受 preflight|merging 态（当前 {entry.get('status')}）"
+                    f"complete_merged 仅接受 merging 态（当前 {entry.get('status')}）"
                 )
             now = system_local_now().isoformat()
             entry["status"] = "merged"
@@ -1568,7 +1599,10 @@ class MergeQueueStore:
     @staticmethod
     def _holder_row(rows: list[dict]) -> dict | None:
         for row in rows:
-            if str(row.get("status")) in SLOT_STATUSES:
+            # During a rolling upgrade, an old preflight may still own the
+            # legacy slot. Do not discard that positive ownership evidence.
+            if (str(row.get("status")) in SLOT_STATUSES
+                    or (row.get("status") == "preflight" and row.get("slot_acquired_at") != "")):
                 return row
         return None
 
@@ -1685,14 +1719,12 @@ class MergeQueueStore:
 
     @contextmanager
     def _file_lock(self) -> Iterator[None]:
-        """merge_queue 跨进程写锁; 仅锁获取失败时 fail-open，业务 I/O 异常原样传播（与 lane.py 同构）。"""
+        """Cross-process queue CAS/slot lock; unavailable means no mutation."""
         lock_path = self._state_path.with_suffix(self._state_path.suffix + ".lock")
         try:
             import fcntl
-        except ImportError:
-            with _FALLBACK_LOCK:
-                yield
-            return
+        except ImportError as exc:
+            raise OSError("merge queue requires a cross-process lock") from exc
 
         lock_file = None
         try:
@@ -1701,9 +1733,7 @@ class MergeQueueStore:
         except OSError as exc:
             if lock_file is not None:
                 lock_file.close()
-            logger.warning("merge_queue 存储锁不可用（fail-open，并发保护降级）: %s: %s", lock_path, exc)
-            yield
-            return
+            raise OSError(f"merge queue lock unavailable: {lock_path}") from exc
 
         try:
             yield

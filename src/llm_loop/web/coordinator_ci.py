@@ -8,13 +8,36 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
+import shlex
 import time
-from collections.abc import Callable
+from pathlib import Path
 from typing import Any
+
+from llm_loop.core.run_context import CIObserverRegistration
+
+logger = logging.getLogger(__name__)
 
 _SHA = re.compile(r"[0-9a-f]{40}")
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+
+
+def _observer_entry() -> str:
+    """Trusted observer entry, pinned to the running service's own tree.
+
+    Derived from the loaded llm_loop package location — never from request
+    payloads or model arguments — so a Worker cannot point the digest-bound
+    command at an arbitrary tree while the task-cwd binding stays intact.
+    Fail-closed when the entry is absent (e.g. installed-wheel deployments
+    without a scripts/ tree): the ci_wait card is rejected at acceptance.
+    """
+    import llm_loop
+
+    entry = Path(llm_loop.__file__).resolve().parents[2] / "scripts" / "ci_terminal_wait.py"
+    if not entry.is_file():
+        raise ValueError("observer_entry_missing")
+    return str(entry)
 
 
 def ci_wait_spec(card: dict[str, Any]) -> dict[str, Any] | None:
@@ -33,14 +56,15 @@ def ci_wait_spec(card: dict[str, Any]) -> dict[str, Any] | None:
             or type(timeout) is not int or not 1 <= timeout <= 1800
             or type(interval) is not int or not 60 <= interval <= 300):
         raise ValueError("invalid ci_wait identity or bounds")
-    command = (f"python3 -m scripts.ci_terminal_wait --repo {repo} --pr {pr} "
+    entry = _observer_entry()
+    command = (f"python3 {shlex.quote(entry)} --repo {repo} --pr {pr} "
                f"--base {base} --head {head} --timeout {timeout} --interval {interval}")
     return {"repo": repo, "pr": pr, "base": base, "head": head, "timeout": timeout,
             "interval": interval, "command": command,
             "command_sha256": hashlib.sha256(command.encode()).hexdigest()}
 
 
-def registration_callback(queue: Any, claim: dict[str, Any], generation: str) -> Callable[[str, str, str], bool] | None:
+def registration_callback(queue: Any, claim: dict[str, Any], generation: str) -> CIObserverRegistration | None:
     # review 第四轮 P2-3：message 非法 JSON/标量 → 不构造 callback（admission
     # 在 binding 之后不得因未验证载荷 abort）
     try:
@@ -59,7 +83,7 @@ def registration_callback(queue: Any, claim: dict[str, Any], generation: str) ->
         queue.register_ci_wait(claim, generation, job_id, workspace, spec)
         return True
 
-    return register
+    return CIObserverRegistration(spec["command"], str(claim.get("workspace_scope") or ""), register)
 
 
 def settle_ci_wait(queue: Any, item: dict[str, Any], registry: Any, scope: str) -> dict[str, Any]:
@@ -112,13 +136,27 @@ def settle_ci_wait(queue: Any, item: dict[str, Any], registry: Any, scope: str) 
     return {"state": "queued" if result.get("marked") else "hold", **result}
 
 
-def settle_pending_ci(queue: Any, registry: Any, scope: str, *, limit: int = 16) -> list[str]:
-    """Bounded reuse of the existing fallback tick; no new thread or remote poll."""
+def settle_pending_ci(queue: Any, registry: Any, scope: str, *, limit: int = 16,
+                      cursor: str = "") -> tuple[list[str], str]:
+    """Bounded round-robin on the existing fallback tick, no new polling.
+
+    A long-running first page must not starve later terminal jobs. The cursor
+    is only a scan hint; durable queue receipts still own all deduplication.
+    """
     owners: list[str] = []
-    items = [item for item in queue.pending_ci_waits() if scope and item.get("workspace_scope")
-             and queue.same_workspace_scope(scope, item["workspace_scope"])]
-    for item in items[:limit]:
-        result = settle_ci_wait(queue, item, registry, scope)
+    items = sorted((item for item in queue.pending_ci_waits() if scope and item.get("workspace_scope")
+                    and queue.same_workspace_scope(scope, item["workspace_scope"])),
+                   key=lambda item: str(item.get("queue_id") or ""))
+    if not items or limit <= 0:
+        return owners, ""
+    start = next((i for i, item in enumerate(items) if str(item.get("queue_id") or "") > cursor), 0)
+    batch = (items[start:] + items[:start])[:limit]
+    for item in batch:
+        try:
+            result = settle_ci_wait(queue, item, registry, scope)
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+            logger.warning("CI continuation observation failed for %s", item.get("queue_id"), exc_info=True)
+            continue
         if result.get("marked"):
             owners.append(str(item["session_id"]))
-    return owners
+    return owners, str(batch[-1].get("queue_id") or "")

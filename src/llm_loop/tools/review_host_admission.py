@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from llm_loop.core.run_context import current_session_id
+from llm_loop.runtime.resolver import legacy_env_snapshot
 from llm_loop.security_guard import has_strong_secret, is_template_name, sensitive_path_reason
 from llm_loop.subagent.runner import _wire_chars_per_token
 from llm_loop.tools.review_gate import classify_review_gate_command
@@ -3457,6 +3458,43 @@ PREFLIGHT_PROBE_ACTIONS = frozenset({"start", "resume"})
 PREFLIGHT_PROBE_KINDS = frozenset({"full_test", "git_push"})
 
 
+def _resolve_pinned_preflight_probe() -> Path:
+    """Use the deployed, hash-pinned probe in source and wheel layouts."""
+    package_root = Path(__file__).resolve().parents[1]
+    bundle = package_root / "_bundled"
+    # An installed application must use its own immutable resource, never a
+    # script from a candidate checkout or an adjacent mutable source tree.
+    probe = (bundle / "scripts/r9_webui_preflight.mjs" if bundle.exists()
+             else package_root.parents[1] / "scripts/r9_webui_preflight.mjs")
+    try:
+        if (probe.resolve(strict=True) == probe and probe.is_file()
+                and _digest(probe.read_bytes()) == _R9_WEBUI_PREFLIGHT_SHA256):
+            return probe
+    except (OSError, RuntimeError):
+        pass
+    raise ValueError("trusted_r9_preflight_probe_unavailable")
+
+
+def _resolve_preflight_node() -> str:
+    """Resolve the service's installed Node or its absolute PATH entries."""
+    snapshot = legacy_env_snapshot()
+    for key in ("LFL_RUNTIME_ROOT", "LFL_HOME"):
+        root = Path(snapshot.get(key, ""))
+        if not root.is_absolute():
+            continue
+        for candidate in sorted(root.glob(".tools/node*/bin/node")):
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+    for entry in snapshot.get("PATH", "").split(os.pathsep):
+        directory = Path(entry)
+        if not directory.is_absolute():
+            continue
+        candidate = directory / "node"
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    raise ValueError("trusted_r9_preflight_node_unavailable")
+
+
 def review_preflight_args(arguments: dict[str, Any]) -> dict[str, Any] | None:
     """Select a hash-pinned deployed probe; dispatch only through normal Registry.
 
@@ -3475,11 +3513,9 @@ def review_preflight_args(arguments: dict[str, Any]) -> dict[str, Any] | None:
     root = Path(_git(Path(true_dir), "rev-parse", "--show-toplevel").decode().strip()).resolve(strict=True)
     if not ((root / "scripts/ci_gate.sh").is_file() and (root / "webui/vite.config.ts").is_file()):
         return None
-    probe = Path(__file__).resolve().parents[3] / "scripts/r9_webui_preflight.mjs"
-    if (probe.resolve(strict=True) != probe or not probe.is_file()
-            or _digest(probe.read_bytes()) != _R9_WEBUI_PREFLIGHT_SHA256):
-        raise ValueError("trusted_r9_preflight_probe_unavailable")
-    return {"argv": ["node", str(probe), "--cwd"], "workdir": str(root),
+    probe = _resolve_pinned_preflight_probe()
+    node = _resolve_preflight_node()
+    return {"argv": [node, str(probe), "--cwd"], "workdir": str(root),
             "run_in_background": False, "isolation": False}
 
 

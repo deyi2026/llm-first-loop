@@ -1,4 +1,5 @@
 include setup.py
+include scripts/r9_webui_preflight.mjs
 include docs/ai_rules.md
 include docs/ai_rules.lite.md
 include docs/configuration.md

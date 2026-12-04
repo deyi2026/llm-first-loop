@@ -14,7 +14,7 @@ from collections.abc import Callable
 from typing import cast
 
 GATE_NOTE_PREFIX = "[RULE-AI-28 闸]"
-REVIEW_GATE_OBLIGATION = "官方独立 R9 检查（仓库根目录直接 bash scripts/ci_gate.sh，Host 核实入口）可与审查并行；其他全量测试入口、文稿发表和 git push 暂保留独立审查覆盖当前产物的有效 PASS 前置义务。测试通过不等于审查通过或发布授权。"
+REVIEW_GATE_OBLIGATION = "开发增量先定向回归，不逐修复触发全量交付；冻结批次的官方独立 R9 检查（仓库根目录直接 bash scripts/ci_gate.sh，Host 核实入口）可与审查并行；其他受保护全量测试入口、文稿发表和 git push 暂保留独立审查覆盖当前产物的有效 PASS 前置义务。仅对应动作等待，不阻断其他开发；测试通过不等于审查通过或发布授权。"
 ARTICLE_REVIEW_OBLIGATION = "涉及文稿发表前，按 RULE-AI-28 取得专门独立审查子代理覆盖当前产物的有效 PASS 回执；未满足时暂缓发表。"
 
 
@@ -194,7 +194,7 @@ def classify_review_gate_command(command: str) -> str | None:
 def review_gate_note(action_kind: str, machine_fact: str, *, action_label: str) -> str:
     """Report the obligation and unverified observation without claiming admission."""
     obligation = (
-        "官方 R9 检查可与审查并行（由 Host 核实入口）；其他全量测试入口仍须独立审查 PASS"
+        "冻结批次的官方 R9 检查可与审查并行（由 Host 核实入口）；开发增量先定向回归，其他受保护全量测试入口仍须独立审查 PASS"
         if action_kind == "full_test" else
         "审查是强制前置义务，须先取得对应独立审查子代理覆盖当前产物的有效 PASS 回执"
     )
@@ -202,7 +202,7 @@ def review_gate_note(action_kind: str, machine_fact: str, *, action_label: str) 
         f"{GATE_NOTE_PREFIX} 动作={action_label}（{action_kind}）｜"
         f"{obligation}｜"
         f"观测线索（审查资格未核验）: {machine_fact}｜"
-        "本行不是审查通过凭据或免审许可；具体执行状态以本工具回执为准"
+        "仅对应受保护动作等待，不阻断其他开发；本行不是审查通过凭据或免审许可；具体执行状态以本工具回执为准"
     )
 
 

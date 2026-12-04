@@ -2,8 +2,8 @@
 
 总预算每次调用动态读取（受管 dotenv 的 LFL_ROUTER_BUDGET_S，秒；缺省 45，
 硬上限 120）且候选间按 2/3 : 剩余分配——首候选上限约 2/3，为合规替补保留
-至少约 1/3；仅切片内超时/网络/429/既有可重试错误换下一候选重试，非法计划
-与不支持的 transport 不重试；迟到（完成晚于总预算）的计划一律丢弃。
+至少约 1/3；切片内超时/网络/429/既有可重试错误及无效 JSON/计划结构可换下一已配置候选；
+工具调用与不支持的 transport 不重试。所有无效及迟到计划一律丢弃。
 """
 from __future__ import annotations
 
@@ -62,22 +62,23 @@ _SYSTEM = """You are a short planning router, not a worker. Output only a JSON o
 
 
 class RouterError(Exception):
-    def __init__(self, code: str, attempts: list[dict[str, Any]] | None = None):
+    def __init__(self, code: str, attempts: list[dict[str, Any]] | None = None, *, reason: str = ""):
         super().__init__(code)
         self.code = code
         self.attempts = attempts or []
+        self.reason = reason
 
 
 def _text(value: Any, limit: int) -> str:
     if not isinstance(value, str) or not value.strip() or len(value) > limit:
-        raise RouterError("invalid_plan")
+        raise RouterError("invalid_plan", reason="invalid_text")
     return value.strip()
 
 
 def validate_plan(raw: str | None, aliases: dict[str, str], *, max_tasks: int | None = MAX_TASKS, max_bytes: int = 24000) -> list[dict[str, Any]]:
     """Reject unknown fields, foreign targets, forward edges and cycles, not repair them."""
     if not isinstance(raw, str) or len(raw.encode("utf-8")) > max_bytes:
-        raise RouterError("invalid_plan")
+        raise RouterError("invalid_plan", reason="invalid_output_size_or_type")
     try:
         def unique(pairs):
             out = {}
@@ -88,27 +89,27 @@ def validate_plan(raw: str | None, aliases: dict[str, str], *, max_tasks: int | 
             return out
         data = json.loads(raw, object_pairs_hook=unique)
     except (ValueError, RecursionError) as exc:
-        raise RouterError("invalid_plan") from exc
+        raise RouterError("invalid_plan", reason="invalid_json") from exc
     if not isinstance(data, dict) or set(data) != {"tasks"}:
-        raise RouterError("invalid_plan")
+        raise RouterError("invalid_plan", reason="invalid_root_fields")
     tasks = data["tasks"]
     if not isinstance(tasks, list) or not tasks or (max_tasks is not None and len(tasks) > max_tasks):
-        raise RouterError("invalid_plan")
+        raise RouterError("invalid_plan", reason="invalid_task_count")
     result: list[dict[str, Any]] = []
     seen: set[str] = set()
     for i, task in enumerate(tasks, 1):
         if not isinstance(task, dict) or set(task) != {"id", "title", "instruction", "acceptance", "depends_on", "target"}:
-            raise RouterError("invalid_plan")
+            raise RouterError("invalid_plan", reason="invalid_task_fields")
         tid = task["id"]
         target = task["target"]
         deps = task["depends_on"]
         acceptance = task["acceptance"]
         if tid != f"T{i}" or not isinstance(target, str) or target not in aliases:
-            raise RouterError("invalid_plan")
+            raise RouterError("invalid_plan", reason="invalid_task_id_or_target")
         if not isinstance(deps, list) or any(not isinstance(d, str) or d not in seen for d in deps) or len(set(deps)) != len(deps):
-            raise RouterError("invalid_plan")
+            raise RouterError("invalid_plan", reason="invalid_dependencies")
         if not isinstance(acceptance, list) or not 1 <= len(acceptance) <= 4:
-            raise RouterError("invalid_plan")
+            raise RouterError("invalid_plan", reason="invalid_acceptance")
         result.append({"id": tid, "title": _text(task["title"], 160), "instruction": _text(task["instruction"], 1200),
                        "acceptance": [_text(a, 300) for a in acceptance], "depends_on": deps,
                        "target_session": aliases[target]})
@@ -136,7 +137,7 @@ def _call(client: LLMClient, messages: list[dict], timeout: float):
                 next(stream)
             except StopIteration as done:
                 if done.value is None:
-                    raise RouterError("invalid_plan") from done
+                    raise RouterError("invalid_plan", reason="empty_response") from done
                 return done.value
     finally:
         stream.close()
@@ -179,19 +180,25 @@ def plan_goal(pool: Any, objective: str, sessions: list[tuple[str, str]]) -> dic
                             prompt_tokens=response.prompt_tokens or None, completion_tokens=response.completion_tokens or None)
                 if time.monotonic() - start > budget:
                     raise RouterError("router_budget_exceeded")
-                if response.tool_calls or response.truncated or response.finish_reason in {"length", "max_tokens"}:
-                    raise RouterError("invalid_plan")
+                if response.tool_calls:
+                    raise RouterError("invalid_plan", reason="unexpected_tool_calls")
+                if response.truncated or response.finish_reason in {"length", "max_tokens"}:
+                    raise RouterError("invalid_plan", reason="truncated_response")
                 tasks = validate_plan(response.content, aliases)
                 fact["result"] = "planned"
                 return {"state": "preview", "tasks": tasks, "attempts": attempts + [{**fact, "elapsed_ms": round((time.monotonic()-attempt_start)*1000)}],
                         "elapsed_ms": round((time.monotonic()-start)*1000)}
             except RouterError as exc:
                 fact["result"] = exc.code
+                if exc.reason:
+                    fact["reason"] = exc.reason
                 attempts.append({**fact, "elapsed_ms": round((time.monotonic()-attempt_start)*1000)})
-                if exc.code in {"invalid_plan", "router_transport_unsupported"}:
-                    raise RouterError(exc.code, attempts) from exc  # 非法计划/不支持 transport 不重试
+                if exc.code == "router_transport_unsupported" or exc.reason == "unexpected_tool_calls":
+                    raise RouterError(exc.code, attempts, reason=exc.reason) from exc
+                # Invalid preview is discarded, never repaired or dispatched. Only
+                # another configured candidate may generate a fresh preview.
                 if time.monotonic() - start >= budget:
-                    raise RouterError(exc.code, attempts) from exc  # 总预算耗尽才终止
+                    raise RouterError(exc.code, attempts, reason=exc.reason) from exc  # 总预算耗尽才终止
                 # 切片内超时：仍有剩余预算 → 换下一候选（替补保留份额）
                 continue
             except (LLMHTTPError, LLMNetworkError, LLMTimeoutError) as exc:
@@ -199,6 +206,8 @@ def plan_goal(pool: Any, objective: str, sessions: list[tuple[str, str]]) -> dic
                 attempts.append({**fact, "elapsed_ms": round((time.monotonic()-attempt_start)*1000)})
                 if not _retryable(exc):
                     raise RouterError("router_provider_error", attempts) from exc
+        if attempts and all(a["result"] == "invalid_plan" for a in attempts):
+            raise RouterError("invalid_plan", attempts)
         raise RouterError("router_unavailable", attempts)
     finally:
         _slots.release()

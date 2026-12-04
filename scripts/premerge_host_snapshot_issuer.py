@@ -170,7 +170,10 @@ def local_state(lane_id: str, main: str, candidate: str, *,
             and type(lane.get("version")) is int and lane["version"] > 0
             and bool(lane.get("verify_ref")) and lane.get("verify_ref") == shown.get("verify_ref"),
             "lane_snapshot_untrusted")
-    holder = [x for x in queue_rows if x.get("status") in ("preflight", "merging")]
+    # New read-only preflights do not own the merge slot. Legacy in-flight
+    # preflights with a recorded acquisition remain blockers during upgrade.
+    holder = [x for x in queue_rows if x.get("status") == "merging"
+              or (x.get("status") == "preflight" and x.get("slot_acquired_at") != "")]
     require(len(holder) == 1 and holder[0].get("lane_id") == lane_id,
             "merge_slot_not_exclusive")
     preflight = queue.get("last_preflight") or {}

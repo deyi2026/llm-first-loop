@@ -13,9 +13,9 @@ from typing import Any
 
 from llm_loop.introspection.goal import GoalStore
 from llm_loop.introspection.plan_goal_gate import (
-    MAX_FOLLOWUP_ATTEMPTS,
     child_matches,
     child_verified,
+    followup_next_due,
 )
 from llm_loop.introspection.task_store import TaskStore
 from llm_loop.timekeeping import system_local_now
@@ -72,7 +72,7 @@ def _plan_dispatch_projection(result, binding, goal_id, snapshot, task_store, qu
         # 跟进真实投影（P0-C/P1）：attempt 来自持久 reservation，next_due 由
         # 最近送达的 terminal_at + 指数退避推导；queue_status 为最近一次
         # 跟进条目状态（与前端 followup_* 文案对齐；真实投递状态，不虚报送达）。
-        followup_attempt, followup_status, next_due, fu_degraded = _followup_projection(queue, plan_scope, sid, child_id, (binding.get("followups") or {}).get(child_id) or {})
+        followup_attempt, followup_status, next_due, fu_degraded, fu_reason = _followup_projection(queue, plan_scope, sid, child_id, (binding.get("followups") or {}).get(child_id) or {})
         if fu_degraded:
             result["degraded"].append("followup_status_unavailable")
         if state == "goal_active":
@@ -84,14 +84,17 @@ def _plan_dispatch_projection(result, binding, goal_id, snapshot, task_store, qu
                 state = "dispatch_hold"
             elif receipt.get("status") == "queued":
                 state = "queued"
-        elif state == "goal_complete" and followup_status in {"queued","claimed","interject_pending","completed","failed","hold"}:
-            # 结束但证据缺口（未 verified）→ 跟进态真实投影，不虚报已收口。
-            # queued/claimed/interject_pending = 在途（尚未送达 owner）；
-            # completed = 已送达；failed = 下轮巡查同 attempt 重发；
-            # hold = 门禁暂扣待准入修复。均如实标注，不冒充送达。
+        if state in {"goal_complete", "run_ended_unverified"} and followup_status:
+            # A terminal failure is not a delivery receipt. Only a real next
+            # due time means another bounded inquiry is eligible.
             state = {"queued":"followup_in_flight","claimed":"followup_in_flight",
                      "interject_pending":"followup_in_flight","completed":"followup_sent",
-                     "failed":"followup_retry_due","hold":"followup_hold"}.get(followup_status, state)
+                     "failed":"followup_retry_due" if next_due is not None else "followup_hold",
+                     "hold":"followup_hold"}.get(followup_status, state)
+        if state == "verified":
+            next_due = None
+        elif followup_status in {"failed", "hold"}:
+            reason = fu_reason or reason
         states[tid] = state
         plan_rows.append({"id":tid,"title":planned["title"],"state":state,"target_session":sid,
                           "child_goal_id":child_id if child else None,"depends_on":planned["depends_on"],
@@ -105,17 +108,17 @@ def _followup_projection(queue, plan_scope, sid, child_id, followup_entry):
     status = ""
     next_due = None
     degraded = False
+    reason = ""
     if queue is not None and plan_scope and attempt:
         try:
             states = queue.operation_statuses([(sid,f"{child_id}:followup:{attempt}")],origin=TASK_CENTER_FOLLOWUP_ORIGIN,workspace_scope=plan_scope["workspace"])
             fu = (states or {}).get(f"{child_id}:followup:{attempt}") or {}
             status = str(fu.get("status") or "")
-            terminal = float(fu.get("terminal_at") or 0)
-            if terminal and status == "completed" and attempt < MAX_FOLLOWUP_ATTEMPTS:
-                next_due = terminal + COORDINATION_FOLLOWUP_S * (2 ** min(attempt - 1, 3))
+            reason = str(fu.get("hold_reason") or fu.get("run_reason") or "")[:500]
+            next_due = followup_next_due(fu, attempt, COORDINATION_FOLLOWUP_S)
         except (OSError,RuntimeError,ValueError):
             degraded = True
-    return attempt, status, next_due, degraded
+    return attempt, status, next_due, degraded, reason
 
 
 def _visible(row: dict, allowed: Collection[str], plan_scope: dict | None) -> bool:

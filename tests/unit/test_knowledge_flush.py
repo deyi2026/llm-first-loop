@@ -208,11 +208,8 @@ def test_missing_worktree_lane_is_stale(tmp_path: Path) -> None:
     assert _lane_is_stale(row, repo, datetime.now(UTC)) is True
 
 
-def test_non_git_worktree_lane_is_stale(
-    tmp_path: Path, dir_outside_any_repo: Path
-) -> None:
-    """路径还在但已不是 git 工作树（被清空/复用）→ 同样无可写者。
-    """
+def test_non_git_worktree_lane_is_stale(tmp_path: Path, dir_outside_any_repo: Path) -> None:
+    """路径还在但已不是 git 工作树（被清空/复用）→ 同样无可写者。"""
     repo = _repo(tmp_path)
     row = _bare_row(str(dir_outside_any_repo))
     assert _lane_is_stale(row, repo, datetime.now(UTC)) is True
@@ -244,3 +241,93 @@ def test_dirty_worktree_lane_stays_live(tmp_path: Path) -> None:
     (wt / "scratch.txt").write_text("uncommitted\n", encoding="utf-8")
     row = _lane_row(repo, wt, hours_ago=6.0)
     assert _lane_is_stale(row, repo, datetime.now(UTC)) is False
+
+
+def test_inventory_keeps_git_truth(tmp_path: Path) -> None:
+    from scripts.knowledge_flush import inventory
+
+    repo = _repo(tmp_path)
+    _write_card(repo)
+    (repo / "README.md").write_text("other lane", encoding="utf-8")
+    (repo / "other.txt").write_text("unclassified", encoding="utf-8")
+    result = inventory(repo)
+    assert result["git_clean"] is False
+    assert result["method_cards_pending"] == 1
+    assert result["other_tracked_entries"] == 1
+    assert result["other_untracked_entries"] == 1
+    assert result["ownership_verified"] is False
+
+
+def test_snapshot_preserves_source_with_other_live_lane(tmp_path: Path) -> None:
+    import hashlib
+
+    from scripts.knowledge_flush import snapshot_new_cards
+
+    repo = _repo(tmp_path)
+    (repo / ".gitignore").write_text("data/knowledge-batches/\n", encoding="utf-8")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-qm", "ignore private batches")
+    card = _write_card(repo)
+    audit = repo / "data" / "audit"
+    audit.mkdir()
+    (audit / "lanes.jsonl").write_text(
+        json.dumps(
+            {
+                "lane_id": "other",
+                "owner_session_id": "other",
+                "status": "active",
+                "version": 1,
+            }
+        )
+        + "\n"
+    )
+    (repo / "README.md").write_text("other lane", encoding="utf-8")
+    before = _git(repo, "status", "--porcelain")
+    head = _git(repo, "rev-parse", "HEAD")
+    result = snapshot_new_cards(repo)
+    assert result["preserved"] == 1
+    assert result["committed"] is False
+    copy = repo / result["snapshot"] / card.relative_to(repo)
+    assert copy.read_bytes() == card.read_bytes()
+    assert result["entries"][0]["sha256"] == hashlib.sha256(card.read_bytes()).hexdigest()
+    assert _git(repo, "status", "--porcelain") == before
+    assert _git(repo, "rev-parse", "HEAD") == head
+
+
+def test_snapshot_concurrent_1_4_8(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from scripts.knowledge_flush import snapshot_new_cards
+
+    repo = _repo(tmp_path)
+    (repo / ".gitignore").write_text("data/knowledge-batches/\n", encoding="utf-8")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-qm", "ignore private batches")
+    card = _write_card(repo)
+    before = _git(repo, "status", "--porcelain")
+    for count in (1, 4, 8):
+        with ThreadPoolExecutor(max_workers=count) as pool:
+            results = list(pool.map(lambda _: snapshot_new_cards(repo), range(count)))
+        assert len({r["snapshot"] for r in results}) == count
+        assert all(r["preserved"] == 1 for r in results)
+        assert all(
+            (repo / r["snapshot"] / card.relative_to(repo)).read_bytes() == card.read_bytes()
+            for r in results
+        )
+    assert _git(repo, "status", "--porcelain") == before
+
+
+def test_snapshot_does_not_follow_symlink(tmp_path: Path) -> None:
+    import pytest
+
+    from scripts.knowledge_flush import FlushError, snapshot_new_cards
+
+    repo = _repo(tmp_path)
+    (repo / ".gitignore").write_text("data/knowledge-batches/\n", encoding="utf-8")
+    card = _write_card(repo)
+    card.unlink()
+    outside = tmp_path / "outside.md"
+    outside.write_text(CARD)
+    card.symlink_to(outside)
+    with pytest.raises(FlushError, match="symlink"):
+        snapshot_new_cards(repo)

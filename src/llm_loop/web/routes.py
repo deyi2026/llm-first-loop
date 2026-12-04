@@ -680,7 +680,7 @@ router.include_router(file_router)
 from llm_loop.feishu.approval import approve, reject  # noqa: E402
 
 SERVICE_NAME = "llm-first-loop-web"
-SERVICE_VERSION = "0.6.60"  # T7: 语义化版本；由版本一致性测试约束与 pyproject 同步
+SERVICE_VERSION = "0.6.63"  # T7: 语义化版本；由版本一致性测试约束与 pyproject 同步
 
 
 class UTF8JSONResponse(JSONResponse):
@@ -3176,7 +3176,8 @@ def _enqueue_escalation_resume(request: Request, store: Any, rec: dict) -> None:
     from llm_loop.tools.escalation import resume_enqueue_once
 
     audit_dir = Path(_raw_env("LFL_DATA_DIR", preserve_raw=True) or Path(__file__).resolve().parents[3] / "data") / "audit"
-    resume_enqueue_once(store, _human_turn_queue(request), rec, audit_dir=str(audit_dir))
+    if resume_enqueue_once(store, _human_turn_queue(request), rec, audit_dir=str(audit_dir)) == "enqueued":
+        _poke_queue_fallback(request, str(rec.get("session_id") or ""))
 
 
 def _check_expected_sha256(payload: Any, command_sha256: str) -> dict | None:

@@ -237,6 +237,20 @@ describe("短 Router 规划预览", () => {
     expect(writes[0][0]).toBe("/api/v1/task-center/planner/preview");
     expect(JSON.parse(String(writes[0][1]?.body)).session_ids).toHaveLength(1);
   });
+  it("显示真实规划失败原因和替补回执，不自动派工", async () => {
+    const fetcher=vi.fn(async (url:string,_options?:RequestInit)=>url.endsWith("/status")?{ok:true,status:200,json:async()=>({available:true})}:{ok:false,status:503,json:async()=>({detail:{code:"invalid_plan",attempts:[{requested_model:"primary",result:"invalid_plan",reason:"invalid_json",elapsed_ms:12},{requested_model:"backup",result:"invalid_plan",reason:"invalid_dependencies",elapsed_ms:15}]}})} as Response);
+    vi.stubGlobal("fetch",fetcher);
+    await mountTasks();fireEvent.click(screen.getByTestId("tasks-planner-entry"));
+    const objective=await screen.findByRole("textbox",{name:"总体目标"});
+    await act(async()=>{});
+    fireEvent.change(objective,{target:{value:"核对总体目标"}});
+    fireEvent.click(screen.getAllByRole("checkbox")[0]);
+    fireEvent.click(screen.getByRole("button",{name:"生成任务计划"}));
+    expect(await screen.findByTestId("goal-plan-failed-attempts")).toHaveTextContent("primary · invalid_plan (invalid_json)");
+    expect(screen.getByTestId("goal-plan-failed-attempts")).toHaveTextContent("backup · invalid_plan (invalid_dependencies)");
+    expect(screen.queryByTestId("goal-plan-preview")).not.toBeInTheDocument();
+    expect(fetcher.mock.calls.filter(([,o])=>o?.method==="POST")).toHaveLength(1);
+  });
   it("无 Router 时手动编排并确认多任务依赖", async () => {
     const fetcher=vi.fn(async (url:string,options?:RequestInit)=>{
       if(url.endsWith("/status"))return {ok:true,status:200,json:async()=>({available:false,manual_available:true,scope_token:"a".repeat(64)})} as Response;
@@ -450,4 +464,48 @@ it("闭环协调登记后显示真实回执并允许人工核验关闭", async (
   fireEvent.click(screen.getByRole("button",{name:"确认实际结果并关闭"}));
   expect(await screen.findByText(/人工核验关闭/)).toBeInTheDocument();
   expect(fetcher.mock.calls.filter(([url,opt])=>url.endsWith("/coordination")&&opt?.method==="POST")).toHaveLength(1);
+});
+
+
+describe("TasksCenter 本地、远端跟踪与运行身份分离", () => {
+  const local = "a".repeat(40), tracking = "b".repeat(40), desired = "c".repeat(40);
+  const delivery = { local_main: { head: local }, remote_tracking: { head: tracking, remote_verified: false, freshness: "unknown" },
+    comparison: { basis: "local_tracking_only", relation: "local_ahead", local_only_commits: 2, tracking_only_commits: 0 }, degraded: [] };
+  it("shows local pending changes without claiming remote publication or runtime acceptance", async () => {
+    await mountTasks();
+    act(() => h.push(board({ main_head: tracking, delivery, runtime_convergence: { desired_generation: 480, desired_git_head: desired,
+      services: { web: { state: "artifact_matches", git_head: desired, pid: 42, inferred: true }, feishu: { state: "update_required", git_head: tracking, pid: 43, inferred: true } } } })));
+    const view = screen.getByTestId("tasks-delivery-overview");
+    expect(view).toHaveTextContent("本地有待发布增量（相对跟踪引用）");
+    expect(view).toHaveTextContent("未联网核验");
+    expect(view).toHaveTextContent("本地独有提交 2");
+    expect(view).toHaveTextContent("本地 main 与部署目标不同");
+    expect(screen.getByTestId("tasks-delivery-service-web")).toHaveTextContent("工件匹配 · ccccccc · PID 42");
+    expect(screen.getByTestId("tasks-delivery-service-feishu")).toHaveTextContent("待切换 · bbbbbbb · PID 43");
+    expect(screen.getByTestId("tasks-delivery-service-wecom")).toHaveTextContent("待核验");
+    expect(h.subscribeCalls()).toBe(1);
+    act(() => h.push(null));
+    expect(screen.queryByTestId("tasks-delivery-overview")).toBeNull();
+    expect(screen.getByTestId("tasks-delivery-stale")).toHaveTextContent("待刷新");
+  });
+  it("shows deployed local main ahead of tracking without treating the legacy main_head as local main", async () => {
+    await mountTasks();
+    act(() => h.push(board({ main_head: tracking, delivery: { ...delivery, comparison: { ...delivery.comparison, local_only_commits: 9 } },
+      runtime_convergence: { desired_generation: 481, desired_git_head: local } })));
+    const view = screen.getByTestId("tasks-delivery-overview");
+    expect(view).toHaveTextContent("本地有待发布增量（相对跟踪引用）");
+    expect(view).toHaveTextContent("本地独有提交 9 · 跟踪独有提交 0");
+    expect(view).toHaveTextContent("本地 main 与部署目标一致");
+    expect(view).not.toHaveTextContent("发布差异待核对");
+  });
+  it("does not claim a coherent comparison when the tracking ref moved or is absent", async () => {
+    await mountTasks();
+    act(() => h.push(board({ main_head: desired, delivery })));
+    expect(screen.getByTestId("tasks-delivery-overview")).toHaveTextContent("发布差异待核对");
+    expect(screen.getByTestId("tasks-delivery-overview")).not.toHaveTextContent("本地独有提交 2");
+    act(() => h.push(board({ main_head: tracking, delivery: { ...delivery, remote_tracking: { head: "" } }, runtime_convergence: { desired_git_head: local } })));
+    expect(screen.getByTestId("tasks-delivery-overview")).toHaveTextContent("本地 main 与部署目标一致");
+    expect(screen.getByTestId("tasks-delivery-overview")).toHaveTextContent("发布差异待核对");
+    expect(screen.getByTestId("tasks-delivery-overview")).not.toHaveTextContent("本地独有提交 2");
+  });
 });
