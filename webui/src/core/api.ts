@@ -73,8 +73,12 @@ export async function fetchRead<T>(
   }
   try {
     const resp = await fetch(url, { signal: controller.signal });
+    if (controller.signal.aborted) throw new Error("read aborted");
     reportUnauthorized(resp.status);
     const data = (await resp.json().catch(() => ({}))) as T;
+    // Abort may occur after headers, while consuming the response body.
+    // Preserve the cancellation/timeout classification instead of returning HTTP 200.
+    if (controller.signal.aborted) throw new Error("read aborted");
     return { status: resp.status, data };
   } catch {
     const error: ReadFetchError = external?.aborted

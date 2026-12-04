@@ -1,0 +1,40 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261126-perf-three-entry-hotfix",
+  "summary": "Bounded, cancellable read requests and progressive rendering for Knowledge, Learning and Services; preserve last valid data and reconcile writes with current request conditions.",
+  "components": [
+    {
+      "component_id": "webui-three-entry-read-lifecycle",
+      "paths": [
+        "webui/src/components/learning/KnowledgePanel.tsx",
+        "webui/src/components/learning/LearningPanel.tsx",
+        "webui/src/components/services/ServicesPanel.tsx",
+        "webui/src/core/api.ts",
+        "webui/src/hotfix-20261126-panels.test.tsx"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "webui-frontend",
+      "disposition": "modify",
+      "evidence": [
+        "The original three commits retain independent progressive rendering, bounded initial lists, cancellation, no overlapping polls, and explicit stale-data labels.",
+        "Follow-up regression reproduced five failures on the original candidate: timeout and external cancellation during body parsing, changed query with a retained snapshot, and both experience and method mutations while a previous read was pending.",
+        "All 15 focused tests and TypeScript typecheck passed after the follow-up; late pre-mutation results cannot overwrite the refreshed snapshot. Final independent review, full R9 and remote CI remain required."
+      ],
+      "verification_level": "focused-regression-and-typecheck-pass-final-review-and-full-gates-pending",
+      "model_evidence_veto_recovery_exit": "Read lifecycle is mechanical; no model semantic decision, provider routing, or write authorization changes. Refresh retries use the existing endpoints; failures preserve last valid data with an explicit status. If final gates fail, stop delivery and correct the candidate.",
+      "rollback_route": "Revert the eventual PR to restore the previous WebUI implementation. No backend API or persistent data migration is introduced."
+    },
+    {
+      "component_id": "architecture-submission-manifest",
+      "paths": ["docs/governance/submissions/20261126-perf-three-entry-hotfix.json"],
+      "control_machinery": false,
+      "owning_subsystem": "host-governance",
+      "disposition": "add",
+      "evidence": ["This manifest declares the complete PR path surface against main, including the original hotfix and its follow-up."],
+      "verification_level": "mechanical-presence-and-coverage-check-required",
+      "model_evidence_veto_recovery_exit": "Correct the manifest if mechanical coverage fails; no gate or baseline changes.",
+      "rollback_route": "Revert this manifest with the PR."
+    }
+  ],
+  "declarations": []
+}

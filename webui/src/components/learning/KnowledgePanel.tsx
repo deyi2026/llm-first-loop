@@ -213,6 +213,15 @@ export function KnowledgePanel() {
   const [mthAsOf, setMthAsOf] = useState(0);
   const [expLimit, setExpLimit] = useState(50);
   const [mthLimit, setMthLimit] = useState(50);
+  // Bind the retained snapshot to its actual request conditions and write epoch.
+  // A successful mutation must not be followed by a pre-mutation read result.
+  const [refreshEpoch, setRefreshEpoch] = useState(0);
+  const [expSnapshotKey, setExpSnapshotKey] = useState("");
+  const [mthSnapshotKey, setMthSnapshotKey] = useState("");
+  const expKey = JSON.stringify([query, expStatus, expLimit, refreshEpoch]);
+  const mthKey = JSON.stringify([query, methodStatus, mthLimit, refreshEpoch]);
+  const expOutdated = expSnapshotKey !== expKey;
+  const mthOutdated = mthSnapshotKey !== mthKey;
   // 阶段2: 知识打分只读索引（徽标 + 打分明细页签）
   const [scoreData, setScoreData] = useState<KnowledgeScoresResponse | null>(null);
   const [scoresLoading, setScoresLoading] = useState(true);
@@ -241,6 +250,7 @@ export function KnowledgePanel() {
       const exp = await fetchExperienceCatalog(query, expStatus, expLimit, { signal: controller.signal });
       if (controller.signal.aborted) return;
       setExperiences(exp); // 保留最近有效数据：成功才覆盖
+      setExpSnapshotKey(expKey);
       setExpError("");
       setExpAsOf(Date.now());
     } catch (err) {
@@ -255,7 +265,7 @@ export function KnowledgePanel() {
         if (!silent) setExpLoading(false);
       }
     }
-  }, [query, expStatus, expLimit]);
+  }, [query, expStatus, expLimit, expKey]);
 
   const loadMethods = useCallback(async (silent = false) => {
     if (mthInFlight.current) {
@@ -270,6 +280,7 @@ export function KnowledgePanel() {
       const mth = await fetchMethodInventory(query, methodStatus, mthLimit, { signal: controller.signal });
       if (controller.signal.aborted) return;
       setMethods(mth);
+      setMthSnapshotKey(mthKey);
       setMthError("");
       setMthAsOf(Date.now());
     } catch (err) {
@@ -282,7 +293,7 @@ export function KnowledgePanel() {
         if (!silent) setMthLoading(false);
       }
     }
-  }, [query, methodStatus, mthLimit]);
+  }, [query, methodStatus, mthLimit, mthKey]);
 
   const loadScores = useCallback(() => {
     // 阶段2: 打分索引独立拉取（失败静默降级——不显示徽标、
@@ -340,6 +351,15 @@ export function KnowledgePanel() {
     };
   }, [refresh]);
 
+  const refreshAfterMutation = () => {
+    // Invalidate the in-flight reads immediately, then let the effect use the
+    // latest search/filter values (not the closure from when the POST started).
+    expAbort.current?.abort();
+    mthAbort.current?.abort();
+    scoreAbort.current?.abort();
+    setRefreshEpoch((epoch) => epoch + 1);
+  };
+
   const doExperienceAction = async (id: string, action: "archive" | "invalidate" | "restore") => {
     if (!window.confirm(`确认对经验 ${id.slice(-20)} 执行 ${action}？`)) return;
     setBusy(true);
@@ -351,7 +371,7 @@ export function KnowledgePanel() {
     } else {
       setMessage({ kind: "err", text: result.detail || result.error || "操作失败" });
     }
-    void refresh();
+    refreshAfterMutation();
   };
 
   const doMethodTransition = async (id: string, transition: MethodTransition) => {
@@ -365,7 +385,7 @@ export function KnowledgePanel() {
     } else {
       setMessage({ kind: "err", text: result.detail || result.error || "流转被拒绝" });
     }
-    void refresh();
+    refreshAfterMutation();
   };
 
   const statusChips = (counts: Record<string, number>, current: string, onSelect: (s: string) => void) => {
@@ -431,7 +451,11 @@ export function KnowledgePanel() {
               </div>
             ) : (
               <>
-                {expError ? (
+                {experiences && expOutdated && (expLoading || !expError) ? (
+                  <div className="v2-knowledge-empty" data-testid="exp-refreshing">
+                    正在读取最新经验 — 下方暂为上次有效数据，尚未确认当前条件或操作结果
+                  </div>
+                ) : expError ? (
                   <div className="v2-knowledge-empty" data-testid="exp-stale" style={{ color: "#d46b08" }}>
                     经验库刷新失败（{expError}）— 下方为 {expAsOf ? new Date(expAsOf).toLocaleTimeString() : "—"} 的最近有效数据，已标记陈旧（如刚修改搜索/筛选，列表可能对应上一次条件）；30s 后自动重试
                   </div>
@@ -445,7 +469,7 @@ export function KnowledgePanel() {
                       record={record}
                       score={scoreData?.scores[record.experience_ref || record.experience_id || ""]}
                       onAction={(id, action) => void doExperienceAction(id, action)}
-                      busy={busy}
+                      busy={busy || expOutdated}
                     />
                   ))
                 )}
@@ -473,7 +497,11 @@ export function KnowledgePanel() {
               </div>
             ) : (
               <>
-                {mthError ? (
+                {methods && mthOutdated && (mthLoading || !mthError) ? (
+                  <div className="v2-knowledge-empty" data-testid="mth-refreshing">
+                    正在读取最新方法 — 下方暂为上次有效数据，尚未确认当前条件或操作结果
+                  </div>
+                ) : mthError ? (
                   <div className="v2-knowledge-empty" data-testid="mth-stale" style={{ color: "#d46b08" }}>
                     方法库刷新失败（{mthError}）— 下方为 {mthAsOf ? new Date(mthAsOf).toLocaleTimeString() : "—"} 的最近有效数据，已标记陈旧（如刚修改搜索/筛选，列表可能对应上一次条件）；30s 后自动重试
                   </div>
@@ -487,7 +515,7 @@ export function KnowledgePanel() {
                       card={card}
                       score={scoreData?.scores[card.key || ""]}
                       onTransition={(id, t) => void doMethodTransition(id, t)}
-                      busy={busy}
+                      busy={busy || mthOutdated}
                     />
                   ))
                 )}

@@ -90,6 +90,27 @@ describe("fetchRead（HOTFIX-20261126）", () => {
     expect(result.status).toBe(0);
     expect(result.error).toBe("aborted");
   });
+
+  it.each(["timeout", "aborted"] as const)("响应头已到但响应体读取被中止仍报告 %s", async (reason) => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const json = vi.fn();
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => ({
+      status: 200,
+      json: () => {
+        json();
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+        });
+      },
+    })));
+    const pending = fetchRead("/api/v1/knowledge/methods", { signal: controller.signal, timeoutMs: 100 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(json).toHaveBeenCalledOnce();
+    if (reason === "timeout") await vi.advanceTimersByTimeAsync(100);
+    else controller.abort();
+    expect(await pending).toMatchObject({ status: 0, error: reason });
+  });
 });
 
 describe("KnowledgePanel（HOTFIX-20261126）", () => {
@@ -165,6 +186,74 @@ describe("KnowledgePanel（HOTFIX-20261126）", () => {
     expect(screen.getByTestId("mth-stale").textContent).toContain("最近有效数据");
     expect(screen.getByText("方法 (1)")).toBeTruthy(); // 旧数据保留
     expect(screen.getByTestId("method-card")).toBeTruthy(); // 保留列表仍渲染
+  });
+
+  it("搜索条件变化后，旧经验和方法均明确标记为上次条件的数据", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("query=")) return new Promise<Response>(() => {});
+      if (url.includes("/knowledge/experiences")) return jsonResponse(expBody);
+      if (url.includes("/knowledge/methods")) return jsonResponse(mthBody);
+      if (url.includes("/knowledge/scores")) return jsonResponse(scoresBody);
+      throw new Error(url);
+    }));
+    render(<KnowledgePanel />);
+    await screen.findByTestId("experience-card");
+    await screen.findByText("方法 (1)");
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "新条件" } });
+    expect(screen.getByTestId("exp-refreshing").textContent).toContain("上次");
+    expect(screen.getByRole("button", { name: "归档" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "方法 (1)" }));
+    expect(screen.getByTestId("mth-refreshing").textContent).toContain("上次");
+    expect(screen.getByTestId("method-card")).toBeTruthy();
+  });
+
+  it.each(["experiences", "methods"] as const)("写入成功后取消旧 %s 读取并立即重取，迟到旧响应不得覆盖", async (kind) => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    let reads = 0;
+    let written = false;
+    let oldSignal: AbortSignal | null | undefined;
+    let resolveOld: ((value: Response) => void) | undefined;
+    const body = kind === "experiences" ? expBody : mthBody;
+    const updated = { records: [{ ...body.records[0], status: kind === "experiences" ? "archived" : "hold" }], counts: {} };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (init?.method === "POST") {
+        written = true;
+        return jsonResponse({ status: updated.records[0].status });
+      }
+      if (url.includes("/knowledge/" + kind)) {
+        reads++;
+        if (written) return jsonResponse(updated);
+        if (reads === 2) {
+          oldSignal = init?.signal;
+          return new Promise<Response>((resolve) => { resolveOld = resolve; });
+        }
+        return jsonResponse(body);
+      }
+      if (url.includes("/knowledge/experiences")) return jsonResponse(expBody);
+      if (url.includes("/knowledge/methods")) return jsonResponse(mthBody);
+      if (url.includes("/knowledge/scores")) return jsonResponse(scoresBody);
+      throw new Error(url);
+    }));
+    render(<KnowledgePanel />);
+    await screen.findByTestId("experience-card");
+    await screen.findByText("方法 (1)");
+    if (kind === "methods") fireEvent.click(screen.getByRole("button", { name: "方法 (1)" }));
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    await waitFor(() => expect(reads).toBe(2));
+    if (kind === "experiences") {
+      fireEvent.click(screen.getByRole("button", { name: "归档" }));
+    } else {
+      fireEvent.change(screen.getByRole("combobox", { name: "更改方法状态" }), { target: { value: "hold" } });
+      fireEvent.click(screen.getByRole("button", { name: "应用" }));
+    }
+    await waitFor(() => expect(reads).toBe(3));
+    expect(oldSignal?.aborted).toBe(true);
+    const label = kind === "experiences" ? "已归档" : "暂停";
+    await screen.findByText(label, { selector: ".v2-knowledge-badge" });
+    await act(async () => { resolveOld?.(jsonResponse(body)); });
+    expect(screen.getByText(label, { selector: ".v2-knowledge-badge" })).toBeTruthy();
   });
 });
 
