@@ -1,0 +1,135 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261204-gen488-remote-coverage",
+  "summary": "PR #184 exact remote base-to-head coverage reconciliation for previously integrated model routing and CI observer changes; documentation only.",
+  "components": [
+    {
+      "component_id": "existing-model-route-and-fallback",
+      "paths": [
+        "src/llm_loop/core/loop/engine.py",
+        "src/llm_loop/core/loop/engine_services/routing.py",
+        "src/llm_loop/core/loop/lifecycle.py",
+        "src/llm_loop/core/run_context.py",
+        "src/llm_loop/llm/pool.py",
+        "src/llm_loop/subagent/runner.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "Existing LoopEngine, RoutingService, run context, ModelClientPool and SubAgentRunner; run_context also carries the existing CI observer registration",
+      "disposition": "Declare already integrated canonical model inheritance, automatic-only bounded availability fallback and shared CI registration context. No new runtime implementation.",
+      "evidence": [
+        "0475ae456: automatic subagent availability fallback and delivery status.",
+        "534e564f3: canonical parent model inheritance; preserve provider-qualified live default and actual route context.",
+        "Exact deployed code diff at 18e30d78f97eb68867dbc97fda2ad881297d7658; no new runtime edits in this reconciliation."
+      ],
+      "verification_level": "Existing frozen candidate full R9 and targeted test files; required remote CI remains authoritative for PR #184. No new local full R9 is claimed.",
+      "model_evidence_veto_recovery_exit": "Explicit model choices, isolated review, canary and task-budget paths do not acquire automatic fallback; unavailable or exhausted routes fail visibly; cancellation and bounded wire validation remain enforced. Shared CI registration is exact-command/workspace bound, not a grant.",
+      "rollback_route": "Revert the relevant original code increment through the existing governed path if a functional defect is found; this declaration-only reconciliation itself changes no runtime behavior.",
+      "declaration_id": "existing-model-route"
+    },
+    {
+      "component_id": "existing-ci-observer-dispatch",
+      "paths": [
+        "src/llm_loop/tools/builtin/execute_command.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "Existing HumanTurnQueue registration, run-context dispatch binding, ExecuteCommandTool and JobRegistry",
+      "disposition": "Declare already integrated exact CI observer workspace binding at dispatch; preserve all existing authorization and sandbox checks.",
+      "evidence": [
+        "2acbfbf6f: CI observer cwd binding and coordinator registration.",
+        "Existing 20261203-ci-observer-trusted-release-observer.json describes the trusted observer entry; shared run_context.py also carries the server-bound registration and exact command/workspace lookup.",
+        "execute_command.py rejects a foreign or unbound cwd before spawn or Job registration; the registration is not an authorization grant."
+      ],
+      "verification_level": "Existing frozen candidate full R9; remote CI and mechanical A.5 coverage still required.",
+      "model_evidence_veto_recovery_exit": "Wrong or unbound cwd returns ci_observer_workspace_mismatch before process launch or Job registration; no silent redirect or fabricated terminal result.",
+      "rollback_route": "Revert the relevant original code increment through the existing governed path if a functional defect is found; this declaration-only reconciliation itself changes no runtime behavior.",
+      "declaration_id": "existing-ci-observer-workspace"
+    },
+    {
+      "component_id": "existing-routing-regressions",
+      "paths": [
+        "tests/unit/test_fallback_integration.py",
+        "tests/unit/test_model_default_live.py",
+        "tests/unit/test_subagent_provider_routing.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "Existing unit test suites",
+      "disposition": "Declare existing regression tests for fallback eligibility, live default identity and subagent provider routing.",
+      "evidence": [
+        "Tests changed by 0475ae456 and 534e564f3; exact paths present in PR diff."
+      ],
+      "verification_level": "Existing full R9 17999 passed, 208 skipped, 3 xfailed for deployed head; remote CI pending.",
+      "model_evidence_veto_recovery_exit": "Tests do not create production authority. Failed required checks block protected merge.",
+      "rollback_route": "Revert the relevant original code increment through the existing governed path if a functional defect is found; this declaration-only reconciliation itself changes no runtime behavior."
+    },
+    {
+      "component_id": "remote-coverage-record",
+      "paths": [
+        "docs/governance/submissions/20261204-gen488-remote-coverage.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "Existing A.5 architecture submission checker",
+      "disposition": "Record the omitted paths and reconcile the exact remote net diff without changing the checker or its requirements.",
+      "evidence": [
+        "PR #184 A.5 run 47295439943 reported ten missing paths and two stale paths.",
+        "Local verification must run the unchanged checker against the exact remote base and new documentation-only head."
+      ],
+      "verification_level": "Exact changed-path union and structured declarations; mechanical coverage only.",
+      "model_evidence_veto_recovery_exit": "No runtime authorization or semantic PASS asserted by this manifest. Stop if exact coverage or remote checks fail.",
+      "rollback_route": "Revert this declaration-only follow-up if incorrect; correct coverage before protected merge."
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "existing-model-route",
+      "g1": {
+        "necessity": "Automatic child routes previously could lose provider identity or fail on eligible availability errors; canonical parent routing and bounded configured fallback preserve continuity without overriding explicit selections."
+      },
+      "g2": {
+        "authority_owner": "Existing routing service and live model pool own resolved model identity and operator fallback order; existing child runner owns bounded attempts. Existing CI dispatch registration remains separately owned by HumanTurnQueue.",
+        "relationship": "reuse",
+        "non_duplication": "No new routing authority or scheduler. Reuse live registry, existing error classification, wire validation and cancellation."
+      },
+      "g3": {
+        "model_evidence": [
+          "0475ae456: automatic subagent availability fallback and delivery status.",
+          "534e564f3: canonical parent model inheritance; preserve provider-qualified live default and actual route context.",
+          "Exact deployed code diff at 18e30d78f97eb68867dbc97fda2ad881297d7658; no new runtime edits in this reconciliation."
+        ],
+        "recovery_or_reason": "Only eligible automatic routes can try unused configured clients; explicit or isolated routes remain strict. Exhaustion returns failure with history preserved."
+      },
+      "g4": {
+        "rollback": "Revert the relevant original code increment through the existing governed path if a functional defect is found; this declaration-only reconciliation itself changes no runtime behavior.",
+        "verification": [
+          "Existing frozen candidate R9 and listed regression suites.",
+          "Required remote CI and exact A.5 declaration coverage."
+        ]
+      }
+    },
+    {
+      "declaration_id": "existing-ci-observer-workspace",
+      "g1": {
+        "necessity": "Installed observer code and accepted task workspace are distinct; an observer launched in a foreign cwd could misattribute a CI job or fail to import the intended entry."
+      },
+      "g2": {
+        "authority_owner": "HumanTurnQueue owns accepted registration; existing dispatch binding owns exact command/workspace; ExecuteCommandTool owns pre-spawn validation; JobRegistry owns job receipts.",
+        "relationship": "reuse",
+        "non_duplication": "No new registration or grant; reuse existing accepted dispatch context and fail-closed checks."
+      },
+      "g3": {
+        "model_evidence": [
+          "2acbfbf6f: CI observer cwd binding and coordinator registration.",
+          "Existing 20261203-ci-observer-trusted-release-observer.json describes the trusted observer entry; shared run_context.py also carries the server-bound registration and exact command/workspace lookup.",
+          "execute_command.py rejects a foreign or unbound cwd before spawn or Job registration; the registration is not an authorization grant."
+        ],
+        "recovery_or_reason": "Mismatch or unbound workspace fails before spawn; existing managed task can resume through the correct accepted binding."
+      },
+      "g4": {
+        "rollback": "Revert the relevant original code increment through the existing governed path if a functional defect is found; this declaration-only reconciliation itself changes no runtime behavior.",
+        "verification": [
+          "Existing frozen candidate R9 and CI observer targeted regressions.",
+          "Required remote CI; unchanged A.5 exact path checker."
+        ]
+      }
+    }
+  ]
+}
