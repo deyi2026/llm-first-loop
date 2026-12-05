@@ -20,15 +20,25 @@ from llm_loop.core.run_context import (
     current_workspace_root,
 )
 from llm_loop.introspection.host_verify_issuer import (
+    _BATCH_MAX_CONCURRENCY,
+    _BATCHED_FROZEN_DIFF_LIMIT,
     HostVerifyAuthority,
     HostVerifyError,
+    _batch_plan,
     _git,
+    _global_brief_text,
+    _global_payload,
     _parse_review,
+    _split_frozen_sections,
 )
 from llm_loop.introspection.lane import LaneStore
 from llm_loop.introspection.merge_queue import check_verify_covers_base, load_receipts
 from llm_loop.timekeeping import system_local_now
 from llm_loop.tools.escalation import EscalationStore
+from llm_loop.tools.review_batch_plan import (
+    plan_full_test_pairs,
+    review_coverage_complete,
+)
 from llm_loop.web import build_app
 from llm_loop.web.auth import SESSION_COOKIE_NAME
 
@@ -860,6 +870,7 @@ def test_review_rejects_duplicate_json_keys(wrapped):
     (385_000, True),
     (399_000, True),
     (400_000, False),
+    (2_600_000, False),
 ])
 def test_host_frozen_diff_has_separate_bounded_large_patch_budget(
     host, file_size, review_allowed,
@@ -892,7 +903,12 @@ def test_host_frozen_diff_has_separate_bounded_large_patch_budget(
         assert f"<frozen_diff>\n{frozen_diff}\n</frozen_diff>" in runner.started["task"]
         assert f"frozen_diff_sha256={hashlib.sha256(frozen_diff.encode()).hexdigest()}" in runner.started["task"]
     else:
-        with pytest.raises(HostVerifyError, match="review_diff_too_large"):
+        # >400K 候选现在由分批计划 fail-closed：仍 HOLD、零 Reviewer、零凭证；
+        # 拒绝码更具体（单路径超单次有界流）或仍为 review_diff_too_large（超 2.5M 全局边界）。
+        with pytest.raises(
+            HostVerifyError,
+            match="review_diff_too_large|review_batch_path_oversized",
+        ):
             authority.start_review(lane_id)
         assert runner.started == {}
     assert not (audit / "verify_receipts.jsonl").exists()
@@ -1256,7 +1272,9 @@ def test_local_validation_rejects_unclassified_candidate(host):
 def test_local_validation_cannot_replace_existing_independent_review(local_validation_host):
     authority, runner, _, lane_id, *_ = local_validation_host
     authority.start_review(lane_id)
-    with pytest.raises(HostVerifyError, match="existing_independent_review_must_settle"):
+    # R6.1：拒绝方向不变，reason_code 改为按真实义务状态给出。该 fixture 的 Reviewer
+    # 终态身份与冻结候选不一致 → 属阻断性结论（含过期也不得降级），不再是"必须 settle"。
+    with pytest.raises(HostVerifyError, match="independent_review_verdict_requires_rereview"):
         authority.start_local_validation(lane_id)
 
 
@@ -1269,7 +1287,8 @@ def test_explicit_independent_review_not_replaced_by_local_proof(local_validatio
     independent = authority.start_review(lane_id)
     assert independent["child_id"] == "subagent-test-review"
     assert not independent.get("existing_receipt") and runner.started
-    with pytest.raises(HostVerifyError, match="existing_independent_review_must_settle"):
+    # R6.1：已签发的 local_merge 凭证也不能让独立审查义务降级；reason_code 按真实状态给出。
+    with pytest.raises(HostVerifyError, match="independent_review_verdict_requires_rereview"):
         authority.start_local_validation(lane_id)
 
 
@@ -1313,3 +1332,575 @@ def test_local_validation_approval_wake_uses_actual_issued_receipt(local_validat
     assert resume_enqueue_once(store, queue, store.get(rec["id"]), audit_dir=str(audit)) == "duplicate"
     claimed = queue.dispatch_claim("owner-session", claimed_by="server-fallback", expected_workspace_scope=str(repo))
     assert claimed and claimed["origin_operation_id"] == rec["id"]
+
+
+# ---------------------------------------------- 大型候选分批独立审查（正式分批独审）
+
+
+class BatchedReviewRunner:
+    """多单元 Reviewer 替身：逐字回显任务内冻结身份，便于验证绑定与各类拒绝。"""
+
+    def __init__(self) -> None:
+        self.tasks: dict[str, dict] = {}
+        self.verdict = "PASS"
+        self.independent = True
+        self.override: dict[str, object] = {}
+        self.drop: set[str] = set()
+        self.counter = 0
+
+    def start(self, **kwargs):
+        self.counter += 1
+        child = f"subagent-unit-{self.counter}"
+        self.tasks[child] = dict(kwargs)
+        return {"accepted": True, "child_id": child, "model": kwargs.get("model")}
+
+    def review_terminal_current(self, child_id, parent):
+        if parent != "owner-session" or child_id not in self.tasks:
+            return None
+        task = str(self.tasks[child_id].get("task") or "")
+        facts: dict[str, object] = {}
+        for line in task.splitlines():
+            for key in ("lane_id", "base_sha", "head_sha", "plan_id", "batch_kind",
+                        "batch_paths_sha256", "batch_diff_sha256", "frozen_diff_sha256"):
+                if line.startswith(key + "="):
+                    facts[key] = line.split("=", 1)[1]
+        facts["batch_index"] = int(task.split("batch_index=", 1)[1].split("\n", 1)[0])
+        facts["full_diff_sha256"] = facts.pop("frozen_diff_sha256", "")
+        payload: dict[str, object] = {
+            "gate": "merge", "verdict": self.verdict, "p0": 0, "p1": 0,
+            "lane_id": facts.get("lane_id"), "base_sha": facts.get("base_sha"),
+            "head_sha": facts.get("head_sha"),
+        }
+        for key in ("plan_id", "batch_kind", "batch_index", "batch_paths_sha256",
+                    "batch_diff_sha256", "full_diff_sha256"):
+            payload[key] = facts.get(key)
+        payload.update(self.override)
+        for key in self.drop:
+            payload.pop(key, None)
+        if self.verdict != "PASS":
+            payload["p1"] = 1
+            payload["findings"] = [_finding("P1")]
+        return {"review_isolated": self.independent, "final_answer": json.dumps(payload)}
+
+
+@pytest.fixture
+def batched_host(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-b", "main")
+    git(repo, "config", "user.email", "test@example.org")
+    git(repo, "config", "user.name", "Test")
+    names = ["src/a.py", "src/b.py", "src/c.py", "src/d.py"]
+    for name in names:
+        path = repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("base\n", encoding="utf-8")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "base")
+    base = git(repo, "rev-parse", "HEAD")
+    git(repo, "update-ref", "refs/remotes/origin/main", base)
+    worktree = tmp_path / "lane"
+    git(repo, "worktree", "add", "-b", "fix/host-verify-batched", str(worktree))
+    for name in names:
+        (worktree / name).write_text("x" * 120000 + "\n", encoding="utf-8")
+    git(worktree, "add", ".")
+    git(worktree, "commit", "-m", "big")
+    head = git(worktree, "rev-parse", "HEAD")
+    audit = tmp_path / "data" / "audit"
+    lane_store = LaneStore(audit)
+    lane = lane_store.create(
+        branch="fix/host-verify-batched", worktree=str(worktree),
+        base_main_sha=base, goal_id="goal-test", paths=names,
+    )
+    lane_store.update(lane.lane_id, expected_version=1, status="verifying", head_sha=head)
+    escalation = EscalationStore(audit / "escalation_requests.json")
+    runner = BatchedReviewRunner()
+    authority = HostVerifyAuthority(
+        audit_dir=audit, repo_root=repo, runner=runner, escalation_store=escalation,
+        reviewer_models_raw="glm/glm-5.3-flash",
+    )
+    tok = current_session_id.set("owner-session")
+    try:
+        yield authority, runner, escalation, lane.lane_id, repo, audit
+    finally:
+        current_session_id.reset(tok)
+
+
+def _binding(lane, models=("glm/glm-5.3-flash",)):
+    return {
+        "lane_id": str(lane["lane_id"]), "base": str(lane["base_main_sha"]),
+        "head": str(lane["head_sha"]), "owner": str(lane.get("owner_session_id") or ""),
+        "models": list(models),
+    }
+
+
+def _plan_of(authority, lane_id):
+    lane, changed, diff = authority._lane(lane_id, diff_limit=_BATCHED_FROZEN_DIFF_LIMIT)
+    names = changed.splitlines()
+    return lane, names, diff, _batch_plan(diff, names, _binding(lane))
+
+
+def _drive(authority, lane_id, limit=8):
+    """逐轮 start 直到全局整合单元已派发（并发上限外的单元在后续轮次推进）。"""
+    out = authority.start_review(lane_id)
+    for _ in range(limit):
+        if out.get("global_unit_state") in ("spawned", "pass"):
+            return out
+        out = authority.start_review(lane_id)
+    raise AssertionError("plan did not reach the global integration unit")
+
+
+def _synthetic_candidate(path_count, per_path_lines, decl_every=31):
+    """合成大候选：decl_every 控制变更声明密度（真实 B18 约 17.5% 契约占比）。"""
+    names = [f"src/pkg/mod_{i:03d}.py" for i in range(path_count)]
+    parts = []
+    for name in names:
+        rows = []
+        for i in range(per_path_lines):
+            if i % decl_every == 0:
+                rows.append(f"+def handler_{i}(arg):\n")
+            elif i % decl_every == 1:
+                rows.append(f"+CONST_{i} = {i}\n")
+            else:
+                rows.append(f"+value_{i} = {i}\n")
+        body = "".join(rows)
+        parts.append(
+            f"diff --git a/{name} b/{name}\n--- a/{name}\n+++ b/{name}\n"
+            f"@@ -0,0 +1,{per_path_lines} @@\n{body}"
+        )
+    return "".join(parts), names
+
+
+def test_batched_sections_partition_frozen_diff_without_truncation(batched_host):
+    authority, _, _, lane_id, *_ = batched_host
+    _lane, names, diff, (plan_id, mode, ceiling, units, brief) = _plan_of(authority, lane_id)
+    assert len(diff) > 400_000
+    sections = _split_frozen_sections(diff, names)
+    assert "".join(sections[name] for name in names) == diff
+    assert mode == "batch_pair_global"
+    assert {u.kind for u in units} == {"batch", "pair"}
+    assert sorted(p for u in units if u.kind == "batch" for p in u.paths) == sorted(names)
+    assert all(len(u.material) <= ceiling for u in units)
+    assert review_coverage_complete(names, [u.paths for u in units if u.kind == "batch"])
+    assert brief.paths == tuple(names)
+    assert len(brief.paths_sha256) == 64 and len(brief.contracts_sha256) == 64
+    assert plan_id
+
+
+def test_batched_plan_covers_real_scale_candidate(batched_host):
+    """真实规模（117 路径 / ~1.6M chars）：旧 max_groups=6 必然拒绝，新策略常量可覆盖。"""
+    authority, _, _, lane_id, *_ = batched_host
+    lane, _names, _diff, (_pid, _mode, ceiling, _units, _brief) = _plan_of(authority, lane_id)
+    diff, names = _synthetic_candidate(117, 800)
+    assert len(diff) > 1_500_000
+    sections = _split_frozen_sections(diff, names)
+    sizes = [(name, len(text)) for name, text in sections.items()]
+    with pytest.raises(ValueError, match="review_batch_count_exceeded"):
+        plan_full_test_pairs(sizes, ceiling_chars=ceiling, max_groups=6)
+    plan_id, mode, ceiling2, units, brief = _batch_plan(diff, names, _binding(lane))
+    batches = [u for u in units if u.kind == "batch"]
+    pairs = [u for u in units if u.kind == "pair"]
+    assert mode == "batch_pair_global"
+    assert len(batches) >= 5 and len(pairs) >= 1
+    assert all(len(u.material) <= ceiling2 for u in units)
+    assert review_coverage_complete(names, [u.paths for u in batches])
+    evidence = [
+        {"kind": u.kind, "index": u.index, "child_id": f"c{i}",
+         "paths_sha256": u.paths_sha256, "material_sha256": u.material_sha256,
+         "answer_sha256": "0" * 64}
+        for i, u in enumerate(units)
+    ]
+    payload = _global_payload(
+        paths_sha256=brief.paths_sha256, contracts_sha256=brief.contracts_sha256,
+        contracts_chars=len(brief.contracts), evidence=evidence,
+        full_diff_sha256="a" * 64,
+    )
+    text = _global_brief_text(
+        lane_id=str(lane["lane_id"]), base=str(lane["base_main_sha"]),
+        head=str(lane["head_sha"]), worktree="/", plan_id=plan_id, owner="",
+        models=("glm/glm-5.3-flash",), paths=brief.paths,
+        paths_sha256=brief.paths_sha256, contracts=brief.contracts,
+        contracts_sha256=brief.contracts_sha256, evidence=evidence,
+        full_diff_sha256="a" * 64,
+        payload_sha256=hashlib.sha256(payload.encode()).hexdigest(),
+        total_units=len(units) + 1,
+    )
+    assert 100_000 < len(brief.contracts) < 350_000
+    assert len(text) <= ceiling2
+    assert plan_id
+
+
+def test_batched_global_brief_over_budget_is_fail_closed(batched_host):
+    """契约密度过高时全局简报超单次预算：必须 fail-closed，绝不截断契约。"""
+    authority, _, _, lane_id, *_ = batched_host
+    lane, _names, _diff, (_pid, _mode, ceiling, _units, _brief) = _plan_of(authority, lane_id)
+    diff, names = _synthetic_candidate(117, 800, decl_every=2)
+    sections = _split_frozen_sections(diff, names)
+    contracts = "\n".join(
+        f"{name}\t{line}"
+        for name in names for line in sections[name].splitlines()
+        if line.startswith("+def ") or line.startswith("+CONST_")
+    )
+    text = _global_brief_text(
+        lane_id=str(lane["lane_id"]), base=str(lane["base_main_sha"]),
+        head=str(lane["head_sha"]), worktree="/", plan_id="0" * 64, owner="",
+        models=("glm/glm-5.3-flash",), paths=tuple(names),
+        paths_sha256="a" * 64, contracts=contracts, contracts_sha256="b" * 64,
+        evidence=[], full_diff_sha256="c" * 64, payload_sha256="d" * 64,
+        total_units=1,
+    )
+    assert len(text) > ceiling
+
+
+def test_batched_plan_identity_binds_lane_owner_and_models(batched_host):
+    authority, _, _, lane_id, *_ = batched_host
+    lane, names, diff, (plan_id, *_rest) = _plan_of(authority, lane_id)
+    other_owner = dict(_binding(lane), owner="another-session")
+    other_model = dict(_binding(lane), models=["other/model"])
+    other_lane = dict(_binding(lane), lane_id="lane-00000000")
+    assert _batch_plan(diff, names, other_owner)[0] != plan_id
+    assert _batch_plan(diff, names, other_model)[0] != plan_id
+    assert _batch_plan(diff, names, other_lane)[0] != plan_id
+
+
+def test_batched_start_respects_concurrency_cap(batched_host):
+    authority, _runner, _, lane_id, *_ = batched_host
+    out = authority.start_review(lane_id)
+    assert out["concurrency_cap"] == _BATCH_MAX_CONCURRENCY
+    assert len(out["spawned"]) == _BATCH_MAX_CONCURRENCY
+    assert len(out["pending"]) == out["plan_units"] - 1 - _BATCH_MAX_CONCURRENCY
+    assert {u["reason"] for u in out["pending"]} == {"concurrency_cap"}
+    assert out["global_unit_state"] == "blocked_by_incomplete_units"
+    for unit in out["spawned"]:
+        started = authority.runner.tasks[unit["child_id"]]
+        task = started["task"]
+        assert f"plan_id={out['plan_id']}" in task
+        assert f"batch_kind={unit['kind']}" in task
+        assert f"batch_index={unit['index']}" in task
+        assert f"frozen_diff_sha256={out['frozen_diff_sha256']}" in task
+        assert "<frozen_diff>" in task and "</frozen_diff>" in task
+        assert started["review_isolated"] is True
+        assert started["required_tools"] == ["read_file", "search_files"]
+
+
+def test_batched_all_units_pass_then_human_issues_plan_receipt(batched_host):
+    authority, _, store, lane_id, _, audit = batched_host
+    out = _drive(authority, lane_id)
+    assert out["global_unit_state"] == "spawned"
+    rec = authority.request(lane_id=lane_id, child_id=out["child_id"], scope="merge")
+    blob = json.dumps(rec, ensure_ascii=False)
+    assert "分批独立审查已全部 PASS" in blob
+    assert "非单一整候选 Reviewer PASS" in blob
+    assert "全局整合单元" in blob
+    approved, reason = human_decide(store, rec, authority)
+    assert reason == ""
+    row = load_receipts(audit / "verify_receipts.jsonl")[approved["verify_receipt_id"]]
+    assert row["evidence"].startswith(f"host-review:batched:{out['plan_id']}:")
+    assert row["reviewer"] == "glm/glm-5.3-flash"
+
+
+def test_batched_resume_reuses_pass_units_without_respawn(batched_host):
+    authority, runner, _, lane_id, *_ = batched_host
+    out = _drive(authority, lane_id)
+    before = runner.counter
+    again = authority.start_review(lane_id)
+    assert again["spawned"] == []
+    assert len(again["resumed_pass"]) == out["plan_units"] - 1
+    assert runner.counter == before
+    assert again["global_unit_state"] == "pass"
+
+
+def test_batched_missing_global_unit_blocks_issuance(batched_host):
+    """缺全局反例：批/对全 PASS 但全局整合单元缺失 → 拒绝签发。"""
+    authority, _, _, lane_id, *_ = batched_host
+    out = _drive(authority, lane_id)
+    gchild = out["global_unit_child_id"]
+    del authority._reviews[gchild]
+    authority._obligation_rows.pop(gchild, None)
+    with pytest.raises(HostVerifyError, match="review_global_unit_missing"):
+        authority.request(lane_id=lane_id, child_id=out["child_id"], scope="merge")
+
+
+def test_batched_global_material_tamper_blocks_issuance(batched_host):
+    authority, _, _, lane_id, *_ = batched_host
+    out = _drive(authority, lane_id)
+    gchild = out["global_unit_child_id"]
+    frozen = authority._reviews[gchild]
+    authority._reviews[gchild] = dataclasses.replace(frozen, batch_diff_sha256="0" * 64)
+    with pytest.raises(HostVerifyError, match="review_global_material_changed"):
+        authority.request(lane_id=lane_id, child_id=out["child_id"], scope="merge")
+
+
+def test_batched_missing_unit_blocks_issuance(batched_host):
+    authority, _, _, lane_id, *_ = batched_host
+    out = _drive(authority, lane_id)
+    victim = out["resumed_pass"][0]["child_id"]
+    del authority._reviews[victim]
+    authority._obligation_rows.pop(victim, None)
+    with pytest.raises(HostVerifyError, match="review_batch_unit_missing"):
+        authority.request(lane_id=lane_id, child_id=out["child_id"], scope="merge")
+
+
+def test_batched_unit_material_tamper_blocks_issuance(batched_host):
+    authority, _, _, lane_id, *_ = batched_host
+    out = _drive(authority, lane_id)
+    victim = out["resumed_pass"][0]["child_id"]
+    frozen = authority._reviews[victim]
+    authority._reviews[victim] = dataclasses.replace(frozen, batch_diff_sha256="0" * 64)
+    with pytest.raises(HostVerifyError, match="review_batch_material_changed"):
+        authority.request(lane_id=lane_id, child_id=out["child_id"], scope="merge")
+
+
+def test_batched_unit_identity_forgery_rejected(batched_host):
+    authority, runner, _, lane_id, *_ = batched_host
+    out = _drive(authority, lane_id)
+    runner.override = {"batch_index": 99}
+    with pytest.raises(HostVerifyError, match="review_batch_identity_invalid"):
+        authority.request(lane_id=lane_id, child_id=out["child_id"], scope="merge")
+
+
+def test_batched_single_unit_is_not_issuable(batched_host):
+    authority, _, _, lane_id, *_ = batched_host
+    out = _drive(authority, lane_id)
+    unit_child = out["resumed_pass"][0]["child_id"]
+    with pytest.raises(HostVerifyError, match="review_batch_unit_not_issuable"):
+        authority.request(lane_id=lane_id, child_id=unit_child, scope="merge")
+
+
+def test_batched_wrong_lane_rejected(batched_host):
+    authority, _, _, lane_id, *_ = batched_host
+    out = _drive(authority, lane_id)
+    with pytest.raises(HostVerifyError, match="review_lane_mismatch"):
+        authority.request(lane_id="lane-00000000", child_id=out["child_id"], scope="merge")
+
+
+def test_batched_revise_unit_blocks_and_cannot_be_respawned(batched_host):
+    authority, runner, _, lane_id, *_ = batched_host
+    out = _drive(authority, lane_id)
+    runner.verdict = "REVISE"
+    with pytest.raises(HostVerifyError):
+        authority.request(lane_id=lane_id, child_id=out["child_id"], scope="merge")
+    with pytest.raises(HostVerifyError, match="independent_review_verdict_requires_rereview"):
+        authority.start_review(lane_id)
+
+
+def test_batched_expired_plan_cannot_issue(batched_host):
+    authority, _, _, lane_id, *_ = batched_host
+    out = _drive(authority, lane_id)
+    frozen = authority._reviews[out["child_id"]]
+    authority._reviews[out["child_id"]] = dataclasses.replace(frozen, created=frozen.created - 3601)
+    with pytest.raises(HostVerifyError, match="review_not_host_owned_or_expired"):
+        authority.request(lane_id=lane_id, child_id=out["child_id"], scope="merge")
+
+
+def test_batched_expired_unit_redispatch_is_not_ambiguous(batched_host):
+    """过期替代去歧义：旧记录保留为证据，按代数解析不再永久 ambiguous。"""
+    authority, _, _, lane_id, *_ = batched_host
+    out = authority.start_review(lane_id)
+    first = out["spawned"][0]
+    frozen = authority._reviews[first["child_id"]]
+    authority._reviews[first["child_id"]] = dataclasses.replace(
+        frozen, created=frozen.created - 3601,
+    )
+    again = authority.start_review(lane_id)
+    replacement = [
+        u for u in again["spawned"]
+        if (u["kind"], u["index"]) == (first["kind"], first["index"])
+    ]
+    assert len(replacement) == 1
+    assert replacement[0]["child_id"] != first["child_id"]
+    assert again["plan_id"] == out["plan_id"]
+
+
+def test_batched_duplicate_plan_receipt_rejected(batched_host):
+    """已签发后不再新建审批卡（前置拒绝）；签发索引不受账本"末行胜出"覆盖影响。"""
+    authority, _, store, lane_id, _, _ = batched_host
+    out = _drive(authority, lane_id)
+    rec = authority.request(lane_id=lane_id, child_id=out["child_id"], scope="merge")
+    approved, reason = human_decide(store, rec, authority)
+    assert reason == "" and approved["verify_receipt_id"]
+    assert out["plan_id"] in authority._plan_receipts
+    with pytest.raises(HostVerifyError, match="review_plan_already_issued"):
+        authority.request(lane_id=lane_id, child_id=out["child_id"], scope="merge")
+
+
+def test_batched_two_cards_second_issue_rejected(batched_host):
+    """两张不同审批卡在签发前同时存在：第二张必须在签发临界区内被拒（TOCTOU 兜底）。"""
+    authority, _, store, lane_id, _, _ = batched_host
+    out = _drive(authority, lane_id)
+    first = authority.request(lane_id=lane_id, child_id=out["child_id"], scope="merge")
+    second = authority.request(
+        lane_id=lane_id, child_id=out["child_id"], scope="merge-second-card",
+    )
+    assert first["id"] != second["id"]
+    approved, reason = human_decide(store, first, authority)
+    assert reason == "" and approved["verify_receipt_id"]
+    assert human_decide(store, second, authority)[0] is None
+    _assert_settled_failed(store, second, "review_plan_already_issued")
+
+
+def _fresh_authority(repo, audit, runner):
+    return HostVerifyAuthority(
+        audit_dir=audit, repo_root=repo, runner=runner,
+        escalation_store=EscalationStore(audit / "escalation_requests.json"),
+        reviewer_models_raw="glm/glm-5.3-flash",
+    )
+
+
+def _unit_count(authority, lane_id):
+    _lane, _names, _diff, (_pid, _mode, _ceiling, units, _brief) = _plan_of(authority, lane_id)
+    return len(units)
+
+
+def test_batched_restart_cannot_issue_from_durable_rows(batched_host):
+    authority, runner, _, lane_id, repo, audit = batched_host
+    out = _drive(authority, lane_id)
+    fresh = _fresh_authority(repo, audit, runner)
+    with pytest.raises(HostVerifyError, match="review_not_host_owned_or_expired"):
+        fresh.request(lane_id=lane_id, child_id=out["child_id"], scope="merge")
+
+
+def test_batched_durable_revise_blocks_respawn_after_restart(batched_host):
+    authority, runner, _, lane_id, repo, audit = batched_host
+    out = authority.start_review(lane_id)
+    runner.verdict = "REVISE"
+    victim = out["spawned"][0]["child_id"]
+    assert authority._observe_obligation(
+        victim, authority._reviews[victim], "owner-session",
+    ) == "revise_or_fail"
+    fresh = _fresh_authority(repo, audit, runner)
+    with pytest.raises(HostVerifyError, match="independent_review_verdict_requires_rereview"):
+        fresh.start_review(lane_id)
+
+
+def test_batched_restart_reuses_durable_pass_only_with_real_terminal(batched_host):
+    """持久终态复用：重启后只有 runner 返回真实隔离终态才复用，否则重派。"""
+    authority, runner, _, lane_id, repo, audit = batched_host
+    out = _drive(authority, lane_id)
+    before = runner.counter
+    fresh = _fresh_authority(repo, audit, runner)
+    again = fresh.start_review(lane_id)
+    assert len(again["resumed_pass"]) == out["plan_units"] - 1
+    assert [u["kind"] for u in again["spawned"]] == ["global"]
+    assert again["global_unit_state"] == "spawned"
+    assert runner.counter == before + 1
+
+
+def test_batched_restart_without_real_terminal_respawns_units(batched_host):
+    authority, runner, _, lane_id, repo, audit = batched_host
+    _drive(authority, lane_id)
+    runner.independent = False
+    fresh = _fresh_authority(repo, audit, runner)
+    again = fresh.start_review(lane_id)
+    assert again["resumed_pass"] == []
+    assert len(again["spawned"]) == _BATCH_MAX_CONCURRENCY
+    assert len(again["pending"]) == _unit_count(fresh, lane_id) - _BATCH_MAX_CONCURRENCY
+    assert again["global_unit_state"] == "blocked_by_incomplete_units"
+
+
+def test_batched_stale_global_binding_is_redispatched_not_dead_end(batched_host):
+    """P1：单元重派会改变全局载荷；过期绑定的全局单元必须按新载荷重派，而不是永久拒绝。"""
+    authority, _, _, lane_id, *_ = batched_host
+    out = _drive(authority, lane_id)
+    stale_global = out["global_unit_child_id"]
+    victim = out["resumed_pass"][0]["child_id"]
+    frozen = authority._reviews[victim]
+    authority._reviews[victim] = dataclasses.replace(frozen, created=frozen.created - 3601)
+    redispatch = authority.start_review(lane_id)
+    assert redispatch["global_unit_state"] == "blocked_by_incomplete_units"
+    final = authority.start_review(lane_id)
+    assert final["global_unit_state"] == "spawned"
+    assert final["global_unit_child_id"] != stale_global
+    assert stale_global in authority._obligation_rows
+
+
+def test_batched_projection_reports_queryable_child_then_settled_plan(batched_host):
+    """P2-1：未结清时给出可查询的真实单元 child；整计划结清后不再 phantom in_flight。"""
+    authority, _, _, lane_id, *_ = batched_host
+    lane, _changed, _diff = authority._lane(lane_id, diff_limit=_BATCHED_FROZEN_DIFF_LIMIT)
+    key = (lane_id, str(lane["base_main_sha"]), str(lane["head_sha"]))
+    authority.start_review(lane_id)
+    pending = authority._obligation_projection(key, "owner-session")
+    assert pending["state"] == "in_flight"
+    assert not pending["child_id"].startswith("batched-review:")
+    assert pending["child_id"] in authority._reviews
+    out = _drive(authority, lane_id)
+    authority.request(lane_id=lane_id, child_id=out["child_id"], scope="merge")
+    settled = authority._obligation_projection(key, "owner-session")
+    assert settled["state"] == "pass"
+    assert settled["reason_code"] == "independent_review_pass_use_trusted_reuse"
+
+
+def test_obligation_ledger_dedupes_identical_rows(batched_host):
+    """P2-3：同一事实重复落盘不再让账本无界增长（末行胜出语义不变）。"""
+    authority, _, _, lane_id, *_ = batched_host
+    out = authority.start_review(lane_id)
+    child = out["spawned"][0]["child_id"]
+    frozen = authority._reviews[child]
+    path = authority._obligation_ledger_path()
+    before = len([row for row in path.read_text(encoding="utf-8").splitlines() if row.strip()])
+    for _ in range(5):
+        authority._record_obligation(child, frozen, state="in_flight")
+    after = len([row for row in path.read_text(encoding="utf-8").splitlines() if row.strip()])
+    assert after == before
+    assert authority._obligation_rows[child]["state"] == "in_flight"
+
+
+def test_obligation_ledger_concurrent_appends_stay_parseable(batched_host):
+    """P2-3：并发追加不得撕裂行——撕裂行会让账本永久 fail-closed 且无修复路径。"""
+    import threading
+
+    authority, _, _, lane_id, *_ = batched_host
+    path = authority._obligation_ledger_path()
+
+    def worker(tag: int) -> None:
+        for index in range(20):
+            authority._append_obligation({
+                "child_id": f"probe-{tag}-{index}", "state": "in_flight",
+                "note": "x" * 400,
+            })
+
+    threads = [threading.Thread(target=worker, args=(tag,)) for tag in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            json.loads(line)
+
+
+def test_plan_projection_reaches_large_candidate(batched_host):
+    """P2-4：>400K 候选的只读投影必须可达（不放松单单元 Reviewer 材料上限）。"""
+    authority, _, _, lane_id, *_ = batched_host
+    with pytest.raises(HostVerifyError, match="review_diff_too_large"):
+        authority._lane(lane_id)
+    lane = authority._lane_for_projection(lane_id)
+    assert str(lane["lane_id"]) == lane_id
+
+
+def test_batched_omitted_identity_field_is_retryable_not_blocking(batched_host):
+    """P2-5：仅缺身份回显字段属未结清（可重派），不得被当成 REVISE 永久阻断。"""
+    authority, runner, _, lane_id, *_ = batched_host
+    out = _drive(authority, lane_id)
+    runner.drop = {"batch_paths_sha256"}
+    with pytest.raises(HostVerifyError) as exc:
+        authority.request(lane_id=lane_id, child_id=out["child_id"], scope="merge")
+    assert "independent_review_verdict_requires_rereview" not in str(exc.value)
+    runner.drop = set()
+    again = authority.start_review(lane_id)
+    assert again["plan_id"] == out["plan_id"]
+
+
+def test_batched_revise_at_issuance_records_blocking_obligation(batched_host):
+    """P2-5：签发路径发现 REVISE 必须落阻断义务并给 R6 拒绝原因。"""
+    authority, runner, _, lane_id, *_ = batched_host
+    out = _drive(authority, lane_id)
+    runner.verdict = "REVISE"
+    with pytest.raises(HostVerifyError, match="independent_review_verdict_requires_rereview"):
+        authority.request(lane_id=lane_id, child_id=out["child_id"], scope="merge")
+    assert any(
+        str(row.get("plan_id") or "") == out["plan_id"]
+        and str(row.get("state") or "") == "revise_or_fail"
+        for row in authority._obligation_rows.values()
+    )
