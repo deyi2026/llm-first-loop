@@ -62,6 +62,18 @@ _LANE = re.compile(r"lane-[0-9a-f]{8}\Z")
 _REVIEW_TTL_S = 3600
 _READ_ONLY_TOOLS = ["read_file", "search_files"]
 
+# 正式分批独立审查的三种时钟必须分离，不得再用单一 TTL 混用：
+# 1) 执行窗口 _UNIT_EXECUTION_TTL_S —— 只约束「尚未取得真实终态」的单元。超时后该单元
+#    按代数重派即可恢复（可恢复），绝不连带作废已结清的兄弟单元，也不构成永久阻断义务。
+# 2) 证据时钟 —— 已完成 PASS 的有效性由精确身份绑定决定（candidate/tree/lane/base/head/
+#    owner/策略/模型/材料/真实 Host 终态/防篡改账本），身份不变即持久复用（含重启）。
+#    时间不是身份的一部分，故 PASS 证据不设时间上限；绝不因此接受自报 PASS——每次仍须
+#    由 runner 真实终态 + 逐字身份回显 + 字节复核重新证明。
+# 3) 审批窗口 _APPROVAL_TTL_S —— 审批请求自身的有效期，独立于证据。过期只要求重新申请
+#    （对同一证据重新 attest），不要求重做独立审查；签发仍须真实浏览器批准且一次性。
+_UNIT_EXECUTION_TTL_S = _REVIEW_TTL_S
+_APPROVAL_TTL_S = 3600
+
 # R6.1 独立审查义务状态。TTL 只表示记录/凭证的可用期限，不表示审查义务消失；
 # 进程内 _reviews 只是运行缓存，重启后以持久义务账本对账（R6.2）。
 _REVIEW_OBLIGATION_LEDGER = "review_obligations.jsonl"
@@ -95,7 +107,7 @@ _OBLIGATION_RECOVERY = {
     _OBLIGATION_UNKNOWN_AFTER_RESTART: "重启后审查义务未知：先按原 child_id 查真实终态（subagent_result）；无法证明则重开独立审查（merge_review_start action=start）。",
     _OBLIGATION_UNAVAILABLE: "原审查未取得终态：按既有授权换合规模型或重开独立审查（merge_review_start action=start）。",
     _OBLIGATION_PASS: "同一精确候选已有有效独立审查 PASS：走既有可信复用与签发入口（merge_review_start action=start → verify_receipt_request），不要用本地验证替代。",
-    _OBLIGATION_EXPIRED: "审查记录已过有效期：凭证不可用、义务不消失；重做独立审查（merge_review_start action=start）。",
+    _OBLIGATION_EXPIRED: "未完成单元已过执行窗口：该单元可按代数重派恢复（merge_review_start action=start），已结清单元的 PASS 证据不受影响。",
 }
 
 
@@ -197,6 +209,21 @@ def _plan_identity(plan: dict[str, Any] | None) -> dict[str, Any]:
         "batch_paths_sha256": str(plan.get("batch_paths_sha256") or ""),
         "batch_diff_sha256": str(plan.get("batch_diff_sha256") or ""),
         "full_diff_sha256": str(plan.get("full_diff_sha256") or ""),
+    }
+
+
+def _row_plan_identity(row: dict[str, Any]) -> dict[str, Any] | None:
+    """持久账本行携带的分批计划身份；非分批记录返回 None（保持既有非分批判据）。"""
+    if not str(row.get("plan_id") or ""):
+        return None
+    index = row.get("batch_index")
+    return {
+        "plan_id": str(row.get("plan_id") or ""),
+        "batch_kind": str(row.get("batch_kind") or ""),
+        "batch_index": index if type(index) is int else -1,
+        "batch_paths_sha256": str(row.get("batch_paths_sha256") or ""),
+        "batch_diff_sha256": str(row.get("batch_diff_sha256") or ""),
+        "full_diff_sha256": str(row.get("full_diff_sha256") or ""),
     }
 
 
@@ -707,8 +734,7 @@ class HostVerifyAuthority:
         with self._lock:
             children = [child for child, row in reversed(tuple(self._reviews.items()))
                         if not row.validation_digest and not row.plan_id and (row.lane_id, row.parent, row.base, row.head, row.branch,
-                            row.worktree, row.diff_sha256) == identity
-                        and time.monotonic() - row.created <= _REVIEW_TTL_S]
+                            row.worktree, row.diff_sha256) == identity]
         for child in children:
             try:
                 frozen, _ = self._attest(child, parent)
@@ -1070,11 +1096,10 @@ class HostVerifyAuthority:
             state = cached.get(child, "")
             if state not in _OBLIGATION_TERMINAL_STATES and probe:
                 state = self._observe_obligation(child, frozen, parent)
-            if state == _OBLIGATION_PASS and (time.monotonic() - frozen.created) > _REVIEW_TTL_S:
-                state = _OBLIGATION_EXPIRED
-            elif state not in _OBLIGATION_TERMINAL_STATES and state != _OBLIGATION_IN_FLIGHT:
-                # 进程内记录但读不到终态：未过期按仍在进行，过期按过期（都拒绝）。
-                live = (time.monotonic() - frozen.created) <= _REVIEW_TTL_S
+            if state != _OBLIGATION_PASS and state not in _OBLIGATION_TERMINAL_STATES and state != _OBLIGATION_IN_FLIGHT:
+                # 进程内记录但读不到终态：执行窗口内按仍在进行，超出按过期（都拒绝）。
+                # 已完成 PASS 不在此列——证据时钟不设时间上限，其有效性由精确身份绑定决定。
+                live = (time.monotonic() - frozen.created) <= _UNIT_EXECUTION_TTL_S
                 state = _OBLIGATION_IN_FLIGHT if live else _OBLIGATION_EXPIRED
             detail_child = child
             if (child.startswith("batched-review:")
@@ -1094,11 +1119,20 @@ class HostVerifyAuthority:
                     str(row.get("head") or "")) != key:
                 continue
             state = str(row.get("state") or "")
+            policy_ok = str(row.get("model") or "") in self._reviewer_models
             if state not in (_OBLIGATION_REVISE_OR_FAIL, _OBLIGATION_UNAVAILABLE) and probe:
-                refined = self._probe_obligation(child, key, parent)
+                refined = self._probe_obligation(
+                    child, key, parent, _row_plan_identity(row),
+                )
                 if refined in (_OBLIGATION_REVISE_OR_FAIL, _OBLIGATION_UNAVAILABLE):
                     state = refined
-            if state not in (_OBLIGATION_REVISE_OR_FAIL, _OBLIGATION_UNAVAILABLE):
+                elif refined == _OBLIGATION_PASS and policy_ok:
+                    # 重启后持久复用：只认真实 Host 终态 + 逐字身份回显 + 当前模型策略；
+                    # 磁盘上的 PASS 本身仍不是证明。
+                    state = _OBLIGATION_PASS
+            if state not in (
+                _OBLIGATION_REVISE_OR_FAIL, _OBLIGATION_UNAVAILABLE, _OBLIGATION_PASS,
+            ):
                 # 重启后没有进程内句柄：磁盘上的 PASS 不是证明，义务按未知处理。
                 state = _OBLIGATION_UNKNOWN_AFTER_RESTART
             found.append((state, {
@@ -1410,7 +1444,11 @@ class HostVerifyAuthority:
                 or str(row.get("batch_diff_sha256") or "") != material_sha256):
             return None
         elapsed = _elapsed_seconds(str(row.get("recorded_at") or ""))
-        if elapsed is None or elapsed > _REVIEW_TTL_S:
+        if elapsed is None:
+            # 时间戳不可解析或指向未来：无法证明记录顺序，fail-closed。
+            return None
+        if str(row.get("model") or "") not in self._reviewer_models:
+            # 策略变更：旧模型已不在运营者配置内，持久 PASS 不再可复用（fail-closed）。
             return None
         getter = getattr(self.runner, "review_terminal_current", None)
         if not callable(getter):
@@ -1555,7 +1593,7 @@ class HostVerifyAuthority:
         now = time.monotonic()
         with self._lock:
             plan_frozen = self._reviews.get(plan_child)
-            if plan_frozen is None or now - plan_frozen.created > _REVIEW_TTL_S:
+            if plan_frozen is None:
                 plan_frozen = _FrozenReview(
                     parent=parent, lane_id=lane_id, base=base, head=head,
                     branch=str(lane["branch"]), worktree=str(lane["worktree"]),
@@ -1594,10 +1632,12 @@ class HostVerifyAuthority:
                     raise HostVerifyError(
                         _OBLIGATION_DENIAL[_OBLIGATION_REVISE_OR_FAIL],
                     ) from None
-                if self._unit_running(child, parent, frozen.model):
+                if (self._unit_running(child, parent, frozen.model)
+                        and time.monotonic() - frozen.created <= _UNIT_EXECUTION_TTL_S):
                     running.append({"kind": unit.kind, "index": unit.index, "child_id": child})
                     active += 1
                 else:
+                    # 未完成单元过执行窗口后可恢复：按代数重派，不作废已结清兄弟单元。
                     needs.append((unit, generation))
                 continue
             reused.append({"kind": unit.kind, "index": unit.index, "child_id": child})
@@ -1671,7 +1711,8 @@ class HostVerifyAuthority:
                         raise HostVerifyError(
                             _OBLIGATION_DENIAL[_OBLIGATION_REVISE_OR_FAIL],
                         ) from None
-                    if self._unit_running(gchild, parent, gfrozen.model):
+                    if (self._unit_running(gchild, parent, gfrozen.model)
+                            and time.monotonic() - gfrozen.created <= _UNIT_EXECUTION_TTL_S):
                         global_state, global_child = "running", gchild
             if global_state == "needs_dispatch":
                 text = _global_brief_text(
@@ -1744,9 +1785,8 @@ class HostVerifyAuthority:
     def _attest_plan(self, plan_child: str, parent: str) -> tuple[_FrozenReview, str]:
         with self._lock:
             plan_frozen = self._reviews.get(plan_child)
-        if (plan_frozen is None or plan_frozen.parent != parent
-                or not plan_frozen.plan_id
-                or time.monotonic() - plan_frozen.created > _REVIEW_TTL_S):
+        if plan_frozen is None or plan_frozen.parent != parent or not plan_frozen.plan_id:
+            # 计划伪 child 只是容器、本身不是证据：其时效由下方逐单元真实终态复核承担。
             raise HostVerifyError("review_not_host_owned_or_expired")
         lane, changed, diff = self._lane(
             plan_frozen.lane_id, diff_limit=_BATCHED_FROZEN_DIFF_LIMIT,
@@ -1851,8 +1891,14 @@ class HostVerifyAuthority:
     def _attest(self, child_id: str, parent: str) -> tuple[_FrozenReview, str]:
         with self._lock:
             frozen = self._reviews.get(child_id)
-        if frozen is None or frozen.parent != parent or time.monotonic() - frozen.created > _REVIEW_TTL_S:
+        if frozen is None or frozen.parent != parent:
             raise HostVerifyError("review_not_host_owned_or_expired")
+        if frozen.validation_digest and time.monotonic() - frozen.created > _REVIEW_TTL_S:
+            # 本地验证不是独立审查证据，其时效边界不在三时钟分离范围内，保持不变。
+            raise HostVerifyError("review_not_host_owned_or_expired")
+        if not frozen.validation_digest and frozen.model not in self._reviewer_models:
+            # 策略变更：运营者配置已不接受该模型，既有独立审查证据不再可复用（fail-closed）。
+            raise HostVerifyError("review_model_policy_changed")
         if frozen.validation_digest:
             # R6.1：本地验证凭证的证明不得与任何未解决的独立审查义务并存。
             state, _detail = self._independent_review_obligation(
@@ -1955,14 +2001,21 @@ class HostVerifyAuthority:
             basis = f"独立只读 merge Reviewer（模型 {frozen.model}）已 PASS；"
         # The Web approval card shows only command and justification text: name
         # the reviewer model the human is actually being asked to rely on, and
-        # when this review stops being issuable. The deadline is display only:
-        # _attest keeps deciding on its own monotonic clock and is unchanged.
+        # when this approval request stops being issuable. The approval window is
+        # independent of the review evidence: an expired approval only requires a
+        # new request against the same still-valid evidence, never a re-review.
+        approval_created = system_local_now()
+        approval_expires = (
+            approval_created + timedelta(seconds=_APPROVAL_TTL_S)
+        ).isoformat(timespec="seconds")
         return self.escalation_store.create(
             tool_name="verify_receipt_issue", command=command,
             justification=(
                 basis
                 + "请求浏览器人工批准 Host 签发验证凭证，不授予审计账本通用写权限。"
-                f"审查有效期至 {frozen.expires_at}，过期后批准也无法签发，需重做审查。"
+                f"本审批请求有效期至 {approval_expires}（独立于审查证据）；过期后批准会失败，"
+                "但只需重新申请（verify_receipt_request），无需重做独立审查——"
+                "已完成 PASS 证据在精确身份不变时持久有效。"
             ),
             session_id=parent, kind="verify_receipt",
             extra={
@@ -1971,6 +2024,8 @@ class HostVerifyAuthority:
                 "host_review_sha256": digest, "host_scope": scope,
                 "host_reviewer_model": frozen.model,
                 "host_review_expires_at": frozen.expires_at,
+                "host_approval_created_at": approval_created.isoformat(timespec="seconds"),
+                "host_approval_expires_at": approval_expires,
                 "host_plan_id": frozen.plan_id, "host_plan_mode": frozen.plan_mode,
             },
         )
@@ -1997,6 +2052,12 @@ class HostVerifyAuthority:
             raise HostVerifyError("verify_request_binding_mismatch")
         if frozen.validation_digest and frozen_request.get("host_scope") != "local_merge":
             raise HostVerifyError("local_validation_scope_required")
+        approval_created = str(frozen_request.get("host_approval_created_at") or "")
+        approval_elapsed = _elapsed_seconds(approval_created)
+        if approval_elapsed is None or approval_elapsed > _APPROVAL_TTL_S:
+            # 审批窗口独立于审查证据：过期只要求重新申请（对同一证据重新 attest），
+            # 不要求重做独立审查。缺失/不可解析/未来时间戳一律 fail-closed。
+            raise HostVerifyError("verify_approval_request_expired")
         # "是否已签发"判据与凭证写入必须在同一临界区内：否则两张同 plan_id 的审批卡
         # 并发处理时都会通过检查并各自签发（TOCTOU）。
         with self._issue_lock:
@@ -2106,8 +2167,9 @@ class MergeReviewStartTool:
             + f"child_id={out['child_id']} model={out['model']} "
             "（read_file/search_files 只读；无 shell；需真实终态 PASS；"
             "REVISE 时每条 P0/P1 的位置与依据在该子代理结论 JSON 的 findings 数组里）"
-            f"；审查冻结记录有效期至 {out['review_expires_at']}（自发起起 60 分钟），"
-            "须在此前完成 verify_receipt_request 与人工批准；过期后只能重做本审查",
+            "；已完成 PASS 证据在精确身份不变时持久有效（含重启），不因自发起 TTL 重跑；"
+            "未完成单元过执行窗口后按代数重派即可恢复；"
+            "审批请求有效期独立于证据，过期只需重新申请、无需重做审查",
             True,
         )
 
@@ -2138,15 +2200,16 @@ class VerifyReceiptRequestTool:
         except (HostVerifyError, OSError, ValueError) as exc:
             return _result(self.name, f"[拒绝] {exc}", False)
         managed = self.authority.escalation_store.register_managed_wait(str(rec["id"]))
-        expires = str((rec.get("host_request") or {}).get("host_review_expires_at") or "")
+        expires = str((rec.get("host_request") or {}).get("host_approval_expires_at") or "")
         return _result(
             self.name,
             f"[待人工审批] request_id={rec['id']}；请在已登录 LFL Web 审批。"
             "批准后 escalation_wait 返回 verify_ref；不要用 host-grant 写 audit。"
             + ("已登记原 Goal 的审批接续。" if managed else "")
             + (
-                f"审查有效期至 {expires}，请提醒人工在此前批准；过期后批准会签发失败"
-                "（申请转终态 failed），需重做 merge_review_start 后重新申请。"
+                f"审批请求有效期至 {expires}，请提醒人工在此前批准；过期后批准会签发失败"
+                "（申请转终态 failed），但只需重新调用 verify_receipt_request 申请，"
+                "无需重做 merge_review_start——已完成 PASS 证据在精确身份不变时持久有效。"
                 if expires else ""
             ),
             True,
