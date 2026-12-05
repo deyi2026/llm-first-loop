@@ -87,6 +87,13 @@ _OBLIGATION_UNKNOWN_AFTER_RESTART = "unknown_after_restart"
 _OBLIGATION_TERMINAL_STATES = (
     _OBLIGATION_PASS, _OBLIGATION_REVISE_OR_FAIL, _OBLIGATION_UNAVAILABLE,
 )
+# 结构化执行失败：runner 终态证明「该单元未取得任何审查结论」。与 Reviewer 真实
+# 结论（verdict / 身份矛盾）严格区分——后者永久阻断，前者可按代数重派恢复。
+# 判据只取 runner 的结构化字段（outcome/state），绝不解析 final_answer 文本：
+# 模型输出字符串不是可重试判据。
+_EXECUTION_FAILURE_OUTCOMES = frozenset({
+    "failed", "cancelled", "canceled", "refused", "truncated",
+})
 # 最严格优先：阻断性结论与未知义务绝不被更新的记录覆盖；过期记录不会变成 PASS。
 _OBLIGATION_PRECEDENCE = (
     _OBLIGATION_REVISE_OR_FAIL, _OBLIGATION_IN_FLIGHT,
@@ -917,10 +924,10 @@ class HostVerifyAuthority:
             self._note_plan_receipt(row)
         return True
 
-    def _record_obligation(
+    def _obligation_row(
         self, child: str, frozen: _FrozenReview, *, state: str,
         receipt_ref: str = "", detail: str = "",
-    ) -> None:
+    ) -> dict[str, Any]:
         row: dict[str, Any] = {
             "child_id": child, "lane_id": frozen.lane_id, "base": frozen.base,
             "head": frozen.head, "branch": frozen.branch, "worktree": frozen.worktree,
@@ -940,6 +947,15 @@ class HostVerifyAuthority:
                 "full_diff_sha256": frozen.full_diff_sha256,
                 "generation": frozen.generation,
             })
+        return row
+
+    def _record_obligation(
+        self, child: str, frozen: _FrozenReview, *, state: str,
+        receipt_ref: str = "", detail: str = "",
+    ) -> None:
+        row = self._obligation_row(
+            child, frozen, state=state, receipt_ref=receipt_ref, detail=detail,
+        )
         with self._lock:
             previous = self._obligation_rows.get(child)
         if (
@@ -962,6 +978,60 @@ class HostVerifyAuthority:
             # in_flight（且计划伪 child 不可查询），R6 投影与恢复指引失真。
             with self._lock:
                 self._obligation_states[child] = state
+
+    def _structured_execution_failure(self, child: str, parent: str) -> str:
+        """可信结构化事实：该 child 是否「未取得审查结论」而结束。
+
+        只读 runner 的结构化终态字段（outcome/state），绝不解析 final_answer：
+        模型输出字符串不是可重试判据。仍在运行、已完成、事实未知一律返回 ""，
+        调用方据此不得降级任何既有阻断。
+        """
+        query = getattr(self.runner, "result_current", None)
+        if not callable(query):
+            return ""
+        try:
+            reply = query(child, wait_seconds=0)
+        except (OSError, RuntimeError, ValueError):
+            return ""
+        if not isinstance(reply, tuple) or len(reply) != 3 or not isinstance(reply[2], dict):
+            return ""
+        ok, state = bool(reply[0]), reply[2]
+        if not ok or str(state.get("parent_id") or "") != parent:
+            return ""
+        if state.get("local_active") is True:
+            return ""
+        result = state.get("result")
+        outcome = str(getattr(result, "outcome", "") or state.get("state") or "").strip()
+        return outcome if outcome in _EXECUTION_FAILURE_OUTCOMES else ""
+
+    def _reclassify_execution_failure(
+        self, child: str, row: dict, parent: str,
+    ) -> str:
+        """按真实终态复核既有 revise_or_fail 行（append-only，不改不删旧行）。
+
+        仅当可信结构化证据证明「未取得结论」时追加一条 unavailable 新行；事实未知、
+        写失败或仍是真实结论时一律保持 revise_or_fail（fail-closed）。本路径永不
+        产出 PASS，也不派发任何 Reviewer；同一 child 至多追加一次（幂等）。
+        """
+        current = str(row.get("state") or "")
+        if current != _OBLIGATION_REVISE_OR_FAIL:
+            return current
+        outcome = self._structured_execution_failure(child, parent)
+        if not outcome:
+            return _OBLIGATION_REVISE_OR_FAIL
+        new_row = dict(row)
+        new_row.update({
+            "state": _OBLIGATION_UNAVAILABLE,
+            "detail": "reclassified_structured_execution_failure",
+            "reclassified_from": _OBLIGATION_REVISE_OR_FAIL,
+            "structured_outcome": outcome,
+            "recorded_at": system_local_now().isoformat(timespec="seconds"),
+        })
+        if not self._append_obligation(new_row):
+            return _OBLIGATION_REVISE_OR_FAIL
+        with self._lock:
+            self._obligation_states[child] = _OBLIGATION_UNAVAILABLE
+        return _OBLIGATION_UNAVAILABLE
 
     def _probe_obligation(
         self, child: str, identity: tuple[str, str, str], parent: str,
@@ -986,9 +1056,14 @@ class HostVerifyAuthority:
                         # durable 事实只能收紧拒绝，绝不构成 PASS 证明。
                         result = state.get("result")
                         durable_answer = str(getattr(result, "final_answer", "") or "")
-                        if result is None and str(state.get("state") or "") in (
-                            "failed", "cancelled", "canceled",
-                        ):
+                        outcome = str(
+                            getattr(result, "outcome", "") or state.get("state") or ""
+                        ).strip()
+                        if outcome in _EXECUTION_FAILURE_OUTCOMES:
+                            # 结构化执行失败（含「带失败串的 result」）：未取得任何审查
+                            # 结论 → 可恢复（UNAVAILABLE）。绝不把 runner 的失败文本当作
+                            # Reviewer 结论去分类；真实 verdict / 身份矛盾仍走下方逐字
+                            # 分类并永久阻断。
                             return _OBLIGATION_UNAVAILABLE
         getter = getattr(self.runner, "review_terminal_current", None)
         terminal = None
@@ -1094,6 +1169,11 @@ class HostVerifyAuthority:
         found: list[tuple[str, dict]] = []
         for child, frozen in records:
             state = cached.get(child, "")
+            if state == _OBLIGATION_REVISE_OR_FAIL and probe:
+                # 错分复核（同 durable 分支）：只认可信结构化执行失败证据。
+                state = self._reclassify_execution_failure(
+                    child, self._obligation_row(child, frozen, state=state), parent,
+                )
             if state not in _OBLIGATION_TERMINAL_STATES and probe:
                 state = self._observe_obligation(child, frozen, parent)
             if state != _OBLIGATION_PASS and state not in _OBLIGATION_TERMINAL_STATES and state != _OBLIGATION_IN_FLIGHT:
@@ -1120,6 +1200,9 @@ class HostVerifyAuthority:
                 continue
             state = str(row.get("state") or "")
             policy_ok = str(row.get("model") or "") in self._reviewer_models
+            if state == _OBLIGATION_REVISE_OR_FAIL and probe:
+                # 错分复核：只在可信结构化证据证明「未取得结论」时降为 unavailable。
+                state = self._reclassify_execution_failure(child, row, parent)
             if state not in (_OBLIGATION_REVISE_OR_FAIL, _OBLIGATION_UNAVAILABLE) and probe:
                 refined = self._probe_obligation(
                     child, key, parent, _row_plan_identity(row),
@@ -1490,18 +1573,28 @@ class HostVerifyAuthority:
             self._reviews[child] = frozen
         return frozen
 
-    def _plan_blocked_by_verdict(self, plan_id: str) -> bool:
-        """同一计划身份下任何 REVISE/FAIL 记录都不得被重新派发洗白。"""
+    def _plan_blocked_by_verdict(self, plan_id: str, parent: str = "") -> bool:
+        """同一计划身份下任何 REVISE/FAIL 记录都不得被重新派发洗白。
+
+        既有错分（把结构化执行失败记成 revise_or_fail）按真实终态复核：只有可信结构化
+        证据证明「未取得结论」才追加 unavailable 新行并解除该行阻断；旧行原样保留为
+        证据，真实结论与未知事实一律继续阻断。
+        """
         with self._lock:
-            rows = list(self._obligation_rows.values())
-            states = dict(self._obligation_states)
+            rows = list(self._obligation_rows.items())
             records = [(child, row.plan_id) for child, row in self._reviews.items()]
-        if any(
-            str(row.get("plan_id") or "") == plan_id
-            and str(row.get("state") or "") == _OBLIGATION_REVISE_OR_FAIL
-            for row in rows
-        ):
+        for child, row in rows:
+            if str(row.get("plan_id") or "") != plan_id:
+                continue
+            if str(row.get("state") or "") != _OBLIGATION_REVISE_OR_FAIL:
+                continue
+            if parent and self._reclassify_execution_failure(
+                child, row, parent,
+            ) == _OBLIGATION_UNAVAILABLE:
+                continue
             return True
+        with self._lock:
+            states = dict(self._obligation_states)
         return any(
             plan == plan_id and states.get(child) == _OBLIGATION_REVISE_OR_FAIL
             for child, plan in records
@@ -1588,7 +1681,7 @@ class HostVerifyAuthority:
         if not self._reviewer_models:
             raise HostVerifyError(self._reviewer_models_reason)
         requested_model = self._reviewer_models[0]
-        if self._plan_blocked_by_verdict(plan_id):
+        if self._plan_blocked_by_verdict(plan_id, parent):
             raise HostVerifyError(_OBLIGATION_DENIAL[_OBLIGATION_REVISE_OR_FAIL])
         now = time.monotonic()
         with self._lock:

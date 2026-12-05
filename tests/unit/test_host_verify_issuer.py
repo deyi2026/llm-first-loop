@@ -2160,3 +2160,259 @@ def test_scale51_restart_redispatches_only_unfinished_unit(scale51_host):
     assert redispatched[0]["child_id"] != victim
     assert again["global_unit_state"] == "blocked_by_incomplete_units"
     assert runner.counter == before + 1
+
+
+# ---------------------------------------------------------------------------
+# B35：结构化执行失败 ≠ Reviewer 结论。真实 failed/no-verdict 必须 UNAVAILABLE
+# （可按代数重派），真实 REVISE / 身份矛盾 / 未知事实仍然 fail-closed。
+# ---------------------------------------------------------------------------
+
+
+class _FailedChildResult:
+    """runner 结构化终态：执行失败且带失败串（batch1 的真实形态）。"""
+
+    outcome = "failed"
+    final_answer = (
+        "[状态: failure] 子代理上下文预检: 模型输入接近实际窗口，但当前子代理没有"
+        "可调用的 search_archive 或持久 ArchiveStore；已保留完整会话，拒绝静默截断"
+    )
+
+
+def _structured_state(child, *, outcome="failed", result=None, local_active=False):
+    return (
+        True, "ok",
+        {
+            "child_id": child, "parent_id": "owner-session", "state": outcome,
+            "local_active": local_active, "result": result,
+        },
+    )
+
+
+def _identity_of(authority, lane_id):
+    lane = LaneStore(authority.audit_dir).get(lane_id)
+    return (lane_id, str(lane["base_main_sha"]), str(lane["head_sha"]))
+
+
+def test_structured_execution_failure_is_unavailable_not_revise_or_fail(
+    batched_host, monkeypatch,
+):
+    from llm_loop.introspection.host_verify_issuer import _OBLIGATION_UNAVAILABLE
+
+    authority, runner, _store, lane_id, *_ = batched_host
+    monkeypatch.setattr(
+        runner, "result_current",
+        lambda child, wait_seconds=0: _structured_state(
+            child, outcome="failed", result=_FailedChildResult(),
+        ),
+        raising=False,
+    )
+    monkeypatch.setattr(runner, "review_terminal_current", lambda *_a: None)
+    state = authority._probe_obligation(
+        "subagent-failed-unit", _identity_of(authority, lane_id), "owner-session", None,
+    )
+    assert state == _OBLIGATION_UNAVAILABLE
+
+
+def test_completed_child_with_unparsable_answer_still_blocks(batched_host, monkeypatch):
+    from llm_loop.introspection.host_verify_issuer import _OBLIGATION_REVISE_OR_FAIL
+
+    authority, runner, _store, lane_id, *_ = batched_host
+    monkeypatch.setattr(
+        runner, "result_current",
+        lambda child, wait_seconds=0: _structured_state(child, outcome="completed"),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        runner, "review_terminal_current",
+        lambda *_a: {"review_isolated": True, "final_answer": "I refuse to answer."},
+    )
+    state = authority._probe_obligation(
+        "subagent-prose-unit", _identity_of(authority, lane_id), "owner-session", None,
+    )
+    assert state == _OBLIGATION_REVISE_OR_FAIL
+
+
+def test_real_revise_verdict_still_blocks(batched_host, monkeypatch):
+    from llm_loop.introspection.host_verify_issuer import _OBLIGATION_REVISE_OR_FAIL
+
+    authority, runner, _store, lane_id, *_ = batched_host
+    lane_id_, base, head = _identity_of(authority, lane_id)
+    payload = {
+        "gate": "merge", "verdict": "REVISE", "p0": 1, "p1": 0,
+        "lane_id": lane_id_, "base_sha": base, "head_sha": head,
+        "findings": [_finding("P0")],
+    }
+    monkeypatch.setattr(
+        runner, "review_terminal_current",
+        lambda *_a: {"review_isolated": True, "final_answer": json.dumps(payload)},
+    )
+    state = authority._probe_obligation(
+        "subagent-revise-unit", (lane_id_, base, head), "owner-session", None,
+    )
+    assert state == _OBLIGATION_REVISE_OR_FAIL
+
+
+def test_identity_contradiction_still_blocks(batched_host, monkeypatch):
+    from llm_loop.introspection.host_verify_issuer import _OBLIGATION_REVISE_OR_FAIL
+
+    authority, runner, _store, lane_id, *_ = batched_host
+    lane_id_, base, head = _identity_of(authority, lane_id)
+    payload = {
+        "gate": "merge", "verdict": "PASS", "p0": 0, "p1": 0,
+        "lane_id": lane_id_, "base_sha": base, "head_sha": "c" * 40,
+    }
+    monkeypatch.setattr(
+        runner, "review_terminal_current",
+        lambda *_a: {"review_isolated": True, "final_answer": json.dumps(payload)},
+    )
+    state = authority._probe_obligation(
+        "subagent-contradiction-unit", (lane_id_, base, head), "owner-session", None,
+    )
+    assert state == _OBLIGATION_REVISE_OR_FAIL
+
+
+def _seed_wrong_revise_row(authority, lane_id, child="subagent-wrong-unit"):
+    """落一条「把结构化执行失败错记成 revise_or_fail」的既有账本行。"""
+    from llm_loop.introspection.host_verify_issuer import _OBLIGATION_REVISE_OR_FAIL
+
+    lane_id_, base, head = _identity_of(authority, lane_id)
+    row = {
+        "child_id": child, "lane_id": lane_id_, "base": base, "head": head,
+        "branch": "fix/host-verify-batched", "worktree": str(lane_id),
+        "parent": "owner-session", "model": "glm/glm-5.3-flash",
+        "diff_sha256": "0" * 64, "expires_at": "2026-12-06T00:00:00",
+        "reused_from": "", "state": _OBLIGATION_REVISE_OR_FAIL,
+        "receipt_ref": "", "detail": "",
+        "recorded_at": "2026-12-06T00:00:00",
+        "plan_id": "p" * 64, "plan_mode": "batched", "batch_kind": "batch",
+        "batch_index": 1, "batch_paths_sha256": "1" * 64,
+        "batch_diff_sha256": "2" * 64, "full_diff_sha256": "3" * 64,
+        "generation": 0,
+    }
+    assert authority._append_obligation(row) is True
+    return row
+
+
+def test_wrong_revise_row_is_reclassified_append_only_and_unblocks_plan(
+    batched_host, monkeypatch,
+):
+    from llm_loop.introspection.host_verify_issuer import (
+        _OBLIGATION_REVISE_OR_FAIL, _OBLIGATION_UNAVAILABLE,
+    )
+
+    authority, runner, _store, lane_id, _repo, audit = batched_host
+    _seed_wrong_revise_row(authority, lane_id)
+    ledger = audit / "review_obligations.jsonl"
+    before_lines = ledger.read_text(encoding="utf-8").splitlines()
+    monkeypatch.setattr(
+        runner, "result_current",
+        lambda child, wait_seconds=0: _structured_state(
+            child, outcome="failed", result=_FailedChildResult(),
+        ),
+        raising=False,
+    )
+    blocked = authority._plan_blocked_by_verdict("p" * 64, "owner-session")
+    assert blocked is False
+    after_lines = ledger.read_text(encoding="utf-8").splitlines()
+    # append-only：旧错分行逐字保留，只追加一条新行。
+    assert after_lines[: len(before_lines)] == before_lines
+    assert len(after_lines) == len(before_lines) + 1
+    newest = json.loads(after_lines[-1])
+    assert newest["state"] == _OBLIGATION_UNAVAILABLE
+    assert newest["reclassified_from"] == _OBLIGATION_REVISE_OR_FAIL
+    assert newest["structured_outcome"] == "failed"
+    assert newest["child_id"] == "subagent-wrong-unit"
+
+
+def test_unknown_facts_never_downgrade_a_recorded_verdict(batched_host, monkeypatch):
+    authority, runner, _store, lane_id, _repo, audit = batched_host
+    _seed_wrong_revise_row(authority, lane_id)
+    ledger = audit / "review_obligations.jsonl"
+    before = ledger.read_text(encoding="utf-8").splitlines()
+    monkeypatch.setattr(
+        runner, "result_current",
+        lambda *_a, **_k: (False, "child handle 不存在", {}), raising=False,
+    )
+    assert authority._plan_blocked_by_verdict("p" * 64, "owner-session") is True
+    assert ledger.read_text(encoding="utf-8").splitlines() == before
+
+
+def test_reclassification_is_idempotent_and_never_spawns_a_reviewer(
+    batched_host, monkeypatch,
+):
+    authority, runner, _store, lane_id, _repo, audit = batched_host
+    _seed_wrong_revise_row(authority, lane_id)
+    ledger = audit / "review_obligations.jsonl"
+    monkeypatch.setattr(
+        runner, "result_current",
+        lambda child, wait_seconds=0: _structured_state(
+            child, outcome="failed", result=_FailedChildResult(),
+        ),
+        raising=False,
+    )
+    for _ in range(4):
+        assert authority._plan_blocked_by_verdict("p" * 64, "owner-session") is False
+    lines = ledger.read_text(encoding="utf-8").splitlines()
+    reclassified = [json.loads(x) for x in lines if "reclassified_from" in x]
+    assert len(reclassified) == 1
+    assert runner.counter == 0 and runner.tasks == {}
+
+
+def test_recovery_survives_restart_from_durable_ledger(batched_host, monkeypatch):
+    from llm_loop.introspection.host_verify_issuer import _OBLIGATION_UNAVAILABLE
+
+    authority, runner, escalation, lane_id, repo, audit = batched_host
+    _seed_wrong_revise_row(authority, lane_id)
+    monkeypatch.setattr(
+        runner, "result_current",
+        lambda child, wait_seconds=0: _structured_state(
+            child, outcome="failed", result=_FailedChildResult(),
+        ),
+        raising=False,
+    )
+    # 重启后的新 Host：进程内 _reviews 为空，只能凭持久账本 + runner 真实终态对账。
+    restarted = HostVerifyAuthority(
+        audit_dir=audit, repo_root=repo, runner=runner, escalation_store=escalation,
+        reviewer_models_raw="glm/glm-5.3-flash",
+    )
+    assert restarted._reviews == {}
+    state, _detail = restarted._independent_review_obligation(
+        _identity_of(authority, lane_id), "owner-session",
+    )
+    assert state == _OBLIGATION_UNAVAILABLE
+
+
+def test_recovered_unit_respawns_without_touching_sibling_pass_units(
+    batched_host, monkeypatch,
+):
+    """同 plan 已结清兄弟单元的 PASS 持久复用：只重派被复核恢复的那一个单元。"""
+    from llm_loop.introspection.host_verify_issuer import _OBLIGATION_REVISE_OR_FAIL
+
+    authority, runner, _store, lane_id, *_ = batched_host
+    out = _drive(authority, lane_id)
+    passed = {unit["child_id"] for unit in out["resumed_pass"]}
+    assert len(passed) >= 2
+    victim = sorted(passed)[0]
+    frozen = authority._reviews[victim]
+    # 模拟旧缺陷：把一个「结构化执行失败」的单元错记成 revise_or_fail。
+    authority._record_obligation(victim, frozen, state=_OBLIGATION_REVISE_OR_FAIL)
+    with authority._lock:
+        authority._obligation_states[victim] = _OBLIGATION_REVISE_OR_FAIL
+    original_terminal = runner.review_terminal_current
+    monkeypatch.setattr(
+        runner, "review_terminal_current",
+        lambda child, parent: None if child == victim else original_terminal(child, parent),
+    )
+    monkeypatch.setattr(
+        runner, "result_current",
+        lambda child, wait_seconds=0: (
+            _structured_state(child, outcome="failed", result=_FailedChildResult())
+            if child == victim else (False, "child handle 不存在", {})
+        ),
+        raising=False,
+    )
+    recovered = authority.start_review(lane_id)
+    assert {unit["child_id"] for unit in recovered["resumed_pass"]} == passed - {victim}
+    assert len(recovered["spawned"]) == 1
+    assert recovered["spawned"][0]["child_id"] not in passed
+    assert recovered["global_unit_state"] == "blocked_by_incomplete_units"
