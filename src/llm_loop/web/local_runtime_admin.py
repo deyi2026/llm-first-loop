@@ -211,7 +211,10 @@ def fetch_status(engine: Any) -> dict[str, Any]:
 def _model_defaults(cfg: dict) -> dict[str, Any]:
     return {
         "context": cfg.get("ctx") or 65536,
-        "max_tokens": 16000,
+        # L02.1/L02.3（V12-D15）：不写未经核验的 max_tokens 缺省——同步进注册表后它会被
+        # 标成 model 级显式预算（providers.client_params → max_tokens_source=model）并被
+        # client 按 explicit 硬发，使未核验能力成为普通任务硬边界。缺省无显式值时由请求层
+        # 按协议/物理窗口/保守未知能力解析；运维已写的显式值由 sync 的 merged 既有优先保留。
         "cost_tier": "free",
         "wire_protocol": "openai",
         "send_tool_choice": True,

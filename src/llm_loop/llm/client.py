@@ -56,7 +56,17 @@ from llm_loop.llm.errors import (
     LLMStreamInterruptedError,
     LLMStreamProviderError,
     LLMTimeoutError,
-    is_glm_busy_http_rejection,
+    is_explicitly_permanent_error,
+    is_recoverable_overload_http_rejection,
+)
+from llm_loop.llm.output_budget import (  # L02.1 单次输出预算解析与来源标注
+    SOURCE_CLIENT_EXPLICIT,
+    SOURCE_GLOBAL_DEFAULT,
+    OutputBudget,
+    OutputBudgetRequest,
+    estimate_input_tokens,
+    output_budget_field_required,
+    resolve_output_budget,
 )
 from llm_loop.llm.schemas import ToolCallDeltaAggregator
 
@@ -197,6 +207,254 @@ _HTTP_OVERLOAD_BACKOFF_BASE_S = 1.0    # 退避: 1s → 2s（+jitter ≤0.5s）
 _HTTP_OVERLOAD_BACKOFF_MAX_S = 10.0
 _HTTP_OVERLOAD_RETRY_POLL_S = 0.25     # 退避轮询粒度（可中断/可截止）
 
+# V12-P0-529-D3: 过载有界重试策略的单一真值源——_stream_openai 与 anthropic /
+# google 协议路径共用同一裁决、同一等待、同一取消权威与同一总截止；协议路径不得
+# 各自实现或叠加第二层重试。判定谓词见 errors.is_recoverable_overload_http_rejection。
+# 耗尽事实（overload_exhausted/attempts/abort_reason）只标注在真实拒绝上，供 engine
+# 侧可恢复交接（B 批账本）消费；engine 不得从 HTTP 状态自行推断。
+_NON_EXHAUSTED_OVERLOAD_ABORTS = ("cancelled", "output_seen", "not_overload")
+
+# V12-D-05（D20）：拒绝形态显式区分（engine 侧按 kind 分别设闸，不从 HTTP 状态推断）。
+_REJECTION_KIND_HTTP_OVERLOAD = "http_overload"
+_REJECTION_KIND_STREAM_ERROR_ZERO_DELIVERED = "stream_error_zero_delivered"
+# 零已投递流内错误的可恢复 abort_reason（其余一律不可恢复）。
+_STREAM_ERROR_ABORT_RETRIES_EXHAUSTED = "stream_error_retries_exhausted"
+_STREAM_ERROR_ABORT_NO_BOUNDED_RETRY = "stream_error_no_bounded_retry"
+
+
+@dataclass(frozen=True)
+class _OverloadRetryPlan:
+    """单次整响应级过载拒绝的重试裁决（纯事实，无副作用）."""
+
+    retry: bool
+    wait_s: float
+    next_retries: int
+    retry_max: int
+    abort_reason: str
+
+
+def _overload_retry_plan(
+    exc: BaseException,
+    *,
+    retries_used: int,
+    retry_max: int,
+    attempt: int,
+    attempt_cap: int,
+    deadline: float,
+    now: float,
+    output_seen: bool,
+    cancelled: bool,
+) -> _OverloadRetryPlan:
+    """整响应级过载拒绝是否原地重试，以及等待秒数（所有协议路径共用）.
+
+    顺序即优先级：非过载 → 取消 → 输出已产生 → 畸形 Retry-After → 预算耗尽 →
+    总尝试上限 → 等待越过上限。任一不确定一律不重试（fail-closed），并如实保留
+    真实拒绝与既有执行进度。
+    """
+    if not is_recoverable_overload_http_rejection(exc):
+        return _OverloadRetryPlan(False, 0.0, retries_used, retry_max, "not_overload")
+    if cancelled:
+        return _OverloadRetryPlan(False, 0.0, retries_used, retry_max, "cancelled")
+    if output_seen:
+        return _OverloadRetryPlan(False, 0.0, retries_used, retry_max, "output_seen")
+    retry_after = getattr(exc, "retry_after_seconds", None)
+    if retry_after is not None and not (
+        isinstance(retry_after, (int, float))
+        and math.isfinite(float(retry_after))
+        and retry_after >= 0
+    ):
+        # 畸形 Retry-After（inf/nan/负）不可作为等待依据：fail-closed 放弃重试。
+        return _OverloadRetryPlan(
+            False, 0.0, retries_used, retry_max, "malformed_retry_after"
+        )
+    if retries_used >= retry_max:
+        return _OverloadRetryPlan(False, 0.0, retries_used, retry_max, "exhausted")
+    if attempt >= attempt_cap:
+        return _OverloadRetryPlan(False, 0.0, retries_used, retry_max, "attempt_cap")
+    next_retries = retries_used + 1
+    backoff_s = min(
+        _HTTP_OVERLOAD_BACKOFF_BASE_S * (2 ** (next_retries - 1)),
+        _HTTP_OVERLOAD_BACKOFF_MAX_S,
+    ) + random.uniform(0.0, 0.5)
+    retry_after_wait = (
+        float(retry_after) if retry_after is not None and retry_after > 0 else 0.0
+    )
+    if retry_after_wait > backoff_s:
+        # 服务端显式等待窗口优先：宁可多等，不早发。
+        backoff_s = retry_after_wait
+    wait_cap = min(_HTTP_OVERLOAD_BACKOFF_MAX_S, deadline - now)
+    if backoff_s > wait_cap:
+        # 等待将越过 10s 上限或剩余总预算：不早发，如实上抛。
+        return _OverloadRetryPlan(False, 0.0, retries_used, retry_max, "wait_cap")
+    return _OverloadRetryPlan(True, backoff_s, next_retries, retry_max, "")
+
+
+def _overload_backoff_wait(
+    wait_s: float, deadline: float, cancelled: Callable[[], bool]
+) -> bool:
+    """退避等待：尊重跨尝试总截止与 Stop/取消；True=可发起下一次尝试.
+
+    deadline 为跨尝试 monotonic 总截止（必传——per-attempt 流 deadline 在
+    _raise_for_status 抛出时尚未建立）。False=停止/取消，或等待会越过总截止
+    （放弃重试，保留真实 HTTP 拒绝与既有执行进度，绝不提前发送）。
+    """
+    if time.monotonic() + wait_s > deadline:
+        return False
+    end = time.monotonic() + wait_s
+    while True:
+        now = time.monotonic()
+        if now >= deadline:
+            return False
+        remaining = end - now
+        if remaining <= 0.0:
+            return True
+        time.sleep(min(_HTTP_OVERLOAD_RETRY_POLL_S, remaining))
+        if cancelled():
+            return False
+
+
+def _overload_retry_cancelled() -> bool:
+    """复用生命周期既有的 run/generation 取消权威与 delegated child Stop 载体.
+
+    不发明新的 run、取消标志或提示式续跑；状态不可核验时按已取消处理。
+    """
+    child_stop = child_cancel_event.get()
+    run_stop = current_wait_cancel_check.get()
+    try:
+        return bool(
+            (child_stop is not None and cast(Any, child_stop).is_set())
+            or (run_stop is not None and run_stop())
+        )
+    except Exception:  # noqa: BLE001 - unknown Stop state cannot authorize a retry
+        logger.warning("LLM 重试取消状态不可核验，保留原始传输异常")
+        return True
+
+
+def _overload_exhaustion_facts(
+    *,
+    provider: Any,
+    model_id: Any,
+    wire_protocol: str,
+    physical_attempts: Any,
+    retries_used: Any,
+    retry_max: Any,
+    attempt_cap: Any,
+    output_budget: Any,
+    output_seen: bool,
+    output_seen_source: str,
+    rejection_kind: str = _REJECTION_KIND_HTTP_OVERLOAD,
+) -> dict[str, Any]:
+    """V12-529-D4: 本次失败请求的权威每请求事实（不含凭据/响应体/消息正文）.
+
+    V12-D-05（D20）：``rejection_kind`` 显式区分拒绝形态——``http_overload``（整响应级
+    HTTP 429/503/529，既有契约）与 ``stream_error_zero_delivered``（HTTP 2xx 流内 error
+    且零已投递）。engine 侧可恢复性判定按 kind 分别设闸，不从 HTTP 状态自行推断。
+    """
+    budget_facts: Any = None
+    try:
+        budget_facts = output_budget.as_metadata() if output_budget is not None else None
+    except Exception:  # noqa: BLE001 — 预算事实不可读即如实缺省（engine 按未知处理）
+        budget_facts = None
+    return {
+        "provider": str(provider or ""),
+        "model": str(model_id or ""),
+        "wire_protocol": str(wire_protocol or ""),
+        "rejection_kind": str(rejection_kind or _REJECTION_KIND_HTTP_OVERLOAD),
+        "physical_attempts": int(physical_attempts),
+        "overload_retries_used": int(retries_used),
+        "overload_retry_max": int(retry_max),
+        "attempt_cap": int(attempt_cap),
+        "output_seen": bool(output_seen),
+        "output_seen_source": str(output_seen_source or ""),
+        "output_budget": budget_facts,
+    }
+
+
+def _note_stream_error_exhaustion(
+    exc: BaseException,
+    *,
+    provider: Any,
+    model_id: Any,
+    wire_protocol: str,
+    physical_attempts: Any,
+    retries_used: Any,
+    retry_max: Any,
+    attempt_cap: Any,
+    output_budget: Any,
+    output_seen: bool,
+    abort_reason: str,
+) -> bool:
+    """V12-D-05（D20）：零已投递流内错误在**最终上抛前**标注同一耗尽事实面.
+
+    只标注**真实**异常上已发生的事实，且只在同时满足时标注（其余一律不标注 = fail closed）：
+    - 是 ``LLMStreamProviderError``（HTTP 2xx + 流内 error）；
+    - 零已投递（无正文/思考/工具 delta）——已投递输出走 D19 partial 契约，绝不按零已投递标注；
+    - 非明确永久（鉴权/配额/请求错误）——明确永久不标注、不重试；
+    - 本异常尚未被标注（幂等：openai 协议路径先标注，chat_stream 外层不重复标注）。
+
+    不新增重试层、不换模型、不伪造 partial source；``overload_exhausted`` 仍由
+    ``_note_overload_exhaustion`` 按 abort_reason 判定（``cancelled`` → 非耗尽）。
+    """
+    if not isinstance(exc, LLMStreamProviderError):
+        return False
+    if bool(getattr(exc, "delivered_output", False)) or bool(output_seen):
+        return False
+    if is_explicitly_permanent_error(exc):
+        return False
+    if hasattr(exc, "overload_exhausted"):
+        return False
+    try:
+        _note_overload_exhaustion(
+            exc,
+            attempts=int(retries_used),
+            abort_reason=str(abort_reason),
+            facts=_overload_exhaustion_facts(
+                provider=provider,
+                model_id=model_id,
+                wire_protocol=wire_protocol,
+                physical_attempts=physical_attempts,
+                retries_used=retries_used,
+                retry_max=retry_max,
+                attempt_cap=attempt_cap,
+                output_budget=output_budget,
+                output_seen=output_seen,
+                output_seen_source="observed",
+                rejection_kind=_REJECTION_KIND_STREAM_ERROR_ZERO_DELIVERED,
+            ),
+        )
+        exc.rejection_kind = _REJECTION_KIND_STREAM_ERROR_ZERO_DELIVERED
+    except Exception:  # noqa: BLE001 — 标注失败即不标注（engine 侧按未知 fail closed）
+        logger.debug("stream error exhaustion facts note failed", exc_info=True)
+        return False
+    return True
+
+
+def _note_overload_exhaustion(
+    exc: LLMHTTPError,
+    *,
+    attempts: int,
+    abort_reason: str,
+    facts: dict[str, Any] | None = None,
+) -> None:
+    """在真实拒绝上标注过载耗尽事实（只增事实，不改异常类型/分类/上抛语义）.
+
+    V12-D10：形参类型即真实调用面——6 个调用点全部位于 ``except LLMHTTPError as exc``
+    之内；四个事实属性已在 ``errors.LLMHTTPError`` 上做类型声明（无类级默认值，运行期
+    未附加时 getattr 缺省行为不变），故此处不再需要任何 ``type: ignore``。
+    """
+    try:
+        exc.overload_attempts = max(0, int(attempts))
+        exc.overload_abort_reason = str(abort_reason)
+        exc.overload_exhausted = (
+            str(abort_reason) not in _NON_EXHAUSTED_OVERLOAD_ABORTS
+        )
+        if isinstance(facts, dict):
+            # V12-529-D4: 权威每请求事实（实际模型/协议/物理尝试/预算/输出前）
+            exc.overload_facts = dict(facts)
+    except Exception:  # noqa: BLE001 — 事实标注失败不影响真实拒绝上抛
+        logger.debug("overload exhaustion facts note failed", exc_info=True)
+
+
 _SAFE_PROVIDER_CODE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 
 
@@ -256,6 +514,8 @@ class LLMResponse:
     # （流式 chunk 的 ``model`` 字段）。这是"服务端说它用了哪个模型"的传输事实，
     # 与请求侧 payload["model"] 无关；缺失时保持空串，绝不用请求值回填。
     observed_model: str = ""
+    # L02.1: 本次请求的输出预算事实（每请求；不共享）。
+    output_budget: OutputBudget | None = None
 
 
 @dataclass
@@ -538,6 +798,45 @@ def _reasoning_only_disconnect(
         and not tool_seen
         and not acc.finish_reason
     )
+
+
+def _stream_error_partial_facts(
+    acc: _StreamAcc, agg: ToolCallDeltaAggregator | None = None
+) -> dict[str, Any]:
+    """流内 error 事件前**已发生**的事实（不伪造、不把草稿解析为可执行声明）.
+
+    工具草稿只取 ``snapshot()``（崩溃恢复态）：``arguments_raw`` 可能是半截 JSON；
+    ``complete`` 仅表示"参数能否解析为对象"，**永不**据此派发。
+    """
+
+    drafts: list[dict[str, Any]] = []
+    if agg is not None:
+        for row in agg.snapshot():
+            raw = str(row.get("arguments_raw") or "")
+            complete = False
+            if raw.strip():
+                try:
+                    complete = isinstance(json.loads(raw), dict)
+                except (json.JSONDecodeError, ValueError):
+                    complete = False
+            drafts.append(
+                {
+                    "index": int(row.get("index") or 0),
+                    "id": str(row.get("id") or ""),
+                    "name": str(row.get("name") or ""),
+                    "arguments_raw": raw,
+                    "complete": complete,
+                }
+            )
+    return {
+        "partial_content": "".join(acc.content_parts),
+        "partial_reasoning": "".join(acc.reasoning_parts),
+        "tool_call_drafts": drafts,
+        "prompt_tokens": int(acc.prompt_tokens or 0),
+        "completion_tokens": int(acc.completion_tokens or 0),
+        "reasoning_tokens": acc.reasoning_tokens,
+        "observed_model": str(acc.observed_model or ""),
+    }
 
 
 def _reasoning_details_text(value: Any) -> str:
@@ -989,6 +1288,10 @@ class LLMClient:
     model: str
     timeout_s: float = 120.0
     max_tokens: int | None = None  # 2026-08-15: 显式输出预算（None=不发字段，模型默认）
+    # L02.1（v1.2 §11.2）: 预算来源标签——model/provider/global_explicit/global_default；
+    # None=调用方直接构造时显式给定（client_resolved_explicit）。仅用于来源标注，
+    # 不改变显式值本身（显式预算原样生效）。
+    max_tokens_source: str | None = None
     temperature: float | None = None
     top_p: float | None = None
     top_k: int | None = None
@@ -1845,6 +2148,7 @@ class LLMClient:
         timeout_s: float | None = None,  # PARAM-01: 每次调用可覆盖超时（None 用构造值）
         model: str | None = None,  # WEB: 每次调用可覆盖模型（None 用构造值，供 Web 模型切换）
         guard_context: GuardRequestContext | None = None,
+        budget_request: OutputBudgetRequest | None = None,
     ) -> Iterator[StreamDelta]:
         """流式请求，逐 content delta yield；generator 结束返回完整 LLMResponse.
 
@@ -1924,6 +2228,16 @@ class LLMClient:
         messages = self._validate_and_strip_provider_structure(
             messages, guard_context=_guard_ctx
         )
+        # L02.1: 每请求预算事实——进入传输前解析；窗口耗尽 fail-closed（零 provider 调用）。
+        _output_budget = self._resolved_output_budget(
+            request=budget_request, messages=messages, tools=tools
+        )
+        if _output_budget.blocked_reason:
+            raise LLMProjectionError(
+                "output budget blocked before transport: " + _output_budget.blocked_reason,
+                violations=[_output_budget.blocked_reason],
+                provider=self.provider,
+            )
         # EVO-20261007-519eeb93: 外层 while 仅由空响应重试路径 continue 驱动（≤1 次），
         # 其余路径（正常返回/异常上抛）与原实现语义完全一致。
         _empty_retries_used = 0
@@ -1931,19 +2245,34 @@ class LLMClient:
             try:
                 if protocol == "anthropic":
                     result = yield from self._stream_anthropic(
-                        messages, tools, timeout_s=timeout_s, model=model, guard_context=_guard_ctx
+                        messages,
+                        tools,
+                        timeout_s=timeout_s,
+                        model=model,
+                        guard_context=_guard_ctx,
+                        output_budget=_output_budget,
                     )
                 elif protocol == "google":
                     result = yield from self._stream_google(
-                        messages, tools, timeout_s=timeout_s, model=model, guard_context=_guard_ctx
+                        messages,
+                        tools,
+                        timeout_s=timeout_s,
+                        model=model,
+                        guard_context=_guard_ctx,
+                        output_budget=_output_budget,
                     )
                 elif protocol == "lms-chat":
                     result = yield from self._stream_lms_chat(messages, tools, timeout_s=timeout_s, model=model)
                 else:
                     result = yield from self._stream_openai(
-                        messages, tools, timeout_s=timeout_s, model=model, guard_context=_guard_ctx
+                        messages,
+                        tools,
+                        timeout_s=timeout_s,
+                        model=model,
+                        guard_context=_guard_ctx,
+                        output_budget=_output_budget,
                     )
-            except LLMHTTPError:
+            except LLMHTTPError as exc:
                 # EVO-20260827 V3: 参数类 400（如智谱 1210 笼统无定位）携带本轮 arguments
                 # 串化诊断，异常侧日志可直接归因到消息位置/工具名。
                 if _v3_diag:
@@ -1955,7 +2284,26 @@ class LLMClient:
                         _v3_diag.get("call_idx"),
                         _v3_diag.get("tool"),
                     )
+                # V12-D-05（D20）：其它协议路径（anthropic/google/lms-chat）无流内错误重试层，
+                # 只补真实缺口——零已投递 + 非明确永久的流内错误标注**同一**耗尽事实面
+                # （幂等：openai 路径已在自身 handler 标注）；不新增重试层、不伪造 partial source。
+                _note_stream_error_exhaustion(
+                    exc,
+                    provider=self.provider,
+                    model_id=actual_model,
+                    wire_protocol=str(protocol or ""),
+                    physical_attempts=1,
+                    retries_used=0,
+                    retry_max=0,
+                    attempt_cap=1,
+                    output_budget=_output_budget,
+                    output_seen=False,
+                    abort_reason=_STREAM_ERROR_ABORT_NO_BOUNDED_RETRY,
+                )
                 raise
+            if result is not None:
+                # L02.1: 预算事实随本次响应返回（每请求；不写共享 client 状态）。
+                result.output_budget = _output_budget
             # EVO-20260818-92bd97d6: 空响应兜底——流正常结束但无任何内容/工具调用
             # 视为异常（流被截断/模型异常），抛异常走如实反馈，不再静默记为 content=(空)
             # EVO-20261007-519eeb93: 上抛前先同模型自动重试（幂等性依据见模块常量注释：
@@ -1970,8 +2318,16 @@ class LLMClient:
                 _reasoning_delivered = bool(
                     getattr(result, "reasoning_content", None)
                 ) or bool(getattr(result, "reasoning_tokens", None) or 0)
+                # P0（Owner 裁决 2026-12-05）：provider 已以 length/max_tokens **结算**的
+                # 输出预算耗尽是本次请求的确定性事实——原样重试只会再烧一次预算，且会把
+                # 两次思考拼成一个"成功回答"。故已结算耗尽一律不在 client 原样重试，
+                # 交由引擎纳入权威接续契约（不伪造 partial、不造 orphan tool）。
+                _settled_budget_stop = str(
+                    getattr(result, "finish_reason", "") or ""
+                ).strip().lower() in {"length", "max_tokens"}
                 if (
                     not _reasoning_delivered
+                    and not _settled_budget_stop
                     and _empty_retries_used < _EMPTY_RESPONSE_RETRY_MAX
                 ):
                     _empty_retries_used += 1
@@ -2002,6 +2358,17 @@ class LLMClient:
                     completion_tokens=result.completion_tokens,
                     reasoning_tokens=result.reasoning_tokens,
                     provider_truncated=result.truncated,
+                    # P0：真实已投递事实随异常保留（思考全文/实际模型/每请求预算/attempt 边界）。
+                    reasoning_content=str(getattr(result, "reasoning_content", "") or ""),
+                    content=str(getattr(result, "content", "") or ""),
+                    observed_model=str(getattr(result, "observed_model", "") or ""),
+                    output_budget=_output_budget,
+                    empty_retries_used=_empty_retries_used,
+                    provider_replay=(
+                        result.provider_replay
+                        if isinstance(getattr(result, "provider_replay", None), dict)
+                        else None
+                    ),
                 )
             return result
 
@@ -2109,6 +2476,49 @@ class LLMClient:
                 return False
         return True
 
+    def _resolved_output_budget(
+        self,
+        *,
+        field_required: bool | None = None,
+        request: OutputBudgetRequest | None = None,
+        messages: list[dict] | None = None,
+        tools: list[dict] | None = None,
+    ) -> OutputBudget:
+        """L02.1（v1.2 §11.2）: 本次请求的单次输出预算及其来源（每请求事实）.
+
+        - 显式预算（model/provider/global 显式/构造时给定）原样生效，只标注来源，
+          并受剩余物理窗口与费用上限约束；
+        - 历史默认（global_default，非 operator 显式配置）不是预算来源：不作为硬边界
+          发出，只如实记录未施加的历史默认值；
+        - 无显式预算：字段必填协议用保守兼容值并标注来源；字段可选协议不发字段，
+          由模型默认决定（``model_default``），不新增本程序施加的隐式边界；
+        - 窗口耗尽 → ``blocked_reason``，由调用方在进入传输前 fail-closed。
+        """
+        required = (
+            output_budget_field_required(self.wire_protocol)
+            if field_required is None
+            else bool(field_required)
+        )
+        is_historical_default = self.max_tokens_source == SOURCE_GLOBAL_DEFAULT
+        context_window: int | None = None
+        input_tokens: int | None = None
+        if request is not None:
+            context_window = request.context_window
+            input_tokens = request.input_tokens
+            if input_tokens is None and messages is not None:
+                input_tokens = estimate_input_tokens(
+                    messages, tools or [], chars_per_token=request.chars_per_token
+                )
+        return resolve_output_budget(
+            explicit_value=None if is_historical_default else self.max_tokens,
+            explicit_source=self.max_tokens_source or SOURCE_CLIENT_EXPLICIT,
+            explicit=not is_historical_default,
+            historical_default_value=self.max_tokens if is_historical_default else None,
+            context_window=context_window,
+            input_tokens=input_tokens,
+            field_required=required,
+        )
+
     # ── OpenAI 兼容（既有行为，零回归） ──
     def _stream_openai(
         self,
@@ -2118,6 +2528,7 @@ class LLMClient:
         timeout_s: float | None,
         model: str | None,
         guard_context: GuardRequestContext | None = None,
+        output_budget: OutputBudget | None = None,
     ) -> Iterator[StreamDelta]:
         url = f"{self.base_url.rstrip('/')}/chat/completions"
         payload: dict[str, Any] = {
@@ -2136,10 +2547,12 @@ class LLMClient:
                 payload["tool_choice"] = "auto"  # provider 明确支持时才显式发送
         if self.reasoning_split and self._reasoning_split_safe_for_history(messages, tools):
             payload["reasoning_split"] = True
-        # 2026-08-15: 显式输出预算（None=不发字段，模型默认——思考链模型默认 4096 时
-        # 思考占大半、最终分析被截断，用户现场反馈"回答被截断"根因）
-        if self.max_tokens is not None:
-            payload["max_tokens"] = self.max_tokens
+        # L02.1: 每请求预算事实由 chat_stream 解析后传入；直接调用时按本方法入参解析。
+        _output_budget = output_budget or self._resolved_output_budget(
+            messages=messages, tools=tools
+        )
+        if _output_budget.value is not None:
+            payload["max_tokens"] = _output_budget.value
         if self.temperature is not None:
             payload["temperature"] = self.temperature
         if self.top_p is not None:
@@ -2242,18 +2655,9 @@ class LLMClient:
 
         def _retry_cancelled() -> bool:
             # Reuse lifecycle's exact run/generation cancellation authority and
-            # the delegated child's existing Stop carrier. Never invent a new
-            # run, cancellation flag, or prompt-based continuation.
-            child_stop = child_cancel_event.get()
-            run_stop = current_wait_cancel_check.get()
-            try:
-                return bool(
-                    (child_stop is not None and cast(Any, child_stop).is_set())
-                    or (run_stop is not None and run_stop())
-                )
-            except Exception:  # noqa: BLE001 - unknown Stop state cannot authorize a retry
-                logger.warning("LLM 重试取消状态不可核验，保留原始传输异常")
-                return True
+            # the delegated child's existing Stop carrier (shared with the
+            # anthropic/google protocol paths — single source of truth).
+            return _overload_retry_cancelled()
 
         def _output_seen() -> bool:
             return bool(
@@ -2311,7 +2715,10 @@ class LLMClient:
                     except json.JSONDecodeError:
                         continue
                     self._check_sse_error(
-                        chunk, model_id=str(payload["model"]), http_status=int(resp.status_code)
+                        chunk,
+                        model_id=str(payload["model"]),
+                        http_status=int(resp.status_code),
+                        partial_facts=_stream_error_partial_facts(acc, agg),
                     )
                     if _observed_model is None:
                         _m = chunk.get("model")
@@ -2457,29 +2864,6 @@ class LLMClient:
                     provider_observed_model=_observed_model,
                 )
 
-        def _overload_backoff_wait(wait_s: float, deadline: float) -> bool:
-            """模型繁忙退避等待：尊重 Retry-After（过长不早发）、停止与总截止.
-
-            GLM1305-20261124。deadline 为跨尝试 monotonic 总截止（必传——
-            per-attempt 流 deadline 在 _raise_for_status 抛出时尚未建立）。
-            返回 True=等待完成，可发起下一次尝试；False=停止/取消，或
-            等待会越过总截止（放弃重试，保留真实 HTTP 拒绝错误与既有
-            执行进度，绝不提前发送）。
-            """
-            if time.monotonic() + wait_s > deadline:
-                return False
-            end = time.monotonic() + wait_s
-            while True:
-                now = time.monotonic()
-                if now >= deadline:
-                    return False
-                remaining = end - now
-                if remaining <= 0.0:
-                    return True
-                time.sleep(min(_HTTP_OVERLOAD_RETRY_POLL_S, remaining))
-                if _retry_cancelled():
-                    return False
-
         _attempt = 0
         _last_retry_exc: BaseException | None = None
         while True:
@@ -2571,76 +2955,140 @@ class LLMClient:
                         tool_delta_seen=_tc_seen, retries=_attempt - 1,
                     ) from exc
                 raise LLMNetworkError(f"LLM 网络不可达: {exc}") from exc
-            except LLMHTTPError as exc:
-                # GLM1305-20261124: 仅 GLM 族 HTTP 429 + 业务码 1305（模型繁忙）
-                # 显式拒绝进入有界原地重试——该异常由 _raise_for_status 在响应头
-                # 检查时抛出，必然发生在任何输出/工具之前，也发生在 per-attempt
-                # 流 deadline 建立之前，因此使用独立的跨尝试 monotonic 总截止
-                # （_overload_deadline，首次重试决定时建立）。同模型同 payload，
-                # 最多 _overload_retry_max 次；退避+jitter，尊重 Retry-After
-                # （等待将越过 10s 上限或剩余总预算时不早发，直接保留真实拒绝）；
-                # 停止/task budget 优先。既有超时/断连语义与流内错误
-                # （LLMStreamProviderError，部分输出不可重试）路径不变；
-                # 不静默切模型、不重放工具、不重放整个 Run。
+            except LLMStreamProviderError as exc:
+                # V12-D-04（D19）：HTTP 2xx + 流内 error 事件。
+                # 零已投递 + 零工具 delta + 非明确永久 → 复用既有有界预算（retry_disconnect）
+                # 同模型同 payload 安全重试；任何已投递输出 → 绝不原样重播（上抛，由 engine
+                # 走 durable 接续契约）。未知业务码保持 unknown，不在此发明语义。
                 if (
-                    is_glm_busy_http_rejection(exc)
-                    and _overload_retries < _overload_retry_max
-                    and _attempt < _overload_total_attempts_cap
+                    _attempt <= _retry_disconnect
                     and not _output_seen()
-                    and not _response_started
                     and not _retry_cancelled()
+                    and not is_explicitly_permanent_error(exc)
                 ):
-                    retry_after = getattr(exc, "retry_after_seconds", None)
-                    if retry_after is not None and not (
-                        isinstance(retry_after, (int, float))
-                        and math.isfinite(float(retry_after))
-                        and retry_after >= 0
-                    ):
-                        # 畸形 Retry-After（inf/nan/负）不可作为等待依据：
-                        # fail-closed 放弃重试，保留真实 429，绝不盲发。
-                        raise exc
-                    if _overload_deadline is None:
-                        _overload_deadline = (
-                            time.monotonic()
-                            + effective_timeout * _STREAM_TOTAL_BUDGET_FACTOR
-                        )
-                    retry_after_wait = (
-                        retry_after if retry_after is not None and retry_after > 0
-                        else 0.0
-                    )
-                    wait_cap = min(
-                        _HTTP_OVERLOAD_BACKOFF_MAX_S,
-                        _overload_deadline - time.monotonic(),
-                    )
-                    _overload_retries += 1
-                    backoff_s = min(
-                        _HTTP_OVERLOAD_BACKOFF_BASE_S * (2 ** (_overload_retries - 1)),
-                        _HTTP_OVERLOAD_BACKOFF_MAX_S,
-                    ) + random.uniform(0.0, 0.5)
-                    if retry_after_wait > backoff_s:
-                        # 服务端显式等待窗口优先：宁可多等，不早发。
-                        backoff_s = retry_after_wait
-                    if backoff_s > wait_cap:
-                        # 等待将越过 10s 上限或剩余总预算：不早发，如实上抛。
-                        raise exc
                     logger.warning(
-                        "LLM 模型繁忙（HTTP 429/GLM 1305，Retry-After=%s s），"
-                        "退避 %.2fs 后重试 %d/%d",
-                        retry_after, backoff_s, _overload_retries, _overload_retry_max,
+                        "LLM 流内错误（尚无输出已投递），同模型重试 %d/%d: %s",
+                        _attempt, _retry_disconnect, exc,
                     )
                     yield StreamDelta(provider_retry=ProviderRetryInfo(
-                        "busy", _overload_retries, _overload_retry_max,
+                        "stream_error", _attempt, _retry_disconnect,
                     ))
-                    if _overload_backoff_wait(backoff_s, _overload_deadline) and not _retry_cancelled():
-                        # 下一次 attempt 的 transport timeout 与流 deadline
-                        # 受剩余总预算约束——重试不扩张等待窗口。
-                        effective_timeout = min(
-                            effective_timeout,
-                            max(0.001, _overload_deadline - time.monotonic()),
-                        )
-                        _last_retry_exc = exc
-                        continue
-                    # 停止/取消，或等待越过总截止：不早发，如实上抛真实拒绝。
+                    if _retry_cancelled():
+                        raise
+                    if _deadline is not None:
+                        _check_stream_deadline(_deadline, effective_timeout)
+                    _last_retry_exc = exc
+                    continue
+                # V12-D-05（D20）：最终上抛前，零已投递 + 非明确永久 → 在**真实异常**上标注
+                # 同一耗尽事实面（不伪造 partial source、不新增重试层、不换模型）；engine 侧
+                # 复用既有 overload.exhausted 权威事实与同一 handoff/claim 接续契约。
+                _note_stream_error_exhaustion(
+                    exc,
+                    provider=self.provider,
+                    model_id=payload.get("model"),
+                    wire_protocol="openai",
+                    physical_attempts=_attempt,
+                    retries_used=max(0, min(_attempt - 1, _retry_disconnect)),
+                    retry_max=_retry_disconnect,
+                    attempt_cap=_overload_total_attempts_cap,
+                    output_budget=_output_budget,
+                    output_seen=bool(_output_seen()),
+                    abort_reason=(
+                        "cancelled"
+                        if _retry_cancelled()
+                        else _STREAM_ERROR_ABORT_RETRIES_EXHAUSTED
+                    ),
+                )
+                raise
+            except LLMHTTPError as exc:
+                # V12-P0-529-D（原 GLM1305-20261124 骨架扩面；D3 收敛为共享策略）:
+                # 整响应级 HTTP 429/503/529 拒绝进入有界原地重试——该异常由
+                # _raise_for_status 在响应头检查时抛出，必然发生在任何输出/工具之前，
+                # 也发生在 per-attempt 流 deadline 建立之前，因此使用独立的跨尝试
+                # monotonic 总截止（_overload_deadline）。裁决/退避/取消与 anthropic、
+                # google 协议路径共用同一策略函数（不叠加第二层重试）。同模型同
+                # payload；不静默切模型、不重放工具、不重放整个 Run；永久配额/鉴权/
+                # 请求错误/模型权限由谓词 fail-closed 排除（见 errors）。
+                if not is_recoverable_overload_http_rejection(exc):
+                    raise
+                if _overload_deadline is None:
+                    _overload_deadline = (
+                        time.monotonic()
+                        + effective_timeout * _STREAM_TOTAL_BUDGET_FACTOR
+                    )
+                _plan = _overload_retry_plan(
+                    exc,
+                    retries_used=_overload_retries,
+                    retry_max=_overload_retry_max,
+                    attempt=_attempt,
+                    attempt_cap=_overload_total_attempts_cap,
+                    deadline=_overload_deadline,
+                    now=time.monotonic(),
+                    output_seen=bool(_output_seen() or _response_started),
+                    cancelled=_retry_cancelled(),
+                )
+                if not _plan.retry:
+                    # 耗尽/不早发/畸形 Retry-After/取消/输出已产生：如实上抛真实
+                    # 拒绝，并标注过载耗尽事实（engine 侧可恢复交接的唯一事实源）。
+                    _note_overload_exhaustion(
+                        exc,
+                        attempts=_overload_retries,
+                        abort_reason=_plan.abort_reason,
+                        facts=_overload_exhaustion_facts(
+                            provider=self.provider,
+                            model_id=payload.get("model"),
+                            wire_protocol="openai",
+                            physical_attempts=_attempt,
+                            retries_used=_overload_retries,
+                            retry_max=_overload_retry_max,
+                            attempt_cap=_overload_total_attempts_cap,
+                            output_budget=_output_budget,
+                            output_seen=bool(_output_seen() or _response_started),
+                            output_seen_source="observed",
+                        ),
+                    )
+                    raise
+                _overload_retries = _plan.next_retries
+                logger.warning(
+                    "LLM 过载/限流拒绝（HTTP %s，业务码=%s，Retry-After=%s s），"
+                    "退避 %.2fs 后同模型重试 %d/%d",
+                    getattr(exc, "status_code", "?"),
+                    getattr(exc, "provider_code", None),
+                    getattr(exc, "retry_after_seconds", None),
+                    _plan.wait_s, _overload_retries, _overload_retry_max,
+                )
+                yield StreamDelta(provider_retry=ProviderRetryInfo(
+                    "busy", _overload_retries, _overload_retry_max,
+                ))
+                if _overload_backoff_wait(
+                    _plan.wait_s, _overload_deadline, _retry_cancelled
+                ) and not _retry_cancelled():
+                    # 下一次 attempt 的 transport timeout 与流 deadline
+                    # 受剩余总预算约束——重试不扩张等待窗口。
+                    effective_timeout = min(
+                        effective_timeout,
+                        max(0.001, _overload_deadline - time.monotonic()),
+                    )
+                    _last_retry_exc = exc
+                    continue
+                # 停止/取消，或等待越过总截止：不早发，如实上抛真实拒绝。
+                _note_overload_exhaustion(
+                    exc,
+                    attempts=_overload_retries,
+                    abort_reason="cancelled" if _retry_cancelled() else "deadline",
+                    facts=_overload_exhaustion_facts(
+                        provider=self.provider,
+                        model_id=payload.get("model"),
+                        wire_protocol="openai",
+                        physical_attempts=_attempt,
+                        retries_used=_overload_retries,
+                        retry_max=_overload_retry_max,
+                        attempt_cap=_overload_total_attempts_cap,
+                        output_budget=_output_budget,
+                        output_seen=bool(_output_seen() or _response_started),
+                        output_seen_source="observed",
+                    ),
+                )
                 raise
             except httpx.HTTPError as exc:
                 raise LLMNetworkError(f"LLM HTTP 异常: {exc}") from exc
@@ -2667,6 +3115,8 @@ class LLMClient:
         timeout_s: float | None,
         model: str | None,
         guard_context: GuardRequestContext | None = None,
+        output_budget: OutputBudget | None = None,
+        _overload: dict[str, Any] | None = None,
     ) -> Iterator[StreamDelta]:
         # EVO-20260817: base_url 已含 /v1 时（如 LM Studio http://localhost:1234/v1）
         # 避免拼出 /v1/v1/messages 404——归一化后两种配置均正确，官方 API 零回归
@@ -2676,11 +3126,13 @@ class LLMClient:
         url = f"{_base}/v1/messages"
         system_parts = [m["content"] for m in messages if m.get("role") == "system" and m.get("content")]
         msgs = [m for m in messages if m.get("role") != "system"]
+        # L02.1: 协议必填字段 → 每请求预算事实（显式值或标注来源的保守兼容值）。
+        _ovl_budget = output_budget or self._resolved_output_budget(field_required=True)
         payload: dict[str, Any] = {
             "model": self.model if model is None else model,
             "messages": self._to_anthropic_messages(msgs),
             "stream": True,
-            "max_tokens": self.max_tokens or 4096,
+            "max_tokens": _ovl_budget.value,
         }
         # EVO-20260817: 无工具时不发 tools 字段（LM Studio 拒绝 null；官方 API 亦兼容省略）
         _atools = self._to_anthropic_tools(tools)
@@ -2710,13 +3162,24 @@ class LLMClient:
             "anthropic-version": "2023-06-01",
         }
 
+        # V12-P0-529-D3: 与 _stream_openai 同一有界过载重试策略（共享裁决/等待/
+        # 取消/总截止，不叠加第二层）。本协议路径的整响应级拒绝只可能来自
+        # _raise_for_status（必然先于任何 delta/工具）；流内 error 事件是
+        # LLMStreamProviderError，被谓词排除，故 output_seen 结构性恒为 False。
+        _ovl_retries = int((_overload or {}).get("retries") or 0)
+        _ovl_deadline: float | None = (_overload or {}).get("deadline")
+        _ovl_attempt = int((_overload or {}).get("attempts") or 0) + 1
+        _ovl_retry_max = (
+            _HTTP_OVERLOAD_RETRY_MAX if self.overload_retry_max is None
+            else max(0, int(self.overload_retry_max))
+        )
         acc = _StreamAcc()
         agg = ToolCallDeltaAggregator()
         try:
             effective_timeout = timeout_s if timeout_s is not None else self.timeout_s
             with self._transport_attempt_scope(
                 model_id=str(payload["model"]),
-                transport_retry_index=0,
+                transport_retry_index=_ovl_attempt - 1,
                 target_url=url,
                 prepared=self._prepared_attempt_facts(
                     payload=payload,
@@ -2768,6 +3231,7 @@ class LLMClient:
                             body=err_body,
                             provider=self.provider,
                             partial_chars=partial,
+                            **_stream_error_partial_facts(acc),
                         )
                     if evt_type == "message_start":
                         usage = (evt.get("message") or {}).get("usage") or {}
@@ -2843,8 +3307,100 @@ class LLMClient:
             raise LLMTimeoutError(f"LLM 请求超时（{effective_timeout}s）") from exc
         except httpx.NetworkError as exc:
             raise LLMNetworkError(f"LLM 网络不可达: {exc}") from exc
-        except LLMHTTPError:
-            raise
+        except LLMHTTPError as exc:
+            # V12-P0-529-D3: 整响应级过载拒绝（429/503/529，输出前）→ 与
+            # _stream_openai 同一有界原地重试；同模型同 payload，不重放工具、
+            # 不静默切模型。耗尽/不早发/取消时如实上抛并标注耗尽事实。
+            if not is_recoverable_overload_http_rejection(exc):
+                raise
+            if _ovl_deadline is None:
+                _ovl_deadline = (
+                    time.monotonic() + effective_timeout * _STREAM_TOTAL_BUDGET_FACTOR
+                )
+            _plan = _overload_retry_plan(
+                exc,
+                retries_used=_ovl_retries,
+                retry_max=_ovl_retry_max,
+                attempt=_ovl_attempt,
+                attempt_cap=1 + _ovl_retry_max,
+                deadline=_ovl_deadline,
+                now=time.monotonic(),
+                output_seen=False,
+                cancelled=_overload_retry_cancelled(),
+            )
+            if not _plan.retry:
+                _note_overload_exhaustion(
+                    exc,
+                    attempts=_ovl_retries,
+                    abort_reason=_plan.abort_reason,
+                    facts=_overload_exhaustion_facts(
+                        provider=self.provider,
+                        model_id=payload.get("model"),
+                        wire_protocol="anthropic",
+                        physical_attempts=_ovl_attempt,
+                        retries_used=_ovl_retries,
+                        retry_max=_ovl_retry_max,
+                        attempt_cap=1 + _ovl_retry_max,
+                        output_budget=_ovl_budget,
+                        output_seen=False,
+                        output_seen_source="structural",
+                    ),
+                )
+                raise
+            logger.warning(
+                "LLM 过载/限流拒绝（anthropic，HTTP %s，业务码=%s，Retry-After=%s s），"
+                "退避 %.2fs 后同模型重试 %d/%d",
+                getattr(exc, "status_code", "?"),
+                getattr(exc, "provider_code", None),
+                getattr(exc, "retry_after_seconds", None),
+                _plan.wait_s, _plan.next_retries, _ovl_retry_max,
+            )
+            yield StreamDelta(provider_retry=ProviderRetryInfo(
+                "busy", _plan.next_retries, _ovl_retry_max,
+            ))
+            if not _overload_backoff_wait(
+                _plan.wait_s, _ovl_deadline, _overload_retry_cancelled
+            ) or _overload_retry_cancelled():
+                _note_overload_exhaustion(
+                    exc,
+                    attempts=_plan.next_retries,
+                    abort_reason=(
+                        "cancelled" if _overload_retry_cancelled() else "deadline"
+                    ),
+                    facts=_overload_exhaustion_facts(
+                        provider=self.provider,
+                        model_id=payload.get("model"),
+                        wire_protocol="anthropic",
+                        physical_attempts=_ovl_attempt,
+                        retries_used=_plan.next_retries,
+                        retry_max=_ovl_retry_max,
+                        attempt_cap=1 + _ovl_retry_max,
+                        output_budget=_ovl_budget,
+                        output_seen=False,
+                        output_seen_source="structural",
+                    ),
+                )
+                raise
+            # 下一次 attempt 的 timeout 受剩余总预算约束——重试不扩张等待窗口；
+            # acc/agg 由递归调用全新建立，失败 attempt 的半截产物不跨尝试残留。
+            return (
+                yield from self._stream_anthropic(
+                    messages,
+                    tools,
+                    timeout_s=min(
+                        effective_timeout,
+                        max(0.001, _ovl_deadline - time.monotonic()),
+                    ),
+                    model=model,
+                    guard_context=guard_context,
+                    output_budget=output_budget,
+                    _overload={
+                        "retries": _plan.next_retries,
+                        "deadline": _ovl_deadline,
+                        "attempts": _ovl_attempt,
+                    },
+                )
+            )
         except httpx.HTTPError as exc:
             raise LLMNetworkError(f"LLM HTTP 异常: {exc}") from exc
         return _finish_response(
@@ -2861,6 +3417,8 @@ class LLMClient:
         timeout_s: float | None,
         model: str | None,
         guard_context: GuardRequestContext | None = None,
+        output_budget: OutputBudget | None = None,
+        _overload: dict[str, Any] | None = None,
     ) -> Iterator[StreamDelta]:
         model_id = self.model if model is None else model
         url = (
@@ -2868,9 +3426,13 @@ class LLMClient:
         )
         system_parts = [m["content"] for m in messages if m.get("role") == "system" and m.get("content")]
         msgs = [m for m in messages if m.get("role") != "system"]
+        # L02.1: 协议必填字段 → 每请求预算事实（显式值或标注来源的保守兼容值）。
+        _ovl_budget = output_budget or self._resolved_output_budget(field_required=True)
         payload: dict[str, Any] = {
             "contents": self._to_google_contents(msgs),
-            "generationConfig": {"maxOutputTokens": self.max_tokens or 4096},
+            "generationConfig": {
+                "maxOutputTokens": _ovl_budget.value
+            },
         }
         if system_parts:
             payload["systemInstruction"] = {
@@ -2881,6 +3443,17 @@ class LLMClient:
             payload["tools"] = gtools
         headers = {"Content-Type": "application/json", "x-goog-api-key": self.api_key}
 
+        # V12-P0-529-D3: 与 _stream_openai 同一有界过载重试策略（共享裁决/等待/
+        # 取消/总截止，不叠加第二层）。本协议路径的整响应级拒绝只可能来自
+        # _raise_for_status（必然先于任何 delta/工具）；流内 error 事件是
+        # LLMStreamProviderError，被谓词排除，故 output_seen 结构性恒为 False。
+        _ovl_retries = int((_overload or {}).get("retries") or 0)
+        _ovl_deadline: float | None = (_overload or {}).get("deadline")
+        _ovl_attempt = int((_overload or {}).get("attempts") or 0) + 1
+        _ovl_retry_max = (
+            _HTTP_OVERLOAD_RETRY_MAX if self.overload_retry_max is None
+            else max(0, int(self.overload_retry_max))
+        )
         acc = _StreamAcc()
         agg = ToolCallDeltaAggregator()
         google_fc_index = 0  # Google functionCall 每次独立工具调用（index 递增）
@@ -2888,7 +3461,7 @@ class LLMClient:
             effective_timeout = timeout_s if timeout_s is not None else self.timeout_s
             with self._transport_attempt_scope(
                 model_id=model_id,
-                transport_retry_index=0,
+                transport_retry_index=_ovl_attempt - 1,
                 prepared=self._prepared_attempt_facts(
                     payload=payload,
                     representation="google-payload",
@@ -2945,6 +3518,7 @@ class LLMClient:
                             body=err_body,
                             provider=self.provider,
                             partial_chars=partial,
+                            **_stream_error_partial_facts(acc),
                         )
                     usage = chunk.get("usageMetadata") or {}
                     if usage:
@@ -2989,8 +3563,100 @@ class LLMClient:
             raise LLMTimeoutError(f"LLM 请求超时（{effective_timeout}s）") from exc
         except httpx.NetworkError as exc:
             raise LLMNetworkError(f"LLM 网络不可达: {exc}") from exc
-        except LLMHTTPError:
-            raise
+        except LLMHTTPError as exc:
+            # V12-P0-529-D3: 整响应级过载拒绝（429/503/529，输出前）→ 与
+            # _stream_openai 同一有界原地重试；同模型同 payload，不重放工具、
+            # 不静默切模型。耗尽/不早发/取消时如实上抛并标注耗尽事实。
+            if not is_recoverable_overload_http_rejection(exc):
+                raise
+            if _ovl_deadline is None:
+                _ovl_deadline = (
+                    time.monotonic() + effective_timeout * _STREAM_TOTAL_BUDGET_FACTOR
+                )
+            _plan = _overload_retry_plan(
+                exc,
+                retries_used=_ovl_retries,
+                retry_max=_ovl_retry_max,
+                attempt=_ovl_attempt,
+                attempt_cap=1 + _ovl_retry_max,
+                deadline=_ovl_deadline,
+                now=time.monotonic(),
+                output_seen=False,
+                cancelled=_overload_retry_cancelled(),
+            )
+            if not _plan.retry:
+                _note_overload_exhaustion(
+                    exc,
+                    attempts=_ovl_retries,
+                    abort_reason=_plan.abort_reason,
+                    facts=_overload_exhaustion_facts(
+                        provider=self.provider,
+                        model_id=model_id,
+                        wire_protocol="google",
+                        physical_attempts=_ovl_attempt,
+                        retries_used=_ovl_retries,
+                        retry_max=_ovl_retry_max,
+                        attempt_cap=1 + _ovl_retry_max,
+                        output_budget=_ovl_budget,
+                        output_seen=False,
+                        output_seen_source="structural",
+                    ),
+                )
+                raise
+            logger.warning(
+                "LLM 过载/限流拒绝（google，HTTP %s，业务码=%s，Retry-After=%s s），"
+                "退避 %.2fs 后同模型重试 %d/%d",
+                getattr(exc, "status_code", "?"),
+                getattr(exc, "provider_code", None),
+                getattr(exc, "retry_after_seconds", None),
+                _plan.wait_s, _plan.next_retries, _ovl_retry_max,
+            )
+            yield StreamDelta(provider_retry=ProviderRetryInfo(
+                "busy", _plan.next_retries, _ovl_retry_max,
+            ))
+            if not _overload_backoff_wait(
+                _plan.wait_s, _ovl_deadline, _overload_retry_cancelled
+            ) or _overload_retry_cancelled():
+                _note_overload_exhaustion(
+                    exc,
+                    attempts=_plan.next_retries,
+                    abort_reason=(
+                        "cancelled" if _overload_retry_cancelled() else "deadline"
+                    ),
+                    facts=_overload_exhaustion_facts(
+                        provider=self.provider,
+                        model_id=model_id,
+                        wire_protocol="google",
+                        physical_attempts=_ovl_attempt,
+                        retries_used=_plan.next_retries,
+                        retry_max=_ovl_retry_max,
+                        attempt_cap=1 + _ovl_retry_max,
+                        output_budget=_ovl_budget,
+                        output_seen=False,
+                        output_seen_source="structural",
+                    ),
+                )
+                raise
+            # 下一次 attempt 的 timeout 受剩余总预算约束——重试不扩张等待窗口；
+            # acc/agg 与 functionCall index 由递归调用全新建立。
+            return (
+                yield from self._stream_google(
+                    messages,
+                    tools,
+                    timeout_s=min(
+                        effective_timeout,
+                        max(0.001, _ovl_deadline - time.monotonic()),
+                    ),
+                    model=model,
+                    guard_context=guard_context,
+                    output_budget=output_budget,
+                    _overload={
+                        "retries": _plan.next_retries,
+                        "deadline": _ovl_deadline,
+                        "attempts": _ovl_attempt,
+                    },
+                )
+            )
         except httpx.HTTPError as exc:
             raise LLMNetworkError(f"LLM HTTP 异常: {exc}") from exc
         return _finish_response(
@@ -3304,6 +3970,7 @@ class LLMClient:
         *,
         model_id: str | None = None,
         http_status: int | None = None,
+        partial_facts: dict[str, Any] | None = None,
     ) -> None:
         """SSE 流内 error 事件检测（HTTP 2xx + data: {error:...}）.
 
@@ -3337,6 +4004,7 @@ class LLMClient:
                 provider_code=code,
                 body=body,
                 provider=self.provider,
+                **(partial_facts or {}),
             )
 
     # ── 消息/工具协议转换 ──
@@ -3515,10 +4183,16 @@ class LLMClient:
         timeout_s: float | None = None,  # PARAM-01: 每次调用可覆盖超时（None 用构造值）
         model: str | None = None,
         guard_context: GuardRequestContext | None = None,
+        budget_request: OutputBudgetRequest | None = None,
     ) -> LLMResponse:
         """非流式：内部走流式聚合（终态与流式一致，含思考链/截断/用量）."""
         it = self.chat_stream(
-            messages, tools, timeout_s=timeout_s, model=model, guard_context=guard_context
+            messages,
+            tools,
+            timeout_s=timeout_s,
+            model=model,
+            guard_context=guard_context,
+            budget_request=budget_request,
         )
         result: LLMResponse | None = None
         while True:  # 消费全部 delta；终态 LLMResponse 经 StopIteration.value 捕获

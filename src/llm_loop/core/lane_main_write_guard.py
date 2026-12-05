@@ -186,7 +186,7 @@ import shlex
 import subprocess
 from datetime import datetime
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, TypedDict
 
 _MAIN_BRANCHES = frozenset({"main", "master"})
 _LANE_ACTIVE = frozenset({"open", "active", "verifying", "merging"})
@@ -293,6 +293,394 @@ def _sentinel_fragment(text: str, around: str | None = None) -> str:
     return lead + flat
 
 
+# --- R4（2026-12-04 设计 v1.2 §3.4）：拦截面补洞 + 收窄误拦 ---------------------
+# R4.2d：shell 解释器——`-c` 载荷无展开标记时递归解析。
+_INTERPRETER_C = frozenset({"sh", "bash", "zsh", "dash", "ksh", "ash"})
+# R4.2e：非 shell 解释器——`-c`/`-e` 载荷只作保守文本信号（不含 git 子串 ≠ 已证明安全，
+# 属 §1.3 威胁模型下的声明边界；外层正式执行/Host 权限仍是权威）。
+_INTERPRETER_E = frozenset({"python", "python2", "python3", "perl", "ruby", "node"})
+# R4.3b：命令词会把参数重新解释为命令的 wrapper/解释器——其参数位上的命令替换
+# 不能按"普通参数"放行（`eval "$(printf 'git commit')"` 真会执行结果）。
+_REEXEC_CMD_WORDS = _INTERPRETER_C | _INTERPRETER_E | frozenset({
+    "eval", "exec", "command", "builtin", "time", "env", "nohup", "nice",
+    "timeout", "setsid", "sudo", "doas", "stdbuf", "strace", "xargs",
+    "find", "make", "npm", "npx", "yarn", "pnpm", "source", ".",
+})
+# R4.3c：递归深度 / 总解析预算 / 单个内部文本上限（全部有界；超限 → 哨兵）。
+_SUBST_MAX_DEPTH = 3
+_SUBST_MAX_BUDGET = 8
+_SUBST_MAX_INNER = 4096
+# R4.3b（安全收口）：放行替换的**白名单**判据。替换输出要能证明「在本命令串内
+# 不会被重新解释为命令」，必须知道**本段命令词与其后全部段的命令词**都是纯数据
+# 命令（参数只当数据、无执行子程序的选项）。黑名单式「已知 wrapper 集」证明不了
+# 这一点——未列出的 wrapper（watch/parallel/script/tmux/busybox/ssh/docker…）、
+# 下游管道消费者（`echo "$(printf 'git commit')" | sh`）、赋值后重新执行
+# （`x="$(printf 'git commit')"; eval "$x"`）都会执行替换输出 → 一律哨兵。
+# 故意排除：sort(--compress-program)、rg(--pre)、sed(e 旗标)、awk(system)、
+# jq、find(-exec)、xargs、env/time/timeout/nice/nohup/sudo、全部解释器、make/npm。
+# 跨命令状态（写入文件后再执行）属 §1.3 声明边界，由外层执行闸与受管入口覆盖。
+_DATA_ONLY_CMD_WORDS = frozenset({
+    "echo", "printf", "cat", "wc", "date", "ls", "head", "tail", "uniq",
+    "grep", "cut", "tr", "nl", "basename", "dirname", "realpath", "readlink",
+    "stat", "du", "df", "file", "md5", "shasum", "sha256sum", "seq", "sleep",
+    "true", "false", "test", "[", "tee", "column", "paste", "expand", "fold",
+    "rev", "strings", "diff", "cmp", "comm", "join",
+})
+
+
+def _basename_word(tok: str) -> str:
+    """词的 basename（无 ``/`` 时即自身）。"""
+    return tok.rsplit("/", 1)[-1] if "/" in tok else tok
+
+
+def _is_git_command_word(tok: str) -> bool:
+    """R4.2a：git 命令词按 basename 识别。
+
+    ``git``/``/usr/bin/git``/``./git``/``../bin/git`` 等价；basename 非 ``git``
+    的词（``git-lfs``/``mygit``/``/opt/git-lfs``）不得误命中。
+    """
+    return _basename_word(tok) == "git"
+
+
+def _is_unresolvable_command_word(tok: str) -> bool:
+    """R4.2b：命令位展开词——真实命令名不可静态解析 → 保守哨兵。
+
+    引号已在 shlex 层剥离，"原引号形态"不可见 → 保守按"含标记即哨兵"。
+    """
+    return tok.startswith(("$", "`")) or any(m in tok for m in _SUBST_MARKS)
+
+
+def _extract_subst(text: str, start: int, marker: str) -> tuple[str, int] | None:
+    """从 ``start`` 提取替换内部文本与结束偏移；无法配对返回 None。"""
+    if marker == "`":
+        end = text.find("`", start + 1)
+        if end < 0:
+            return None
+        return text[start + 1 : end], end + 1
+    depth = 0
+    quote: str | None = None
+    n = len(text)
+    i = start + len(marker) - 1  # 指向开括号
+    while i < n:
+        ch = text[i]
+        if quote is None and ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if quote is None and ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if quote is not None and ch == quote:
+            quote = None
+            i += 1
+            continue
+        if quote is None:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return text[start + len(marker) : i], i + 1
+        i += 1
+    return None
+
+
+class _SubstOccurrence(TypedDict):
+    """R4.3a 替换出现记录：字段与 :func:`_scan_substitutions` 构造的字面量一一对应。
+
+    C14（Pyright ``reportArgumentType``）：消费侧 ``int(occ["start"])`` /
+    ``int(occ["seg"])`` 在原 ``dict[str, object]`` 标注下被判为 object→int 不可赋值。
+    本类型只**如实**描述生产侧已构造的字段类型（``start``/``end``/``seg`` 为扫描
+    偏移 int，``marker``/``inner`` 为 str，``balanced``/``at_cmd_pos``/``in_reexec``
+    为 bool），不改变任何运行时结构、判定顺序或失败方向——无法配对仍
+    ``balanced=False`` → 哨兵 fail-closed。
+    """
+
+    marker: str
+    start: int
+    end: int
+    inner: str
+    balanced: bool
+    at_cmd_pos: bool
+    in_reexec: bool
+    seg: int
+
+
+def _scan_substitutions(
+    text: str,
+) -> tuple[list[_SubstOccurrence], list[dict[str, object]]]:
+    """R4.3a：文本级扫描替换出现位置及其语法上下文。
+
+    返回 ``(替换出现列表, 段列表)``。每项出现含 ``marker``/``start``/``end``/
+    ``inner``/``balanced``/``at_cmd_pos``（所在词起于命令位且非赋值词）/
+    ``in_reexec``（本段命令词会把参数重新解释为命令）/``seg``（所在段序号）。
+    段列表每项含 ``cmd_word``（本段命令位上首个非赋值、非透明前缀词；纯赋值段
+    为 None）与 ``unsafe``（本段命令位出现 wrapper/解释器词）。引号内（含单引号）
+    一律按"会执行"保守处理；无法配对 → ``balanced=False``（调用方按哨兵处理，
+    fail-closed）。
+    """
+    occ: list[_SubstOccurrence] = []
+    segments: list[dict[str, object]] = [{"cmd_word": None, "unsafe": False}]
+    n = len(text)
+    i = 0
+    quote: str | None = None
+    cmd_pos = True
+    seg_reexec = False
+    redirect_next = False
+    in_comment = False
+    in_word = False
+    word_at_cmd_pos = False
+    word_prefix = ""
+
+    def _flush_word() -> None:
+        nonlocal cmd_pos, seg_reexec, redirect_next, in_word, word_prefix
+        in_word = False
+        if redirect_next:
+            redirect_next = False  # 重定向数据词：不改变命令位/段状态
+            word_prefix = ""
+            return
+        if word_at_cmd_pos:
+            seg = segments[-1]
+            if _ASSIGN_WORD_RE.match(word_prefix):
+                pass  # 命令位赋值词透明：命令位保持
+            elif _basename_word(word_prefix) in _REEXEC_CMD_WORDS:
+                seg_reexec = True  # wrapper/解释器：后续参数可能被重新解释为命令
+                seg["unsafe"] = True
+            elif word_prefix in _CMD_POS_TRANSPARENT:
+                if word_prefix in ("for", "select"):
+                    # 循环头：其后是变量名与数据词列表（`for f in $(git ls-files)`），
+                    # 本身不执行替换输出；循环体在下游段，另受同一判据约束。
+                    seg["loop_header"] = True
+            else:
+                if seg["cmd_word"] is None:
+                    seg["cmd_word"] = word_prefix
+                cmd_pos = False
+        word_prefix = ""
+
+    while i < n:
+        ch = text[i]
+        if in_comment:
+            if ch == "\n":
+                in_comment = False
+                cmd_pos, seg_reexec, redirect_next = True, False, False
+                segments.append({"cmd_word": None, "unsafe": False})
+            i += 1
+            continue
+        if quote != "'" and ch == "\\" and i + 1 < n:
+            if not in_word:
+                in_word, word_at_cmd_pos, word_prefix = True, (cmd_pos and not redirect_next), ""
+            word_prefix += text[i : i + 2]
+            i += 2
+            continue
+        if quote is None and ch in ("'", '"'):
+            if not in_word:
+                in_word, word_at_cmd_pos, word_prefix = True, (cmd_pos and not redirect_next), ""
+            quote = ch
+            i += 1
+            continue
+        if quote is not None and ch == quote:
+            quote = None
+            i += 1
+            continue
+        marker = next((m for m in _SUBST_MARKS if text.startswith(m, i)), None)
+        if marker is not None:
+            if not in_word:
+                in_word, word_at_cmd_pos, word_prefix = True, (cmd_pos and not redirect_next), ""
+            extracted = _extract_subst(text, i, marker)
+            if extracted is None:
+                occ.append({
+                    "marker": marker, "start": i, "end": n, "inner": "",
+                    "balanced": False,
+                    "at_cmd_pos": word_at_cmd_pos and not _ASSIGN_WORD_RE.match(word_prefix),
+                    "in_reexec": seg_reexec,
+                    "seg": len(segments) - 1,
+                })
+                break  # 无法配对：其后文本不可解析
+            inner, end = extracted
+            occ.append({
+                "marker": marker, "start": i, "end": end, "inner": inner,
+                "balanced": True,
+                "at_cmd_pos": word_at_cmd_pos and not _ASSIGN_WORD_RE.match(word_prefix),
+                "in_reexec": seg_reexec,
+                "seg": len(segments) - 1,
+            })
+            word_prefix += text[i:end]
+            i = end
+            continue
+        if quote is None:
+            if ch == "#" and not in_word:
+                in_comment = True
+                i += 1
+                continue
+            if ch in " \t\n":
+                if in_word:
+                    _flush_word()
+                if ch == "\n":
+                    cmd_pos, seg_reexec, redirect_next = True, False, False
+                    segments.append({"cmd_word": None, "unsafe": False})
+                i += 1
+                continue
+            if ch in ";&|()<>{}":
+                if in_word:
+                    _flush_word()
+                three, two = text[i : i + 3], text[i : i + 2]
+                if three == "<<<":
+                    i += 3
+                    redirect_next = True
+                    continue
+                if two in ("&&", "||", "|&", ";;"):
+                    i += 2
+                    cmd_pos, seg_reexec, redirect_next = True, False, False
+                    segments.append({"cmd_word": None, "unsafe": False})
+                    continue
+                if two in (">>", "&>", "&>>", ">&", "<&", "<>"):
+                    i += 2
+                    redirect_next = True
+                    continue
+                if ch in "<>":
+                    i += 1
+                    redirect_next = True
+                    continue
+                i += 1
+                cmd_pos, seg_reexec, redirect_next = True, False, False
+                segments.append({"cmd_word": None, "unsafe": False})
+                continue
+        if not in_word:
+            in_word, word_at_cmd_pos, word_prefix = True, (cmd_pos and not redirect_next), ""
+        word_prefix += ch
+        i += 1
+    if in_word:
+        # 末尾词必须落账：否则末段命令词（如 `… | sh` 的 sh）被漏记成"无命令词"，
+        # 等价于按纯数据段放行 → fail-open。实测负例 t4-pipe-sh 即此缺陷。
+        _flush_word()
+    return occ, segments
+
+
+def _segment_is_data_only(seg: dict[str, object]) -> bool:
+    """段是否「纯数据」：命令位无 wrapper/解释器词，且命令词在白名单内。
+
+    纯赋值段（无命令词）视为数据：其值要被执行必须由后续段重新解释，而后续段
+    同样受本判据约束（下游段命令词也必须是纯数据命令）。
+    """
+    if seg.get("unsafe"):
+        return False
+    if seg.get("loop_header"):
+        return True
+    cmd_word = seg.get("cmd_word")
+    return cmd_word is None or _basename_word(str(cmd_word)) in _DATA_ONLY_CMD_WORDS
+
+
+def _analyze_substitutions(
+    text: str,
+    sentinel_out: list[_Sentinel] | None,
+    *,
+    depth: int,
+    budget: list[int],
+) -> tuple[str, list[tuple[str, list[str], str | None]]]:
+    """R4.3b/c/d：逐个替换出现判定放行 / 递归 / 哨兵。
+
+    返回 ``(verdict, verbs)``，verdict ∈ ``{"clean","verbs","sentinel"}``；
+    ``sentinel`` 时原因已写入 ``sentinel_out``（调用方直接返回哨兵动词形）。
+    放行判据（全部满足才不产生哨兵）：非命令位、非重新解释段、配对完整、
+    **本段与其后全部段的命令词都是纯数据命令**（替换输出不可能在本命令串内被
+    重新解释为命令）、内部文本按同一解析器完整判定为无受保护写操作且无未知
+    动态命令/不可解析结构。
+    """
+    if depth > _SUBST_MAX_DEPTH:
+        return "sentinel", _sentinel(
+            "subst_recursion_budget_exceeded", _sentinel_fragment(text), sentinel_out
+        )
+    verbs: list[tuple[str, list[str], str | None]] = []
+    occurrences, segments = _scan_substitutions(text)
+    for occ in occurrences:
+        marker = str(occ["marker"])
+        around = text[int(occ["start"]) : int(occ["start"]) + len(marker)]
+        if not occ["balanced"]:
+            return "sentinel", _sentinel(
+                "unparsable_substitution", _sentinel_fragment(text, around=around), sentinel_out
+            )
+        if occ["at_cmd_pos"]:
+            # R4.2b/c：命令位置或可能重新解释为命令名的粘合替换 → 哨兵
+            return "sentinel", _sentinel(
+                "dynamic_command_word", _sentinel_fragment(text, around=around), sentinel_out
+            )
+        if occ["in_reexec"]:
+            # R4.3b：wrapper/解释器段内参数位替换可能被重新当作命令执行
+            return "sentinel", _sentinel(
+                "subst_in_reexec_wrapper", _sentinel_fragment(text, around=around), sentinel_out
+            )
+        if marker in ("<(", ">("):
+            # 进程替换保持保守哨兵（既有回归钉住；fd/子壳语义不在本批收窄范围）
+            return "sentinel", _sentinel(
+                "command_substitution", _sentinel_fragment(text, around=around), sentinel_out
+            )
+        seg_index = int(occ["seg"])
+        if not all(_segment_is_data_only(s) for s in segments[seg_index:]):
+            # R4.3b（安全收口）：本段或下游段命令词不是纯数据命令 → 替换输出可能
+            # 在本命令串内被重新解释为命令（未列出的 wrapper、`… | sh`、
+            # `x=$(…)` 之后的 `eval $x`）→ 保守哨兵，不靠黑名单证明安全。
+            return "sentinel", _sentinel(
+                "subst_output_may_be_reexecuted",
+                _sentinel_fragment(text, around=around),
+                sentinel_out,
+            )
+        inner = str(occ["inner"])
+        if len(inner) > _SUBST_MAX_INNER or budget[0] <= 0:
+            return "sentinel", _sentinel(
+                "subst_recursion_budget_exceeded", _sentinel_fragment(text, around=around), sentinel_out
+            )
+        budget[0] -= 1
+        try:
+            sub_evidence: list[_Sentinel] = []
+            sub_verbs = _git_verbs(
+                inner,
+                "",
+                _sentinel_out=sub_evidence,
+                _subst_depth=depth + 1,
+                _subst_budget=budget,
+            )
+        except Exception:  # noqa: BLE001 — 递归异常一律哨兵，不得吞掉后放行
+            return "sentinel", _sentinel(
+                "subst_recursion_error", _sentinel_fragment(text, around=around), sentinel_out
+            )
+        if sub_evidence:
+            if sentinel_out is not None:
+                sentinel_out.extend(sub_evidence)
+            return "sentinel", [("commit", [], "")]
+        verbs.extend(sub_verbs)
+    return ("verbs" if verbs else "clean"), verbs
+
+
+def _interpreter_payload(
+    tokens: list[str], start: int, base: str
+) -> tuple[int, str] | None:
+    """R4.2d/e：解释器词之后取 ``-c``/``-e`` 载荷。
+
+    返回 ``(载荷 token 索引, 载荷文本)``；非 ``-c``/``-e`` 形态返回 None
+    （``bash script.sh``/``sh < script``/``bash -s`` 属声明边界，不拦）。
+    """
+    shell = base in _INTERPRETER_C
+    j = start
+    while j < len(tokens):
+        tok = tokens[j]
+        if tok in _SEG_PERSIST or tok in _SEG_SUBSHELL or tok in ("(", ")"):
+            return None
+        if _FD_REDIRECT_RE.match(tok):
+            return None
+        if tok.startswith("--"):
+            j += 1
+            continue
+        if tok.startswith("-") and len(tok) > 1:
+            letters = tok[1:]
+            hit = ("c" in letters) if shell else ("c" in letters or "e" in letters)
+            if hit:
+                return (j + 1, tokens[j + 1]) if j + 1 < len(tokens) else None
+            j += 1
+            continue
+        return None  # 非旗标词：不是 -c/-e 载荷形态
+    return None
+
+
 def _parse_git_verbs(command: str, workdir: str | None = None) -> _Parsed:
     """Collect diagnostic evidence without changing the legacy verb projection."""
     evidence: list[_Sentinel] = []
@@ -301,7 +689,12 @@ def _parse_git_verbs(command: str, workdir: str | None = None) -> _Parsed:
 
 
 def _git_verbs(
-    command: str, workdir: str | None = None, *, _sentinel_out: list[_Sentinel] | None = None
+    command: str,
+    workdir: str | None = None,
+    *,
+    _sentinel_out: list[_Sentinel] | None = None,
+    _subst_depth: int = 0,
+    _subst_budget: list[int] | None = None,
 ) -> list[tuple[str, list[str], str | None]]:
     """Extract commit/push/update-ref verbs; opaque input remains a conservative sentinel.
 
@@ -425,9 +818,16 @@ def _git_verbs(
     # token，内部 git 动词不可见而 bash 会真实执行 → 保守哨兵（当 main 判定）。
     # 进程替换（review subagent_c50061b2c402 P0-1）：`<(`/`>(`（含 `2>(` fd 形）
     # 的子 shell 会真实执行且内部 cd/git 对判定不可见 → 同入哨兵（保守当 main）。
-    if any("$(" in _tok or "`" in _tok or "<(" in _tok or ">(" in _tok for _tok in tokens):
-        return _sentinel("command_substitution", _subst_fragment(text, tokens), _sentinel_out)
-    out: list[tuple[str, list[str], str | None]] = []
+    # R4.3（2026-12-04 设计 v1.2）：替换检测改为**文本级** + 位置/执行能力判据 +
+    # 有界递归。原实现逐 token 找标记（N1 形态依赖）：引号内的只读 `$(` 被误拦
+    # （`echo "lines=$(wc -l < file)"`），跨 token 的替换又可能漏检。
+    _budget = _subst_budget if _subst_budget is not None else [_SUBST_MAX_BUDGET]
+    _verdict, _extra_verbs = _analyze_substitutions(
+        text, _sentinel_out, depth=_subst_depth, budget=_budget
+    )
+    if _verdict == "sentinel":
+        return [("commit", [], "")]
+    out: list[tuple[str, list[str], str | None]] = list(_extra_verbs)
     # EVO-20261119-0fa86cab：shell 层 ``cd`` 链跟踪。None=未见 cd（沿用 workdir
     # 参数判定，行为与历史一致）；""=不可解析/子壳语义（调用方保守当 main）。
     shell_cwd: str | None = workdir
@@ -440,12 +840,17 @@ def _git_verbs(
     # 按词法位置归属 cd 落点是 fail-open → 命中即置未知哨兵（""，当 main 判定）。
     _cond_body_depth = 0
     _case_depth = 0
+    _case_subject_pending = False
     _func_pending = False
     _func_body_depth = 0
     seg_start = True
     i = 0
     while i < len(tokens):
         _prev_tok = tokens[i - 1] if i else ""
+        # R4.2b 豁免：`case <主体> in` 的主体词是数据不是命令名（`case $x in …`
+        # 不得因主体以 `$` 开头而落哨兵）。只豁免紧跟 `case` 的这一个词。
+        _skip_dyn_cmd = _case_subject_pending
+        _case_subject_pending = False
         if tokens[i] in _SEG_PERSIST:
             seg_start = True
             i += 1
@@ -506,6 +911,7 @@ def _git_verbs(
                 _cond_body_depth = max(0, _cond_body_depth - 1)
             elif tokens[i] == "case":
                 _case_depth += 1
+                _case_subject_pending = True  # 紧跟的词是 case 主体（数据），非命令名
             elif tokens[i] == "esac":
                 _case_depth = max(0, _case_depth - 1)
             else:  # function
@@ -598,11 +1004,69 @@ def _git_verbs(
             # `1=2` 这类非法赋值名不匹配正则，按普通词处理）。
             i += 1
             continue
+        if seg_start and not _skip_dyn_cmd and _is_unresolvable_command_word(tokens[i]):
+            # R4.2b（2026-12-04 设计 v1.2）：命令位展开词（`$GIT`/`${GIT}`/
+            # `$(printf g)it`）——真实命令名不可静态解析 → 保守哨兵（当 main 上的
+            # commit 判定）。必须排在赋值词分支之后：`x=$(…)` 是赋值不是命令名。
+            return _sentinel(
+                "dynamic_command_word", _sentinel_fragment(tokens[i]), _sentinel_out
+            )
         if seg_start and _OPAQUE_CMDPOS_RE.search(tokens[i]):
             # 命令位不透明词（审查 subagent_3eab63eb5e61 P2-2）：含空白/段界
             # 标点的单 token（引号折叠产物，如 eval "cd wt && git commit"）
             # 可能携带隐藏 git 动词 → 保守哨兵（当 main 上的 commit 判定）。
             return _sentinel("opaque_command_word", _sentinel_fragment(tokens[i]), _sentinel_out)
+        if (
+            _basename_word(tokens[i]) in _INTERPRETER_C
+            or _basename_word(tokens[i]) in _INTERPRETER_E
+        ):
+            # R4.2d/e（2026-12-04 设计 v1.2）：解释器 `-c`/`-e` 载荷。**位置无关**：
+            # `busybox sh -c …` / `env sh -c …` / `xargs sh -c …` 等前缀形态下解释器
+            # 词不在命令位，仅命令位检测会被前缀绕过；数据位置出现 `sh -c <载荷>`
+            # 属极少见误拦，方向为保守拒绝。
+            _ibase = _basename_word(tokens[i])
+            if _ibase in _INTERPRETER_C or _ibase in _INTERPRETER_E:
+                _hit = _interpreter_payload(tokens, i + 1, _ibase)
+                if _hit is not None:
+                    _pidx, _payload = _hit
+                    _frag = tokens[i] + " … " + _payload
+                    if "$" in _payload or any(m in _payload for m in _SUBST_MARKS):
+                        # 载荷含展开标记 → 不可静态解析 → 哨兵
+                        return _sentinel(
+                            "interpreter_payload_unresolvable", _sentinel_fragment(_frag), _sentinel_out
+                        )
+                    if _ibase in _INTERPRETER_C:
+                        # shell 载荷无展开 → 递归解析（cwd 未知按保守 main，深度/预算有界）
+                        _sub_ev: list[_Sentinel] = []
+                        try:
+                            _sub_verbs = _git_verbs(
+                                _payload,
+                                "",
+                                _sentinel_out=_sub_ev,
+                                _subst_depth=_subst_depth + 1,
+                                _subst_budget=_budget,
+                            )
+                        except Exception:  # noqa: BLE001 — 递归异常一律哨兵
+                            return _sentinel(
+                                "subst_recursion_error", _sentinel_fragment(_frag), _sentinel_out
+                            )
+                        if _sub_ev:
+                            if _sentinel_out is not None:
+                                _sentinel_out.extend(_sub_ev)
+                            return [("commit", [], "")]
+                        out.extend(_sub_verbs)
+                    else:
+                        # 非 shell 解释器：只作保守拦截信号，不把"无 git 子串"当安全证明
+                        _bare = _payload.translate({ord(_c): None for _c in "'\"\\`"})
+                        if "git" in _bare:
+                            return _sentinel(
+                                "interpreter_payload_mentions_git",
+                                _sentinel_fragment(_frag),
+                                _sentinel_out,
+                            )
+                    seg_start = False
+                    i = _pidx + 1
+                    continue
         if seg_start and tokens[i] == "cd":
             # bash cd 选项处理（review subagent_f8b3178c6f57 P1-2、
             # subagent_02c9e0493bb0 P1-1、subagent_36174c1824ec P1-1）：
@@ -669,7 +1133,11 @@ def _git_verbs(
             i = _opt + 1
             continue
         seg_start = False
-        if tokens[i] != "git":
+        if not _is_git_command_word(tokens[i]):
+            # R4.2a（2026-12-04 设计 v1.2）：git 命令词按 basename 识别
+            # （`/usr/bin/git`/`./git`/`../bin/git` 与裸 `git` 等价；`git-lfs`/
+            # `mygit` 不误命中）。**不改位置无关扫描**：`seg_start = False` 先于
+            # git 判定是 N2 偶然安全的来源，本批只加结构性回归钉住。
             i += 1
             continue
         j = i + 1
@@ -1864,10 +2332,19 @@ _SENTINEL_REASONS = {
     "unparsable_command": "引号未闭合、剥离后无命令（该形态 bash 不执行）",
     "lexer_error": "词法错误、引号不配对（该形态 bash 不执行）",
     "midword_hash": "词中未加引号的 #（shlex 在词中截断，其后动词不可见）",
-    "command_substitution": "命令替换/进程替换 $(…)、反引号、<(…)、>(…)",
+    "command_substitution": "进程替换 <(…)、>(…)（fd/子壳语义不在收窄范围，保守当 main）",
     "opaque_word_after_wrapper": "wrapper 词（timeout/env/eval…）后存在引号折叠的不透明载荷",
     "opaque_command_word": "命令位存在引号折叠的不透明词",
     "unknown_cd_option": "cd 的选项形有效性随 bash 版本变化",
+    # R4（2026-12-04 设计 v1.2）新增原因码——统一走既有 _Sentinel 三档，不另立通道
+    "dynamic_command_word": "命令位展开词/命令位置替换（真实命令名不可静态解析）",
+    "subst_in_reexec_wrapper": "wrapper/解释器段内参数位替换可能被重新解释为命令",
+    "unparsable_substitution": "命令替换/反引号/进程替换括号不配对（内部文本不可解析）",
+    "subst_recursion_budget_exceeded": "替换递归超深度/预算/内部文本上限",
+    "subst_recursion_error": "替换内部递归解析异常（fail-closed）",
+    "interpreter_payload_unresolvable": "解释器 -c/-e 载荷含展开标记，不可静态解析",
+    "interpreter_payload_mentions_git": "非 shell 解释器 -c/-e 载荷含 git 子串（保守拦截信号）",
+    "subst_output_may_be_reexecuted": "替换所在段或其下游段命令词非纯数据命令（输出可能被重新解释为命令）",
 }
 
 
@@ -2037,7 +2514,9 @@ def check_push_lane_block(
     """
     if not command or not audit_dir:
         return None
-    verbs = _git_verbs(command, workdir)
+    # R4.5（2026-12-04 设计 v1.2）：与另两条规则对称，解析时收集哨兵原因。
+    _ev: list[_Sentinel] = []
+    verbs = _git_verbs(command, workdir, _sentinel_out=_ev)
     if not verbs:
         return None
     _commit_hits, pushes, push_all, push_delete_main, basis_workdir = (
@@ -2050,7 +2529,10 @@ def check_push_lane_block(
         return None
     now = datetime.now().astimezone()
     live, stale = _split_stale_lanes(others, workdir=basis_workdir, now=now)
-    return _push_lane_denial(pushes, push_all, push_delete_main, live, stale, now)
+    denial = _push_lane_denial(pushes, push_all, push_delete_main, live, stale, now)
+    if denial is not None and _ev:
+        denial = {**denial, "sentinel_code": _ev[0].code, "trigger": _ev[0].fragment}
+    return denial
 
 
 # --- update-ref 挪 main 指针（2026-11-25 用户确认的同步规矩） ------------------------
@@ -2207,7 +2689,10 @@ def check_update_ref_main_move(
     """
     if not command or not audit_dir:
         return None
-    verbs = _git_verbs(command, workdir)
+    # R4.5（2026-12-04 设计 v1.2）：三条规则回执对称——解析时收集哨兵原因，
+    # 拒绝事实带上 sentinel_code/trigger（此前本规则不传累积器，与另两条不对称）。
+    _ev: list[_Sentinel] = []
+    verbs = _git_verbs(command, workdir, _sentinel_out=_ev)
     if not verbs:
         return None
     proven: list[tuple[str, str, str, str, str]] = []
@@ -2239,4 +2724,11 @@ def check_update_ref_main_move(
         "detail": detail + _stale_note(stale),
         "lanes": live[:5],
         "stale_lanes": _stale_payload(stale),
+        # R4.5：与 check_git_main_write 同三档词汇（拒绝必为已证实的指针移动）
+        "judgment": "verb_resolved",
+        **(
+            {"sentinel_code": _ev[0].code, "trigger": _ev[0].fragment}
+            if _ev
+            else {}
+        ),
     }

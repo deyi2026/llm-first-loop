@@ -249,7 +249,11 @@ def test_launch_writes_manifest_end_to_end(tmp_path, monkeypatch, capsys):
     验收：web/feishu 启动后 manifest 存在且字段完整。
     """
     from llm_loop.runtime import launch as launch_mod
-    _mk(tmp_path, ["LLM_MODEL=glm/glm-5.3", "LLM_API_KEY=sk-dotenv-key"])
+    # V12-C4：隔离根必须写进 runtime root 的 .env —— shell 导出的 DATA_DIR/LFL_DATA_DIR
+    # 会被 resolver 记入 ignored_shell_env（非权威）。否则身份视图（fixture/data）与
+    # 引擎视图（实际加载包根 → 本仓库 data）不一致，launch 按新门禁拒启动。
+    _mk(tmp_path, ["LLM_MODEL=glm/glm-5.3", "LLM_API_KEY=sk-dotenv-key",
+                   f"DATA_DIR={tmp_path / 'data'}", f"LFL_DATA_DIR={tmp_path / 'data'}"])
     monkeypatch.setenv("LFL_WORKSPACE_ROOT", str(tmp_path))
     # LFL_RUNTIME_ROOT wins over WORKSPACE_ROOT in _default_runtime_root; without
     # this the test reads the real repo's runtime.toml (if present) instead of the
@@ -292,7 +296,10 @@ def test_launch_manifest_stays_in_fixture(tmp_path, monkeypatch, placement):
     )
     fixture = (repo if placement == "ancestor_repository" else tmp_path) / "fixture"
     fixture.mkdir()
-    _mk(fixture, ["LLM_MODEL=glm/glm-5.3"])
+    # V12-C4：隔离根写进 fixture 的 .env 才是权威值（下面的 monkeypatch.setenv 仍保留，
+    # 用于证明 shell 导出值不改变解析结果）。
+    _mk(fixture, ["LLM_MODEL=glm/glm-5.3",
+                  f"DATA_DIR={fixture / 'data'}", f"LFL_DATA_DIR={fixture / 'data'}"])
     production_runtime = repo / "data" / "runtime"
     production_runtime.mkdir(parents=True)
     sentinel = '{"sentinel":true}'

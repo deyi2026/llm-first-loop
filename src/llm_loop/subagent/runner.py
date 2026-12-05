@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from llm_loop.core.injection_labels import InjectionLayer, origin_metadata
+from llm_loop.core.loop.engine_services import output_budget_recovery as _obr_mod
 from llm_loop.core.message import (
     Message,
     MessageSource,
@@ -38,6 +39,7 @@ from llm_loop.core.run_context import (
     child_wait_budget_used,
     current_model_fallback_allowed,
     current_model_label,
+    current_reasoning_effort,
     current_run_generation,
     current_session_id,
     current_tool_discovery_scope,
@@ -61,6 +63,7 @@ from llm_loop.llm.errors import (
     LLMProjectionError,
     classify_llm_error,
     is_overflow_error,
+    is_settled_output_budget_exhaustion,
 )
 from llm_loop.resources.contracts import ExecutionClass, ServicePriority
 from llm_loop.resources.provider_calls import ProviderCallCoordinator, subagent_provider_chat
@@ -3454,6 +3457,10 @@ class SubAgentRunner:
                           and active_task_budget() is None)
         archived_once: set[int] = set()
         convergence_reminder_sent = False  # EVO-20261108-b5fead21 ①: 只注入一次
+        # V12-D-03：已结算输出预算耗尽后的**有界改变 wire 自恢复**（Owner 授权默认 2 次）。
+        # 只降推理档位；不可证明变化即如实 failed（不原样重发），并给出父任务现有恢复入口。
+        budget_self_recoveries_used = 0
+        budget_recovery_effort: str | None = None
         while rounds < effective_rounds:
             if cancel_event is not None and cancel_event.is_set():
                 return SubAgentResult(
@@ -3466,6 +3473,9 @@ class SubAgentRunner:
                     tokens_out=tokens_out,
                 )
             rounds += 1
+            if budget_recovery_effort:
+                # V12-D-03：本 child run 已应用的降档在后续每轮保持（只作用于本 child run）。
+                current_reasoning_effort.set(budget_recovery_effort)
             if role_clients:
                 model_label, active_llm = role_clients[rounds - 1]
                 current_model_label.set(model_label)
@@ -3723,14 +3733,63 @@ class SubAgentRunner:
                     # received no LLMResponse. Never re-send this unchanged wire.
                     tokens_in += max(0, int(exc.prompt_tokens))
                     tokens_out += max(0, int(exc.completion_tokens))
+                    # P0（Owner 裁决 2026-12-05）：如实给出**每请求预算事实**与零工具副作用事实，
+                    # 父代理据此提高模型级预算/缩小任务，而不是原样重派同一 wire。
+                    _budget = getattr(exc, "output_budget", None)
+                    _budget_meta = (
+                        _budget.as_metadata() if hasattr(_budget, "as_metadata") else {}
+                    )
+                    _budget_text = ""
+                    if _budget_meta.get("output_budget_tokens") is not None or _budget_meta.get(
+                        "output_budget_source"
+                    ):
+                        _budget_text = (
+                            f"本次请求输出预算={_budget_meta.get('output_budget_tokens')}"
+                            f"（来源 {_budget_meta.get('output_budget_source')}，"
+                            f"explicit={_budget_meta.get('output_budget_explicit')}）。"
+                        )
+                    _reasoning_chars = len(str(getattr(exc, "reasoning_content", "") or ""))
+                    # V12-D-03：已结算输出预算耗尽 → **有界改变 wire 自恢复**（只降推理档位）。
+                    # 可证明变化且未达上限才重试；否则如实 failed（绝不原样重发同一 wire）。
+                    if is_settled_output_budget_exhaustion(exc):
+                        _current_effort = None
+                        _effort_getter = getattr(active_llm, "effective_reasoning_effort", None)
+                        if callable(_effort_getter):
+                            try:
+                                _current_effort = _effort_getter()
+                            except Exception:  # noqa: BLE001 — 档位事实不可读即未知
+                                _current_effort = None
+                        _plan = _obr_mod.plan_wire_change(
+                            control=getattr(active_llm, "reasoning_control", ""),
+                            supported_efforts=getattr(active_llm, "reasoning_efforts", None),
+                            current_effort=_current_effort,
+                            effort_map=getattr(active_llm, "reasoning_effort_map", None),
+                        )
+                        if bool(_plan.get("changed")) and (
+                            budget_self_recoveries_used < _obr_mod.CHAIN_CONTINUATION_MAX
+                        ):
+                            budget_self_recoveries_used += 1
+                            budget_recovery_effort = str(_plan.get("target_effort") or "")
+                            current_reasoning_effort.set(budget_recovery_effort)
+                            continue
                     return SubAgentResult(
                         final_answer=(
                             "[状态: failure] 子代理模型未生成有效文本或工具动作；"
                             f"finish_reason={exc.finish_reason or 'unknown'}，"
                             f"已消耗输入 {exc.prompt_tokens} / 输出 {exc.completion_tokens} tokens"
                             "（其中推理消耗 "
-                            f"{exc.reasoning_tokens if exc.reasoning_tokens is not None else 'unknown'}）。"
-                            "请父代理据实际额度调整模型级输出预算或任务分工，不重复原样调用。"
+                            f"{exc.reasoning_tokens if exc.reasoning_tokens is not None else 'unknown'}"
+                            f"，已投递思考 {_reasoning_chars} 字符）。"
+                            f"{_budget_text}"
+                            "本轮零工具声明 → 未派发、未执行、无副作用需重放；"
+                            "子会话原始历史保持持久化。"
+                            f"已结算输出预算耗尽的有界自恢复已用 {budget_self_recoveries_used}/"
+                            f"{_obr_mod.CHAIN_CONTINUATION_MAX} 次；本次不可再证明 wire 变化，故不原样重发。"
+                            "父任务现有恢复入口：agent_followup（同会话保留上下文、每 child≤2 次）"
+                            "——续话时必须改变请求（降低推理强度/缩小任务分工/提高模型级输出预算），"
+                            "不得原样重派同一子任务。"
+                            "请父代理据实际额度提高该模型的模型级输出预算或缩小任务分工，"
+                            "不重复原样调用。"
                         ),
                         outcome="failed",
                         rounds=rounds,

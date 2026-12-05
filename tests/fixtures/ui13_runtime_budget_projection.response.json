@@ -1,0 +1,98 @@
+{
+  "read_only": true,
+  "observed_at": "2026-12-05T19:11:12.588153+08:00",
+  "round_budget": {
+    "status": "no_fixed_limit",
+    "effective_round_budget": null,
+    "source": "historical_default",
+    "runtime_override": false,
+    "fixed_hard_stop": false,
+    "migration": {
+      "state": "historical_default_no_fixed_hard_stop",
+      "historical_default": true,
+      "explicit_limit": false,
+      "fail_closed": false,
+      "runtime_override": false,
+      "continuation_deducted": false,
+      "unknown": false
+    },
+    "config_source": {
+      "LLM_MAX_ITERATIONS": "runtime_toml",
+      "LLM_MAX_TOKENS": "not_configured",
+      "state": "observed"
+    },
+    "per_run": {
+      "rounds_used": "not_projected",
+      "rounds_remaining": "not_projected",
+      "reason": "settings_level_projection_no_authoritative_active_run"
+    }
+  },
+  "output_budget": {
+    "declared": {
+      "scope": "engine_default_client",
+      "model": "glm/glm-5.3-flash",
+      "client_max_tokens": 8192,
+      "client_max_tokens_source": "model",
+      "wire_protocol": "openai",
+      "protocol_field_required": false,
+      "registry": {
+        "state": "observed",
+        "model_ref": "glm/glm-5.3-flash",
+        "model_max_tokens": 8192,
+        "provider_max_tokens": 4096
+      },
+      "declared_facts": {
+        "state": "observed",
+        "authority": "llm_loop.llm.output_budget.declared_output_budget_facts",
+        "model_max_tokens": 8192,
+        "provider_max_tokens": 4096,
+        "global_max_tokens": 16000,
+        "global_explicit": false,
+        "declared_max_tokens": 8192,
+        "declared_source": "model",
+        "explicit": true,
+        "historical_default_value": null,
+        "invalid_inputs": []
+      }
+    },
+    "actual_request_parse": {
+      "observed": false,
+      "state": "not_observed",
+      "reason": "per_request_facts_not_persisted",
+      "carrier": [
+        "LLMResponse.output_budget",
+        "overload_exhausted_fact"
+      ],
+      "fields_when_observed": [
+        "output_budget_tokens",
+        "output_budget_source",
+        "output_budget_explicit",
+        "output_budget_bounded_by",
+        "output_budget_notes",
+        "output_budget_blocked_reason",
+        "output_budget_historical_default_not_applied"
+      ]
+    },
+    "context": {
+      "declared_context_window": 128000,
+      "per_request_input_tokens": "unknown",
+      "per_request_remaining": "unknown",
+      "window_unverified": "unknown"
+    },
+    "blocked": "unknown",
+    "cost_cap": {
+      "state": "no_fact_source",
+      "tokens": "unknown"
+    },
+    "unknown": true
+  },
+  "write_controls": {
+    "provided_by_this_endpoint": false,
+    "adjust": "not_provided",
+    "save": "not_provided",
+    "cancel": "not_provided",
+    "restore_default": "not_provided",
+    "provider_model_max_tokens_write_surface": "/api/v1/providers",
+    "round_budget_write_surface": "none_owner_authorized"
+  }
+}

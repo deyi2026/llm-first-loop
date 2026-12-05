@@ -397,6 +397,39 @@ def _count_fallbacks(raw: str) -> int:
     return sum(1 for item in raw.split(",") if item.strip())
 
 
+MAX_ITERATIONS_SOURCE_EXPLICIT_ENV = "explicit_env"
+MAX_ITERATIONS_SOURCE_HISTORICAL_DEFAULT = "historical_default"
+MAX_ITERATIONS_SOURCE_INVALID_FALLBACK = "invalid_fallback"
+# 直构 Settings 未声明来源 = 不可确证：不得当作历史默认静默解除限制（fail-closed）。
+MAX_ITERATIONS_SOURCE_UNKNOWN = "unknown"
+
+
+def _env_max_iterations(
+    name: str, invalid_fallback: int, env: Mapping[str, str] | None = None
+) -> tuple[int, str]:
+    """L01.1（v1.2 §11.2 + V12-D6 批准）：轮次预算值与来源事实.
+
+    本函数只产出**来源事实**；"确证历史默认 → 不设固定总轮次硬停" 的判定只在
+    ``core.runtime_params.resolve_settings_round_budget``（单一判定点，不散落）。
+    - 未显式配置 → 值保持历史默认 invalid_fallback，来源 historical_default（确证）。
+    - 显式有效正整数 → 原样生效（runtime.toml / .env / CLI / 环境变量），来源 explicit_env；
+      不再被历史 500 夹断（显式 >500 的校验见 resolver：按真实安全预算，不按历史默认）。
+    - 显式非法值（非整数 / <1）→ 有界回退 invalid_fallback + 如实标注，来源 invalid_fallback。
+    """
+    raw = _raw_env(name, env)
+    if not raw:
+        return invalid_fallback, MAX_ITERATIONS_SOURCE_HISTORICAL_DEFAULT
+    try:
+        value = int(raw)
+    except ValueError:
+        _note_invalid_fallback(name, invalid_fallback, "非整数字符串")
+        return invalid_fallback, MAX_ITERATIONS_SOURCE_INVALID_FALLBACK
+    if value < 1:
+        _note_invalid_fallback(name, invalid_fallback, "小于 1 的轮次预算")
+        return invalid_fallback, MAX_ITERATIONS_SOURCE_INVALID_FALLBACK
+    return value, MAX_ITERATIONS_SOURCE_EXPLICIT_ENV
+
+
 @dataclass(frozen=True)
 class Settings:
     """集中配置面：全部运行参数从环境变量装配（design.md §2.4.1）."""
@@ -410,7 +443,15 @@ class Settings:
     # R10(2026-08-14): 默认 20→40——多步任务（读→改→验证→再改）实测常超 20 轮触顶；
     # 主 run 默认直接使用既有资源硬上限 500；不再用 40 轮语义预算提前终止复杂任务。
     # 500 仍是显式防无限循环/副作用资源边界，可由 operator 向下配置。
+    # L01.1（v1.2 §11.2 + V12-D6 批准）: 字段值保留历史默认 500（角色/评测/UI 读字段零回归）；
+    # 是否设固定总轮次硬停由**来源事实**决定（core.runtime_params resolver 单点判定）：
+    #   historical_default（确证）→ 普通前台任务不设固定总轮次硬停（轮次仍计数/展示/审计）；
+    #   explicit_env / invalid_fallback / unknown（来源不明）→ 有限上限继续生效，不静默解除。
+    # 显式值不再被历史 500 夹断；角色/子代理/DAG 节点预算另有独立契约（不受本字段影响）。
     max_iterations: int = 500
+    # 轮次预算来源事实：explicit_env / historical_default / invalid_fallback / unknown。
+    # 默认 unknown：直构 Settings 未声明来源即不可确证 → resolver 保留有限上限（fail-closed）。
+    max_iterations_source: str = MAX_ITERATIONS_SOURCE_UNKNOWN
     llm_timeout_s: float = 120.0
     llm_max_tokens: int = 16000
     llm_wire_protocol: str = "openai"  # P3-5: 默认 client 协议（openai/anthropic/google）  # 2026-08-15: 显式输出预算（默认 16000，防 thinking/reasoning 占满生成预算后截断最终回答/工具调用）
@@ -743,6 +784,10 @@ class Settings:
 
     # T3 配置面收敛: env 未显式设置的可自适应配置项集合（消费方据此决定是否走自适应）
     auto_adaptive_keys: frozenset = field(default_factory=frozenset, repr=False, compare=False)
+
+    # L02.1（v1.2 §11.2）: LLM_MAX_TOKENS 是否被 operator 显式配置。仅用于预算来源
+    # 标注——历史默认 16000 数值照常生效，但不再被当作显式预算。
+    llm_max_tokens_explicit: bool = False
 
     # ── 派生路径 ──
     @property
@@ -1160,13 +1205,17 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
             "LFL_SYNC_CHAT_INTERJECT_CHECKPOINT", True
         ),
     )
+    _max_iterations_value, _max_iterations_source = _env_max_iterations(
+        "LLM_MAX_ITERATIONS", 500, env_values
+    )
     settings = Settings(
         llm_api_key=api_key,
         llm_base_url=base_url,
         llm_model=model,
         thinking_mode=env_one(_env_thinking_mode, "LLM_THINKING_MODE"),
         reasoning_effort=env_one(_env_effort, "LLM_REASONING_EFFORT"),
-        max_iterations=env_int("LLM_MAX_ITERATIONS", 500),
+        max_iterations=_max_iterations_value,
+        max_iterations_source=_max_iterations_source,
         # ASSESS-20261008 BUG-13b: timeout 是浮点字段，直接走 float parser
         # （原经 env_int 拒绝 "0.5" 后回退 120——用户显式配置被静默丢弃）。
         # rev4 追补: 必须线程 env_values——漏传时 parser 回落 os.environ，
@@ -1174,6 +1223,8 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         # 覆盖或整体丢弃（复现: mapping=30 → 120; procenv=93 时 → 93）。
         llm_timeout_s=_env_float("LLM_TIMEOUT_S", 120.0, env_values),
         llm_max_tokens=env_int("LLM_MAX_TOKENS", 16000),  # 2026-08-15 显式输出预算
+        # L02.1: 显式/历史默认来源标注（数值契约不变）。
+        llm_max_tokens_explicit=bool(_raw_env("LLM_MAX_TOKENS", env_values)),
         llm_wire_protocol=env_values.get("LLM_WIRE_PROTOCOL", "openai").strip().lower() or "openai",
         llm_trust_env=_env_optional_true_set("LLM_TRUST_ENV", env_values),
         llm_retry_disconnect=env_int("LLM_RETRY_DISCONNECT", 1),

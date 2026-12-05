@@ -1191,7 +1191,7 @@ class _EventsMixin:
         recovered: bool = False,
         tool_message: Message | None = None,
     ) -> bool:
-        return self._tool_execution_journal().receipt_committed(
+        committed = self._tool_execution_journal().receipt_committed(
             session_id,
             execution_id=execution_id,
             round_no=round_no,
@@ -1201,6 +1201,18 @@ class _EventsMixin:
             recovered=recovered,
             tool_message=tool_message,
         )
+        # L01.2: run 级单调"新证据"计数（每 run 归零）。WAL 活跃时只计真实 durable 提交；
+        # WAL 未启用时不存在 durable 提交事实，按工具回执产出计数（会话回执即证据）。
+        try:
+            bucket = self._run_state()
+            wal_active = bool(getattr(getattr(self, "_event_store", None), "enabled", False))
+            if bool(committed) or not wal_active:
+                bucket.round_progress_receipts = (
+                    int(getattr(bucket, "round_progress_receipts", 0) or 0) + 1
+                )
+        except Exception:  # noqa: BLE001 — 进展观测不得影响回执提交事实
+            logger.debug("round progress receipt counter update failed", exc_info=True)
+        return committed
 
     def _recover_inflight_tool_executions(self, session_id: str, sess) -> int:
         recovered = self._tool_execution_journal().recover(session_id, sess)

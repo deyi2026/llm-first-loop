@@ -1,0 +1,460 @@
+"""V12-B6 定向用例：委派授权闸、凭据锚定与全路径撤销、过载观测绑定、重新申请、
+久未活动会话的有界巡检、D2 投影字段。
+
+真实对象：HumanTurnQueue（真实落盘）、EventStore（真实事件流）；不启动任何服务。
+"""
+
+from __future__ import annotations
+
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from llm_loop.event_log.store import EventStore
+from llm_loop.web import human_turn_queue as hq_mod
+from llm_loop.web import yield_continuation as yc
+from llm_loop.web.human_turn_queue import (
+    HANDOFF_PENDING_STATUS,
+    HumanTurnQueue,
+    handoff_binding_sha256,
+)
+
+SID = "sess-yield-b6"
+NOW = time.time()
+
+
+@pytest.fixture()
+def store(tmp_path):
+    return EventStore(tmp_path / "events")
+
+
+@pytest.fixture()
+def hq(tmp_path):
+    return HumanTurnQueue(tmp_path / "queue")
+
+
+def _payload(**over):
+    payload = {
+        "schema": "run.yield_handoff/v1",
+        "session_id": SID,
+        "origin_run_generation": "gen-origin-1",
+        "goal_id": "GOAL-x",
+        "task_id": "T-1",
+        "rounds_completed": 6,
+        "reason_codes": ["round_budget_exhausted"],
+        "progress_evidence": {"round": 6},
+        "round_budget": {"status": "known", "max_iterations": 40, "source": "explicit_env"},
+        "task_budget": {"status": "known", "phase": "active", "budget_id": "B-1"},
+        "tool_settlement": {
+            "status": "known",
+            "unsettled": [],
+            "pending_receipt_recovery": [],
+            "settled_refs": ["ex-1"],
+            "refs_truncated": False,
+            "stream_last_seq": 12,
+            "last_receipt": {"execution_id": "ex-1"},
+        },
+        "obligations": {"status": "known", "outstanding": 0, "ids": [], "ids_truncated": False},
+        "ingress": {"status": "known", "channel": "web", "entry": "web", "delegated": False},
+        "unfinished": {"pending_tool_declarations": 0, "blocked_tool_declarations": 0},
+        "overload": {"status": "absent", "reason": "not_provided"},
+        "truncation": {"status": "absent", "reason": "not_provided"},
+        "model_policy": {
+            "status": "known",
+            "model_label": "minimax/M4",
+            "session_model_override": "",
+            "override_strict": False,
+        },
+        "continuation": {
+            "requires_new_generation": True,
+            "requires_original_budget": True,
+            "requires_settled_side_effects": True,
+            "requires_continuation_claim": True,
+            "auto_attach_authorized": False,
+            "idempotency_key": "key-abc",
+        },
+        "created_at": 1000.0,
+    }
+    payload.update(over)
+    return payload
+
+
+def _seed(store, *, payload=None, run_end=True, ingress_after=False, sid=SID):
+    store.append(sid, "message.appended", {"role": "user"})
+    handoff = store.append(sid, "run.yield_handoff", payload if payload is not None else _payload())
+    if run_end:
+        store.append(sid, "run.end", {"reason": "yield_bounded_protection"})
+    if ingress_after:
+        store.append(sid, "message.appended", {"role": "user"})
+    return handoff
+
+
+def _engine(store):
+    return SimpleNamespace(_event_store=store)
+
+
+def _stub_revoker(calls):
+    def _revoke(engine, *, session_id, claim_id, reason="unknown", now=None):
+        calls.append({"session_id": session_id, "claim_id": claim_id, "reason": reason})
+        return {"revoked": True, "reason": "", "seq": 1}
+
+    return _revoke
+
+
+def _overload_item(hq, store, *, fact_seq=None, run_generation="gen-1", sid=SID, dispatchable=False):
+    store.append(sid, "session.created", {})
+    hq.enqueue(sid, "原始任务")
+    claimed = hq.dispatch_claim(sid, claimed_by="server-fallback")
+    assert claimed is not None
+    facts = {
+        "handoff_id": "hoff-b6-1",
+        "fact_seq": fact_seq,
+        "run_generation": run_generation,
+        "next_at": 0.0,
+        "recorded_at": NOW,
+    }
+    receipt = hq.record_handoff(
+        session_id=sid,
+        queue_id=claimed["queue_id"],
+        run_generation=run_generation,
+        reason="overload_exhausted",
+        facts=facts,
+        message="cont",
+        expected_binding_sha256=handoff_binding_sha256(claimed),
+        now=NOW,
+    )
+    assert receipt.get("recorded") is True, receipt
+    qid = receipt["queue_id"]
+    if dispatchable:
+        from llm_loop.web.human_turn_queue import handoff_facts_sha256
+
+        promoted = hq.settle_handoff(
+            qid,
+            expected_handoff_id=facts["handoff_id"],
+            expected_facts_sha256=handoff_facts_sha256(facts),
+            decision="admit",
+            reason_code="",
+            now=NOW,
+        )
+        assert promoted["applied"] is True
+    return qid
+
+
+# ── 委派授权闸（沿用旧过载路径「授权撤销即撤销未来自动接续」）───────────────
+
+
+def test_delegated_ingress_requires_active_coordinator_authorization(store):
+    _seed(store, payload=_payload(ingress={
+        "status": "known", "channel": "web", "entry": "coordination_followup", "delegated": True,
+    }))
+    unknown = yc.yield_fact_verdict(store, SID)
+    assert unknown["admit"] is False
+    assert unknown["reason_code"] == yc.RC_DELEGATED_AUTHORIZATION_UNKNOWN
+    revoked = yc.yield_fact_verdict(store, SID, authorization_probe=lambda: False)
+    assert revoked["admit"] is False
+    assert revoked["reason_code"] == yc.RC_DELEGATED_AUTHORIZATION_INACTIVE
+
+    def _boom():
+        raise RuntimeError("probe down")
+
+    assert yc.yield_fact_verdict(store, SID, authorization_probe=_boom)["admit"] is False
+    active = yc.yield_fact_verdict(store, SID, authorization_probe=lambda: True)
+    assert active["admit"] is True
+
+
+def test_non_delegated_ingress_needs_no_authorization_probe(store):
+    _seed(store)
+    assert yc.yield_fact_verdict(store, SID)["admit"] is True
+
+
+# ── 凭据锚定与全路径撤销 ────────────────────────────────────────────────────
+
+
+def test_claim_is_anchored_and_revoked_when_run_never_consumes_it(hq, store):
+    _seed(store)
+    rec = yc.record_yield_continuation(hq, session_id=SID, event_store=store, now=NOW)
+    assert rec["recorded"] is True
+    yc.promote_due_continuations(hq, event_store=store, now=NOW)
+    claimed = hq.dispatch_claim(SID, claimed_by="server-fallback")
+    assert claimed is not None
+    qid = claimed["queue_id"]
+    anchored = hq.record_continuation_claim(qid, claim_id="cid-1", now=NOW + 1.0)
+    assert anchored["applied"] is True
+    assert hq.record_continuation_claim(qid, claim_id="cid-1", now=NOW + 1.0)["duplicate"] is True
+    # claimed（run 可能在飞行）：reconcile 不动。
+    assert yc.reconcile_continuation_claims(hq, engine=_engine(store), now=NOW + 2.0) == []
+    # run 未启动（释放回 queued）→ 未消费凭据必须撤销（幂等、跨重启）。
+    assert hq.release(SID, qid) is True
+    calls: list[dict] = []
+    rows = yc.reconcile_continuation_claims(
+        hq, engine=_engine(store), now=NOW + 3.0, revoke_fn=_stub_revoker(calls)
+    )
+    assert [r["state"] for r in rows] == ["revoked"]
+    assert calls and calls[0]["claim_id"] == "cid-1"
+    item = next(it for it in hq.continuation_items() if it["queue_id"] == qid)
+    assert item["handoff_claim_revoked_at"]
+    # 幂等：再次收口不重复撤销。
+    assert yc.reconcile_continuation_claims(
+        hq, engine=_engine(store), now=NOW + 4.0, revoke_fn=_stub_revoker([])
+    ) == []
+
+
+def test_consumed_claim_is_marked_not_revoked(hq, store):
+    handoff = _seed(store)
+    yc.record_yield_continuation(hq, session_id=SID, event_store=store, now=NOW)
+    yc.promote_due_continuations(hq, event_store=store, now=NOW)
+    claimed = hq.dispatch_claim(SID, claimed_by="server-fallback")
+    qid = claimed["queue_id"]
+    hq.record_continuation_claim(qid, claim_id="cid-2", now=NOW + 1.0)
+    store.append(SID, "run.yield_continuation", {
+        "schema": "run.yield_continuation/v1",
+        "session_id": SID,
+        "handoff_seq": int(handoff.seq),
+        "claim_id": "cid-2",
+        "new_run_generation": "gen-next-1",
+        "dispatch_model": "minimax/M4",
+        "effective_round_budget": 34,
+        "budget_resolution": "original_remaining",
+        "budget_reset_allowed": False,
+        "resumes_unfinished_only": True,
+    })
+    assert hq.release(SID, qid) is True
+    rows = yc.reconcile_continuation_claims(hq, engine=_engine(store), now=NOW + 5.0)
+    assert [r["state"] for r in rows] == ["consumed"]
+    item = next(it for it in hq.continuation_items() if it["queue_id"] == qid)
+    assert item["handoff_claim_consumed_at"]
+    assert not item.get("handoff_claim_revoked_at")
+
+
+def test_claim_anchor_refuses_non_claimed_item(hq, store):
+    _seed(store)
+    rec = yc.record_yield_continuation(hq, session_id=SID, event_store=store, now=NOW)
+    refused = hq.record_continuation_claim(rec["queue_id"], claim_id="cid-3", now=NOW + 1.0)
+    assert refused["applied"] is False
+    assert refused["reason_code"] == "yield_continuation_claim_state_changed"
+
+
+# ── 过载旧账本条目：观测化 + 绑定权威 handoff ───────────────────────────────
+
+
+def test_overload_entry_is_observed_and_never_dispatchable(hq, store):
+    qid = _overload_item(hq, store, fact_seq=None)
+    rows = yc.bind_overload_observations(hq, event_store=store, now=NOW + 1000.0)
+    assert [r["reason_code"] for r in rows] == [yc.RC_OVERLOAD_OBS_NO_HANDOFF]
+    item = next(it for it in hq.snapshot_items() if it["queue_id"] == qid)
+    assert item["handoff_observation_only"] is True
+    assert item["handoff_hold_final"] is True
+    assert item["status"] == HANDOFF_PENDING_STATUS
+    assert hq.dispatch_claim(SID, claimed_by="server-fallback") is None
+    assert hq.dispatchable_overload_handoffs(SID) == []
+    # 有界重绑窗口内不重复读事件流。
+    assert yc.bind_overload_observations(hq, event_store=store, now=NOW + 1001.0) == []
+
+
+def test_overload_entry_binds_to_authoritative_yield_handoff(hq, store):
+    handoff = _seed(store, payload=_payload(
+        reason_codes=["overload_exhausted"],
+        overload={"status": "known", "fact_seq": 77, "run_generation": "gen-1",
+                  "auto_recoverable": True},
+    ))
+    qid = _overload_item(hq, store, fact_seq=77)
+    rows = yc.bind_overload_observations(hq, event_store=store, now=NOW + 1000.0)
+    assert rows[0]["reason_code"] == yc.RC_OVERLOAD_OBS_BOUND
+    assert rows[0]["bound_handoff_seq"] == int(handoff.seq)
+    item = next(it for it in hq.snapshot_items() if it["queue_id"] == qid)
+    assert item["handoff_bound_seq"] == int(handoff.seq)
+    assert item["handoff_bound_key"] == "key-abc"
+    assert hq.dispatch_claim(SID, claimed_by="server-fallback") is None
+
+
+def test_overload_entry_observation_when_facts_unreadable(hq, store, tmp_path):
+    qid = _overload_item(hq, store, fact_seq=1)
+    rows = yc.bind_overload_observations(
+        hq, event_store=EventStore(tmp_path / "events-off", enabled=False), now=NOW + 1000.0
+    )
+    assert rows[0]["reason_code"] == yc.RC_OVERLOAD_OBS_FACTS_UNAVAILABLE
+    item = next(it for it in hq.snapshot_items() if it["queue_id"] == qid)
+    assert item["handoff_observation_only"] is True
+
+
+def test_queued_overload_entry_is_demoted_to_observation(hq, store):
+    qid = _overload_item(hq, store, fact_seq=None, dispatchable=True)
+    assert next(it for it in hq.snapshot_items() if it["queue_id"] == qid)["status"] == "queued"
+    rows = yc.bind_overload_observations(hq, event_store=store, now=NOW + 1000.0)
+    assert rows[0]["applied"] is True
+    item = next(it for it in hq.snapshot_items() if it["queue_id"] == qid)
+    assert item["status"] == HANDOFF_PENDING_STATUS
+    assert item["handoff_observation_only"] is True
+    assert hq.dispatch_claim(SID, claimed_by="server-fallback") is None
+
+
+def test_no_second_dispatchable_item_while_overload_entry_is_dispatchable(hq, store):
+    _overload_item(hq, store, fact_seq=None, dispatchable=True)  # 仍是可派发（未观测化）
+    _seed(store)
+    rec = yc.record_yield_continuation(hq, session_id=SID, event_store=store, now=NOW)
+    assert rec["recorded"] is False
+    assert rec["reason_code"] == yc.RC_DISPATCHABLE_CONFLICT
+    # 观测化之后才允许建立唯一接续项。
+    yc.bind_overload_observations(hq, event_store=store, now=NOW)
+    rec2 = yc.record_yield_continuation(hq, session_id=SID, event_store=store, now=NOW + 1.0)
+    assert rec2["recorded"] is True
+
+
+# ── 重新申请（最小幂等入口的账本面）─────────────────────────────────────────
+
+
+def test_recheck_request_only_for_terminal_hold_and_is_idempotent(hq, store):
+    _seed(store)
+    rec = yc.record_yield_continuation(hq, session_id=SID, event_store=store, now=NOW)
+    qid = rec["queue_id"]
+    handoff_id = next(it for it in hq.continuation_items() if it["queue_id"] == qid)["handoff"][
+        "handoff_id"
+    ]
+    store.append(SID, "message.appended", {"role": "user"})  # 让判据终态 HOLD
+    yc.promote_due_continuations(hq, event_store=store, now=NOW + 100.0)
+    item = next(it for it in hq.continuation_items() if it["queue_id"] == qid)
+    assert item["handoff_hold_final"] is True
+    wrong = hq.request_continuation_recheck(qid, expected_handoff_id="other", now=NOW + 200.0)
+    assert wrong["applied"] is False
+    assert wrong["reason_code"] == "yield_continuation_facts_changed"
+    ok = hq.request_continuation_recheck(qid, expected_handoff_id=handoff_id, now=NOW + 200.0)
+    assert ok["applied"] is True
+    after = next(it for it in hq.continuation_items() if it["queue_id"] == qid)
+    assert after.get("handoff_hold_final") is None
+    assert after["recheck_at"] == NOW + 200.0
+    assert after["hold_reason"] == yc.RC_RECHECK_REQUESTED
+    again = hq.request_continuation_recheck(qid, expected_handoff_id=handoff_id, now=NOW + 201.0)
+    assert again["applied"] is True and again["already_requested"] is True
+    # 不产生第二条接续项、不签发凭据、不结算。
+    assert len(hq.continuation_items()) == 1
+
+
+def test_recheck_request_refused_for_cancelled_item(hq, store):
+    _seed(store)
+    rec = yc.record_yield_continuation(hq, session_id=SID, event_store=store, now=NOW)
+    qid = rec["queue_id"]
+    handoff_id = next(it for it in hq.continuation_items() if it["queue_id"] == qid)["handoff"][
+        "handoff_id"
+    ]
+    assert hq.cancel_with_item(SID, qid, cancelled_by="user") is not None
+    refused = hq.request_continuation_recheck(qid, expected_handoff_id=handoff_id, now=NOW + 300.0)
+    assert refused["applied"] is False
+    assert refused["reason_code"] == "yield_continuation_recheck_not_eligible"
+    # 取消不复活：仍无接续项可派发。
+    assert hq.dispatch_claim(SID, claimed_by="server-fallback") is None
+
+
+def test_recheck_endpoint_returns_authoritative_state(hq, store, monkeypatch):
+    from llm_loop.web import routes as routes_mod
+    from llm_loop.web.schemas import ContinuationRecheckRequest
+
+    _seed(store)
+    rec = yc.record_yield_continuation(hq, session_id=SID, event_store=store, now=NOW)
+    qid = rec["queue_id"]
+    handoff_id = next(it for it in hq.continuation_items() if it["queue_id"] == qid)["handoff"][
+        "handoff_id"
+    ]
+    store.append(SID, "message.appended", {"role": "user"})
+    yc.promote_due_continuations(hq, event_store=store, now=NOW + 100.0)
+    monkeypatch.setattr(routes_mod, "_human_turn_queue", lambda _request: hq)
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(engine=None)))
+    accepted = routes_mod.continuation_recheck(
+        ContinuationRecheckRequest(session_id=SID, queue_id=qid, handoff_id=handoff_id), request
+    )
+    assert accepted.status_code == 202
+    body = accepted.body.decode("utf-8")
+    assert '"accepted":true' in body and qid in body and '"state":"handoff_pending"' in body
+    missing = routes_mod.continuation_recheck(
+        ContinuationRecheckRequest(session_id=SID, queue_id="q_nope", handoff_id=handoff_id),
+        request,
+    )
+    assert missing.status_code == 404
+
+
+# ── 久未活动会话：不得因观察窗口过期而静默丢失 ───────────────────────────────
+
+
+def test_stale_ledger_sessions_are_still_observed_within_bounds(tmp_path, monkeypatch):
+    from llm_loop.web.queue_recovery import QueueServerFallback
+
+    hq = HumanTurnQueue(tmp_path / "queue")
+    old = time.time() - 40 * 86400.0
+    monkeypatch.setattr(hq_mod, "_now", lambda: old)
+    item = hq.enqueue(SID, "很久以前的任务")
+    assert hq.dispatch_claim(SID, claimed_by="server-fallback") is not None
+    assert hq.mark_terminal(SID, item["queue_id"], "completed") is True
+    monkeypatch.undo()
+    engine = SimpleNamespace(runner=None, settings=None, workspace_root="", _event_store=None)
+    fb = QueueServerFallback(engine, hq, min_age_s=0.0)
+    now = time.time()
+    # 24h 窗口外：仍被慢速层有界巡检覆盖（不静默丢失）。
+    assert fb._continuation_candidate_sessions(now) == [SID]
+    # 模拟一次 tick 已判据（_settle_yield_continuations 写观测游标）。
+    fb._continuation_observed_at[SID] = now
+    # 小时级重查窗口内不重复判据。
+    assert fb._continuation_candidate_sessions(now + 60.0) == []
+    assert fb._continuation_candidate_sessions(now + 3601.0) == [SID]
+
+
+# ── D2 投影：模型事实 / 实际模型 / 原任务 / 回执 / 预算 / 恢复终态 / 跳转目标 ──
+
+
+def test_view_projects_model_budget_receipts_and_jump_targets(hq, store):
+    _seed(store)
+    rec = yc.record_yield_continuation(hq, session_id=SID, event_store=store, now=NOW)
+    rows = yc.continuation_view(
+        hq, event_store=store, session_exists_probe=lambda _sid: True, now=NOW + 1000.0
+    )
+    row = next(r for r in rows if r["queue_id"] == rec["queue_id"])
+    assert row["model_policy"]["model_label"] == "minimax/M4"
+    assert row["model_policy_status"] == "known"
+    assert row["requested_model"] == "minimax/M4"
+    assert row["actual_model"] == "unknown"
+    assert row["original_task"]["goal_id"] == "GOAL-x"
+    assert row["original_task"]["task_id"] == "T-1"
+    assert row["original_task"]["progress_evidence"] == {"round": 6}
+    assert row["receipts"]["settlement_status"] == "known"
+    assert row["receipts"]["settled_refs"] == ["ex-1"]
+    assert row["budget"]["round_status"] == "known"
+    assert row["budget"]["round_source"] == "explicit_env"
+    assert row["budget"]["no_fixed_round_limit"] is False
+    assert row["budget"]["output_budget"] == "not_provided_by_handoff_facts"
+    assert row["recovery"]["cancel_available"] is True
+    assert row["recovery"]["reapply_available"] is False
+    assert row["recovery"]["reapply_endpoint"] == "/api/v1/chat/queue/continuation/recheck"
+    assert row["jump_targets"]["session"]["available"] is True
+    assert row["jump_targets"]["session"]["target"] == f"/api/v1/sessions/{SID}/messages"
+    assert row["jump_targets"]["goal"]["available"] is True
+    assert row["jump_targets"]["goal"]["target"] == "/api/v1/task-center/goals/GOAL-x"
+    assert "actual_model" in row["unknown_fields"]
+
+
+def test_view_projects_actual_model_and_effective_budget_after_attach(hq, store):
+    handoff = _seed(store)
+    rec = yc.record_yield_continuation(hq, session_id=SID, event_store=store, now=NOW)
+    store.append(SID, "run.yield_continuation", {
+        "schema": "run.yield_continuation/v1",
+        "session_id": SID,
+        "handoff_seq": int(handoff.seq),
+        "claim_id": "cid-x",
+        "new_run_generation": "gen-next-1",
+        "dispatch_model": "minimax/M4",
+        "effective_round_budget": 34,
+        "budget_resolution": "original_remaining",
+        "budget_reset_allowed": False,
+        "resumes_unfinished_only": True,
+        "truncation": {"blocked_receipt_count": 2, "fresh_readback": "verified"},
+    })
+    store.append(SID, "run.end", {"run_generation": "gen-next-1", "model_used": "minimax/M4"})
+    rows = yc.continuation_view(hq, event_store=store, now=NOW + 1000.0)
+    row = next(r for r in rows if r["queue_id"] == rec["queue_id"])
+    assert row["actual_model"] == "minimax/M4"
+    assert row["actual_model_source"] == "continuation_event"
+    assert row["budget"]["effective_round_budget"] == 34
+    assert row["budget"]["budget_resolution"] == "original_remaining"
+    assert row["budget"]["budget_reset_allowed"] is False
+    assert row["recovery"]["attached"] is True
+    assert row["receipts"]["attached_blocked_receipt_count"] == 2
+    assert row["receipts"]["attached_fresh_readback"] == "verified"
+    assert row["jump_targets"]["session"]["available"] == "unknown"

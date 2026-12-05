@@ -26,7 +26,10 @@ import time
 from typing import TYPE_CHECKING, Any, cast
 
 from llm_loop.runtime.admission_barrier import task_admission_barrier
-from llm_loop.web.human_turn_queue import HumanTurnQueue
+from llm_loop.web.human_turn_queue import (
+    YIELD_CONTINUATION_ORIGIN,
+    HumanTurnQueue,
+)
 from llm_loop.workspace.store import WorkspaceChangedError
 
 if TYPE_CHECKING:  # pragma: no cover - 类型-only import
@@ -34,12 +37,39 @@ if TYPE_CHECKING:  # pragma: no cover - 类型-only import
 
 logger = logging.getLogger(__name__)
 
+# V12-B5：派发前拒绝的终态原因（降级后不再自动重查，需人工处置）
+_CONTINUATION_FINAL_REASONS = frozenset(
+    {
+        "yield_continuation_run_cancelled",
+        "yield_continuation_ingress_channel_mismatch",
+        "yield_continuation_task_budget_revoked",
+        "yield_continuation_round_budget_exhausted",
+        "yield_continuation_already_continued",
+        "yield_continuation_superseded_by_new_ingress",
+        "yield_continuation_handoff_changed",
+        "yield_continuation_no_handoff",
+        "yield_continuation_claim_facts_changed",
+    }
+)
+# V12-B6：过载旧账本条目永不可派发（唯一可派发权威 = run.yield_handoff 接续项）。
+_OVERLOAD_OBSERVATION_ORIGINS = frozenset(
+    {"overload_handoff", "overload_direct_observation"}
+)
+
 _TICK_S = 15.0
 _MIN_AGE_S = 60.0
 _WAKE_MAX = 64  # 事件唤醒队列上限（有界：满则丢弃，tick 兜底，不放大生产者）
 _BACKOFF_BASE_S = 60.0  # A05 单目标连续失败退避基数（有界指数）
 _BACKOFF_CAP_S = 600.0  # A05 退避上限，保证最终重试可达
 _REQUEUE_MAX_AGE_S = 86400.0  # 恢复重排只看最近 24h 的取消项（有界）
+# V12-B5：接续判据候选会话窗口与每 tick 上限（有界，不扫全盘会话）
+_CONTINUATION_SCAN_WINDOW_S = 86400.0
+_CONTINUATION_SCAN_MAX = 20
+_CONTINUATION_RECHECK_S = 300.0  # 无新账本活动时的有界重查窗口（不紧轮询）
+# V12-B6：账本内**长等待/久未活动**的会话不得因观察窗口过期而静默丢失——
+# 超出 24h 窗口的账本会话进入慢速有界巡检（每 tick 少量、轮转游标、小时级重查）。
+_CONTINUATION_STALE_SCAN_MAX = 5
+_CONTINUATION_STALE_RECHECK_S = 3600.0
 
 
 def recovery_requeue(
@@ -124,6 +154,11 @@ class QueueServerFallback:
         # A05 单目标失败隔离：连续启动失败 → 有界指数退避（不阻塞其他目标）；
         # 派发成功即解除；工作区切换竞态不计入失败（见 _execute_claimed）。
         self._fail_streak: dict[str, int] = {}
+        # V12-B5：接续判据的有界重查游标（内存态；重启后按 durable 事实重新判据）
+        self._continuation_observed_at: dict[str, float] = {}
+        self._continuation_observed_ts: dict[str, float] = {}
+        # V12-B6：慢速有界巡检的轮转游标（久未活动会话不因观察窗口过期而静默丢失）。
+        self._continuation_stale_cursor: int = 0
         self._defer_until: dict[str, float] = {}
         # M0 workspace/epoch 绑定（SA-RESUME-20261125）：派发身份=引擎工作区根
         # （engine.workspace_root，与 HumanTurnQueue 盖章同源）；缺省/空=测试
@@ -296,6 +331,12 @@ class QueueServerFallback:
             return 0
 
         self._settle_ci_waits(settings)
+        # V12-B6：先观测化过载旧账本条目（唯一可派发权威 = run.yield_handoff 接续项），
+        # 再建立/提升接续项，最后有界收口未消费凭据（撤销）。
+        self._settle_overload_handoffs(settings)
+        self._settle_yield_continuations(settings)
+        self._establish_direct_handoffs(settings)
+        self._reconcile_continuation_claims()
         self._settle_approval_resumes(settings)
         # Reuse this bounded tick; no new planner loop or model call.
         from llm_loop.web.plan_dispatch import settle_pending_plans
@@ -317,6 +358,30 @@ class QueueServerFallback:
         for sid, _oldest in self._due_sessions(now):
             started += self._dispatch_session_now(sid)
         return started
+
+    def _establish_direct_handoffs(self, settings: Any) -> None:
+        """普通直接发送（无 queue_id）事故入口的判据（复用同一 bounded tick）。
+
+        只读判据在 overload_handoff.authoritative_fact_verdict（V12-529-B4：只采信
+        权威 overload.exhausted 事实；机械判据仅作诊断）；通过才原子建立唯一交接项；
+        任一事实缺失/错配/不可读一律不建立（零副作用），不重放原消息、不伪造 claim、
+        不信任客户端 ID。
+        """
+        del settings  # 事实源是 engine 事件流；settings 仅保持与相邻 tick 步骤同形
+        from llm_loop.web.overload_handoff import establish_direct_handoffs
+
+        event_store = getattr(self._engine, "_event_store", None)
+        try:
+            for row in establish_direct_handoffs(self._hq, event_store=event_store):
+                if row.get("decision") == "establish" and row.get("applied"):
+                    logger.info(
+                        "direct overload handoff established: sid=%s qid=%s handoff=%s",
+                        str(row.get("session_id") or "")[:8],
+                        row.get("queue_id"),
+                        row.get("handoff_id"),
+                    )
+        except (OSError, RuntimeError, ValueError):
+            logger.exception("direct overload handoff establishment held")
 
     def _settle_approval_resumes(self, settings: Any) -> None:
         """审批→接续的重启恢复补扫（复用同一 bounded tick，无新循环/账本）。
@@ -355,6 +420,171 @@ class QueueServerFallback:
         for sid in owners:
             self.poke_session(sid)
 
+    def _coordinator_authorization_active(self) -> bool:
+        """coordinator_light 授权是否仍在（角色 + 令牌）；仅作判据输入，不产生副作用。"""
+        settings = getattr(self._engine, "settings", None)
+        role = str(getattr(settings, "coordinator_light_role", "") or "")
+        token = str(getattr(settings, "coordinator_light_token", "") or "")
+        return role in {"worker", "orchestrator"} and bool(token)
+
+    def _settle_overload_handoffs(self, settings: Any) -> None:
+        """过载账本条目的观测化/绑定（复用同一 bounded tick；无新循环/账本/紧轮询）。
+
+        V12-B6（D8 §4.2）：过载恢复统一以 ``run.yield_handoff`` 接续项为唯一可派发项；
+        本步骤把旧过载条目标记为只读观测并与权威 handoff 绑定，**绝不**提升为 queued、
+        **绝不**走普通 ``runner.start``。绑定/无 handoff/事实不可读都只是观测态。
+        """
+
+        from pathlib import Path
+
+        from llm_loop.web.overload_handoff import promote_due_handoffs
+
+        audit_dir = str(Path(str(getattr(settings, "data_dir", "./data"))) / "audit")
+        try:
+            settled = promote_due_handoffs(
+                self._hq,
+                event_store=getattr(self._engine, "_event_store", None),
+                audit_dir=audit_dir,
+                authorization_probe=self._coordinator_authorization_active,
+                now=time.time(),
+            )
+        except Exception:  # noqa: BLE001 — 单次巡检失败不退出循环，下一 tick 重试
+            logger.exception("overload handoff settlement held")
+            return
+        for row in settled:
+            if row.get("applied"):
+                logger.info(
+                    "overload handoff observed: sid=%s qid=%s reason=%s bound=%s",
+                    str(row.get("session_id") or "")[:8],
+                    row.get("queue_id"),
+                    row.get("reason_code"),
+                    row.get("bound_handoff_seq"),
+                )
+
+    def _reconcile_continuation_claims(self) -> None:
+        """有界收口：已签发但未被消费的接续凭据一律撤销（幂等、跨重启）。"""
+
+        from llm_loop.web.yield_continuation import reconcile_continuation_claims
+
+        try:
+            for row in reconcile_continuation_claims(self._hq, engine=self._engine):
+                logger.info(
+                    "continuation claim reconciled: qid=%s state=%s applied=%s",
+                    row.get("queue_id"),
+                    row.get("state"),
+                    row.get("applied"),
+                )
+        except Exception:  # noqa: BLE001 — 单次巡检失败不退出循环，下一 tick 重试
+            logger.exception("continuation claim reconciliation held")
+
+    def _continuation_candidate_sessions(self, now: float) -> list[str]:
+        """接续判据的候选会话（只读、有界）：账本内出现过的会话，分两层巡检。
+
+        不扫全盘会话目录、不新建索引；候选 = 账本条目（含直接发送观察项）的会话。
+
+        - **近期层**：最近 ``_CONTINUATION_SCAN_WINDOW_S`` 内有账本活动的会话，按最近
+          活动时间倒序，最多 ``_CONTINUATION_SCAN_MAX`` 个；无新账本活动且未到
+          ``_CONTINUATION_RECHECK_S`` 窗口时本轮跳过（不重复读事件流、不紧轮询）。
+        - **慢速层（V12-B6）**：账本内**久未活动**（超出 24h 窗口）的会话不得因观察
+          窗口过期而静默丢失——按轮转游标每 tick 取最多 ``_CONTINUATION_STALE_SCAN_MAX``
+          个、小时级重查。重启后游标归零，按 durable 账本重新覆盖（无内存态依赖）。
+        """
+
+        newest: dict[str, float] = {}
+        stale: dict[str, float] = {}
+        for it in self._hq.snapshot_items():
+            sid = str(it.get("session_id") or "")
+            if not sid:
+                continue
+            ts = float(it.get("terminal_at") or it.get("created_at") or 0)
+            if ts and now - ts > _CONTINUATION_SCAN_WINDOW_S:
+                if ts > stale.get(sid, 0.0):
+                    stale[sid] = ts
+                continue
+            if ts > newest.get(sid, 0.0):
+                newest[sid] = ts
+        out: list[str] = []
+        for sid, ts in sorted(newest.items(), key=lambda kv: kv[1], reverse=True):
+            last_at = self._continuation_observed_at.get(sid, 0.0)
+            last_ts = self._continuation_observed_ts.get(sid, 0.0)
+            if last_at and now - last_at < _CONTINUATION_RECHECK_S and ts <= last_ts:
+                continue  # 无新账本活动且未到有界重查窗口
+            out.append(sid)
+            if len(out) >= _CONTINUATION_SCAN_MAX:
+                break
+        # 慢速层：轮转游标 + 小时级重查（久未活动会话不静默丢失）。
+        stale_order = [sid for sid, _ts in sorted(stale.items(), key=lambda kv: kv[1])]
+        if stale_order:
+            start = int(self._continuation_stale_cursor) % len(stale_order)
+            taken = 0
+            for offset in range(len(stale_order)):
+                sid = stale_order[(start + offset) % len(stale_order)]
+                last_at = self._continuation_observed_at.get(sid, 0.0)
+                if last_at and now - last_at < _CONTINUATION_STALE_RECHECK_S:
+                    continue
+                if sid not in out:
+                    out.append(sid)
+                taken += 1
+                if taken >= _CONTINUATION_STALE_SCAN_MAX:
+                    break
+            self._continuation_stale_cursor = (start + max(taken, 1)) % len(stale_order)
+        return out
+
+    def _settle_yield_continuations(self, settings: Any) -> None:
+        """安全让出 / 已结算截断的统一接续（复用同一 bounded tick；无新循环/账本）。
+
+        只读判据在 yield_continuation.yield_fact_verdict（只采信 D 侧 durable
+        ``run.yield_handoff`` 事实）；通过才建立唯一接续项并 CAS 提升为 queued，
+        随后按既有 server-fallback 路径派发，派发瞬间才签发可核验凭据。
+        HOLD 项按 recheck_at 有界重查，终态 HOLD 不再自动重查（需人工）。
+        """
+        del settings  # 事实源是 engine 事件流；settings 仅保持与相邻 tick 步骤同形
+        from llm_loop.web.yield_continuation import (
+            promote_due_continuations,
+            record_yield_continuation,
+        )
+
+        event_store = getattr(self._engine, "_event_store", None)
+        now = time.time()
+        try:
+            for sid in self._continuation_candidate_sessions(now):
+                self._continuation_observed_at[sid] = now
+                self._continuation_observed_ts[sid] = max(
+                    self._continuation_observed_ts.get(sid, 0.0),
+                    max(
+                        (
+                            float(it.get("terminal_at") or it.get("created_at") or 0)
+                            for it in self._hq.snapshot_items()
+                            if str(it.get("session_id") or "") == sid
+                        ),
+                        default=0.0,
+                    ),
+                )
+                receipt = record_yield_continuation(
+                    self._hq,
+                    session_id=sid,
+                    event_store=event_store,
+                    now=now,
+                    authorization_probe=self._coordinator_authorization_active,
+                )
+                if receipt.get("recorded"):
+                    logger.info(
+                        "yield continuation recorded: sid=%s qid=%s handoff=%s",
+                        sid[:8],
+                        receipt.get("queue_id"),
+                        receipt.get("handoff_id"),
+                    )
+            for row in promote_due_continuations(
+                self._hq,
+                event_store=event_store,
+                now=now,
+                authorization_probe=self._coordinator_authorization_active,
+            ):
+                if row.get("decision") == "admit" and row.get("applied"):
+                    self.poke_session(str(row.get("session_id") or ""))
+        except Exception:  # noqa: BLE001 — 单次巡检失败不退出循环，下一 tick 重试
+            logger.exception("yield continuation settlement held")
+
     def _reap_orphan_interjects(self, runner: Any) -> None:
         """interject_pending 孤儿回收：live run 已消失/换代的项回滚 queued.
 
@@ -385,6 +615,50 @@ class QueueServerFallback:
             logger.info(
                 "queue recovery reaped orphan interject(s): %d item(s)", len(requeued)
             )
+
+    def _revoke_issued_continuation_claim(
+        self, claimed: dict[str, Any], claim_id: str, reason: str
+    ) -> None:
+        """已签发但 run 未启动的凭据必须撤销（durable、跨重启有效），不得留悬空可复用凭据。"""
+
+        if not claim_id:
+            return
+        from llm_loop.web.yield_continuation import revoke_continuation_claim_for_item
+
+        try:
+            receipt = revoke_continuation_claim_for_item(
+                claimed, engine=self._engine, claim_id=claim_id, reason=reason
+            )
+            if not receipt.get("revoked"):
+                logger.warning(
+                    "continuation claim revoke not applied: qid=%s reason=%s",
+                    claimed.get("queue_id"),
+                    receipt.get("reason"),
+                )
+        except Exception:  # noqa: BLE001 — 撤销失败只记日志（凭据仍受 D 侧消费/过期门约束）
+            logger.exception("continuation claim revoke failed: qid=%s", claimed.get("queue_id"))
+
+    def _continuation_cancel_reason(self, sid: str) -> str:
+        """取消事实探针（与 D 侧 attach 硬门同构）：读不到即 unknown（调用方拒绝派发）。"""
+
+        try:
+            from llm_loop.core.loop.engine import _background_cancel_reason
+
+            return str(_background_cancel_reason(self._engine, sid) or "")
+        except Exception:  # noqa: BLE001 — 取消事实不可读即未知
+            return "unknown"
+
+    def _continuation_live_budget(self) -> Any:
+        """**当前**任务预算事实探针（D 侧权威解析；不可用即 unknown → 拒绝派发）。"""
+
+        try:
+            from llm_loop.core.loop.engine_services.overload_exhausted_fact import (
+                resolve_task_budget,
+            )
+
+            return resolve_task_budget()
+        except Exception:  # noqa: BLE001 — 预算事实不可读即未知
+            return {"status": "unknown", "reason": "task_budget_probe_failed"}
 
     def _due_sessions(self, now: float) -> list[tuple[str, dict[str, Any]]]:
         """每会话最老的 queued 项已达龄 → (sid, oldest) 列表（去重保序）."""
@@ -436,6 +710,99 @@ class QueueServerFallback:
             if frozen_facts:
                 user_metadata["attachments"] = frozen_facts
 
+        _issued_claim_id = ""
+        # V12-B6（D8 §4.2）：过载旧账本条目永不经普通 runner.start 派发（那会刷新预算、
+        # 绕过凭据验真、可能重放已结算回执）。即使被旧进程/旧账本领取，也在此硬拒绝并
+        # 降级为只读观测；唯一可派发权威 = run.yield_handoff 接续项。
+        if str(claimed.get("origin") or "") in _OVERLOAD_OBSERVATION_ORIGINS:
+            logger.info(
+                "overload observation dispatch refused: sid=%s qid=%s origin=%s",
+                sid[:8],
+                qid,
+                claimed.get("origin"),
+            )
+            try:
+                facts = claimed.get("handoff") if isinstance(claimed.get("handoff"), dict) else {}
+                from llm_loop.web.human_turn_queue import (
+                    OVERLOAD_HANDOFF_ORIGIN,
+                    handoff_facts_sha256,
+                )
+
+                if facts and str(claimed.get("origin") or "") == OVERLOAD_HANDOFF_ORIGIN:
+                    self._hq.mark_handoff_observation_only(
+                        qid,
+                        expected_facts_sha256=handoff_facts_sha256(facts),
+                        reason_code="overload_handoff_observation_only",
+                        now=time.time(),
+                    )
+                else:
+                    self._hq.release(sid, qid)
+            except Exception:  # noqa: BLE001 — 观测化失败只记日志，绝不启动 run
+                logger.exception("overload observation demote failed: qid=%s", qid)
+            return 0
+        # V12-B5：接续项必须携带服务端签发的可核验凭据；未签发即不启动 run
+        # （不重放原消息、不静默以普通新 run 刷新预算），条目降级回非活跃 pending。
+        if str(claimed.get("origin") or "") == YIELD_CONTINUATION_ORIGIN:
+            from llm_loop.web.yield_continuation import continuation_claim_for_item
+
+            issued = continuation_claim_for_item(
+                claimed,
+                engine=self._engine,
+                cancel_probe=lambda: self._continuation_cancel_reason(sid),
+                live_budget_probe=self._continuation_live_budget,
+                expected_ingress_channel="web",
+                authorization_probe=self._coordinator_authorization_active,
+            )
+            if not issued.get("ok"):
+                reason_code = str(issued.get("reason_code") or "yield_continuation_claim_invalid")
+                logger.info(
+                    "yield continuation claim refused: sid=%s qid=%s reason=%s",
+                    sid[:8],
+                    qid,
+                    reason_code,
+                )
+                try:
+                    self._hq.demote_continuation(
+                        qid,
+                        reason_code=reason_code,
+                        now=time.time(),
+                        final=reason_code in _CONTINUATION_FINAL_REASONS,
+                    )
+                except Exception:  # noqa: BLE001 — 降级失败只记日志，条目保持 claimed 由 reaper 处置
+                    logger.exception("yield continuation demote failed: qid=%s", qid)
+                return 0
+            user_metadata = dict(user_metadata or {})
+            user_metadata["yield_continuation_claim"] = issued["claim"]
+            _issued_claim_id = str(issued["claim"].get("claim_id") or "")
+            # V12-B6：凭据必须锚定到账本（否则无法在取消/HOLD/终态路径撤销）。锚定失败
+            # → 立即撤销凭据、绝不启动 run（fail-closed：不留无法追踪的活凭据）。
+            try:
+                anchored = self._hq.record_continuation_claim(
+                    qid, claim_id=_issued_claim_id, now=time.time()
+                )
+            except Exception:  # noqa: BLE001 — 锚定异常按未锚定处理
+                anchored = {"applied": False, "reason_code": "anchor_exception"}
+            if not anchored.get("applied"):
+                logger.warning(
+                    "continuation claim anchor failed: sid=%s qid=%s reason=%s",
+                    sid[:8],
+                    qid,
+                    anchored.get("reason_code"),
+                )
+                self._revoke_issued_continuation_claim(
+                    claimed, _issued_claim_id, "claim_anchor_failed"
+                )
+                try:
+                    self._hq.demote_continuation(
+                        qid,
+                        reason_code="yield_continuation_claim_anchor_failed",
+                        now=time.time(),
+                        final=False,
+                    )
+                except Exception:  # noqa: BLE001 — 降级失败只记日志
+                    logger.exception("yield continuation demote failed: qid=%s", qid)
+                return 0
+
         try:
             from llm_loop.core.trace_leak.ingress_token import delegate_ingress, issue_ingress
             from llm_loop.web.human_turn_queue import COORDINATION_ORIGIN
@@ -462,6 +829,7 @@ class QueueServerFallback:
                 expected_workspace_epoch=expected_workspace_epoch,
             )
         except WorkspaceChangedError:
+            self._revoke_issued_continuation_claim(claimed, _issued_claim_id, "workspace_changed")
             # 工作区切换竞态：环境级回滚，不计入目标失败退避（A05 语义分离）
             logger.info(
                 "queue fallback workspace changed, requeued: sid=%s qid=%s",
@@ -471,11 +839,13 @@ class QueueServerFallback:
             self._hq.release(sid, qid)
             return 0
         except Exception:  # noqa: BLE001 - 启动异常回滚保持 FIFO
+            self._revoke_issued_continuation_claim(claimed, _issued_claim_id, "start_failed")
             logger.exception("queue fallback start failed: sid=%s qid=%s", sid[:8], qid)
             self._hq.release(sid, qid)
             self._record_start_failure(sid)
             return 0
         if handle is None:
+            self._revoke_issued_continuation_claim(claimed, _issued_claim_id, "run_not_started")
             # 二审 P2-2（SA-REVIEW-FIX-20261125）：session_busy 竞态与不明失败
             # 分离——start 前置 liveness probe 已挡住常态 busy；此处 handle=None
             # 若复核仍明确 busy（probe 后竞态窗口），属竞态不是目标故障：不计入

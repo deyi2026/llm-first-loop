@@ -290,6 +290,13 @@ class ModelClientPool:
                 if provider_max_tokens is not None
                 else self.base_max_tokens
             ),
+            # L02.1: 来源标签与预算值同源——registry 显式值用 registry 标签；
+            # 回退全局值时继承默认 client 的 global_explicit/global_default 标注。
+            max_tokens_source=(
+                params.get("max_tokens_source")
+                if provider_max_tokens is not None
+                else getattr(self.default_client, "max_tokens_source", None)
+            ),
             # Registry omits the default "openai" value from client_params for
             # compatibility. Absence therefore means openai, never "inherit the
             # assembled default model's protocol" (which may be anthropic/google).

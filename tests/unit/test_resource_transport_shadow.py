@@ -121,9 +121,17 @@ def test_unreported_usage_is_absent_not_fabricated_zero() -> None:
 
 
 def test_http_429_shadow_records_only_typed_error_retry_and_reset_facts() -> None:
+    """429 整响应级拒绝：**每次真实拒绝**都只记录类型化错误/重试/重置事实，无敏感内容.
+
+    V12-P0-529-D3 起该拒绝进入有界原地重试（1 次首传 + 2 次重试 = 3 次物理尝试），
+    故 shadow 侧必须如实记录 **3 条** 真实拒绝（不是放宽断言）：每次都带 status/业务码/
+    Retry-After/限流与**重置**事实，且任何一条都不得保留响应体诊断与原始头。
+    """
     recorder = ShadowTransportRecorder(clock=lambda: 200.0)
+    physical_attempts = {"n": 0}
 
     def handler(_request: httpx.Request) -> httpx.Response:
+        physical_attempts["n"] += 1
         return httpx.Response(
             429,
             headers={
@@ -145,19 +153,40 @@ def test_http_429_shadow_records_only_typed_error_retry_and_reset_facts() -> Non
         client.close()
 
     assert caught.value.status_code == 429
+    # 真实有界重试：3 次物理尝试（首传 + 2 次重试），每次真实拒绝都如实记录。
+    assert physical_attempts["n"] == 3
     errors = [item.fact for item in recorder.snapshot() if item.kind is TransportObservationKind.ERROR]
-    assert len(errors) == 1
-    error = errors[0]
-    assert error.status_code == 429
-    assert error.provider_code == "rate_limit_exceeded"
-    assert error.retry_after_seconds == 2.0
-    assert len(error.rate_limits) == 1
-    assert error.rate_limits[0].metric is RateLimitMetric.REQUESTS
-    assert error.rate_limits[0].remaining == 0
-    serialized = repr(asdict(error)).lower()
-    assert "private diagnostic" not in serialized
-    assert "do-not-record-this" not in serialized
-    assert "x-secret-debug" not in serialized
+    assert len(errors) == 3, "每次真实拒绝都必须记录，不得只记首传或末次"
+    for error in errors:
+        assert error.status_code == 429
+        assert error.provider_code == "rate_limit_exceeded"
+        assert error.retry_after_seconds == 2.0
+        assert len(error.rate_limits) == 1
+        rate_limit = error.rate_limits[0]
+        assert rate_limit.metric is RateLimitMetric.REQUESTS
+        assert rate_limit.limit == 20
+        assert rate_limit.remaining == 0
+        # 重置事实必须如实保留（不丢、不伪造、不把原始头带入）。
+        assert rate_limit.reset_after_seconds == 2.0
+        assert rate_limit.window_seconds is None
+        assert rate_limit.reset_at is None
+        serialized = repr(asdict(error)).lower()
+        assert "private diagnostic" not in serialized
+        assert "do-not-record-this" not in serialized
+        assert "x-secret-debug" not in serialized
+    # 耗尽事实（engine 侧可恢复交接的唯一事实源）：2 次重试全部用尽后如实上抛真实拒绝。
+    assert caught.value.overload_exhausted is True
+    assert caught.value.overload_attempts == 2
+    assert caught.value.overload_abort_reason == "exhausted"
+    facts = caught.value.overload_facts
+    assert facts["physical_attempts"] == 3
+    assert facts["overload_retries_used"] == 2
+    assert facts["overload_retry_max"] == 2
+    assert facts["output_seen"] is False
+    assert facts["rejection_kind"] == "http_overload"
+    serialized_facts = repr(facts).lower()
+    assert "private diagnostic" not in serialized_facts
+    assert "do-not-record-this" not in serialized_facts
 
 
 def test_http_date_retry_after_is_normalized_to_seconds_without_raw_header() -> None:
@@ -201,10 +230,15 @@ def test_http_200_sse_error_is_recorded_as_provider_error_without_message_text()
         client.close()
 
     errors = [item.fact for item in recorder.snapshot() if item.kind is TransportObservationKind.ERROR]
-    assert len(errors) == 1
+    # V12-D-04（D19）：零已投递 + 非明确永久 → 既有有界预算内同模型重试一次；两次**真实**
+    # 拒绝都如实记录（不合并、不丢弃），且仍不得保留 provider 消息文本。
+    assert len(errors) == 2
     assert errors[0].status_code == 200
     assert errors[0].provider_code == "1210"
+    assert errors[1].status_code == 200
+    assert errors[1].provider_code == "1210"
     assert "parameter details" not in repr(asdict(errors[0])).lower()
+    assert "parameter details" not in repr(asdict(errors[1])).lower()
 
 
 def test_observer_failure_is_fail_open_for_success_and_original_http_error() -> None:

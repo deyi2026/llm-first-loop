@@ -21,6 +21,7 @@ from typing import Any
 
 from llm_loop.config import Settings
 from llm_loop.llm.model_ids import canonical_model_id, loose_key
+from llm_loop.llm.output_budget import SOURCE_MODEL, SOURCE_PROVIDER
 from llm_loop.llm.web_provider_registration import load_web_provider_specs
 
 logger = logging.getLogger(__name__)
@@ -428,9 +429,17 @@ class ProviderRegistry:
             # 未配置不含该键, 与既有返回契约零差异
             **({"timeout_s": spec.timeout_s} if spec.timeout_s is not None else {}),
             **(
-                {"max_tokens": spec.models[model_id].max_tokens}
+                {
+                    "max_tokens": spec.models[model_id].max_tokens,
+                    # L02.1: 显式预算来源标签（model > provider > global 的解析事实）
+                    "max_tokens_source": SOURCE_MODEL,
+                }
                 if spec.models[model_id].max_tokens is not None
-                else ({"max_tokens": spec.max_tokens} if spec.max_tokens is not None else {})
+                else (
+                    {"max_tokens": spec.max_tokens, "max_tokens_source": SOURCE_PROVIDER}
+                    if spec.max_tokens is not None
+                    else {}
+                )
             ),
             # P3-5: 协议（模型级元数据；默认 openai 零回归）
             **({"wire_protocol": spec.models[model_id].wire_protocol} if spec.models[model_id].wire_protocol != "openai" else {}),

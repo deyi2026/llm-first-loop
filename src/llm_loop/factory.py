@@ -85,6 +85,11 @@ from llm_loop.introspection.status import ArchitectureStatusProvider
 from llm_loop.introspection.task_evidence import TaskEvidenceVerifier
 from llm_loop.llm.client import LLMClient
 from llm_loop.llm.model_roles import reviewer_models_configured
+from llm_loop.llm.output_budget import (
+    SOURCE_CLIENT_EXPLICIT,
+    SOURCE_GLOBAL_DEFAULT,
+    SOURCE_GLOBAL_EXPLICIT,
+)
 from llm_loop.llm.providers import dial_target_observation, public_url
 from llm_loop.memory.archive import ArchiveStore
 from llm_loop.memory.attachments import AttachmentStore
@@ -987,6 +992,7 @@ def build_engine(
     *,
     runtime_role: Literal["task", "learning"] = "task",
     workspace_root: str | None = None,
+    overload_handoff_queue: Any | None = None,
 ) -> LoopEngine:
     """装配组件并返回 LoopEngine。
 
@@ -1077,6 +1083,20 @@ def build_engine(
         model=(llm_params or {}).get("model", settings.llm_model),
         timeout_s=(llm_params or {}).get("timeout_s", settings.llm_timeout_s),
         max_tokens=(llm_params or {}).get("max_tokens", settings.llm_max_tokens),
+        # L02.1: 预算来源标签——registry 显式值原样；全局值区分 operator 显式配置
+        # 与历史默认（数值契约不变，只让来源在请求装配处可核验）。
+        max_tokens_source=(
+            (llm_params or {}).get("max_tokens_source")
+            or (
+                SOURCE_CLIENT_EXPLICIT
+                if (llm_params or {}).get("max_tokens") is not None
+                else (
+                    SOURCE_GLOBAL_EXPLICIT
+                    if getattr(settings, "llm_max_tokens_explicit", False)
+                    else SOURCE_GLOBAL_DEFAULT
+                )
+            )
+        ),
         wire_protocol=(
             (llm_params.get("wire_protocol") or "openai")
             if llm_params is not None
@@ -2634,6 +2654,9 @@ def build_engine(
         recovery=recovery_channel,  # P2-2: fail-open 写失败恢复通道
         event_store=_build_event_store(settings),  # D1: 事件源化（共享同一实例）
         episode_store=episode_store,  # R8.5: resolved episode durable retrieval
+        # V12-P0-529-D3: 过载耗尽交接账本由拥有它的 web/queue 入口传入；None=未绑定
+        # （耗尽点 fail-closed，如实 llm_error，不伪造 claim）。
+        overload_handoff_queue=overload_handoff_queue,
     )
 
     _engine_ref["engine"] = engine
@@ -3029,6 +3052,7 @@ def build_engine(
         llm=llm,
         registry=registry,
         session_store=session_store,
+        # L01: 子代理沿用与主 run 同一轮次预算契约（保留现行限制，不放开无界）。
         max_iterations=settings.max_iterations,
         tool_execution_root=str(settings.audit_dir / "tool_execution"),
         artifact_store=_artifact_store,

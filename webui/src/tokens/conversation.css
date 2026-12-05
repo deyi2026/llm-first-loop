@@ -3995,6 +3995,26 @@ select.v2-control-pill {
 .v2-chat-queue-item.interject_received {
   opacity: 0.75;
 }
+.v2-chat-queue-item.handoff {
+  flex-direction: column;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.v2-chat-queue-item.handoff > * {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.v2-chat-queue-item.handoff .v2-chat-queue-actions {
+  flex: 0 1 auto;
+  align-self: stretch;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  max-width: 100%;
+}
 .v2-chat-queue-pos {
   flex: none;
   min-width: 20px;

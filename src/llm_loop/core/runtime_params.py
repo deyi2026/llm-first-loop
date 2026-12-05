@@ -20,8 +20,47 @@ from llm_loop.timekeeping import system_local_now
 
 logger = logging.getLogger(__name__)
 
-# 全局硬上限（与既有 LLM_MAX_ITERATIONS 上限语义一致，防 AI 调参失控）
+# AI 动态调参（adjust_strategy）白名单上限 + 子代理/角色/DAG 节点默认轮次预算。
+# L01.1（V12-D6）：它**不是** operator 显式值的夹断上限，也不再是普通前台任务的
+# 历史默认硬停——显式值（env/runtime.toml/CLI/程序化）按真实安全预算校验，不按本常量夹断；
+# 角色/子代理预算继续以本常量为默认（保留独审/canary/短 Router/学习/DAG 节点预算）。
 HARD_CAP_MAX_ITERATIONS = 500
+
+# 来源不明或值非法时的有界回退值（与历史默认同值，但语义是"有界回退"而非"历史默认"）。
+BOUNDED_FALLBACK_MAX_ITERATIONS = 500
+
+# 来源事实字面量（与 llm_loop.config 同源；tests 断言两者一致防漂移）。
+SOURCE_HISTORICAL_DEFAULT = "historical_default"
+SOURCE_INVALID_FALLBACK = "invalid_fallback"
+SOURCE_UNKNOWN = "unknown"
+SOURCE_RUNTIME_OVERRIDE = "runtime_override"
+
+
+def resolve_settings_round_budget(settings: Any) -> tuple[int | None, str]:
+    """L01.1 单一判定点：settings 轮次预算 → ``(上限或 None, 来源事实)``.
+
+    - ``historical_default``（确证：env / runtime.toml 未显式配置）→ ``None``：
+      普通前台任务不设固定总轮次硬停；轮次仍计数/展示/审计；不用超大整数伪装无限。
+    - ``explicit_env`` → 原样生效（含 >500；不再被历史 500 夹断）。
+    - ``invalid_fallback`` → 有界回退值继续生效。
+    - ``unknown``（直构 Settings 未声明来源）→ 有限上限继续生效（fail-closed，
+      不静默解除限制；来源不明由 Owner 裁决）。
+    值非法（非正整数 / bool / 非 int）一律回落有界回退值并如实标注来源。
+
+    注：代码库内**不存在**与轮次挂钩的真实数值安全预算（既有预算为 token/费用/时间维度），
+    因此显式 >500 只做正整数校验 + 既有有界保护（轮级无进展/重复失败/资源压力），
+    不新造任意数值上界冒充"安全预算"。
+    """
+
+    source = str(getattr(settings, "max_iterations_source", "") or "")
+    raw = getattr(settings, "max_iterations", None)
+    if source == SOURCE_HISTORICAL_DEFAULT:
+        return None, source
+    # 判定条件直接内联：布尔中间变量不会把 raw 收窄成 int（Pyright 只认内联 isinstance），
+    # 收窄后 int(raw) 的入参类型与运行期一致；判定语义与顺序不变。
+    if not isinstance(raw, int) or isinstance(raw, bool) or raw < 1:
+        return BOUNDED_FALLBACK_MAX_ITERATIONS, SOURCE_INVALID_FALLBACK
+    return int(raw), source or SOURCE_UNKNOWN
 
 
 @dataclass(frozen=True)
@@ -89,13 +128,30 @@ class RuntimeParams:
         return key in self._strategy
 
     @property
-    def max_iterations(self) -> int:
-        default = self._settings.max_iterations
-        val = self.get("max_iterations", default)
-        # 全局硬上限约束
-        if isinstance(val, (int, float)) and not isinstance(val, bool):
-            return int(min(val, HARD_CAP_MAX_ITERATIONS))
-        return default
+    def max_iterations(self) -> int | None:
+        """本 run 生效的轮次上限；``None`` = 不设固定总轮次硬停（L01.1）.
+
+        AI 动态调参（白名单 5..HARD_CAP）优先；越界动态值不生效（回落 settings 判定，
+        不静默夹断 operator 显式值）。
+        """
+
+        if "max_iterations" in self._strategy:
+            dynamic = self._strategy["max_iterations"]
+            if self._valid("max_iterations", dynamic):
+                return int(dynamic)
+        limit, _source = resolve_settings_round_budget(self._settings)
+        return limit
+
+    @property
+    def round_budget_source(self) -> str:
+        """本 run 轮次预算来源事实（runtime_override / settings 来源）."""
+
+        if "max_iterations" in self._strategy and self._valid(
+            "max_iterations", self._strategy["max_iterations"]
+        ):
+            return SOURCE_RUNTIME_OVERRIDE
+        _limit, source = resolve_settings_round_budget(self._settings)
+        return source
 
     @property
     def history_max_chars(self) -> int | None:
@@ -244,6 +300,10 @@ class RuntimeParams:
         """当前生效值快照（前值/后值对比、审计用；M57-M59 增策略参数）."""
         return {
             "max_iterations": self.max_iterations,
+            # UI-13 只读投影（L01.1/L02.3）：值与来源成对给出，投影侧不重算判定。
+            # None 只来自确证 historical_default（普通任务不设固定总轮次硬停），
+            # 既不是 unknown，也不是超大整数；其余来源给出有限 int。
+            "round_budget_source": self.round_budget_source,
             "timeout_s": self.llm_timeout_s,
             "history_budget": self.history_max_chars,
             "memory_top_k": self.memory_top_k,

@@ -133,14 +133,39 @@ def test_prompt_guard_model_switch_resets_only_that_session(tmp_path):
 
 
 def test_engine_passes_explicit_guard_context_to_real_llm_client(build_test_engine):
-    """Engine 对真实 LLMClient 走显式 request context；FakeLLM duck typing 仍不要求新参数。"""
+    """Engine 对真实 LLMClient 走显式 request context；FakeLLM duck typing 仍不要求新参数。
+
+    L02.1：同一真实 client 还必须收到**每请求**输出预算事实（``budget_request``）——
+    桩签名接受该 kwarg 并**真实断言转发**：必须是 ``OutputBudgetRequest`` 实例、能被真实
+    client 解析为本次请求预算、且窗口耗尽时在进入传输前 fail-closed（不发越界请求）。
+    """
+    from llm_loop.llm.output_budget import OutputBudgetRequest
+
     engine, _fake = build_test_engine([])
 
     class SpyClient(LLMClient):
         seen_guard = None
+        seen_budget_requests: list = []
+        resolved_budgets: list = []
 
-        def chat_stream(self, messages, tools, *, timeout_s=None, model=None, guard_context=None):
+        def chat_stream(
+            self,
+            messages,
+            tools,
+            *,
+            timeout_s=None,
+            model=None,
+            guard_context=None,
+            budget_request=None,
+        ):
             self.seen_guard = guard_context
+            self.seen_budget_requests.append(budget_request)
+            # 真实转发断言：engine 传入的每请求事实必须能被真实 client 解析为本次请求预算。
+            self.resolved_budgets.append(
+                LLMClient._resolved_output_budget(
+                    self, request=budget_request, messages=messages, tools=tools
+                )
+            )
             yield from ()
             return LLMResponse(content="ok", tool_calls=[], provider="spy")
 
@@ -157,3 +182,24 @@ def test_engine_passes_explicit_guard_context_to_real_llm_client(build_test_engi
     assert ctx.history_budget > 0
     assert ctx.run_round == 1
     assert ctx.model == "spy-model"
+
+    # ── L02.1 每请求预算事实真实转发（不是"接受 kwarg 即通过"）──
+    assert len(spy.seen_budget_requests) == 1, spy.seen_budget_requests
+    forwarded = spy.seen_budget_requests[0]
+    assert isinstance(forwarded, OutputBudgetRequest), forwarded
+    assert forwarded.chars_per_token > 0, "投影密度必须是真实正数"
+    assert forwarded.input_tokens is None, "输入 token 由 client 按本次消息估算（不在 engine 预计算）"
+    assert len(spy.resolved_budgets) == 1
+    assert not spy.resolved_budgets[0].blocked_reason, spy.resolved_budgets[0].blocked_reason
+    # 同一转发事实面在窗口耗尽时必须 fail-closed（不发越界请求）。
+    blocked = LLMClient._resolved_output_budget(
+        spy,
+        request=OutputBudgetRequest(
+            context_window=100,
+            input_tokens=1000,
+            chars_per_token=forwarded.chars_per_token,
+        ),
+        messages=[{"role": "user", "content": "hello"}],
+        tools=[],
+    )
+    assert blocked.blocked_reason, "窗口耗尽必须在进入传输前 fail-closed"

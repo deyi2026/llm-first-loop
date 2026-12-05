@@ -13,6 +13,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from llm_loop.core.history import converge_history_budget  # EVO-20260818: 运行期同源收敛
+from llm_loop.core.runtime_params import (  # L01.1: 轮次预算单一判定点
+    resolve_settings_round_budget,
+)
 
 if TYPE_CHECKING:
     from llm_loop.core.loop.engine import LoopEngine
@@ -30,11 +33,16 @@ class RuntimeParamsService:
         self._host = host
 
 
-    def _runtime_max_iterations(self) -> int:
-        """轮数上限（PARAM-01: 动态优先、静态兜底）."""
+    def _runtime_max_iterations(self) -> int | None:
+        """轮数上限（PARAM-01: 动态优先、静态兜底）.
+
+        L01.1（v1.2 §11.2 + V12-D6 批准）：``None`` = 确证历史默认的普通前台任务
+        不设固定总轮次硬停（轮次仍计数/展示/审计）；显式值与来源不明配置继续有界。
+        """
         if self._host.runtime is not None:
             return self._host.runtime.max_iterations
-        return self._host.settings.max_iterations
+        limit, _source = resolve_settings_round_budget(self._host.settings)
+        return limit
     def _runtime_history_budget(self) -> int:
         """历史预算诊断值（显式 cap 优先，否则按默认模型物理窗口估算）.
 

@@ -3475,24 +3475,90 @@ def _resolve_pinned_preflight_probe() -> Path:
     raise ValueError("trusted_r9_preflight_probe_unavailable")
 
 
+def _trusted_node_ancestors(real: Path, trusted_uids: set[int]) -> str | None:
+    """R5.2：全部可替换祖先目录必须可信；返回首个不可信原因（None = 全部可信）。
+
+    判据：每个祖先 owner ∈ 受管 uid（root 或服务自身 uid），且**他人可写且无
+    sticky 位**的一律拒绝。组可写但 owner 为受管 uid 的祖先（如 Homebrew Cellar
+    0o775）按部署的组信任边界接受；带 sticky 位的他人可写目录（如 /tmp 1777）
+    不能被他人改名/替换既有路径分量（只能新建自己的条目），而解析目标路径已
+    存在且其下分量归受管 uid，故不构成替换面。非受管 owner 一律拒绝——那意味着
+    该 owner 可改权限并替换解释器，而解释器以 Host 身份在 Reviewer 启动前执行。
+    """
+    current = real.parent
+    while True:
+        try:
+            st = current.stat()
+        except OSError:
+            return f"ancestor_unstatable:{current}"
+        if st.st_uid not in trusted_uids:
+            return f"ancestor_untrusted_owner:{current}:uid={st.st_uid}"
+        if st.st_mode & 0o002 and not st.st_mode & 0o1000:
+            return f"ancestor_world_writable:{current}"
+        if current.parent == current:
+            return None
+        current = current.parent
+
+
 def _resolve_preflight_node() -> str:
-    """Resolve the service's installed Node or its absolute PATH entries."""
+    """R5.2：按可信根判据解析服务自身安装的 Node（fail-closed）。
+
+    判据（全部满足才采用）：**实际解析目标**（``resolve(strict=True)``）是常规
+    可执行文件；owner ∈ {root, 服务 uid}；文件非组/他人可写；全部祖先目录 owner
+    可信且非他人可写；Host 通过服务环境钉住摘要时
+    （``LFL_R9_PREFLIGHT_NODE_SHA256``，取自服务进程自身环境、非候选提供）必须
+    逐字节匹配。PATH 候选与受管运行时候选适用同一判据——不用"可写 PATH 前缀"
+    兜底。返回已核验的解析目标路径（而非未解析的候选路径）。
+
+    升级流程（R5.2b）：node 升级后若钉住摘要不符，更新服务环境中的钉住值并
+    重启即可；未配置钉住值时不做摘要硬钉（避免多版本/升级直接自锁），但
+    owner/祖先/可执行判据始终生效。失败回执带具体原因，便于定位正式修复入口。
+    """
     snapshot = legacy_env_snapshot()
+    expected = str(snapshot.get("LFL_R9_PREFLIGHT_NODE_SHA256") or "").strip().lower()
+    trusted_uids = {0, os.getuid()}
+    candidates: list[Path] = []
     for key in ("LFL_RUNTIME_ROOT", "LFL_HOME"):
         root = Path(snapshot.get(key, ""))
         if not root.is_absolute():
             continue
-        for candidate in sorted(root.glob(".tools/node*/bin/node")):
-            if candidate.is_file() and os.access(candidate, os.X_OK):
-                return str(candidate)
+        candidates.extend(sorted(root.glob(".tools/node*/bin/node")))
     for entry in snapshot.get("PATH", "").split(os.pathsep):
         directory = Path(entry)
-        if not directory.is_absolute():
+        if directory.is_absolute():
+            candidates.append(directory / "node")
+    reasons: list[str] = []
+    for candidate in candidates:
+        try:
+            real = candidate.resolve(strict=True)
+            st = real.stat()
+        except (OSError, RuntimeError):
             continue
-        candidate = directory / "node"
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
-    raise ValueError("trusted_r9_preflight_node_unavailable")
+        if not real.is_file() or not os.access(real, os.X_OK):
+            reasons.append(f"not_executable_regular_file:{candidate}")
+            continue
+        if st.st_uid not in trusted_uids:
+            reasons.append(f"untrusted_owner:{real}:uid={st.st_uid}")
+            continue
+        if st.st_mode & 0o022:
+            reasons.append(f"file_group_or_other_writable:{real}")
+            continue
+        ancestor_issue = _trusted_node_ancestors(real, trusted_uids)
+        if ancestor_issue is not None:
+            reasons.append(ancestor_issue)
+            continue
+        if expected:
+            try:
+                digest = _digest(real.read_bytes())
+            except OSError as exc:
+                reasons.append(f"unreadable:{real}:{type(exc).__name__}")
+                continue
+            if digest != expected:
+                reasons.append(f"digest_mismatch:{real}")
+                continue
+        return str(real)
+    detail = "; ".join(reasons[:8]) if reasons else "no_candidate"
+    raise ValueError(f"trusted_r9_preflight_node_unavailable: {detail}")
 
 
 def review_preflight_args(arguments: dict[str, Any]) -> dict[str, Any] | None:

@@ -73,6 +73,7 @@ from .schemas import (
     ChatCancelRequest,
     ChatRequest,
     ChatResponse,
+    ContinuationRecheckRequest,
     ErrorResponse,
     EvolutionReviewRequest,
     FeedbackRequest,
@@ -315,6 +316,11 @@ def _human_turn_queue(request: Request) -> HumanTurnQueue:
             **_queue_workspace_options(engine),
         )
         store[key] = q
+    # V12-P0-529-B3：把唯一队列实例绑定到 engine（D 侧 engine.overload_handoff_queue）。
+    # 已有不同实例时拒绝绑定（fail-closed：不静默换账本、不产生双账本）。
+    from llm_loop.web.overload_handoff import bind_overload_handoff_queue
+
+    bind_overload_handoff_queue(engine, q)
     return q
 
 
@@ -1635,6 +1641,25 @@ def _create_web_session(engine: Any, requested_model: str | None) -> str:
     )
 
 
+# V12-B5：接续凭据是服务端签发物，绝不接受任何其它来源（客户端字段、用户 metadata、
+# 固定「继续」提示都不构成接续授权）。HTTP/直驱路径一律剥离该保留键；只有
+# queue_recovery 的服务端派发路径在完成权威判据后才会写入真实凭据。
+_RESERVED_USER_METADATA_KEYS = frozenset({"yield_continuation_claim"})
+
+
+def _sanitized_user_metadata(user_metadata: dict[str, Any] | None) -> dict[str, Any] | None:
+    """剥离保留键后的 user_metadata（全部被剥离则返回 None）。"""
+
+    if not isinstance(user_metadata, dict):
+        return None
+    cleaned = {
+        key: value
+        for key, value in user_metadata.items()
+        if key not in _RESERVED_USER_METADATA_KEYS
+    }
+    return cleaned or None
+
+
 def _stream_background(
     runner: Any,
     session_id: str,
@@ -1678,7 +1703,8 @@ def _stream_background(
             start_kwargs["expected_run_generation"] = expected_run_generation
         if not resume:
             start_kwargs.update({key: value for key, value in {
-                "user_metadata": user_metadata, "terminal_callback": queue_terminal,
+                "user_metadata": _sanitized_user_metadata(user_metadata),
+                "terminal_callback": queue_terminal,
                 "signed_web_canary": signed_web_canary, "submission_id": submission_id,
             }.items() if value is not None})
         handle, q = runner.start(session_id, message, **start_kwargs)
@@ -2074,6 +2100,27 @@ def chat_stream(
             request, _queue_store, _claimed, session_id, _queue_id, _before_start
         )
 
+        if not _queue_id and not _resume:
+            # V12-P0-529-B3：普通直接发送（无 queue_id）事故入口——在 run 启动前登记
+            # 观察项。只登记服务端可信事实（会话 + 事件流 baseline_seq + 工作区/模型），
+            # 不存原消息、不伪造 claim、不采信客户端 submission_id。登记失败零副作用，
+            # 不影响本次发送（fail-open；恢复入口缺失如实可查）。
+            try:
+                from llm_loop.web.overload_handoff import observe_direct_turn
+
+                observe_direct_turn(
+                    _queue_store,
+                    session_id=session_id,
+                    event_store=getattr(engine, "_event_store", None),
+                    workspace_scope=str(getattr(engine, "workspace_root", "") or ""),
+                    workspace_epoch=workspace_epoch,
+                    model=_route_model or _persist_model_ref,
+                    reasoning_effort=payload.reasoning_effort,
+                    reasoning_mode=str(getattr(payload, "reasoning_mode", "") or "auto"),
+                )
+            except Exception:  # noqa: BLE001 — 观察登记失败不影响本次发送
+                logger.debug("direct overload observation failed", exc_info=True)
+
         if runner is not None and runner.enabled:
             yield from _stream_background(
                 runner,
@@ -2126,7 +2173,7 @@ def chat_stream(
                 on_run_acquired=_before_start,
                 expected_workspace_epoch=workspace_epoch,
                 ingress=issue_ingress("web"),
-                user_metadata=(
+                user_metadata=_sanitized_user_metadata(
                     {
                         "attachments": attachment_facts,
                         **({"human_turn_queue_id": _queue_id} if _queue_id else {}),
@@ -2349,15 +2396,92 @@ def artifact_hydrate(artifact_id: str, request: Request) -> Response:
 
 @router.get("/api/v1/chat/queue")
 def queue_list(request: Request, session_id: str = Query(..., description="会话 ID")) -> Response:
-    """查看会话的活跃排队项（FIFO 序；触发 claimed 悬挂 reaper）."""
+    """查看会话的活跃排队项（FIFO 序；触发 claimed 悬挂 reaper）.
+
+    另含过载耗尽交接项的只读投影（V12-529-B4 / D2 契约）：复用本受鉴权端点，
+    不新建调度层；投影失败如实标注 ``overload_handoffs_available=false``，不以空
+    列表冒充「无交接项」。
+    """
     hq = _human_turn_queue(request)
     items = hq.list_active(session_id)
+    handoffs: list[dict] = []
+    handoffs_available = True
+    try:
+        from llm_loop.web.overload_handoff import overload_handoff_view
+
+        handoffs = overload_handoff_view(hq, session_id=session_id)
+    except Exception:  # noqa: BLE001 — 只读投影失败不得影响队列列表，但必须如实标注
+        logger.warning("overload handoff 投影不可用", exc_info=True)
+        handoffs = []
+        handoffs_available = False
+    continuations: list[dict] = []
+    continuations_available = True
+    try:
+        from llm_loop.web.yield_continuation import continuation_view
+
+        engine = _engine_from(request)
+        session_store = getattr(engine, "session", None)
+        continuations = continuation_view(
+            hq,
+            session_id=session_id,
+            event_store=getattr(engine, "_event_store", None),
+            session_exists_probe=(
+                getattr(session_store, "exists", None) if session_store is not None else None
+            ),
+        )
+    except Exception:  # noqa: BLE001 — 只读投影失败不得影响队列列表，但必须如实标注
+        logger.warning("continuation 投影不可用", exc_info=True)
+        continuations = []
+        continuations_available = False
+    expired_observations: list[dict] = []
+    observations_available = True
+    try:
+        from llm_loop.web.human_turn_queue import OVERLOAD_DIRECT_ORIGIN
+        from llm_loop.web.overload_handoff import HOLD_RECOVERY_CONDITIONS
+
+        for it in hq.snapshot_items():
+            if it.get("origin") != OVERLOAD_DIRECT_ORIGIN:
+                continue
+            if str(it.get("session_id") or "") != str(session_id):
+                continue
+            if str(it.get("status") or "") != "expired":
+                continue
+            reason_code = str(it.get("expire_reason") or "")
+            expired_observations.append(
+                {
+                    "queue_id": str(it.get("queue_id") or ""),
+                    "session_id": str(it.get("session_id") or ""),
+                    "state": "expired",
+                    "reason_code": reason_code,
+                    "recovery_condition": HOLD_RECOVERY_CONDITIONS.get(reason_code, ""),
+                    "baseline_seq": it.get("baseline_seq"),
+                    "recorded_at": float(it.get("created_at") or 0),
+                    "terminal_at": float(it.get("terminal_at") or 0),
+                    "model": it.get("model"),
+                }
+            )
+    except Exception:  # noqa: BLE001 — 同上：如实标注不可用
+        logger.warning("过期观察项投影不可用", exc_info=True)
+        expired_observations = []
+        observations_available = False
     return UTF8JSONResponse(
         content={
             "items": items,
             "count": len(items),
             "queued": sum(1 for it in items if it.get("status") == "queued"),
             "claimed": sum(1 for it in items if it.get("status") == "claimed"),
+            "overload_handoffs": handoffs,
+            "overload_handoffs_count": len(handoffs),
+            "overload_handoffs_available": handoffs_available,
+            # V12-B5：安全让出/已结算截断的统一接续项（只读投影，含 reason_code、
+            # 恢复条件、下次恢复时间与实际结果）。
+            "continuations": continuations,
+            "continuations_count": len(continuations),
+            "continuations_available": continuations_available,
+            # 过期观察项（不产生交接项）及其过期原因——此前未进投影。
+            "expired_observations": expired_observations,
+            "expired_observations_count": len(expired_observations),
+            "expired_observations_available": observations_available,
         }
     )
 
@@ -2438,6 +2562,93 @@ def queue_cancel(payload: QueueCancelRequest, request: Request) -> Response:
             },
         )
     return UTF8JSONResponse(content={"ok": True, "item": item})
+
+
+@router.post("/api/v1/chat/queue/continuation/recheck", status_code=202)
+def continuation_recheck(payload: ContinuationRecheckRequest, request: Request) -> Response:
+    """接续项「重新申请」的最小幂等入口（V12-B6 / D2 help 67683739ff30）。
+
+    语义（不新建调度层、不绕过授权、不产生未知副作用）：
+    - 只把**终态 HOLD** 的接续项交回既有 bounded tick，按**同一权威事实**重判；
+    - 不新建第二条接续项、不签发凭据、不结算、不重放原消息、不启动 run；
+    - 幂等键 = ``handoff_id``：同一 handoff 重复请求只改同一行（already_requested），
+      绝不重复结算；
+    - 响应回原 ``queue_id`` 与**权威状态**；202 = 已受理（真正执行在 bounded tick），
+      409 = 状态冲突/不可申请，404 = 不存在，503 = 账本未知/持久化不确定。
+      403 保留给路由级鉴权（require_api_key），本处理器不自行放行任何权限。
+    """
+
+    hq = _human_turn_queue(request)
+    from llm_loop.web.human_turn_queue import YIELD_CONTINUATION_ORIGIN
+
+    try:
+        items = hq.continuation_items()
+    except Exception:  # noqa: BLE001 — 账本不可读即未知（不得以 200/202 冒充受理）
+        logger.warning("continuation recheck 账本不可读", exc_info=True)
+        return UTF8JSONResponse(
+            status_code=503,
+            content={
+                "error": "continuation_recheck_unavailable",
+                "detail": "账本暂不可读；未受理、未改变任何状态",
+            },
+        )
+    target = next(
+        (
+            it
+            for it in items
+            if str(it.get("queue_id") or "") == payload.queue_id
+            and str(it.get("session_id") or "") == payload.session_id
+            and it.get("origin") == YIELD_CONTINUATION_ORIGIN
+        ),
+        None,
+    )
+    if target is None:
+        return UTF8JSONResponse(
+            status_code=404,
+            content={
+                "error": "continuation_not_found",
+                "detail": "该会话下没有此接续项",
+            },
+        )
+    receipt = hq.request_continuation_recheck(
+        payload.queue_id,
+        expected_handoff_id=payload.handoff_id,
+        now=time.time(),
+    )
+    if not receipt.get("applied"):
+        reason = str(receipt.get("reason_code") or "")
+        if reason in {"yield_continuation_persist_uncertain", "yield_continuation_not_committed"}:
+            status_code = 503
+            error = "continuation_recheck_unavailable"
+        else:
+            status_code = 409
+            error = "continuation_recheck_conflict"
+        return UTF8JSONResponse(
+            status_code=status_code,
+            content={
+                "error": error,
+                "reason_code": reason,
+                "queue_id": payload.queue_id,
+                "state": str(receipt.get("status") or target.get("status") or ""),
+                "detail": "接续项当前状态不可重新申请（仅终态 HOLD 可重判）",
+            },
+        )
+    item = receipt.get("item") or {}
+    return UTF8JSONResponse(
+        status_code=202,
+        content={
+            "ok": True,
+            "accepted": True,
+            "queue_id": payload.queue_id,
+            "handoff_id": payload.handoff_id,
+            "already_requested": bool(receipt.get("already_requested")),
+            # 权威状态：实际重判与派发仍由 bounded tick + 凭据签发 + D 侧 attach 决定。
+            "state": str(item.get("status") or ""),
+            "hold_reason": str(item.get("hold_reason") or ""),
+            "recheck_at": float(item.get("recheck_at") or 0),
+            "item": item,
+        },
+    )
 
 
 @router.post("/api/v1/chat/queue/interject", status_code=202)
@@ -2924,6 +3135,340 @@ def list_models(request: Request) -> dict:
         "current_source": current_source,
         "current_available": current_available,
         "catalog": catalog,
+    }
+
+
+# ── V12-C21 UI-13：运行配置/预算只读投影（权威函数直读；web 侧不重算、不写、无凭据） ──
+#
+# 权威契约来源：D D9 §5（docs/governance/submissions/20261204-longrun-d9-final-answer-truncation-receipt.md）
+# 与 D→D2 已 resolved 回执 16ec7ecf8469。
+# - 轮次预算语义层：``overload_exhausted_fact.resolve_round_budget(engine, rounds)``（D 权威函数）；
+# - 轮次预算配置来源层：``runtime.resolver.resolve_effective("web").sources``（与语义层**分列**）；
+# - 输出预算声明层：路由 client 的 ``max_tokens`` / ``max_tokens_source`` / ``wire_protocol``；
+# - 输出预算实际请求解析层：**不重算**（普通请求未持久化）→ ``not_observed``。
+# 本端点不提供调整/保存/取消/恢复默认任何写入口；响应不含凭据。
+#
+# 事实三态（不得互相冒充）：``unknown`` = 事实不可读/不可判定；``None`` = 该层**已声明为空**
+# （声明层语义：未声明 → 走 model→provider→global 继承 / 模型默认）；具体值 = 已声明事实。
+
+_BUDGET_UNKNOWN = "unknown"
+_BUDGET_MISSING = object()
+_BUDGET_MIGRATION_STATES = {
+    "historical_default": "historical_default_no_fixed_hard_stop",
+    "explicit_env": "explicit_limit_in_effect",
+    "invalid_fallback": "bounded_fallback_fail_closed",
+    "unknown": "unknown_source_fail_closed",
+    "runtime_override": "runtime_override_in_effect",
+    "continuation_remaining": "continuation_deducted_from_original",
+}
+_DECLARED_FACTS_AUTHORITY = "llm_loop.llm.output_budget.declared_output_budget_facts"
+_DECLARED_FACTS_KEYS = (
+    "model_max_tokens",
+    "provider_max_tokens",
+    "global_max_tokens",
+    "global_explicit",
+    "declared_max_tokens",
+    "declared_source",
+    "explicit",
+    "historical_default_value",
+    "invalid_inputs",
+)
+
+
+def _budget_str_or_unknown(value: Any) -> str:
+    if value is _BUDGET_MISSING:
+        return _BUDGET_UNKNOWN
+    text = str(value or "").strip()
+    return text or _BUDGET_UNKNOWN
+
+
+def _budget_declared_str(value: Any) -> Any:
+    """声明层字符串：属性缺失 → ``unknown``；属性存在且为 None → ``None``（已声明为空）."""
+    if value is _BUDGET_MISSING:
+        return _BUDGET_UNKNOWN
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or _BUDGET_UNKNOWN
+
+
+def _budget_declared_int(value: Any) -> Any:
+    """声明层整数：缺失 → ``unknown``；``None`` → ``None``（未声明）；非法/非正 → ``unknown``."""
+    if value is _BUDGET_MISSING:
+        return _BUDGET_UNKNOWN
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        return _BUDGET_UNKNOWN
+    return value if value > 0 else _BUDGET_UNKNOWN
+
+
+def _budget_limit_or_unknown(value: Any) -> Any:
+    """D 侧 ``max_iterations`` 原样透传：int / ``None``（不设固定硬停）/ ``unknown``."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return _BUDGET_UNKNOWN
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        return value or _BUDGET_UNKNOWN
+    return _BUDGET_UNKNOWN
+
+
+def _round_budget_projection(engine: Any) -> dict:
+    """轮次预算只读投影：语义层（D 权威函数）与配置来源层（resolver）分列."""
+    from llm_loop.core.loop.engine_services.overload_exhausted_fact import resolve_round_budget
+
+    facts: dict = {}
+    try:
+        # rounds 只影响 rounds_used / rounds_remaining；本端点是 settings 层只读投影，
+        # 没有权威在途 run 轮次，故这两项**不投影**（不传 0 冒充"预算未消耗"）。
+        facts = dict(resolve_round_budget(engine, 0) or {})
+    except Exception:  # noqa: BLE001 — 事实不可得即 unknown（fail-closed，不推断）
+        facts = {}
+    status = _budget_str_or_unknown(facts.get("status"))
+    source = _budget_str_or_unknown(facts.get("source"))
+    override = facts.get("runtime_override")
+    if not isinstance(override, bool):
+        override = _BUDGET_UNKNOWN
+    if status == "known":
+        fixed_hard_stop: Any = True
+    elif status == "no_fixed_limit":
+        fixed_hard_stop = False
+    else:
+        fixed_hard_stop = _BUDGET_UNKNOWN
+    raw_limit = facts.get("max_iterations", _BUDGET_UNKNOWN) if facts else _BUDGET_UNKNOWN
+    config_source: dict = {
+        "LLM_MAX_ITERATIONS": _BUDGET_UNKNOWN,
+        "LLM_MAX_TOKENS": _BUDGET_UNKNOWN,
+        "state": _BUDGET_UNKNOWN,
+    }
+    try:
+        from llm_loop.runtime.resolver import resolve_effective
+
+        sources = dict(getattr(resolve_effective("web"), "sources", {}) or {})
+        config_source = {
+            "LLM_MAX_ITERATIONS": (
+                _budget_str_or_unknown(sources.get("LLM_MAX_ITERATIONS"))
+                if sources.get("LLM_MAX_ITERATIONS")
+                else "not_configured"
+            ),
+            "LLM_MAX_TOKENS": (
+                _budget_str_or_unknown(sources.get("LLM_MAX_TOKENS"))
+                if sources.get("LLM_MAX_TOKENS")
+                else "not_configured"
+            ),
+            "state": "observed",
+        }
+    except Exception:  # noqa: BLE001 — 配置来源不可判定即 unknown
+        pass
+    return {
+        "status": status,
+        "effective_round_budget": _budget_limit_or_unknown(raw_limit),
+        "source": source,
+        "runtime_override": override,
+        "fixed_hard_stop": fixed_hard_stop,
+        "migration": {
+            "state": _BUDGET_MIGRATION_STATES.get(source, _BUDGET_UNKNOWN),
+            "historical_default": source == "historical_default",
+            "explicit_limit": source == "explicit_env",
+            "fail_closed": source in {"invalid_fallback", "unknown"},
+            "runtime_override": source == "runtime_override",
+            "continuation_deducted": source == "continuation_remaining",
+            "unknown": source not in _BUDGET_MIGRATION_STATES,
+        },
+        "config_source": config_source,
+        "per_run": {
+            "rounds_used": "not_projected",
+            "rounds_remaining": "not_projected",
+            "reason": "settings_level_projection_no_authoritative_active_run",
+        },
+    }
+
+
+def _output_budget_projection(engine: Any) -> dict:
+    """单次输出预算只读投影：声明层与实际请求解析层分列；实际层不重算。
+
+    声明层优先级与来源不在 web 侧推导（V12-C22 / D15 权威）：
+    - 声明值一律取 llm_loop.llm.output_budget.declared_output_budget_facts；
+    - 协议必填判据取 output_budget_field_required（与 client 同一实现）；
+    - 注册表与默认引用取 web 既有只读权威 provider_admin._runtime_registry /
+      _runtime_default_ref；全局声明取 settings.llm_max_tokens 与
+      settings.llm_max_tokens_explicit。
+    任一输入不可读（属性缺失/读取抛错）即声明事实整块 unknown，不得用 None
+    （=已声明为空）冒充。
+    """
+    from llm_loop.llm.output_budget import (
+        declared_output_budget_facts,
+        output_budget_field_required,
+    )
+
+    from .provider_admin import _runtime_default_ref, _runtime_registry
+
+    client = getattr(engine, "llm", None)
+    if client is None:
+        # 无路由 client = 声明层事实不可读（unknown），不得冒充"已声明为空"。
+        model_label: Any = _BUDGET_UNKNOWN
+        client_max_tokens: Any = _BUDGET_UNKNOWN
+        client_source: Any = _BUDGET_UNKNOWN
+        wire_protocol: Any = _BUDGET_UNKNOWN
+    else:
+        model_label = _budget_declared_str(getattr(client, "model", _BUDGET_MISSING))
+        client_max_tokens = _budget_declared_int(getattr(client, "max_tokens", _BUDGET_MISSING))
+        client_source = _budget_declared_str(
+            getattr(client, "max_tokens_source", _BUDGET_MISSING)
+        )
+        wire_protocol = _budget_declared_str(getattr(client, "wire_protocol", _BUDGET_MISSING))
+    if wire_protocol == _BUDGET_UNKNOWN:
+        # 协议事实不可读即必填判据不可判定（不按协议名自行推断）。
+        protocol_field_required: Any = _BUDGET_UNKNOWN
+    else:
+        protocol_field_required = bool(output_budget_field_required(wire_protocol))
+    registry_view: dict = {
+        "state": _BUDGET_UNKNOWN,
+        "model_ref": _BUDGET_UNKNOWN,
+        "model_max_tokens": _BUDGET_UNKNOWN,
+        "provider_max_tokens": _BUDGET_UNKNOWN,
+    }
+    declared_context_window: Any = _BUDGET_UNKNOWN
+    model_declared: Any = _BUDGET_MISSING
+    provider_declared: Any = _BUDGET_MISSING
+    try:
+        registry = _runtime_registry(engine)
+        ref = _runtime_default_ref(engine)
+        providers = dict(getattr(registry, "providers", {}) or {}) if registry is not None else {}
+        pid, _sep, mid = ref.partition("/")
+        spec = providers.get(pid)
+        models = dict(getattr(spec, "models", {}) or {}) if spec is not None else {}
+        mspec = models.get(mid)
+        if spec is not None or mspec is not None:
+            registry_view = {
+                "state": "observed",
+                "model_ref": ref or _BUDGET_UNKNOWN,
+                "model_max_tokens": (
+                    _budget_declared_int(getattr(mspec, "max_tokens", _BUDGET_MISSING))
+                    if mspec is not None
+                    else _BUDGET_UNKNOWN
+                ),
+                "provider_max_tokens": (
+                    _budget_declared_int(getattr(spec, "max_tokens", _BUDGET_MISSING))
+                    if spec is not None
+                    else _BUDGET_UNKNOWN
+                ),
+            }
+            if spec is not None:
+                provider_declared = getattr(spec, "max_tokens", _BUDGET_MISSING)
+            if mspec is not None:
+                model_declared = getattr(mspec, "max_tokens", _BUDGET_MISSING)
+                declared_context_window = _budget_declared_int(
+                    getattr(mspec, "context", _BUDGET_MISSING)
+                )
+    except Exception:  # noqa: BLE001 — 注册表事实不可判定即 unknown
+        pass
+    settings = getattr(engine, "settings", None)
+    global_declared: Any = _BUDGET_MISSING
+    global_explicit_declared: Any = _BUDGET_MISSING
+    if settings is not None:
+        global_declared = getattr(settings, "llm_max_tokens", _BUDGET_MISSING)
+        global_explicit_declared = getattr(
+            settings, "llm_max_tokens_explicit", _BUDGET_MISSING
+        )
+    declared_facts: dict = {
+        "state": _BUDGET_UNKNOWN,
+        "authority": _DECLARED_FACTS_AUTHORITY,
+    }
+    for _fact_key in _DECLARED_FACTS_KEYS:
+        declared_facts[_fact_key] = _BUDGET_UNKNOWN
+    if not any(
+        value is _BUDGET_MISSING
+        for value in (
+            model_declared,
+            provider_declared,
+            global_declared,
+            global_explicit_declared,
+        )
+    ):
+        try:
+            facts = declared_output_budget_facts(
+                model_max_tokens=model_declared,
+                provider_max_tokens=provider_declared,
+                global_max_tokens=global_declared,
+                global_explicit=global_explicit_declared,
+            )
+            declared_facts = {
+                "state": "observed",
+                "authority": _DECLARED_FACTS_AUTHORITY,
+                **facts,
+            }
+        except Exception:  # noqa: BLE001 — 权威函数异常即 unknown（不自行兜底推导）
+            declared_facts = {
+                "state": _BUDGET_UNKNOWN,
+                "authority": _DECLARED_FACTS_AUTHORITY,
+                **{key: _BUDGET_UNKNOWN for key in _DECLARED_FACTS_KEYS},
+            }
+    return {
+        "declared": {
+            "scope": "engine_default_client",
+            "model": model_label,
+            "client_max_tokens": client_max_tokens,
+            "client_max_tokens_source": client_source,
+            "wire_protocol": wire_protocol,
+            "protocol_field_required": protocol_field_required,
+            "registry": registry_view,
+            "declared_facts": declared_facts,
+        },
+        "actual_request_parse": {
+            "observed": False,
+            "state": "not_observed",
+            "reason": "per_request_facts_not_persisted",
+            "carrier": ["LLMResponse.output_budget", "overload_exhausted_fact"],
+            "fields_when_observed": [
+                "output_budget_tokens",
+                "output_budget_source",
+                "output_budget_explicit",
+                "output_budget_bounded_by",
+                "output_budget_notes",
+                "output_budget_blocked_reason",
+                "output_budget_historical_default_not_applied",
+            ],
+        },
+        "context": {
+            "declared_context_window": declared_context_window,
+            "per_request_input_tokens": _BUDGET_UNKNOWN,
+            "per_request_remaining": _BUDGET_UNKNOWN,
+            "window_unverified": _BUDGET_UNKNOWN,
+        },
+        "blocked": _BUDGET_UNKNOWN,
+        "cost_cap": {"state": "no_fact_source", "tokens": _BUDGET_UNKNOWN},
+        "unknown": True,
+    }
+
+
+@router.get("/api/v1/runtime/budget")
+def runtime_budget_projection(request: Request) -> dict:
+    """UI-13 运行配置/预算**只读**投影（V12-C21）.
+
+    只读：不写任何状态、不新增写面、不含凭据；权威事实来自 D 侧既有只读函数，
+    web 侧不重算预算。响应契约见 ``web/schemas.py`` 的 ``RuntimeBudgetProjection``。
+    """
+    from llm_loop.timekeeping import system_local_now_iso
+
+    engine = _engine_from(request)
+    return {
+        "read_only": True,
+        "observed_at": system_local_now_iso(),
+        "round_budget": _round_budget_projection(engine),
+        "output_budget": _output_budget_projection(engine),
+        "write_controls": {
+            "provided_by_this_endpoint": False,
+            "adjust": "not_provided",
+            "save": "not_provided",
+            "cancel": "not_provided",
+            "restore_default": "not_provided",
+            "provider_model_max_tokens_write_surface": "/api/v1/providers",
+            "round_budget_write_surface": "none_owner_authorized",
+        },
     }
 
 

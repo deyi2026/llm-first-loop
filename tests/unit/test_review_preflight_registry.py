@@ -168,3 +168,62 @@ def test_real_registry_blocks_review_dispatch_until_probe_passes(monkeypatch):
     success = True
     accepted = registry.execute(call)
     assert accepted.status == ToolResultStatus.SUCCESS and calls == ["probe", "probe", "review"], accepted.content
+
+
+# --- R5.2（2026-12-04 设计 v1.2 §3.5）：R9 preflight node 可信根 ---------------
+def _r52_isolate_env(monkeypatch) -> None:
+    monkeypatch.delenv("LFL_RUNTIME_ROOT", raising=False)
+    monkeypatch.delenv("LFL_HOME", raising=False)
+    monkeypatch.delenv("LFL_R9_PREFLIGHT_NODE_SHA256", raising=False)
+
+
+def test_preflight_node_rejects_world_writable_ancestor(tmp_path, monkeypatch):
+    """PATH 中他人可写（无 sticky）目录里的 node → 拒绝（应拦输入）。"""
+    import llm_loop.tools.review_host_admission as admission
+
+    _r52_isolate_env(monkeypatch)
+    directory = tmp_path / "ww"
+    directory.mkdir()
+    directory.chmod(0o777)
+    node = directory / "node"
+    node.write_text("#!/bin/sh\n")
+    node.chmod(0o755)
+    monkeypatch.setenv("PATH", str(directory))
+    with pytest.raises(ValueError, match="ancestor_world_writable"):
+        admission._resolve_preflight_node()
+
+
+def test_preflight_node_rejects_group_writable_binary(tmp_path, monkeypatch):
+    """node 文件本身组/他人可写 → 拒绝（可被同组进程替换）。"""
+    import llm_loop.tools.review_host_admission as admission
+
+    _r52_isolate_env(monkeypatch)
+    directory = tmp_path / "bin"
+    directory.mkdir()
+    directory.chmod(0o700)
+    node = directory / "node"
+    node.write_text("#!/bin/sh\n")
+    node.chmod(0o775)
+    monkeypatch.setenv("PATH", str(directory))
+    with pytest.raises(ValueError, match="file_group_or_other_writable"):
+        admission._resolve_preflight_node()
+
+
+def test_preflight_node_digest_pin(tmp_path, monkeypatch):
+    """Host 钉住摘要时：被替换的 node（非钉住摘要）拒绝，逐字节匹配则通过。"""
+    import llm_loop.tools.review_host_admission as admission
+
+    _r52_isolate_env(monkeypatch)
+    directory = tmp_path / "bin"
+    directory.mkdir()
+    directory.chmod(0o700)
+    node = directory / "node"
+    node.write_text("#!/bin/sh\n")
+    node.chmod(0o755)
+    monkeypatch.setenv("PATH", str(directory))
+    monkeypatch.setenv("LFL_R9_PREFLIGHT_NODE_SHA256", "0" * 64)
+    with pytest.raises(ValueError, match="digest_mismatch"):
+        admission._resolve_preflight_node()
+    monkeypatch.setenv("LFL_R9_PREFLIGHT_NODE_SHA256",
+                       admission._digest(node.read_bytes()))
+    assert admission._resolve_preflight_node() == str(node.resolve())

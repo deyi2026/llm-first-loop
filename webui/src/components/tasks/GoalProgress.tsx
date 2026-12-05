@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { fetchRead } from "../../core/api";
+import { useGoalFocus } from "../../core/goalFocus";
 
 interface GoalSummary {
   goal_id: string; objective: string; status: string; owner_session_id: string; aggregate_plan?: boolean;
@@ -20,6 +21,12 @@ export function GoalProgress({openSession, knownSessionIds, canAssist, onAssist,
   const [detail,setDetail] = useState<GoalDetail|null>(null);
   const [error,setError] = useState("");
   const [detailError,setDetailError] = useState("");
+  // V12-D2-04（UI-01）：接续行「在任务中心打开目标详情」→ 本组件按 id 读取权威详情。
+  useGoalFocus((goalId)=>{setDetail(null);setSelected(goalId);});
+  // 聚焦目标不在当前列表页时补一行：不伪造列表事实，只按 id 读详情并如实标注。
+  const focusedRow: GoalSummary[] | null = selected && page && !page.goals.some((g)=>g.goal_id===selected)
+    ? [{ goal_id: selected, objective: "", status: "", owner_session_id: "", blocked_reason: "不在当前列表页；按 id 经鉴权详情入口读取" }]
+    : null;
   useEffect(()=>{
     const controller = new AbortController();
     setError("");
@@ -37,7 +44,7 @@ export function GoalProgress({openSession, knownSessionIds, canAssist, onAssist,
     void fetchRead<GoalDetail>(`/api/v1/task-center/goals/${encodeURIComponent(selected)}`,{signal:controller.signal}).then(r=>{
       if(controller.signal.aborted)return;
       if(r.status===200 && r.data.goal_id===selected)setDetail(r.data);
-      else setDetailError("目标详情不可用，请刷新核对");
+      else setDetailError(r.status===401?"请重新登录":r.status===404?"后端未找到该目标（404 goal_not_found）":r.status===503?"目标详情暂不可用（503），请刷新核对":"目标详情不可用，请刷新核对");
     });
     return ()=>controller.abort();
   },[selected,refresh,refreshKey]);
@@ -49,11 +56,11 @@ export function GoalProgress({openSession, knownSessionIds, canAssist, onAssist,
     {error?<p role="alert">{error}</p>:!page?<p role="status">读取目标中…</p>:<>
       <p>当前工作区可见 {page.visible_count} 个目标{page.window_truncated?" · 历史窗口已截断":""}</p>
       {page.goals.length===0?<p>当前快照没有匹配目标</p>:null}
-      {page.goals.map(g=><div key={g.goal_id} className="v2-task-row" data-testid="goal-row" style={{flexWrap:"wrap"}}>
+      {(focusedRow?[...page.goals,...focusedRow]:page.goals).map(g=><div key={g.goal_id} className="v2-task-row" data-testid="goal-row" style={{flexWrap:"wrap"}}>
         <div className="v2-task-main"><button type="button" className="v2-btn ghost" style={{minHeight:44,whiteSpace:"normal",textAlign:"left"}} aria-expanded={selected===g.goal_id} onClick={()=>{setDetail(null);setSelected(selected===g.goal_id?null:g.goal_id);}}>{g.objective||g.goal_id}</button><span className="v2-task-meta">{g.goal_id} · {label(g.status)}</span><span className="v2-task-meta">最后更新：{g.updated_at||"未提供"}</span>{g.blocked_reason?<span className="v2-task-blocked">{g.blocked_reason}</span>:null}</div>
         {g.aggregate_plan?<span className="v2-task-meta">自主协作计划</span>:<button type="button" className="v2-btn ghost" style={{minHeight:44}} disabled={!knownSessionIds.has(g.owner_session_id)} onClick={()=>openSession(g.owner_session_id)}>打开会话</button>}
         {!g.aggregate_plan&&canAssist(g.owner_session_id)?<button type="button" className="v2-btn ghost" style={{minHeight:44}} onClick={()=>onAssist(g.owner_session_id,`${g.goal_id} · ${g.objective.slice(0,80)}`)}>协调目标</button>:null}
-        {selected===g.goal_id?<div style={{width:"100%",overflowWrap:"anywhere"}} data-testid="goal-detail">
+        {selected===g.goal_id?<div style={{width:"100%",overflowWrap:"anywhere"}} data-testid={focusedRow&&g.goal_id===selected?"goal-detail-by-id":"goal-detail"}>
           {detailError?<p role="alert">{detailError}</p>:(!detail||detail.goal_id!==g.goal_id)?<p role="status">读取任务详情…</p>:<>
             <p>{detail.last_checkpoint?.what||"暂无检查点"}</p>{detail.last_checkpoint?.next?<p>下一步：{detail.last_checkpoint.next}</p>:null}
             {detail.dispatch_plan?.length?<section aria-label="计划任务进度" data-testid="dispatch-plan-progress"><p>计划验收 {detail.dispatch_plan.filter(t=>t.state==="verified").length} / {detail.dispatch_plan.length} · {detail.plan_completion_receipt?"已登记自动收口回执":"待全部确认条件满足"}</p><p style={{opacity:0.75}}>后台巡查持续跟进：依赖满足、证据补齐或跟进送达后自动接续，无需重复派工。</p>{detail.dispatch_plan.map(t=><div key={t.id} style={{padding:"6px 0"}}><strong>{t.id} {t.title||""}</strong> · {label(t.state)}{t.depends_on?.length?<p>依赖：{t.depends_on.join(", ")}</p>:null}{t.blocked_reason?<p>{t.blocked_reason}</p>:null}{t.state!=="verified"&&t.followup_attempt?{queued:"跟进消息待投递（尚未送达）",claimed:"跟进消息投递中",interject_pending:"跟进消息等待 Run 窗口",completed:"跟进已送达（等待 owner 核对）",failed:t.next_due?"跟进失败（退避后重新询问证据）":"跟进失败（需人工核对）",hold:"跟进暂扣（待核对准入）"}[t.followup_queue_status||""]||null:null}{t.followup_attempt&&t.next_due?<p style={{opacity:0.75}}>下一次跟进巡查：{new Date(t.next_due*1000).toLocaleString()}</p>:null}{t.child_goal_id?<p>{t.child_goal_id}</p>:null}{t.target_session&&knownSessionIds.has(t.target_session)?<button type="button" className="v2-btn ghost" style={{minHeight:44}} onClick={()=>openSession(t.target_session!)}>打开执行会话</button>:null}</div>)}</section>:null}
