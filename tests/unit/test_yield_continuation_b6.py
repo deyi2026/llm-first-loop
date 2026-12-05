@@ -600,3 +600,275 @@ def test_recheck_endpoint_409_for_nonfinal_hold(hq, store, monkeypatch):
     after = next(it for it in hq.continuation_items() if it["queue_id"] == qid)
     assert after == row
     assert _ledger_bytes(hq) == before_bytes
+
+
+# ── V12-C30：签发调用之后 run 不会启动的凭据收口（durable 事实精确绑定）──────────
+#
+# 缺口（独审 P1）：``continuation_claim_for_item`` 在调用签发入口之后的任何 not-ok 路径
+# （回执构造异常 / 非 dict / 非 issued / 错绑）都直接 return——签发事实可能**已落盘**，
+# 留下未锚定、未撤销的活凭据。此处用真实 EventStore + 真实 D 侧签发/撤销入口复现，
+# 不用假回执代替 durable 事实。
+
+
+class _AppendEngine:
+    """真实事件流 + 真实 D 侧签发/撤销入口所需的最小引擎面（无 runner = 未取消）。"""
+
+    def __init__(self, store):
+        self._event_store = store
+
+    def _event_append(self, session_id, event_type, payload):
+        return self._event_store.append(session_id, event_type, payload)
+
+
+class _IssuedReceiptRaisesStore(EventStore):
+    """签发事实**真实落盘**后回执 seq 不可解析——复现 issuer 侧 ``int(event.seq)`` 抛异常。"""
+
+    def append(self, session_id, event_type, payload):
+        event = super().append(session_id, event_type, payload)
+        if event is None or event_type != "run.yield_claim_issued":
+            return event
+        return SimpleNamespace(
+            event_id=event.event_id, session_id=event.session_id, seq="not-an-int",
+            type=event.type, ts=event.ts, payload=event.payload,
+        )
+
+
+class _FlakyReadStore(EventStore):
+    """签发之后事件流读不可用——事实不可读必须可见 fail-closed（不得声称撤销成功）。"""
+
+    break_reads = False
+
+    def read_matching(self, session_id, predicate):
+        if self.break_reads:
+            raise RuntimeError("event stream down")
+        return super().read_matching(session_id, predicate)
+
+
+def _claimed_continuation(hq, store, *, sid=SID):
+    _seed(store, sid=sid)
+    rec = yc.record_yield_continuation(hq, session_id=sid, event_store=store, now=NOW)
+    assert rec["recorded"] is True, rec
+    yc.promote_due_continuations(hq, event_store=store, now=NOW)
+    claimed = hq.dispatch_claim(sid, claimed_by="server-fallback")
+    assert claimed is not None
+    return claimed
+
+
+def _yield_claim_facts(store, sid=SID):
+    from llm_loop.core.loop.engine_services.run_yield_handoff import scan_yield_handoffs
+
+    scan = scan_yield_handoffs(store, sid)
+    assert scan["status"] == "known", scan
+    return scan
+
+
+def _claim_ids(rows):
+    return [str((row.get("payload") or {}).get("claim_id") or "") for row in rows or []]
+
+
+def _issue_kwargs(claimed):
+    return {
+        "session_id": SID,
+        "handoff_seq": int(claimed["handoff"]["handoff_seq"]),
+        "issuer": yc.ISSUER_ID,
+        "operation_id": str(claimed["queue_id"]),
+        "now": NOW,
+    }
+
+
+def test_durable_claim_is_revoked_when_receipt_construction_raises_after_append(hq, tmp_path):
+    store = _IssuedReceiptRaisesStore(tmp_path / "events")
+    claimed = _claimed_continuation(hq, store)
+    engine = _AppendEngine(store)
+    issued = yc.continuation_claim_for_item(
+        claimed, engine=engine, event_store=store,
+        cancel_probe=lambda: "", expected_ingress_channel="web", now=NOW + 1.0,
+    )
+    assert issued["ok"] is False
+    assert issued["reason_code"] == yc.RC_ISSUANCE_REFUSED
+    scan = _yield_claim_facts(store)
+    assert len(scan["claims"]) == 1                     # 真实 durable 签发事实已落盘
+    assert _claim_ids(scan["claims"])[0] in _claim_ids(scan["revocations"])
+    assert issued["claim_cleanup"]["status"] == "revoked"
+    assert issued["claim_cleanup"]["revoked"] == _claim_ids(scan["claims"])
+
+
+def test_non_dict_receipt_does_not_raise_and_reclaims_durable_claim(hq, store):
+    from llm_loop.core.loop.engine_services.run_yield_handoff import issue_continuation_claim
+
+    claimed = _claimed_continuation(hq, store)
+    engine = _AppendEngine(store)
+
+    def _issue_then_garbage(engine, **kwargs):
+        issue_continuation_claim(engine, **kwargs)      # 真实签发已落盘
+        return "issued"                                  # 非 dict truthy 回执
+
+    issued = yc.continuation_claim_for_item(
+        claimed, engine=engine, event_store=store, issue_fn=_issue_then_garbage,
+        cancel_probe=lambda: "", expected_ingress_channel="web", now=NOW + 1.0,
+    )
+    assert issued["ok"] is False                          # 不得抛 AttributeError
+    assert issued["reason_code"] == yc.RC_ISSUANCE_REFUSED
+    assert issued["detail"].startswith("receipt_type:")
+    scan = _yield_claim_facts(store)
+    assert len(scan["claims"]) == 1
+    assert _claim_ids(scan["claims"])[0] in _claim_ids(scan["revocations"])
+
+
+def test_not_issued_receipt_reports_no_live_claim(hq, store):
+    claimed = _claimed_continuation(hq, store)
+    engine = _AppendEngine(store)
+    issued = yc.continuation_claim_for_item(
+        claimed, engine=engine, event_store=store,
+        issue_fn=lambda engine, **kwargs: {
+            "issued": False, "reason": "claim_not_durable", "claim": None,
+        },
+        cancel_probe=lambda: "", expected_ingress_channel="web", now=NOW + 1.0,
+    )
+    assert issued["ok"] is False
+    assert issued["claim_cleanup"]["status"] == "not_issued"
+    scan = _yield_claim_facts(store)
+    assert scan["claims"] == [] and scan["revocations"] == []
+
+
+def test_misbinding_receipt_reclaims_only_this_operation_claim(hq, store):
+    from llm_loop.core.loop.engine_services.run_yield_handoff import issue_continuation_claim
+
+    claimed = _claimed_continuation(hq, store)
+    qid = str(claimed["queue_id"])
+    engine = _AppendEngine(store)
+    foreign = issue_continuation_claim(
+        engine, **{**_issue_kwargs(claimed), "operation_id": "other-operation"}
+    )
+    assert foreign["issued"] is True
+
+    def _issue_then_misbinding(engine, **kwargs):
+        real = issue_continuation_claim(engine, **kwargs)
+        claim = dict(real["claim"])
+        claim["operation_id"] = "other-operation"
+        return {"issued": True, "reason": "", "claim": claim}
+
+    issued = yc.continuation_claim_for_item(
+        claimed, engine=engine, event_store=store, issue_fn=_issue_then_misbinding,
+        cancel_probe=lambda: "", expected_ingress_channel="web", now=NOW + 1.0,
+    )
+    assert issued["ok"] is False
+    assert issued["detail"] == "claim_binding_mismatch"
+    scan = _yield_claim_facts(store)
+    ours = [
+        str(row["payload"]["claim_id"])
+        for row in scan["claims"]
+        if str(row["payload"].get("operation_id") or "") == qid
+    ]
+    assert len(ours) == 1
+    revoked = _claim_ids(scan["revocations"])
+    assert ours[0] in revoked
+    assert str(foreign["claim"]["claim_id"]) not in revoked     # 他人 operation 凭证不误撤
+
+
+def test_revoke_failure_is_visible_unresolved_and_never_reported_as_success(hq, store):
+    from llm_loop.core.loop.engine_services.run_yield_handoff import issue_continuation_claim
+
+    claimed = _claimed_continuation(hq, store)
+    engine = _AppendEngine(store)
+
+    def _issue_then_garbage(engine, **kwargs):
+        issue_continuation_claim(engine, **kwargs)
+        return "issued"
+
+    issued = yc.continuation_claim_for_item(
+        claimed, engine=engine, event_store=store, issue_fn=_issue_then_garbage,
+        revoke_fn=lambda engine, **kwargs: {
+            "revoked": False, "reason": "revocation_not_durable",
+        },
+        cancel_probe=lambda: "", expected_ingress_channel="web", now=NOW + 1.0,
+    )
+    assert issued["ok"] is False
+    cleanup = issued["claim_cleanup"]
+    assert cleanup["status"] == "unresolved"
+    assert cleanup["revoked"] == []
+    assert len(cleanup["claim_ids"]) == 1
+    assert issued["unresolved_claim_ids"] == cleanup["claim_ids"]
+    scan = _yield_claim_facts(store)
+    assert scan["revocations"] == []      # 未撤销即不得声称成功
+
+
+def test_facts_unreadable_after_issuance_is_visible_unresolved(hq, tmp_path):
+    from llm_loop.core.loop.engine_services.run_yield_handoff import issue_continuation_claim
+
+    store = _FlakyReadStore(tmp_path / "events")
+    claimed = _claimed_continuation(hq, store)
+    engine = _AppendEngine(store)
+
+    def _issue_then_break_reads(engine, **kwargs):
+        issue_continuation_claim(engine, **kwargs)
+        store.break_reads = True
+        return "issued"
+
+    issued = yc.continuation_claim_for_item(
+        claimed, engine=engine, event_store=store, issue_fn=_issue_then_break_reads,
+        cancel_probe=lambda: "", expected_ingress_channel="web", now=NOW + 1.0,
+    )
+    assert issued["ok"] is False
+    cleanup = issued["claim_cleanup"]
+    assert cleanup["status"] == "unresolved"
+    assert cleanup["reason"].startswith("facts_unreadable")
+    assert cleanup["revoked"] == []
+
+
+def test_reclaim_skips_consumed_claim_and_revokes_only_live_one(hq, store):
+    from llm_loop.core.loop.engine_services.run_yield_handoff import issue_continuation_claim
+
+    claimed = _claimed_continuation(hq, store)
+    engine = _AppendEngine(store)
+    first = issue_continuation_claim(engine, **_issue_kwargs(claimed))
+    assert first["issued"] is True
+    store.append(SID, "run.yield_continuation", {
+        "schema": "run.yield_continuation/v1",
+        "session_id": SID,
+        "claim_id": str(first["claim"]["claim_id"]),
+        "new_run_generation": "gen-next-1",
+    })
+    second = issue_continuation_claim(
+        engine, **{**_issue_kwargs(claimed), "now": NOW + 1.0}
+    )
+    assert second["issued"] is True
+
+    issued = yc.continuation_claim_for_item(
+        claimed, engine=engine, event_store=store,
+        issue_fn=lambda engine, **kwargs: "issued",
+        cancel_probe=lambda: "", expected_ingress_channel="web", now=NOW + 2.0,
+    )
+    assert issued["ok"] is False
+    scan = _yield_claim_facts(store)
+    assert _claim_ids(scan["revocations"]) == [str(second["claim"]["claim_id"])]
+    assert str(first["claim"]["claim_id"]) not in _claim_ids(scan["revocations"])
+    assert issued["claim_cleanup"]["status"] == "revoked"
+
+
+def test_success_path_issues_claim_and_revokes_nothing(hq, store):
+    claimed = _claimed_continuation(hq, store)
+    engine = _AppendEngine(store)
+    issued = yc.continuation_claim_for_item(
+        claimed, engine=engine, event_store=store,
+        cancel_probe=lambda: "", expected_ingress_channel="web", now=NOW + 1.0,
+    )
+    assert issued["ok"] is True, issued
+    assert str(issued["claim"]["operation_id"]) == str(claimed["queue_id"])
+    assert "claim_cleanup" not in issued
+    scan = _yield_claim_facts(store)
+    assert len(scan["claims"]) == 1
+    assert scan["revocations"] == []
+
+
+def test_pre_issuer_refusal_does_not_reclaim(hq, store, monkeypatch):
+    claimed = _claimed_continuation(hq, store)
+    monkeypatch.setattr(yc, "_default_issuer", lambda: None)
+    issued = yc.continuation_claim_for_item(
+        claimed, engine=_AppendEngine(store), event_store=store,
+        cancel_probe=lambda: "", expected_ingress_channel="web", now=NOW + 1.0,
+    )
+    assert issued["reason_code"] == yc.RC_ISSUER_UNAVAILABLE
+    assert "claim_cleanup" not in issued
+    scan = _yield_claim_facts(store)
+    assert scan["claims"] == [] and scan["revocations"] == []

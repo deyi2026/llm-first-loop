@@ -98,6 +98,8 @@ RC_ISSUANCE_REFUSED = "yield_continuation_issuance_refused"
 RC_WAITING = "yield_continuation_waiting"
 RC_CLAIM_ANCHOR_FAILED = "yield_continuation_claim_anchor_failed"
 RC_CLAIM_REVOKED_UNCONSUMED = "yield_continuation_claim_revoked_unconsumed"
+# V12-C30：签发调用之后 run 不会启动（回执异常/非 dict/非 issued/错绑）时的撤销原因。
+RC_CLAIM_REVOKED_UNDISPATCHED = "yield_continuation_claim_revoked_undispatched"
 RC_CLAIM_CONSUMED = "yield_continuation_claim_consumed"
 RC_RECHECK_REQUESTED = "yield_continuation_recheck_requested"
 RC_DISPATCHABLE_CONFLICT = "yield_continuation_dispatchable_conflict"
@@ -700,6 +702,138 @@ def _default_revoker() -> Any:
 
 ISSUER_ID = "human_turn_queue"
 
+# 单次收口最多撤销的活凭据数（同一 operation 的历史遗留上限）；超出即 unresolved。
+_MAX_RECLAIM_REVOCATIONS = 4
+
+
+def _reclaim_undispatched_claims(
+    item: dict[str, Any],
+    *,
+    engine: Any,
+    event_store: Any,
+    session_id: str,
+    queue_id: str,
+    verdict: dict[str, Any],
+    now: float,
+    revoke_fn: Any = None,
+) -> dict[str, Any]:
+    """签发调用之后、run 不会启动时的凭据收口（V12-C30）。
+
+    **不采信签发回执**（可能抛异常 / 非 dict / 非 issued / 错绑）：只按本会话 durable 签发
+    事实精确识别本次操作的凭据——session + operation_id（本队列项）+ handoff_seq +
+    idempotency key + issuer + origin generation + ingress channel 全部相等，且签发事实
+    schema/fact_source 为 D 侧权威值；已撤销 / 已消费 / 账本已锚定的凭据一律不动
+    （不误撤他人凭证、不重放、不启动 run、不新建账本）。
+
+    事实不可读或撤销失败 ⇒ ``status="unresolved"``：调用方必须可见 fail-closed，不得声称
+    撤销成功，也不得静默遗留未锚定活凭据（claim_ids 即恢复证据）。
+    """
+
+    out: dict[str, Any] = {
+        "status": "unresolved",
+        "reason": "",
+        "claim_ids": [],
+        "revoked": [],
+        "unresolved": [],
+    }
+    try:
+        from llm_loop.core.loop.engine_services import yield_continuation_claim as claim_mod
+        from llm_loop.core.loop.engine_services.run_yield_handoff import scan_yield_handoffs
+    except Exception as exc:  # noqa: BLE001 — 权威事实入口不可用即不可判定
+        out["reason"] = f"facts_entry_unavailable:{type(exc).__name__}"
+        return out
+    try:
+        scan = scan_yield_handoffs(event_store, session_id)
+    except Exception as exc:  # noqa: BLE001 — 读不到即不可判定
+        out["reason"] = f"facts_scan_failed:{type(exc).__name__}"
+        return out
+    if str(scan.get("status") or "") != "known":
+        out["reason"] = f"facts_unreadable:{str(scan.get('reason') or '')}"
+        return out
+
+    def _ids(rows: Any) -> set[str]:
+        found: set[str] = set()
+        for row in rows or []:
+            payload = row.get("payload") if isinstance(row, dict) else None
+            if isinstance(payload, dict):
+                cid = str(payload.get("claim_id") or "")
+                if cid:
+                    found.add(cid)
+        return found
+
+    revoked_ids = _ids(scan.get("revocations"))
+    consumed_ids = _ids(scan.get("continuations"))
+    anchored = str(item.get("handoff_claim_id") or "")
+    try:
+        expected_seq = int(verdict.get("handoff_seq"))
+    except (TypeError, ValueError):
+        out["reason"] = "verdict_handoff_seq_unreadable"
+        return out
+
+    live: list[str] = []
+    for row in scan.get("claims") or []:
+        payload = row.get("payload") if isinstance(row, dict) else None
+        if not isinstance(payload, dict):
+            continue
+        if str(payload.get("schema") or "") != claim_mod.ISSUED_SCHEMA:
+            continue
+        if str(payload.get("fact_source") or "") != claim_mod.FACT_SOURCE:
+            continue
+        if str(payload.get("session_id") or "") != session_id:
+            continue
+        if str(payload.get("operation_id") or "") != queue_id:
+            continue
+        if str(payload.get("issuer") or "") != ISSUER_ID:
+            continue
+        if str(payload.get("handoff_idempotency_key") or "") != str(
+            verdict.get("idempotency_key") or ""
+        ):
+            continue
+        if str(payload.get("origin_run_generation") or "") != str(
+            verdict.get("origin_run_generation") or ""
+        ):
+            continue
+        if str(payload.get("ingress_channel") or "") != str(verdict.get("ingress_channel") or ""):
+            continue
+        try:
+            if int(payload.get("handoff_seq")) != expected_seq:
+                continue
+        except (TypeError, ValueError):
+            continue
+        cid = str(payload.get("claim_id") or "")
+        if not cid or cid in revoked_ids or cid in consumed_ids or cid == anchored:
+            continue
+        if cid not in live:
+            live.append(cid)
+
+    out["claim_ids"] = list(live)
+    if not live:
+        out["status"] = "not_issued"
+        out["reason"] = "no_live_claim_for_this_operation"
+        return out
+
+    for cid in live[:_MAX_RECLAIM_REVOCATIONS]:
+        receipt = revoke_continuation_claim_for_item(
+            item,
+            engine=engine,
+            claim_id=cid,
+            reason=RC_CLAIM_REVOKED_UNDISPATCHED,
+            now=now,
+            revoke_fn=revoke_fn,
+        )
+        if bool(receipt.get("revoked")):
+            out["revoked"].append(cid)
+        else:
+            out["unresolved"].append(cid)
+            if not out["reason"]:
+                out["reason"] = f"revoke_failed:{str(receipt.get('reason') or '')}"
+    overflow = live[_MAX_RECLAIM_REVOCATIONS:]
+    if overflow:
+        out["unresolved"].extend(overflow)
+        out["reason"] = out["reason"] or "reclaim_bound_exceeded"
+    out["status"] = "revoked" if not out["unresolved"] else "unresolved"
+    return out
+
 
 def continuation_claim_for_item(
     item: dict[str, Any],
@@ -712,6 +846,7 @@ def continuation_claim_for_item(
     expected_ingress_channel: str = "",
     now: float | None = None,
     authorization_probe: Any = None,
+    revoke_fn: Any = None,
 ) -> dict[str, Any]:
     """派发瞬间签发接续凭据：重跑权威判据 + 经 D 侧 durable 签发事实签发。
 
@@ -777,6 +912,50 @@ def continuation_claim_for_item(
     issuer = issue_fn if issue_fn is not None else _default_issuer()
     if issuer is None:
         return {"ok": False, "reason_code": RC_ISSUER_UNAVAILABLE}
+
+    def _refuse_undispatched(reason_code: str, detail: str) -> dict[str, Any]:
+        """签发入口已被调用 ⇒ 回执不可信；按 durable 事实收口本次操作的活凭据。"""
+
+        cleanup = _reclaim_undispatched_claims(
+            item,
+            engine=engine,
+            event_store=store,
+            session_id=session_id,
+            queue_id=queue_id,
+            verdict=verdict,
+            now=ts,
+            revoke_fn=revoke_fn,
+        )
+        row: dict[str, Any] = {
+            "ok": False,
+            "reason_code": reason_code,
+            "detail": detail,
+            "claim_cleanup": cleanup,
+        }
+        if cleanup["status"] == "unresolved":
+            logger.error(
+                "continuation claim reclaim unresolved (fail-closed): sid=%s qid=%s reason=%s "
+                "claim_ids=%s revoked=%s unresolved=%s",
+                session_id[:8],
+                queue_id,
+                cleanup.get("reason"),
+                cleanup.get("claim_ids"),
+                cleanup.get("revoked"),
+                cleanup.get("unresolved"),
+            )
+            row["unresolved_claim_ids"] = list(
+                cleanup.get("unresolved") or cleanup.get("claim_ids") or []
+            )
+        elif cleanup["status"] == "revoked":
+            logger.warning(
+                "continuation claim revoked as undispatched: sid=%s qid=%s claim_ids=%s detail=%s",
+                session_id[:8],
+                queue_id,
+                cleanup.get("revoked"),
+                detail,
+            )
+        return row
+
     try:
         receipt = issuer(
             engine,
@@ -786,20 +965,21 @@ def continuation_claim_for_item(
             operation_id=queue_id,
             now=ts,
         )
-    except Exception as exc:  # noqa: BLE001 — 签发异常即未签发
-        return {"ok": False, "reason_code": RC_ISSUANCE_REFUSED, "detail": type(exc).__name__}
+    except Exception as exc:  # noqa: BLE001 — 签发异常：回执不可信，按 durable 事实收口
+        return _refuse_undispatched(RC_ISSUANCE_REFUSED, type(exc).__name__)
     if not isinstance(receipt, dict) or not receipt.get("issued") or not isinstance(
         receipt.get("claim"), dict
     ):
-        return {
-            "ok": False,
-            "reason_code": RC_ISSUANCE_REFUSED,
-            "detail": str((receipt or {}).get("reason") or ""),
-        }
+        detail = (
+            str(receipt.get("reason") or "")
+            if isinstance(receipt, dict)
+            else f"receipt_type:{type(receipt).__name__}"
+        )
+        return _refuse_undispatched(RC_ISSUANCE_REFUSED, detail)
     claim = receipt["claim"]
     if str(claim.get("operation_id") or "") != queue_id or str(claim.get("session_id") or "") != session_id:
         # 签发结果与本队列项/会话不一致：宁可拒绝也不派发。
-        return {"ok": False, "reason_code": RC_ISSUANCE_REFUSED, "detail": "claim_binding_mismatch"}
+        return _refuse_undispatched(RC_ISSUANCE_REFUSED, "claim_binding_mismatch")
     return {"ok": True, "reason_code": "", "claim": claim, "verdict": verdict}
 
 
