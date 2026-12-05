@@ -7,7 +7,7 @@ import hashlib
 import json
 import os
 import subprocess
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -246,6 +246,27 @@ def _expire_review(authority, child_id="subagent-test-review", seconds=3601):
     """Rewind the frozen review's monotonic clock past _REVIEW_TTL_S."""
     frozen = authority._reviews[child_id]
     authority._reviews[child_id] = dataclasses.replace(frozen, created=frozen.created - seconds)
+
+
+def _expire_approval(store, rec, seconds=3601):
+    """把审批请求自身的创建时间回拨到审批窗口之外；审查证据本身保持不变。
+
+    三时钟分离后，已完成 PASS 证据不因自发起 TTL 失效；能单独过期的是审批请求。
+    """
+    def _fn(records):
+        for row in records:
+            if row.get("id") != rec["id"]:
+                continue
+            host_request = dict(row.get("host_request") or {})
+            created = datetime.fromisoformat(str(host_request["host_approval_created_at"]))
+            host_request["host_approval_created_at"] = (
+                created - timedelta(seconds=seconds)
+            ).isoformat(timespec="seconds")
+            row["host_request"] = host_request
+        return records
+
+    store._mutate(_fn)
+    return store.get(rec["id"])
 
 
 def _signed_in_client(authority, audit, build_test_engine, monkeypatch) -> TestClient:
@@ -541,14 +562,14 @@ def test_browser_auth_required_then_host_issue(host, build_test_engine, isolated
     assert load_receipts(audit / "verify_receipts.jsonl")
 
 
-def test_expired_review_approval_settles_failed_and_cannot_be_retried(host):
+def test_expired_approval_settles_failed_and_cannot_be_retried(host):
     # EVO-20261127-dd37be50, the 2026-11-27 incident: the human approved seven
-    # times, every issuance failed on review_not_host_owned_or_expired, and the
-    # request was still pending after each attempt.
+    # times, every issuance failed, and the request was still pending after each
+    # attempt. Three clocks are now separate: the *approval request* expires on
+    # its own window while the PASS evidence itself stays valid.
     authority, _, store, _, _, audit = host
-    rec = requested(host)
-    _expire_review(authority)
-    with pytest.raises(HostVerifyError, match="review_not_host_owned_or_expired"):
+    rec = _expire_approval(store, requested(host))
+    with pytest.raises(HostVerifyError, match="verify_approval_request_expired"):
         authority.issue(rec, approver="web:session:12345678")  # the Host still refuses
     asked: list = []
     original_issue = authority.issue
@@ -560,8 +581,8 @@ def test_expired_review_approval_settles_failed_and_cannot_be_retried(host):
     authority.issue = counting_issue
     approved, reason = human_decide(store, rec, authority)
     assert approved is None
-    assert reason == "host_verify_issue_failed: review_not_host_owned_or_expired"
-    _assert_settled_failed(store, rec, "review_not_host_owned_or_expired")
+    assert reason == "host_verify_issue_failed: verify_approval_request_expired"
+    _assert_settled_failed(store, rec, "verify_approval_request_expired")
     # Approving again is refused by the request state; the Host is never asked twice.
     again, why = human_decide(store, rec, authority)
     assert again is None and why == "请求当前状态为 failed，仅 pending 可审批"
@@ -569,22 +590,59 @@ def test_expired_review_approval_settles_failed_and_cannot_be_retried(host):
     assert not (audit / "verify_receipts.jsonl").exists()
 
 
+def test_expired_approval_can_be_rerequested_without_rereview(host):
+    """审批过期只重新申请、不重做独立审查：同一证据仍有效，不派发新 Reviewer。"""
+    authority, _runner, store, lane_id, _, audit = host
+    rec = _expire_approval(store, requested(host))
+    approved, reason = human_decide(store, rec, authority)
+    assert approved is None
+    assert reason == "host_verify_issue_failed: verify_approval_request_expired"
+    # 重新申请仍指向同一 child_id：证据未变，Host 只重新 attest，不启动新 Reviewer。
+    again = authority.request(
+        lane_id=lane_id, child_id="subagent-test-review", scope="focused PASS",
+    )
+    assert again["id"] != rec["id"]
+    assert again["host_request"]["host_child_id"] == "subagent-test-review"
+    approved2, reason2 = human_decide(store, again, authority)
+    assert reason2 == "" and approved2["verify_receipt_id"].startswith(lane_id + ":")
+    assert len(load_receipts(audit / "verify_receipts.jsonl")) == 1
+
+
+def test_completed_pass_evidence_outlives_its_own_ttl(host):
+    """证据时钟：已完成 PASS 不因自发起 TTL 失效；身份不变即仍可签发。"""
+    authority, _, store, lane_id, _, audit = host
+    started = authority.start_review(lane_id)
+    _expire_review(authority, started["child_id"])
+    rec = authority.request(lane_id=lane_id, child_id=started["child_id"], scope="merge")
+    approved, reason = human_decide(store, rec, authority)
+    assert reason == "" and approved["verify_receipt_id"].startswith(lane_id + ":")
+    assert len(load_receipts(audit / "verify_receipts.jsonl")) == 1
+
+
+def test_policy_change_refuses_durable_pass_reuse(host):
+    """策略绑定：运营者模型配置变更后，既有 PASS 不再可复用（fail-closed）。"""
+    authority, _, _store, lane_id, *_ = host
+    started = authority.start_review(lane_id)
+    authority._reviewer_models = ["other/other-model"]
+    with pytest.raises(HostVerifyError, match="review_model_policy_changed"):
+        authority.request(lane_id=lane_id, child_id=started["child_id"], scope="merge")
+
+
 def test_wait_tool_reports_issue_failure_instead_of_pending(host):
     from llm_loop.tools.builtin.escalation import EscalationWaitTool
 
     authority, _, store, _, _, _ = host
-    rec = requested(host)
-    _expire_review(authority)
+    rec = _expire_approval(store, requested(host))
     human_decide(store, rec, authority)
     waited = EscalationWaitTool(store=store).execute(request_id=rec["id"], timeout_s=5)
     assert waited.status is ToolResultStatus.FAILURE
     assert "[签发失败]" in waited.content
-    assert "失败码: host_verify_issue_failed（review_not_host_owned_or_expired）" in waited.content
+    assert "失败码: host_verify_issue_failed（verify_approval_request_expired）" in waited.content
     assert "merge_review_start" in waited.content and "verify_receipt_request" in waited.content
     assert "仍为 pending" not in waited.content and "verify_ref=" not in waited.content
 
 
-def test_review_deadline_is_recorded_for_display_only(host):
+def test_review_deadline_is_recorded_and_approval_window_is_enforced(host):
     authority, _, store, lane_id, _, audit = host
     started = authority.start_review(lane_id)
     remaining_s = (datetime.fromisoformat(started["review_expires_at"]) - system_local_now()).total_seconds()
@@ -592,19 +650,19 @@ def test_review_deadline_is_recorded_for_display_only(host):
     rec = authority.request(lane_id=lane_id, child_id=started["child_id"])
     stored = store.get(rec["id"])
     assert stored["host_request"]["host_review_expires_at"] == started["review_expires_at"]
-    assert f"审查有效期至 {started['review_expires_at']}" in stored["justification"]
-    # Display only: a live review still issues through the unchanged binding checks…
+    approval_expires = stored["host_request"]["host_approval_expires_at"]
+    assert f"本审批请求有效期至 {approval_expires}" in stored["justification"]
+    # 证据时钟不设上限：即使审查记录早已越过自发起 TTL，身份不变仍可重新申请。
+    _expire_review(authority, started["child_id"])
+    aged = authority.request(lane_id=lane_id, child_id=started["child_id"], scope="aged")
+    assert aged["id"] != rec["id"]
+    # 审批窗口独立于证据：窗口内照常签发。
     approved, reason = human_decide(store, rec, authority)
     assert reason == "" and approved["verify_receipt_id"].startswith(lane_id + ":")
-    # …and the request-time attestation still expires on the Host's own clock.
-    second = authority.start_review(lane_id)
-    _expire_review(authority)
-    with pytest.raises(HostVerifyError, match="review_not_host_owned_or_expired"):
-        authority.request(lane_id=lane_id, child_id=second["child_id"])
     assert len(load_receipts(audit / "verify_receipts.jsonl")) == 1  # only the receipt above
 
 
-def test_tools_tell_the_caller_when_the_review_stops_being_issuable(host):
+def test_tools_tell_the_caller_the_three_clocks(host):
     from llm_loop.introspection.host_verify_issuer import (
         MergeReviewStartTool,
         VerifyReceiptRequestTool,
@@ -613,42 +671,42 @@ def test_tools_tell_the_caller_when_the_review_stops_being_issuable(host):
     authority, _, _, lane_id, _, _ = host
     started = MergeReviewStartTool(authority).execute(lane_id=lane_id)
     assert started.status is ToolResultStatus.SUCCESS
-    assert "有效期至" in started.content and "60 分钟" in started.content
+    assert "持久有效" in started.content and "审批请求有效期独立" in started.content
     asked = VerifyReceiptRequestTool(authority).execute(lane_id=lane_id, child_id="subagent-test-review")
     assert asked.status is ToolResultStatus.SUCCESS
-    assert "审查有效期至" in asked.content and "转终态 failed" in asked.content
-    assert "merge_review_start" in asked.content
+    assert "审批请求有效期至" in asked.content and "转终态 failed" in asked.content
+    assert "无需重做 merge_review_start" in asked.content
 
 
-def test_web_approval_of_expired_review_fails_visibly_and_leaves_the_pending_queue(
+def test_web_approval_of_expired_approval_fails_visibly_and_leaves_the_pending_queue(
     host, build_test_engine, isolated_data_dir, monkeypatch,
 ):
     # EVO-20261127-dd37be50 through the real entry point: a signed-in browser
     # session approving over HTTP.
     authority, _, store, _, _, audit = host
-    rec = requested(host)
-    _expire_review(authority)
+    rec = _expire_approval(store, requested(host))
     client = _signed_in_client(authority, audit, build_test_engine, monkeypatch)
     body = {"id": rec["id"], "decision": "approved", "expected_sha256": rec["command_sha256"]}
     response = client.post("/api/v1/escalation/review", json=body)
     assert response.status_code == 409, response.text
     assert response.json()["error"] == "host_verify_issue_failed"
-    assert response.json()["detail"] == "review_not_host_owned_or_expired"
+    assert response.json()["detail"] == "verify_approval_request_expired"
     assert response.json()["status"] == "failed"
-    assert "独立审查已超过有效期" in response.json()["reason_hint"]  # human-readable, code stays the key
-    _assert_settled_failed(store, rec, "review_not_host_owned_or_expired")
+    # human-readable hint stays generic; the reason_code is the authoritative key
+    assert response.json()["reason_hint"]
+    _assert_settled_failed(store, rec, "verify_approval_request_expired")
     # What the panel reads: no longer pending, and history carries the reason.
     queue = client.get("/api/v1/escalation/list?status=pending&limit=50").json()
     assert queue["requests"] == [] and queue["pending_count"] == 0
     history = client.get("/api/v1/escalation/list").json()["requests"]
     row = next(r for r in history if r["id"] == rec["id"])
-    assert row["status"] == "failed" and row["last_issue_error"] == "review_not_host_owned_or_expired"
+    assert row["status"] == "failed" and row["last_issue_error"] == "verify_approval_request_expired"
     detail = client.get(f"/api/v1/escalation/detail?id={rec['id']}").json()
-    assert detail["last_issue_error"] == "review_not_host_owned_or_expired" and detail["issue_failed_at"]
+    assert detail["last_issue_error"] == "verify_approval_request_expired" and detail["issue_failed_at"]
     # The audit trail keeps the outcome name used by the pre-change failures.
     lines = (audit / "escalation_review_log.jsonl").read_text(encoding="utf-8").splitlines()
     assert [(json.loads(line)["outcome"], json.loads(line).get("detail")) for line in lines] == [
-        ("host_verify_issue_failed", "review_not_host_owned_or_expired"),
+        ("host_verify_issue_failed", "verify_approval_request_expired"),
     ]
     # A second approval is an ordinary conflict; nothing is issued at any point.
     again = client.post("/api/v1/escalation/review", json=body)
@@ -663,8 +721,7 @@ def test_issue_failure_is_logged_once_in_each_audit_sink(
     # One failed approval writes two records on purpose: a state transition in the
     # store ledger and the attempt outcome in the web review log. Not duplicates.
     authority, _, store, _, _, audit = host
-    rec = requested(host)
-    _expire_review(authority)
+    rec = _expire_approval(store, requested(host))
     client = _signed_in_client(authority, audit, build_test_engine, monkeypatch)
     body = {"id": rec["id"], "decision": "approved", "expected_sha256": rec["command_sha256"]}
     assert client.post("/api/v1/escalation/review", json=body).status_code == 409
@@ -1684,20 +1741,52 @@ def test_batched_revise_unit_blocks_and_cannot_be_respawned(batched_host):
         authority.start_review(lane_id)
 
 
-def test_batched_expired_plan_cannot_issue(batched_host):
-    authority, _, _, lane_id, *_ = batched_host
+def test_batched_aged_plan_evidence_still_issues(batched_host):
+    """证据时钟：整计划 PASS 后，即使计划记录早已越过自发起 TTL 仍可签发。"""
+    authority, _, store, lane_id, *_ = batched_host
     out = _drive(authority, lane_id)
     frozen = authority._reviews[out["child_id"]]
     authority._reviews[out["child_id"]] = dataclasses.replace(frozen, created=frozen.created - 3601)
-    with pytest.raises(HostVerifyError, match="review_not_host_owned_or_expired"):
-        authority.request(lane_id=lane_id, child_id=out["child_id"], scope="merge")
+    rec = authority.request(lane_id=lane_id, child_id=out["child_id"], scope="merge")
+    approved, reason = human_decide(store, rec, authority)
+    assert reason == "" and approved["verify_receipt_id"]
 
 
-def test_batched_expired_unit_redispatch_is_not_ambiguous(batched_host):
-    """过期替代去歧义：旧记录保留为证据，按代数解析不再永久 ambiguous。"""
-    authority, _, _, lane_id, *_ = batched_host
+def test_batched_expired_approval_cannot_issue_but_can_rerequest(batched_host):
+    """审批窗口：整计划 PASS 但审批请求过期 → 拒绝签发；证据仍有效，可重新申请。"""
+    authority, _, store, lane_id, *_ = batched_host
+    out = _drive(authority, lane_id)
+    rec = _expire_approval(
+        store, authority.request(lane_id=lane_id, child_id=out["child_id"], scope="merge"),
+    )
+    # 真实流程：人工批准 → Host 因审批窗口过期拒绝 → 申请落终态 failed。
+    approved, reason = human_decide(store, rec, authority)
+    assert approved is None
+    assert reason == "host_verify_issue_failed: verify_approval_request_expired"
+    # 重新申请（此时旧卡已非 pending，不会被幂等复用）：同一证据仍有效，无需重做独审。
+    again = authority.request(lane_id=lane_id, child_id=out["child_id"], scope="merge")
+    assert again["id"] != rec["id"]
+    approved2, reason2 = human_decide(store, again, authority)
+    assert reason2 == "" and approved2["verify_receipt_id"]
+
+
+def test_batched_unfinished_unit_past_execution_window_is_redispatched(batched_host):
+    """执行窗口：仍在跑但已超窗口的单元按代数重派，不再永久占用并发槽位。"""
+    authority, runner, _, lane_id, *_ = batched_host
+    runner.independent = False  # 取不到真实隔离终态 → 一律视为未完成
+    runner.result_current = lambda child, wait_seconds=0: (
+        True, "", {
+            "parent_id": "owner-session", "local_active": True,
+            "state": "running", "cancel_requested": False,
+        },
+    )
     out = authority.start_review(lane_id)
     first = out["spawned"][0]
+    # 未超窗口：仍在跑的单元只接续、不重派，也不占新槽位。
+    live = authority.start_review(lane_id)
+    assert any(u["child_id"] == first["child_id"] for u in live["resumed_running"])
+    assert live["spawned"] == []
+    # 超窗口：同一单元改为按代数重派，旧记录保留为证据（不再 ambiguous）。
     frozen = authority._reviews[first["child_id"]]
     authority._reviews[first["child_id"]] = dataclasses.replace(
         frozen, created=frozen.created - 3601,
@@ -1710,6 +1799,31 @@ def test_batched_expired_unit_redispatch_is_not_ambiguous(batched_host):
     assert len(replacement) == 1
     assert replacement[0]["child_id"] != first["child_id"]
     assert again["plan_id"] == out["plan_id"]
+
+
+def test_batched_aged_pass_unit_is_reused_not_redispatched(batched_host):
+    """证据时钟：已完成 PASS 的单元越过自发起 TTL 仍按原 child 复用，不重派。"""
+    authority, runner, _, lane_id, *_ = batched_host
+    out = authority.start_review(lane_id)
+    first = out["spawned"][0]
+    frozen = authority._reviews[first["child_id"]]
+    authority._reviews[first["child_id"]] = dataclasses.replace(
+        frozen, created=frozen.created - 3601,
+    )
+    before = runner.counter
+    again = authority.start_review(lane_id)
+    assert again["plan_id"] == out["plan_id"]
+    assert any(u["child_id"] == first["child_id"] for u in again["resumed_pass"])
+    # 已结清单元一律不重派；本轮新派发的只可能是尚未完成的单元。
+    passed = {(u["kind"], u["index"]) for u in again["resumed_pass"]}
+    assert not [
+        u for u in again["spawned"] if (u["kind"], u["index"]) in passed
+    ]
+    assert not [
+        u for u in again["spawned"]
+        if (u["kind"], u["index"]) == (first["kind"], first["index"])
+    ]
+    assert runner.counter > before  # 未完成单元照常推进
 
 
 def test_batched_duplicate_plan_receipt_rejected(batched_host):
@@ -1800,12 +1914,15 @@ def test_batched_restart_without_real_terminal_respawns_units(batched_host):
 
 def test_batched_stale_global_binding_is_redispatched_not_dead_end(batched_host):
     """P1：单元重派会改变全局载荷；过期绑定的全局单元必须按新载荷重派，而不是永久拒绝。"""
-    authority, _, _, lane_id, *_ = batched_host
+    authority, runner, _, lane_id, *_ = batched_host
     out = _drive(authority, lane_id)
     stale_global = out["global_unit_child_id"]
     victim = out["resumed_pass"][0]["child_id"]
-    frozen = authority._reviews[victim]
-    authority._reviews[victim] = dataclasses.replace(frozen, created=frozen.created - 3601)
+    # 该单元取不到真实终态 → 必须重派；重派会改变全局载荷。
+    original = runner.review_terminal_current
+    runner.review_terminal_current = lambda child, parent: (
+        None if child == victim else original(child, parent)
+    )
     redispatch = authority.start_review(lane_id)
     assert redispatch["global_unit_state"] == "blocked_by_incomplete_units"
     final = authority.start_review(lane_id)
@@ -1904,3 +2021,142 @@ def test_batched_revise_at_issuance_records_blocking_obligation(batched_host):
         and str(row.get("state") or "") == "revise_or_fail"
         for row in authority._obligation_rows.values()
     )
+
+
+# ------------------------- 51 单元大候选：三时钟跨 1h 与重启（真实规模回归）
+
+
+@pytest.fixture
+def scale51_host(tmp_path):
+    """50 路径 × 1800 行 → 5 批 + 45 对 = 50 单元 + 1 必需全局 = 51 单元。"""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-b", "main")
+    git(repo, "config", "user.email", "test@example.org")
+    git(repo, "config", "user.name", "Test")
+    (repo / "seed.txt").write_text("seed\n", encoding="utf-8")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "base")
+    base = git(repo, "rev-parse", "HEAD")
+    git(repo, "update-ref", "refs/remotes/origin/main", base)
+    worktree = tmp_path / "lane"
+    git(repo, "worktree", "add", "-b", "fix/host-verify-scale51", str(worktree))
+    names = [f"src/pkg/mod_{i:03d}.py" for i in range(50)]
+    for name in names:
+        path = worktree / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        rows = []
+        for i in range(1800):
+            if i % 31 == 0:
+                rows.append(f"def handler_{i}(arg):\n")
+            elif i % 31 == 1:
+                rows.append(f"CONST_{i} = {i}\n")
+            else:
+                rows.append(f"value_{i} = {i}\n")
+        path.write_text("".join(rows), encoding="utf-8")
+    git(worktree, "add", ".")
+    git(worktree, "commit", "-m", "big")
+    head = git(worktree, "rev-parse", "HEAD")
+    audit = tmp_path / "data" / "audit"
+    lane_store = LaneStore(audit)
+    lane = lane_store.create(
+        branch="fix/host-verify-scale51", worktree=str(worktree),
+        base_main_sha=base, goal_id="goal-test", paths=names,
+    )
+    lane_store.update(lane.lane_id, expected_version=1, status="verifying", head_sha=head)
+    escalation = EscalationStore(audit / "escalation_requests.json")
+    runner = BatchedReviewRunner()
+    authority = HostVerifyAuthority(
+        audit_dir=audit, repo_root=repo, runner=runner, escalation_store=escalation,
+        reviewer_models_raw="glm/glm-5.3-flash",
+    )
+    tok = current_session_id.set("owner-session")
+    try:
+        yield authority, runner, escalation, lane.lane_id, repo, audit
+    finally:
+        current_session_id.reset(tok)
+
+
+def _drive_all_units(authority, lane_id, unit_count, limit=40):
+    """逐轮 start（并发上限外逐批推进）直到全部批/对单元结清且全局单元已派发。"""
+    out = authority.start_review(lane_id)
+    for _ in range(limit):
+        if len(out["resumed_pass"]) >= unit_count and out["global_unit_state"] in ("spawned", "pass"):
+            return out
+        out = authority.start_review(lane_id)
+    raise AssertionError("plan did not settle all units")
+
+
+def test_scale51_units_across_ttl_and_restart(scale51_host):
+    """51 单元 4 并发：跨 1h 与重启后早期 PASS 持久复用，只重派未完成单元。"""
+    authority, runner, store, lane_id, repo, audit = scale51_host
+    first = authority.start_review(lane_id)
+    assert first["plan_units"] == 51
+    assert first["concurrency_cap"] == _BATCH_MAX_CONCURRENCY == 4
+    assert len(first["spawned"]) == 4
+    assert first["global_unit_state"] == "blocked_by_incomplete_units"
+
+    out = _drive_all_units(authority, lane_id, 50)
+    assert len(out["resumed_pass"]) == 50
+    # 全局整合单元是必需项：全部批/对结清后才派发。
+    settled = authority.start_review(lane_id)
+    assert settled["global_unit_state"] == "pass"
+    before = runner.counter
+
+    # 跨 1h：把所有进程内记录回拨到执行窗口之外。已完成 PASS 证据不得因此重跑。
+    for child, frozen in list(authority._reviews.items()):
+        authority._reviews[child] = dataclasses.replace(frozen, created=frozen.created - 3601)
+    aged = authority.start_review(lane_id)
+    assert len(aged["resumed_pass"]) == 50
+    assert aged["global_unit_state"] == "pass"
+    assert aged["spawned"] == []
+    assert runner.counter == before
+
+    # 重启：新进程只凭持久账本 + runner 真实终态复用，不重跑任何已结清单元。
+    fresh = _fresh_authority(repo, audit, runner)
+    restarted = fresh.start_review(lane_id)
+    assert restarted["plan_id"] == out["plan_id"]
+    assert len(restarted["resumed_pass"]) == 50
+    assert restarted["global_unit_state"] == "pass"
+    assert restarted["spawned"] == []
+    assert runner.counter == before
+
+    # 覆盖完整性：批单元必须无重叠地覆盖全部路径。
+    lane, changed, _diff = fresh._lane(lane_id, diff_limit=_BATCHED_FROZEN_DIFF_LIMIT)
+    _pid, _mode, _ceil, units, _brief = _batch_plan(
+        _diff, changed.splitlines(), _binding(lane),
+    )
+    assert review_coverage_complete(
+        changed.splitlines(), [u.paths for u in units if u.kind == "batch"],
+    )
+
+    # 全局证据绑定 + 签发：整计划 PASS 后可申请并签发。
+    rec = fresh.request(lane_id=lane_id, child_id=restarted["child_id"], scope="merge")
+    approved, reason = human_decide(store, rec, fresh)
+    assert reason == "" and approved["verify_receipt_id"]
+
+
+def test_scale51_restart_redispatches_only_unfinished_unit(scale51_host):
+    """重启后只有取不到真实终态的单元被重派；其余 49 个 PASS 单元原样复用。"""
+    authority, runner, _, lane_id, repo, audit = scale51_host
+    out = _drive_all_units(authority, lane_id, 50)
+    settled = authority.start_review(lane_id)
+    assert settled["global_unit_state"] == "pass"
+    victim = out["resumed_pass"][0]["child_id"]
+    before = runner.counter
+
+    original = runner.review_terminal_current
+    runner.review_terminal_current = lambda child, parent: (
+        None if child == victim else original(child, parent)
+    )
+    fresh = _fresh_authority(repo, audit, runner)
+    again = fresh.start_review(lane_id)
+    assert len(again["resumed_pass"]) == 49
+    redispatched = [
+        u for u in again["spawned"]
+        if (u["kind"], u["index"]) == (out["resumed_pass"][0]["kind"], out["resumed_pass"][0]["index"])
+    ]
+    assert len(redispatched) == 1
+    assert redispatched[0]["child_id"] != victim
+    assert again["global_unit_state"] == "blocked_by_incomplete_units"
+    assert runner.counter == before + 1
