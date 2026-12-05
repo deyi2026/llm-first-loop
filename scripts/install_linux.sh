@@ -79,6 +79,41 @@ while (($#)); do
   esac
 done
 
+# ---------------------------------------------------------------------------
+# 弱网传输策略（全部可用环境变量覆盖；非法值在任何网络/文件变更前 fail-closed）
+#
+#   连接 120s；API 元数据 300s；校验文件 600s；wheel/uv 大文件默认不限总时长(0)
+#   300s 无有效传输（--speed-limit 1 --speed-time 300）才判停滞并重试
+#   默认 10 次有界退避重试；永久 4xx 不重试；大文件断点续传
+# ---------------------------------------------------------------------------
+CONNECT_TIMEOUT="${LFL_INSTALL_CONNECT_TIMEOUT:-120}"
+API_TIMEOUT="${LFL_INSTALL_API_TIMEOUT:-300}"
+CHECKSUM_TIMEOUT="${LFL_INSTALL_CHECKSUM_TIMEOUT:-600}"
+DOWNLOAD_TIMEOUT="${LFL_INSTALL_DOWNLOAD_TIMEOUT:-0}"
+STALL_TIMEOUT="${LFL_INSTALL_STALL_TIMEOUT:-300}"
+STALL_SPEED="${LFL_INSTALL_STALL_SPEED:-1}"
+RETRIES="${LFL_INSTALL_RETRIES:-10}"
+RETRY_DELAY="${LFL_INSTALL_RETRY_DELAY:-2}"
+UV_HTTP_TIMEOUT_DEFAULT="${LFL_INSTALL_UV_HTTP_TIMEOUT:-300}"
+UV_HTTP_RETRIES_DEFAULT="${LFL_INSTALL_UV_HTTP_RETRIES:-10}"
+
+require_non_negative_int() {
+  [[ "$2" =~ ^[0-9]+$ ]] || die "invalid $1 value '$2'; expected a non-negative integer"
+}
+require_non_negative_int LFL_INSTALL_CONNECT_TIMEOUT "$CONNECT_TIMEOUT"
+require_non_negative_int LFL_INSTALL_API_TIMEOUT "$API_TIMEOUT"
+require_non_negative_int LFL_INSTALL_CHECKSUM_TIMEOUT "$CHECKSUM_TIMEOUT"
+require_non_negative_int LFL_INSTALL_DOWNLOAD_TIMEOUT "$DOWNLOAD_TIMEOUT"
+require_non_negative_int LFL_INSTALL_STALL_TIMEOUT "$STALL_TIMEOUT"
+require_non_negative_int LFL_INSTALL_STALL_SPEED "$STALL_SPEED"
+require_non_negative_int LFL_INSTALL_RETRIES "$RETRIES"
+require_non_negative_int LFL_INSTALL_RETRY_DELAY "$RETRY_DELAY"
+require_non_negative_int LFL_INSTALL_UV_HTTP_TIMEOUT "$UV_HTTP_TIMEOUT_DEFAULT"
+require_non_negative_int LFL_INSTALL_UV_HTTP_RETRIES "$UV_HTTP_RETRIES_DEFAULT"
+if [[ -n "${LFL_INSTALL_CACHE_DIR:-}" && "$LFL_INSTALL_CACHE_DIR" != /* ]]; then
+  die "invalid LFL_INSTALL_CACHE_DIR '$LFL_INSTALL_CACHE_DIR'; expected an absolute path"
+fi
+
 [[ "$(uname -s)" == "Linux" ]] || die "Linux only; no files were changed"
 case "$(uname -m)" in
   x86_64|aarch64) ;;
@@ -120,6 +155,16 @@ ACTIVE_FILE="$ROOT/.LFL-active-version"
 PREVIOUS_FILE="$ROOT/.LFL-previous-version"
 LOCK_DIR="$ROOT/.linux-install.lock"
 LEGACY_LAUNCHER="$ROOT/.linux-legacy-lfl-launcher"
+# 跨运行保留的下载缓存：条目名就是官方 SHA-256，命中前必须重新校验摘要。
+if [[ -n "${LFL_INSTALL_CACHE_DIR:-}" ]]; then
+  CACHE_DIR="$LFL_INSTALL_CACHE_DIR"
+else
+  CACHE_DIR="$ROOT/cache/downloads"
+fi
+# 同一缓存目录可被多个 LFL_HOME 共享：下载分片按 ROOT 隔离（互不追加破坏），
+# 已校验条目按摘要命名并原子发布，命中前一律重新校验摘要。
+ROOT_ID="$(printf '%s' "$ROOT" | sha256sum | cut -c1-16)"
+ROOT_CREATED="0"
 
 if [[ "$MODE" == "rollback" ]]; then
   [[ -d "$ROOT" && ! -L "$ROOT" ]] || die "no managed LFL install found at $ROOT"
@@ -201,6 +246,32 @@ path = os.path.abspath(sys.argv[1])
 if os.path.basename(path).startswith("lfl-linux-install.") and os.path.dirname(path) == os.path.abspath(os.environ.get("TMPDIR", "/tmp")):
     shutil.rmtree(path)
 PY
+  # 本次新建的 LFL_HOME 若在失败后只剩锁/空缓存，必须整体撤销，保持
+  # 「失败不留安装状态」契约；一旦缓存里有分片或条目则保留，供下次续传。
+  # 仅在本进程持有安装锁且确为本次创建时清理：acquire_lock 失败后绝不能删除
+  # 其他进程的锁与数据。
+  if [[ "$rc" != "0" && "$ROOT_CREATED" == "1" && "$LOCK_HELD" == "1" ]]; then
+    python3 - "$ROOT" <<'PY'
+import os, shutil, sys
+root = os.path.abspath(sys.argv[1])
+if os.path.islink(root) or not os.path.isdir(root):
+    raise SystemExit(0)
+try:
+    if os.lstat(root).st_uid != os.getuid():
+        raise SystemExit(0)
+    entries = set(os.listdir(root))
+except OSError:
+    raise SystemExit(0)
+if not entries <= {".linux-install.lock", "cache"}:
+    raise SystemExit(0)
+cache = os.path.join(root, "cache")
+if os.path.isdir(cache) and not os.path.islink(cache):
+    for _base, dirs, files in os.walk(cache):
+        if files or dirs:
+            raise SystemExit(0)
+shutil.rmtree(root)
+PY
+  fi
   # Keep the lock until every failure-cleanup mutation is complete.
   if [[ "$LOCK_HELD" == "1" ]]; then
     rmdir "$LOCK_DIR" 2>/dev/null || true
@@ -313,16 +384,283 @@ assert_no_managed_lfl_processes() {
   done <<< "$process_list"
 }
 
+prepare_root() {
+  python3 - "$ROOT" <<'PY'
+import os, sys
+root = os.path.abspath(sys.argv[1])
+if os.path.lexists(root) and os.path.islink(root):
+    raise SystemExit("LFL_HOME must not be a symlink")
+created = not os.path.exists(root)
+os.makedirs(root, mode=0o700, exist_ok=True)
+st = os.stat(root)
+if not os.path.isdir(root) or st.st_uid != os.getuid():
+    raise SystemExit("LFL_HOME must be a directory owned by the current user")
+os.chmod(root, 0o700)
+print("1" if created else "0")
+PY
+}
+
+acquire_lock() {
+  if [[ -e "$LOCK_DIR" || -L "$LOCK_DIR" ]]; then
+    die "another LFL install/rollback/uninstall may be running (lock exists: $LOCK_DIR)"
+  fi
+  mkdir -m 700 -- "$LOCK_DIR" || die "could not acquire installer lock"
+  LOCK_HELD="1"
+}
+
+# 下载必须发生在锁内：并发运行的两个安装器不得写坏同一个缓存分片。
+prepare_root_and_lock() {
+  local created
+  created="$(prepare_root)" || die "could not prepare LFL_HOME at $ROOT"
+  if [[ "$created" == "1" ]]; then ROOT_CREATED="1"; fi
+  acquire_lock
+}
+
+CURL_RC="0"
+CURL_HTTP_CODE=""
+FETCH_ERROR=""
+
+run_curl() {
+  local mode="$1" url="$2" out="$3" resume="${4:-0}" rc=0 code=""
+  local -a args=(
+    --proto '=https' --proto-redir '=https' --tlsv1.2
+    --connect-timeout "$CONNECT_TIMEOUT"
+    -w '%{http_code}'
+  )
+  case "$mode" in
+    api) args+=(--max-time "$API_TIMEOUT" -sSL) ;;
+    checksum) args+=(--max-time "$CHECKSUM_TIMEOUT" -fL -S) ;;
+    large)
+      args+=(
+        --max-time "$DOWNLOAD_TIMEOUT"
+        --speed-limit "$STALL_SPEED" --speed-time "$STALL_TIMEOUT"
+        -fL -S --progress-bar
+      )
+      ;;
+    *) die "internal error: unknown transfer mode $mode" ;;
+  esac
+  if [[ "$mode" == "large" && "$resume" == "1" ]]; then
+    args+=(-C -)
+  fi
+  code="$(curl "${args[@]}" -o "$out" "$url")" || rc=$?
+  CURL_RC="$rc"
+  CURL_HTTP_CODE="$code"
+  return "$rc"
+}
+
+# 小文件（API 元数据 / 校验清单）：有界退避重试，永久 4xx 立即失败不重试。
+# 只有 rc=0 且 HTTP 200 才算成功：api 模式不带 -f，429/5xx 也会 rc=0。
+fetch_small() {
+  local mode="$1" url="$2" out="$3" attempt=1 rc=0 code=""
+  while :; do
+    rc=0
+    run_curl "$mode" "$url" "$out" 0 || rc=$?
+    code="$CURL_HTTP_CODE"
+    if [[ "$rc" == "0" && "$code" == "200" ]]; then return 0; fi
+    # 永久性 4xx（408/429 除外）不重试；网络错误、408、429 与 5xx 有界重试。
+    case "$code" in
+      4??) [[ "$code" == "408" || "$code" == "429" ]] || return 1 ;;
+    esac
+    if (( attempt >= RETRIES )); then return 1; fi
+    sleep "$(( RETRY_DELAY * attempt ))"
+    attempt=$(( attempt + 1 ))
+  done
+}
+
+ensure_cache_dir() {
+  python3 - "$CACHE_DIR" <<'PY'
+import os, stat, sys
+
+path = os.path.abspath(sys.argv[1])
+
+def world_replaceable(st):
+    return bool(st.st_mode & stat.S_IWOTH) and not (st.st_mode & stat.S_ISVTX)
+
+def group_writable(st):
+    return bool(st.st_mode & stat.S_IWGRP) and not (st.st_mode & stat.S_ISVTX)
+
+def check_ancestors(candidate):
+    current = candidate
+    while True:
+        parent = os.path.dirname(current)
+        if parent == current:
+            return
+        current = parent
+        try:
+            st = os.lstat(current)
+        except OSError:
+            return
+        if stat.S_ISLNK(st.st_mode):
+            try:
+                container = os.lstat(os.path.dirname(current))
+            except OSError:
+                raise SystemExit("refusing a download cache under an unresolvable symlink: " + current)
+            if world_replaceable(container):
+                raise SystemExit("refusing a download cache under a replaceable symlink: " + current)
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            raise SystemExit("download cache ancestor is not a directory: " + current)
+        if world_replaceable(st):
+            raise SystemExit("download cache ancestor can be replaced by other users: " + current)
+        if group_writable(st):
+            print(
+                "LFL installer: warning: download cache ancestor is group-writable: " + current,
+                file=sys.stderr,
+            )
+
+# 词法路径与解析后的真实路径都要检查：符号链接本身不可被他人替换才接受。
+check_ancestors(path)
+check_ancestors(os.path.realpath(path))
+
+if os.path.islink(path):
+    raise SystemExit("refusing a symlinked download cache: " + path)
+if not os.path.exists(path):
+    os.makedirs(path, mode=0o700, exist_ok=True)
+st = os.lstat(path)
+if not stat.S_ISDIR(st.st_mode):
+    raise SystemExit("download cache is not a directory: " + path)
+if st.st_uid != os.getuid():
+    raise SystemExit("download cache is not owned by the current user: " + path)
+os.chmod(path, 0o700)
+PY
+}
+
+# 缓存条目必须重新校验：普通文件、非符号链接、本人属主、无硬链接、摘要匹配。
+# 任何哈希之前都先做这组安全校验（分片与已发布条目共用）。
+cache_entry_matches() {
+  local file="$1" expected="$2" actual
+  [[ -f "$file" && ! -L "$file" ]] || return 1
+  python3 - "$file" <<'PY' || return 1
+import os, stat, sys
+st = os.lstat(sys.argv[1])
+if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
+    raise SystemExit(1)
+PY
+  actual="$(sha256sum "$file" | awk '{print $1}')"
+  [[ "$actual" == "$expected" ]]
+}
+
+# 分片必须在 curl 写入之前就安全：普通文件、非符号链接、本人属主、无硬链接，
+# 并收紧为私有权限。不安全时只删除该名字——绝不写穿符号链接或硬链接的另一端；
+# 非普通文件（例如目录）一律拒绝，不做任何删除。
+prepare_part_file() {
+  python3 - "$1" <<'PY'
+import os, stat, sys
+path = sys.argv[1]
+try:
+    st = os.lstat(path)
+except FileNotFoundError:
+    print("absent")
+    raise SystemExit(0)
+if stat.S_ISLNK(st.st_mode):
+    os.unlink(path)
+    print("removed")
+    raise SystemExit(0)
+if not stat.S_ISREG(st.st_mode):
+    raise SystemExit("refusing to use an unsafe download shard (not a regular file): " + path)
+if st.st_uid != os.getuid() or st.st_nlink != 1:
+    os.unlink(path)
+    print("removed")
+    raise SystemExit(0)
+os.chmod(path, 0o600)
+print("kept")
+PY
+}
+
+publish_cache_entry() {
+  python3 - "$1" "$2" <<'PY'
+import os, stat, sys
+part, target = sys.argv[1:]
+st = os.lstat(part)
+if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
+    raise SystemExit("refusing to publish an unsafe cache entry")
+os.chmod(part, 0o600)
+if os.path.isdir(target) and not os.path.islink(target):
+    raise SystemExit("refusing to replace a directory in the download cache: " + target)
+os.replace(part, target)
+PY
+}
+
+# 大文件（wheel / uv 归档）：断点续传 + 摘要绑定缓存。
+fetch_large_asset() {
+  local url="$1" dest="$2" expected="$3" label="$4"
+  local cache_file="$CACHE_DIR/$expected" part="$CACHE_DIR/$expected.part.$ROOT_ID"
+  local attempt=1 rc=0 code="" resume=1 part_state
+
+  [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || die "internal error: invalid expected digest for $label"
+
+  # 本函数常在 `if !` 条件上下文中调用，set -e 被抑制：每个安全闸都必须显式失败。
+  ensure_cache_dir || die "refusing to use an unsafe download cache at $CACHE_DIR"
+  if cache_entry_matches "$cache_file" "$expected"; then
+    cp -- "$cache_file" "$dest" || die "could not reuse the verified download for $label"
+    return 0
+  fi
+
+  while :; do
+    # 写入前先验证分片：不安全只删名字（绝不写穿），被删则本轮整片重下。
+    part_state="$(prepare_part_file "$part")" || die "refusing to use an unsafe download shard at $part"
+    if [[ "$part_state" == "removed" ]]; then resume=0; fi
+    rc=0
+    run_curl large "$url" "$part" "$resume" || rc=$?
+    code="$CURL_HTTP_CODE"
+    if [[ "$rc" == "0" && ( "$code" == "200" || "$code" == "206" ) ]]; then break; fi
+    case "$code" in
+      400|401|403|404|410) FETCH_ERROR="download"; return 1 ;;
+    esac
+    # 分片已完整（HTTP 416，curl rc=0）或服务器不支持 Range（curl 33/36）：
+    # 先按官方摘要校验，命中即发布；否则删除分片，安全地完整重下。
+    if [[ "$code" == "416" || "$rc" == "33" || "$rc" == "36" ]]; then
+      if cache_entry_matches "$part" "$expected"; then break; fi
+      rm -f -- "$part"
+      resume=0
+    fi
+    if (( attempt >= RETRIES )); then FETCH_ERROR="download"; return 1; fi
+    sleep "$(( RETRY_DELAY * attempt ))"
+    attempt=$(( attempt + 1 ))
+  done
+
+  # 哈希与发布前再校验一次：传输期间分片可能被替换成不安全对象。
+  if ! cache_entry_matches "$part" "$expected"; then
+    rm -f -- "$part"
+    FETCH_ERROR="checksum"
+    return 1
+  fi
+  publish_cache_entry "$part" "$cache_file" || {
+    rm -f -- "$part"
+    FETCH_ERROR="download"
+    return 1
+  }
+  if ! cp -- "$cache_file" "$dest"; then
+    FETCH_ERROR="download"
+    return 1
+  fi
+  return 0
+}
+
+# uv 自身的下载（Python 3.13 解释器与依赖）同步放宽，但不覆盖用户显式配置。
+export_uv_network_policy() {
+  export UV_HTTP_TIMEOUT="${UV_HTTP_TIMEOUT:-$UV_HTTP_TIMEOUT_DEFAULT}"
+  export UV_HTTP_RETRIES="${UV_HTTP_RETRIES:-$UV_HTTP_RETRIES_DEFAULT}"
+}
+
 resolve_release() {
-  local api_url="$1" requested="$2" http_code metadata json_path
+  local api_url="$1" requested="$2" http_code metadata json_path api_failed=0
   command -v curl >/dev/null 2>&1 || die "curl is required to download a published release"
   json_path="$TMP_DIR/release.json"
-  http_code="$(curl -sSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 30 -o "$json_path" -w '%{http_code}' "$api_url")" || die "could not reach the official GitHub release API"
-  if [[ "$http_code" != "200" ]]; then
-    if [[ "$http_code" == "404" ]]; then
-      if [[ -n "$requested" ]]; then die "no published stable release v$requested exists yet; no files were changed"; fi
-      die "no published stable release exists yet; drafts are not installable, and no files were changed"
+  fetch_small api "$api_url" "$json_path" || api_failed=1
+  http_code="$CURL_HTTP_CODE"
+  # 永久 404 保留原有文案；可恢复状态（429/5xx）耗尽重试后如实回报状态码。
+  if [[ "$http_code" == "404" ]]; then
+    if [[ -n "$requested" ]]; then die "no published stable release v$requested exists yet; no files were changed"; fi
+    die "no published stable release exists yet; drafts are not installable, and no files were changed"
+  fi
+  if [[ "$api_failed" == "1" ]]; then
+    if [[ "$http_code" =~ ^[0-9]{3}$ && "$http_code" != "000" ]]; then
+      die "GitHub release API returned HTTP $http_code; no files were changed"
     fi
+    die "could not reach the official GitHub release API"
+  fi
+  if [[ "$http_code" != "200" ]]; then
     die "GitHub release API returned HTTP $http_code; no files were changed"
   fi
   metadata="$(python3 - "$json_path" "$requested" <<'PY'
@@ -350,7 +688,7 @@ PY
   IFS=$'\t' read -r RELEASE_VERSION WHEEL_URL SUMS_URL <<< "$metadata"
   [[ -n "$RELEASE_VERSION" && -n "$WHEEL_URL" && -n "$SUMS_URL" ]] || die "could not parse official release metadata"
   WHEEL_NAME="llm_first_loop-${RELEASE_VERSION}-py3-none-any.whl"
-  curl -fLsS --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 120 "$SUMS_URL" -o "$TMP_DIR/SHA256SUMS" || die "could not download release SHA256SUMS"
+  fetch_small checksum "$SUMS_URL" "$TMP_DIR/SHA256SUMS" || die "could not download release SHA256SUMS"
   EXPECTED_SHA="$(python3 - "$TMP_DIR/SHA256SUMS" "$WHEEL_NAME" <<'PY'
 import re, sys
 matches = []
@@ -364,12 +702,17 @@ print(matches[0])
 PY
 )" || die "could not read the release wheel checksum"
   WHEEL_PATH="$TMP_DIR/$WHEEL_NAME"
-  curl -fLsS --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 600 "$WHEEL_URL" -o "$WHEEL_PATH" || die "could not download release wheel"
+  if ! fetch_large_asset "$WHEEL_URL" "$WHEEL_PATH" "$EXPECTED_SHA" "the release wheel"; then
+    case "$FETCH_ERROR" in
+      checksum) die "release wheel SHA-256 mismatch; no active version was changed" ;;
+      *) die "could not download release wheel" ;;
+    esac
+  fi
   SOURCE_DESCRIPTION="release:$RELEASE_VERSION"
 }
 
 bootstrap_uv() {
-  local uv_bin asset asset_dir metadata http_code expected actual uv_tmp
+  local uv_bin asset asset_dir metadata http_code expected actual uv_tmp uv_api_failed=0
   uv_bin="$(command -v uv || true)"
   if [[ -n "$uv_bin" ]]; then
     printf '%s' "$uv_bin"
@@ -386,7 +729,14 @@ bootstrap_uv() {
     aarch64) asset="uv-aarch64-unknown-linux-gnu.tar.gz"; asset_dir="uv-aarch64-unknown-linux-gnu" ;;
     *) die "cannot bootstrap uv for architecture $(uname -m)" ;;
   esac
-  http_code="$(curl -sSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 30 -o "$TMP_DIR/uv-release.json" -w '%{http_code}' https://api.github.com/repos/astral-sh/uv/releases/latest)" || die "could not reach the official uv release API"
+  fetch_small api "https://api.github.com/repos/astral-sh/uv/releases/latest" "$TMP_DIR/uv-release.json" || uv_api_failed=1
+  http_code="$CURL_HTTP_CODE"
+  if [[ "$uv_api_failed" == "1" ]]; then
+    if [[ "$http_code" =~ ^[0-9]{3}$ && "$http_code" != "000" ]]; then
+      die "official uv release API returned HTTP $http_code"
+    fi
+    die "could not reach the official uv release API"
+  fi
   [[ "$http_code" == "200" ]] || die "official uv release API returned HTTP $http_code"
   metadata="$(python3 - "$TMP_DIR/uv-release.json" "$asset" <<'PY'
 import json, sys
@@ -403,7 +753,7 @@ print("\t".join((archive, checksum)))
 PY
 )" || die "could not resolve the official uv Linux binary"
   IFS=$'\t' read -r archive_url checksum_url <<< "$metadata"
-  curl -fLsS --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 120 "$checksum_url" -o "$TMP_DIR/uv.sha256" || die "could not download uv checksum"
+  fetch_small checksum "$checksum_url" "$TMP_DIR/uv.sha256" || die "could not download uv checksum"
   expected="$(python3 - "$TMP_DIR/uv.sha256" <<'PY'
 import re, sys
 text = open(sys.argv[1], encoding="utf-8").read()
@@ -413,7 +763,12 @@ if not match:
 print(match.group(1).lower())
 PY
 )" || die "could not parse uv checksum"
-  curl -fLsS --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 120 "$archive_url" -o "$TMP_DIR/uv.tar.gz" || die "could not download the official uv binary"
+  if ! fetch_large_asset "$archive_url" "$TMP_DIR/uv.tar.gz" "$expected" "the official uv archive"; then
+    case "$FETCH_ERROR" in
+      checksum) die "official uv archive checksum mismatch" ;;
+      *) die "could not download the official uv binary" ;;
+    esac
+  fi
   actual="$(sha256sum "$TMP_DIR/uv.tar.gz" | awk '{print $1}')"
   [[ "$actual" == "$expected" ]] || die "official uv archive checksum mismatch"
   if [[ -e "$ROOT/.tools" || -L "$ROOT/.tools" ]]; then
@@ -524,9 +879,11 @@ elif [[ "$MODE" == "version" && -d "$RELEASES/LFL-$REQUESTED_VERSION" && -f "$RE
   SOURCE_DESCRIPTION="retained-release"
   REUSE_LOCAL_RELEASE="1"
 elif [[ "$MODE" == "version" ]]; then
+  prepare_root_and_lock
   resolve_release "$API_ROOT/releases/tags/v$REQUESTED_VERSION" "$REQUESTED_VERSION"
   REUSE_LOCAL_RELEASE="0"
 elif [[ "$MODE" == "latest" ]]; then
+  prepare_root_and_lock
   resolve_release "$API_ROOT/releases/latest" ""
   REUSE_LOCAL_RELEASE="0"
 fi
@@ -540,24 +897,9 @@ if [[ "$MODE" != "rollback" ]]; then
   fi
 fi
 
-python3 - "$ROOT" <<'PY'
-import os, sys
-root = os.path.abspath(sys.argv[1])
-if os.path.lexists(root) and os.path.islink(root):
-    raise SystemExit("LFL_HOME must not be a symlink")
-created = not os.path.exists(root)
-os.makedirs(root, mode=0o700, exist_ok=True)
-st = os.stat(root)
-if not os.path.isdir(root) or st.st_uid != os.getuid():
-    raise SystemExit("LFL_HOME must be a directory owned by the current user")
-os.chmod(root, 0o700)
-PY
-
-if [[ -e "$LOCK_DIR" || -L "$LOCK_DIR" ]]; then
-  die "another LFL install/rollback/uninstall may be running (lock exists: $LOCK_DIR)"
+if [[ "$LOCK_HELD" != "1" ]]; then
+  prepare_root_and_lock
 fi
-mkdir -m 700 -- "$LOCK_DIR" || die "could not acquire installer lock"
-LOCK_HELD="1"
 
 if [[ "$MODE" == "rollback" ]]; then
   CURRENT_VERSION="$(read_pointer "$ACTIVE_FILE")" || die "no active LFL version is installed"
@@ -661,6 +1003,7 @@ PY
 fi
 
 if [[ -f "$RELEASE_DIR/.installer-incomplete" ]]; then
+  export_uv_network_policy
   UV_BIN="$(bootstrap_uv)"
   [[ -x "$UV_BIN" ]] || die "uv executable not found after bootstrap"
   "$UV_BIN" venv --python 3.13 "$RELEASE_DIR/venv"
