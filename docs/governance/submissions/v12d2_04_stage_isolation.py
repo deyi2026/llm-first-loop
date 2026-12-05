@@ -20,8 +20,14 @@
   2. 允许名单复制候选代码到 <iso>/code（顶层只复制 src/pyproject.toml/docs/skills/methods/
      tests/scripts/webui；绝不复制 data/.env/runtime.toml/.git/node_modules）；
   3. 写权威 <iso>/runtime/runtime.toml（闭式 schema）与 <iso>/runtime/.env（仅非 schema 键 +
-     隔离专用随机凭据）；
-  4. 打印启动环境（env -i 白名单）与 C4 只读预检命令、launch 命令 —— 不执行。
+     隔离专用随机凭据，含 V12-C28 D3 隔离假模型 LLM_API_KEY/LLM_BASE_URL/LLM_MODEL）；
+  4. 打印启动环境（env -i 白名单）、假模型 stub 命令、C4 只读预检命令、launch 命令 —— 不执行。
+
+V12-C28（D2-25 实测 official_path_defects）修复：
+  D1 --python 不得 resolve()（venv 解释器是符号链接，resolve() 丢失 pyvenv.cfg 语义）；
+  D2 launch env 补 LFL_WORKSPACE_ALLOWED_ROOTS=<iso>/workspace；
+  D3 隔离假模型：loopback stub（--fake-model-stub 提供的现有 stub）+ 随机隔离 token，
+     凭据只入 <iso>/runtime/.env（0600），不进回执/打印/日志。
 
 事实来源（只读核验）：runtime/resolver.py（TOML_SCHEMA 闭式 schema、dotenv/toml 权威、
 shell 导出被记入 ignored_shell_env）、runtime/launch.py（--config；拒绝即非零退出）、
@@ -54,6 +60,8 @@ FORBIDDEN_SUFFIXES = (".pem",)
 SECRET_MARKERS = ("API_KEY", "SECRET", "TOKEN", "PASSWORD", "FEISHU_APP_ID", "WECHAT_BOT_ID", "CODEARTS_")
 NEVER_SET = ("DATA_DIR", "LFL_DATA_DIR", "LFL_FLEET_WORKSPACE_ROOT", "LFL_ALLOW_RUNTIME_OVERRIDE")
 PASSWORD_ITERATIONS = 600_000
+FAKE_MODEL_ID = "iso-fake-model"
+FAKE_MODEL_STUB_NAME = "fake_model_stub.py"
 
 
 class StageDenied(RuntimeError):
@@ -251,6 +259,24 @@ def stage(args: argparse.Namespace) -> dict:
     if prod_port == port:
         raise StageDenied(f"候选端口与生产端口相同：{port}")
     _assert_no_symlinks(cand)
+    # V12-C28 D3：隔离假模型 stub（采用现有 loopback stub；不复制任何生产凭据）。
+    stub_src = Path(args.fake_model_stub).expanduser().resolve()
+    if not stub_src.is_file() or stub_src.is_symlink():
+        raise StageDenied(f"--fake-model-stub 必须是普通文件（非符号链接）：{stub_src}")
+    try:
+        stub_text = stub_src.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise StageDenied(f"--fake-model-stub 不可读：{exc}") from exc
+    if any(marker in stub_text for marker in SECRET_MARKERS):
+        raise StageDenied("--fake-model-stub 含凭证类标记（拒绝装配，避免凭据进隔离根）")
+    stub_port = int(args.fake_model_port)
+    if stub_port == port:
+        raise StageDenied(f"假模型 stub 端口与候选端口相同：{stub_port}")
+    if prod_port is not None and stub_port == prod_port:
+        raise StageDenied(f"假模型 stub 端口与生产端口相同：{stub_port}")
+    stub_state = _lsof_listening(stub_port)
+    if stub_state != "free":
+        raise StageDenied(f"假模型 stub 端口 {stub_port} 非空闲（lsof={stub_state}）")
 
     # ── 装配（任何失败都删除已创建的隔离根）──
     created = not iso.exists()
@@ -285,6 +311,9 @@ def stage(args: argparse.Namespace) -> dict:
             encoding="utf-8",
         )
         password = args.password or secrets.token_urlsafe(18)
+        # V12-C28 D3：隔离专用随机 token（非生产凭据）+ loopback stub base_url。
+        llm_api_key = secrets.token_urlsafe(32)
+        fake_base_url = f"http://127.0.0.1:{stub_port}/v1"
         api_key = secrets.token_urlsafe(32)
         password_hash = hash_login_password(password)
         if not verify_login_password(password, password_hash):
@@ -294,10 +323,17 @@ def stage(args: argparse.Namespace) -> dict:
             "# V12-D2-04 隔离 .env：仅非 schema 键 + 隔离专用随机凭据（与生产无关）\n"
             "WEB_AUTH_REQUIRE=1\n"
             f"WEB_API_KEY={api_key}\n"
-            f"WEB_LOGIN_PASSWORD_HASH={password_hash}\n",
+            f"WEB_LOGIN_PASSWORD_HASH={password_hash}\n"
+            "# V12-C28 D3：隔离假模型（随机隔离 token + loopback stub；与生产无关）\n"
+            f"LLM_API_KEY={llm_api_key}\n"
+            f"LLM_BASE_URL={fake_base_url}\n"
+            f"LLM_MODEL={FAKE_MODEL_ID}\n",
             encoding="utf-8",
         )
         env_file.chmod(0o600)
+        stub_dst = runtime / FAKE_MODEL_STUB_NAME
+        shutil.copyfile(stub_src, stub_dst)
+        stub_dst.chmod(0o600)
         (iso / "evidence" / "isolation_login.txt").write_text(
             f"url=http://127.0.0.1:{port}/login\npassword={password}\napi_key={api_key}\n",
             encoding="utf-8",
@@ -323,11 +359,18 @@ def stage(args: argparse.Namespace) -> dict:
         "LFL_ENV_FILE": str(env_file),
         "LFL_DEFAULT_WORKSPACE_ROOT": str(iso / "workspace"),
         "LFL_HOST_GRANT_HOME": str(iso / "host-grant"),
+        # V12-C28 D2：LFL_DEFAULT_WORKSPACE_ROOT 不在默认允许根 → WorkspaceNotAllowedError；
+        # 显式放行本隔离工作区根（os.pathsep 分隔的绝对路径列表）。
+        "LFL_WORKSPACE_ALLOWED_ROOTS": str(iso / "workspace"),
     }
     for key in env:
         if key in NEVER_SET or any(marker in key for marker in SECRET_MARKERS):
             raise StageDenied(f"启动环境出现被禁键：{key}")
-    python = str(Path(args.python).expanduser().resolve())
+    # V12-C28 D1：禁止 resolve()——venv 解释器是符号链接，resolve() 会落到基础解释器
+    # （uv cpython），丢失 pyvenv.cfg 语义 → import fastapi/uvicorn rc=1。
+    python = os.path.abspath(os.path.expanduser(str(args.python)))
+    if not os.path.isfile(python) or not os.access(python, os.X_OK):
+        raise StageDenied(f"--python 不是可执行文件：{python}")
     precheck = code / "scripts" / "v12c4_isolation_precheck.py"
     if not precheck.is_file():
         raise StageDenied(f"组合内缺 C4 预检脚本：{precheck}")
@@ -354,6 +397,20 @@ def stage(args: argparse.Namespace) -> dict:
             f"cd {runtime} && env -i {env_prefix} {python} -m llm_loop.runtime.launch web "
             f"--config {runtime / 'runtime.toml'}"
         ),
+        "python": python,
+        "fake_model": {
+            "stub_path": str(stub_dst),
+            "stub_sha256": _sha256_file(stub_dst),
+            "port": stub_port,
+            "base_url": fake_base_url,
+            "model": FAKE_MODEL_ID,
+            "api_key_recorded": False,
+        },
+        "stub_command": (
+            f"cd {runtime} && env -i PATH={env['PATH']} HOME={env['HOME']} "
+            f"TMPDIR={env['TMPDIR']} PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 "
+            f"{python} {stub_dst} {stub_port}"
+        ),
         "login_password": password,
         "started_service": False,
         "ran_precheck": False,
@@ -370,6 +427,8 @@ def _print_plan(receipt: dict) -> None:
         print(f"{key}={value}")
     print("== 显式不设置 ==")
     print(" ".join(receipt["never_set"]) + " 以及任何 *_API_KEY/SECRET/TOKEN/PASSWORD")
+    print("== 隔离假模型 stub（先启动；仅 loopback 127.0.0.1，不连生产）==")
+    print(receipt["stub_command"])
     print("== C4 只读预检（先跑；exit 0 才允许启动）==")
     print(receipt["precheck_command"])
     print("== 启动（仅在预检 exit 0 且门禁全部满足后；本脚本不执行）==")
@@ -425,16 +484,28 @@ def self_test() -> int:
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             free_port = int(probe.getsockname()[1])
+        with socket.socket() as probe2:
+            probe2.bind(("127.0.0.1", 0))
+            stub_port = int(probe2.getsockname()[1])
+        link = base / "python-link"
+        link.symlink_to(sys.executable)
+        stub = base / "fake_model_stub.py"
+        stub.write_text("import sys\nprint('stub', sys.argv[1])\n", encoding="utf-8")
 
         def _args(iso: Path, port: int = free_port) -> argparse.Namespace:
             return argparse.Namespace(
                 candidate_root=str(cand), composition_manifest=str(manifest_path), dist=str(dist),
                 iso_root=str(iso), production_root=str(prod), port=port,
-                python=sys.executable, password="selftest-password-1234",
+                python=str(link), password="selftest-password-1234",
+                fake_model_stub=str(stub), fake_model_port=stub_port,
             )
 
         iso = base / "iso"
         receipt = stage(_args(iso))
+        env_text = (iso / "runtime" / ".env").read_text(encoding="utf-8")
+        llm_key = next(
+            line.split("=", 1)[1] for line in env_text.splitlines() if line.startswith("LLM_API_KEY=")
+        )
         checks = {
             "code_copied": (iso / "code" / "src" / "llm_loop" / "__init__.py").is_file(),
             "prod_env_not_copied": not (iso / "code" / ".env").exists(),
@@ -448,6 +519,15 @@ def self_test() -> int:
             "no_data_dir_in_launch_env": not any(k in receipt["launch_env"] for k in NEVER_SET),
             "no_secret_in_launch_env": not any(m in k for k in receipt["launch_env"] for m in SECRET_MARKERS),
             "not_started": receipt["started_service"] is False and receipt["ran_precheck"] is False,
+            "d1_python_not_resolved": receipt["python"] == str(link) and str(Path(link).resolve()) != str(link),
+            "d2_allowed_roots": receipt["launch_env"].get("LFL_WORKSPACE_ALLOWED_ROOTS") == str(iso / "workspace"),
+            "d3_stub_staged": (iso / "runtime" / FAKE_MODEL_STUB_NAME).is_file(),
+            "d3_env_fake_model": all(
+                marker in env_text
+                for marker in ("LLM_API_KEY=", "LLM_BASE_URL=http://127.0.0.1:", f"LLM_MODEL={FAKE_MODEL_ID}")
+            ),
+            "d3_stub_command": FAKE_MODEL_STUB_NAME in receipt["stub_command"],
+            "d3_no_secret_in_receipt": llm_key not in json.dumps(receipt, ensure_ascii=False),
             "hash_self_verify": verify_login_password("selftest-password-1234", hash_login_password("selftest-password-1234")),
         }
         failures += [f"正向断言失败：{k}" for k, ok in checks.items() if not ok]
@@ -486,13 +566,26 @@ def self_test() -> int:
             busy.listen(1)
             busy_port = int(busy.getsockname()[1])
             _expect_denied("端口被占用", lambda: stage(_args(base / "iso-port", port=busy_port)))
+        bad_stub = base / "bad_stub.py"
+        bad_stub.write_text("API_KEY = 'x'\n", encoding="utf-8")
+        bad_args = _args(base / "iso-stub-secret")
+        bad_args.fake_model_stub = str(bad_stub)
+        _expect_denied("假模型 stub 含凭证标记", lambda: stage(bad_args))
+        missing_args = _args(base / "iso-stub-missing")
+        missing_args.fake_model_stub = str(base / "nope.py")
+        _expect_denied("假模型 stub 缺失", lambda: stage(missing_args))
+        not_exec = base / "not-exec"
+        not_exec.write_text("x", encoding="utf-8")
+        ne_args = _args(base / "iso-python")
+        ne_args.python = str(not_exec)
+        _expect_denied("--python 非可执行", lambda: stage(ne_args))
     finally:
         shutil.rmtree(base, ignore_errors=True)
     if failures:
         for line in failures:
             print(f"[self-test] FAIL {line}", file=sys.stderr)
         return 2
-    print("[self-test] PASS：正向装配与 5 个负例全部符合（临时目录已删除；未启动任何服务）")
+    print("[self-test] PASS：正向装配与全部负例符合（临时目录已删除；未启动任何服务）")
     return 0
 
 
@@ -506,11 +599,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--production-root")
     parser.add_argument("--port", type=int, default=8917)
     parser.add_argument("--python", default="")
+    parser.add_argument("--fake-model-stub", help="现有 loopback 假模型 stub 脚本路径")
+    parser.add_argument("--fake-model-port", type=int, default=18925)
     parser.add_argument("--password", default="", help="隔离登录口令（缺省随机生成）")
     args = parser.parse_args(argv)
     if args.self_test:
         return self_test()
-    missing = [name for name in ("candidate_root", "composition_manifest", "dist", "iso_root", "production_root", "python")
+    missing = [name for name in ("candidate_root", "composition_manifest", "dist", "iso_root", "production_root", "python",
+                                 "fake_model_stub")
                if not getattr(args, name)]
     if missing:
         print(f"STAGE_DENIED 缺参数：{missing}", file=sys.stderr)

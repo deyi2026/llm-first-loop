@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from types import SimpleNamespace
 
@@ -458,3 +459,144 @@ def test_view_projects_actual_model_and_effective_budget_after_attach(hq, store)
     assert row["receipts"]["attached_blocked_receipt_count"] == 2
     assert row["receipts"]["attached_fresh_readback"] == "verified"
     assert row["jump_targets"]["session"]["available"] == "unknown"
+
+
+# ── V12-C28 F1（D2-25 实测）：自然非终态 HOLD 不得受理重新申请（409 + 零写入）──────
+#
+# D2-25 实测 fixture（~/.cache/lfl-v12d2-25-iso/evidence/api_acceptance.json /
+# acceptance_summary.json）：row=q_b29242ed5fdd，reason_code=yield_continuation_run_not_ended，
+# final_hold=false，reapply_available=false → 旧实现 POST 202 受理并写 recheck_at。
+# 契约（routes 文档口径）：409 = 状态冲突/不可申请（仅终态 HOLD 可重判）。
+
+
+def _nonfinal_hold_row(hq, store, *, recheck_at):
+    """建立 D2-25 同形自然非终态 HOLD 行（bounded tick 的 hold 裁决，recheck_at 有界窗口）。"""
+    _seed(store)
+    rec = yc.record_yield_continuation(hq, session_id=SID, event_store=store, now=NOW)
+    qid = rec["queue_id"]
+    item = next(it for it in hq.continuation_items() if it["queue_id"] == qid)
+    handoff_id = item["handoff"]["handoff_id"]
+    settled = hq.settle_continuation(
+        qid,
+        expected_facts_sha256=hq_mod.handoff_facts_sha256(item["handoff"]),
+        decision="hold",
+        reason_code=yc.RC_RUN_NOT_ENDED,
+        now=NOW + 50.0,
+        recheck_at=recheck_at,
+    )
+    assert settled["applied"] is True
+    row = next(it for it in hq.continuation_items() if it["queue_id"] == qid)
+    assert row["status"] == HANDOFF_PENDING_STATUS
+    assert row.get("handoff_hold_final") is None  # 非终态
+    assert row["hold_reason"] == yc.RC_RUN_NOT_ENDED
+    assert row.get("recheck_requested_at") is None
+    assert int(row.get("recheck_request_count") or 0) == 0
+    return qid, handoff_id, row
+
+
+def _ledger_bytes(hq):
+    return hq._path.read_bytes() if hq._path.exists() else b""
+
+
+def test_recheck_refused_for_nonfinal_hold_with_expired_window(hq, store):
+    """D2-25 F1 主反例：recheck_at<=now 且无真实申请 → 拒绝、零状态变更、零落盘。"""
+    qid, handoff_id, row = _nonfinal_hold_row(hq, store, recheck_at=NOW + 350.0)
+    before_bytes = _ledger_bytes(hq)
+    refused = hq.request_continuation_recheck(
+        qid, expected_handoff_id=handoff_id, now=NOW + 1000.0  # 有界重查窗口已过
+    )
+    assert refused["applied"] is False
+    assert refused["reason_code"] == "yield_continuation_recheck_not_eligible"
+    assert refused["status"] == HANDOFF_PENDING_STATUS
+    after = next(it for it in hq.continuation_items() if it["queue_id"] == qid)
+    assert after == row                      # 零状态变更
+    assert _ledger_bytes(hq) == before_bytes  # 零落盘
+    assert after.get("recheck_requested_at") is None
+    assert int(after.get("recheck_request_count") or 0) == 0
+
+
+def test_recheck_refused_for_nonfinal_hold_within_window(hq, store):
+    """同一自然非终态行、窗口未到：同样拒绝且零写入（旧实现会写 recheck_at）。"""
+    qid, handoff_id, row = _nonfinal_hold_row(hq, store, recheck_at=NOW + 350.0)
+    before_bytes = _ledger_bytes(hq)
+    refused = hq.request_continuation_recheck(
+        qid, expected_handoff_id=handoff_id, now=NOW + 100.0
+    )
+    assert refused["applied"] is False
+    assert refused["reason_code"] == "yield_continuation_recheck_not_eligible"
+    after = next(it for it in hq.continuation_items() if it["queue_id"] == qid)
+    assert after == row
+    assert _ledger_bytes(hq) == before_bytes
+
+
+def test_recheck_refused_after_admit_leaves_pending(hq, store):
+    """已离开 handoff_pending（admit→queued/claimed 域）：拒绝且零写入。"""
+    _seed(store)
+    rec = yc.record_yield_continuation(hq, session_id=SID, event_store=store, now=NOW)
+    qid = rec["queue_id"]
+    item = next(it for it in hq.continuation_items() if it["queue_id"] == qid)
+    handoff_id = item["handoff"]["handoff_id"]
+    admitted = hq.settle_continuation(
+        qid,
+        expected_facts_sha256=hq_mod.handoff_facts_sha256(item["handoff"]),
+        decision="admit",
+        reason_code="",
+        now=NOW + 50.0,
+    )
+    assert admitted["applied"] is True
+    before_bytes = _ledger_bytes(hq)
+    refused = hq.request_continuation_recheck(
+        qid, expected_handoff_id=handoff_id, now=NOW + 60.0
+    )
+    assert refused["applied"] is False
+    assert refused["reason_code"] == "yield_continuation_recheck_not_eligible"
+    assert _ledger_bytes(hq) == before_bytes
+
+
+def test_recheck_repeat_of_real_request_is_idempotent_without_second_write(hq, store):
+    """终态首次申请写入真实账本事实；同一已真实申请的重复 202 且零写入。"""
+    _seed(store)
+    rec = yc.record_yield_continuation(hq, session_id=SID, event_store=store, now=NOW)
+    qid = rec["queue_id"]
+    handoff_id = next(
+        it for it in hq.continuation_items() if it["queue_id"] == qid
+    )["handoff"]["handoff_id"]
+    store.append(SID, "message.appended", {"role": "user"})  # 让判据终态 HOLD
+    yc.promote_due_continuations(hq, event_store=store, now=NOW + 100.0)
+    assert next(
+        it for it in hq.continuation_items() if it["queue_id"] == qid
+    )["handoff_hold_final"] is True
+    first = hq.request_continuation_recheck(qid, expected_handoff_id=handoff_id, now=NOW + 200.0)
+    assert first["applied"] is True and not first.get("already_requested")
+    row = next(it for it in hq.continuation_items() if it["queue_id"] == qid)
+    assert row["hold_reason"] == yc.RC_RECHECK_REQUESTED
+    assert row["recheck_requested_at"] == NOW + 200.0
+    assert int(row["recheck_request_count"]) == 1
+    before_bytes = _ledger_bytes(hq)
+    again = hq.request_continuation_recheck(qid, expected_handoff_id=handoff_id, now=NOW + 5000.0)
+    assert again["applied"] is True and again["already_requested"] is True
+    after = next(it for it in hq.continuation_items() if it["queue_id"] == qid)
+    assert after == row                       # 幂等：零状态变更
+    assert _ledger_bytes(hq) == before_bytes  # 幂等：零落盘
+    assert len(hq.continuation_items()) == 1
+
+
+def test_recheck_endpoint_409_for_nonfinal_hold(hq, store, monkeypatch):
+    """D2-25 API 反例：非终态 HOLD 行 POST → 409 continuation_recheck_conflict + 零写入。"""
+    from llm_loop.web import routes as routes_mod
+    from llm_loop.web.schemas import ContinuationRecheckRequest
+
+    qid, handoff_id, row = _nonfinal_hold_row(hq, store, recheck_at=NOW + 350.0)
+    before_bytes = _ledger_bytes(hq)
+    monkeypatch.setattr(routes_mod, "_human_turn_queue", lambda _request: hq)
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(engine=None)))
+    resp = routes_mod.continuation_recheck(
+        ContinuationRecheckRequest(session_id=SID, queue_id=qid, handoff_id=handoff_id), request
+    )
+    assert resp.status_code == 409
+    body = json.loads(resp.body.decode("utf-8"))
+    assert body["error"] == "continuation_recheck_conflict"
+    assert body["reason_code"] == "yield_continuation_recheck_not_eligible"
+    after = next(it for it in hq.continuation_items() if it["queue_id"] == qid)
+    assert after == row
+    assert _ledger_bytes(hq) == before_bytes

@@ -2124,6 +2124,11 @@ class HumanTurnQueue:
         不新建接续项、不签发凭据、不结算、不重放、不启动 run；权威判据与签发仍在
         yield_continuation / D 侧 attach。幂等：同一 handoff 重复请求只改同一行，
         已处于待重判状态时 applied=True + already_requested=True。
+
+        V12-C28 F1（D2-25 实测 q_b29242ed5fdd）：仅**终态 HOLD** 可首次申请；自然
+        非终态 HOLD（有界重查窗口内）与已取消/claimed 一律拒绝（409）且**零写入**；
+        幂等只认真实申请事实（hold_reason=recheck_requested + recheck_requested_at>0
+        + recheck_request_count>=1），不再把 recheck_at<=now 当作已申请。
         """
 
         with self._exclusive_locked():
@@ -2148,11 +2153,33 @@ class HumanTurnQueue:
                 keys = ("hold_reason", "held_at", "recheck_at", "handoff_hold_final",
                         "recheck_requested_at", "recheck_request_count")
                 before = {k: it.get(k) for k in keys}
-                if not it.get("handoff_hold_final") and float(it.get("recheck_at") or 0) <= float(now):
+                # V12-C28 F1：幂等只认**真实已申请**的账本事实；仅凭 recheck_at<=now
+                # （自然非终态 HOLD 的有界重查窗口）不得当作已申请。
+                try:
+                    requested_at = float(it.get("recheck_requested_at") or 0)
+                except (TypeError, ValueError):
+                    requested_at = 0.0
+                try:
+                    requested_count = int(it.get("recheck_request_count") or 0)
+                except (TypeError, ValueError):
+                    requested_count = 0
+                already_requested = (
+                    str(it.get("hold_reason") or "") == RC_CONTINUATION_RECHECK_REQUESTED
+                    and requested_at > 0
+                    and requested_count >= 1
+                )
+                if already_requested:
                     return {
                         "applied": True,
                         "item": self._public(it),
                         "already_requested": True,
+                    }
+                if not it.get("handoff_hold_final"):
+                    # 自然非终态 HOLD：不可人工重新申请，零写入（不 pop、不写 recheck_at）。
+                    return {
+                        "applied": False,
+                        "reason_code": RC_CONTINUATION_RECHECK_NOT_ELIGIBLE,
+                        "status": it.get("status"),
                     }
                 it.pop("handoff_hold_final", None)
                 it["recheck_at"] = float(now)
