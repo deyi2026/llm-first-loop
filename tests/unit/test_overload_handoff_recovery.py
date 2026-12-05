@@ -6,6 +6,7 @@ D→B 联合路径、HOLD 不紧轮询、重启按原事实恢复、授权负例
 
 from __future__ import annotations
 
+import logging
 import queue as _queue
 import time
 
@@ -14,7 +15,12 @@ import pytest
 from llm_loop.event_log.store import EventStore
 from llm_loop.web import overload_handoff as oh
 from llm_loop.web import yield_continuation as yc
-from llm_loop.web.human_turn_queue import HumanTurnQueue
+from llm_loop.web.human_turn_queue import (
+    DIRECT_OBSERVED_STATUS,
+    OVERLOAD_DIRECT_ORIGIN,
+    OVERLOAD_HANDOFF_ORIGIN,
+    HumanTurnQueue,
+)
 from llm_loop.web.queue_recovery import QueueServerFallback
 
 SID = "sess-overload-tick"
@@ -324,3 +330,101 @@ def test_user_cancel_stops_handoff_in_tick(tmp_path, store):
     assert engine.runner.starts == []
     view = oh.overload_handoff_view(hq, now=time.time())[0]
     assert view["state"] == "cancelled"
+
+
+# ── V12-C31（独审 pair13 P1）：直接发送判据步骤的异常隔离 ──────────────────────
+#
+# 真实对象：HumanTurnQueue + EventStore + QueueServerFallback.tick_once。
+# 行形状漂移（``run.yield_handoff`` 的 ``reason_codes`` 非可迭代）经真实
+# ``establish_direct_handoffs`` 抛 TypeError（非 OS 异常）：该步骤必须 held
+# （可见日志、零副作用），但**不得**中止整个恢复 tick——后续 reconcile /
+# 审批恢复 / 计划结算 / 派发仍须推进，且不得误派发。
+
+OTHER_SID = "sess-other-progress"
+
+
+def _seed_direct_drift(hq, store):
+    """观察项 + 权威 overload.exhausted + run.end + 行形状漂移（确定性 TypeError）。"""
+    observed = oh.observe_direct_turn(hq, session_id=SID, event_store=store, now=time.time())
+    assert observed["observed"] is True
+    # 直接发送入口的权威事实：ingress.queue_id 必须是 "unknown"（无 queue_id）
+    _seed_fact(store, queue_id="unknown", generation="gen-1")
+    store.append(
+        SID,
+        "run.end",
+        {
+            "run_generation": "gen-1",
+            "reason": "llm_error",
+            "model_used": "minimax/M4",
+            "rounds": 47,
+            "run_incomplete": True,
+        },
+    )
+    # 行形状漂移：reason_codes 不是可迭代对象（writer 形状漂移，非 OS 异常）
+    store.append(
+        SID,
+        "run.yield_handoff",
+        {"reason_codes": 123, "origin_run_generation": "gen-1"},
+    )
+
+
+def test_row_shape_drift_raises_non_os_exception_through_real_callee(tmp_path):
+    """前提：漂移确实经真实 establish_direct_handoffs 抛非 OS 异常（TypeError）。"""
+    store = EventStore(tmp_path / "events")
+    hq = HumanTurnQueue(tmp_path / "queue")
+    _seed_direct_drift(hq, store)
+    with pytest.raises(TypeError):
+        oh.establish_direct_handoffs(hq, event_store=store)
+
+
+def test_tick_dispatches_other_session_when_direct_handoff_step_is_clean(tmp_path, store):
+    """对照：判据步骤无异常时 tick 必须推进到派发（证明夹具本身可派发）。"""
+    hq, engine, fb = _fallback(tmp_path, store)
+    hq.enqueue(OTHER_SID, "另一会话的到期任务")
+    assert fb.tick_once() == 1
+    assert [row["sid"] for row in engine.runner.starts] == [OTHER_SID]
+
+
+def test_non_os_exception_in_direct_handoff_step_holds_step_but_keeps_tick_advancing(
+    tmp_path, store, caplog
+):
+    """步骤 held（可见日志 + 零副作用），tick 不中止：后续步骤与派发仍推进、无误派发。"""
+    hq, engine, fb = _fallback(tmp_path, store)
+    _seed_direct_drift(hq, store)
+
+    calls: list[str] = []
+
+    def _wrap(name: str) -> None:
+        real = getattr(fb, name)
+
+        def _spy(*args, **kwargs):
+            calls.append(name)
+            return real(*args, **kwargs)
+
+        setattr(fb, name, _spy)
+
+    for _name in ("_reconcile_continuation_claims", "_settle_approval_resumes"):
+        _wrap(_name)
+
+    hq.enqueue(OTHER_SID, "另一会话的到期任务")
+    with caplog.at_level(logging.ERROR, logger="llm_loop.web.queue_recovery"):
+        started = fb.tick_once()
+
+    # tick 未中止：后续步骤真实执行，且推进到派发
+    assert calls == ["_reconcile_continuation_claims", "_settle_approval_resumes"]
+    assert started == 1
+    assert [row["sid"] for row in engine.runner.starts] == [OTHER_SID]
+
+    # 无误派发：异常会话零启动、零可派发交接项、零活动项
+    assert all(row["sid"] != SID for row in engine.runner.starts)
+    assert hq.list_active(SID) == []
+    assert [
+        it for it in hq.snapshot_items() if it.get("origin") == OVERLOAD_HANDOFF_ORIGIN
+    ] == []
+    # 步骤 held：不得声称观察项已过期/已绑定（失败不得当成功）
+    obs = next(
+        it for it in hq.snapshot_items() if it.get("origin") == OVERLOAD_DIRECT_ORIGIN
+    )
+    assert obs["status"] == DIRECT_OBSERVED_STATUS
+    # 失败可见（不得静默）
+    assert "direct overload handoff establishment held" in caplog.text

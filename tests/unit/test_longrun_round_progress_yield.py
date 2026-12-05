@@ -19,7 +19,9 @@ import pytest
 
 from llm_loop.core.loop.engine_services import round_progress_guard as guard
 from llm_loop.core.loop.engine_services import run_yield_handoff as yield_mod
+from llm_loop.core.loop.events import _EventsMixin
 from llm_loop.core.run_context import current_run_generation
+from llm_loop.event_log.store import EventStore
 
 _GENERATION = "gen-origin-1"
 _NEW_GENERATION = "gen-next-2"
@@ -568,3 +570,97 @@ def test_no_pending_handoff_is_not_an_error(generation):
     eng = _engine(store=_Store(_settled_tool_events()))
     out = _attach(eng, current_generation=_NEW_GENERATION)
     assert out["attached"] is False and out["reason"] == "no_pending_handoff"
+
+
+# ── V12-C31（独审 pair15 P1）：真实 WAL 回执漏斗 → 守卫跨 4 轮正反例 ──────────
+#
+# 递增侧在 events.py::_tool_execution_receipt_committed（L01.2；每 run 归零）。
+# 本组用**真实** _EventsMixin + 真实 ToolExecutionJournal + 真实 EventStore（WAL）
+# 驱动 4 轮，证明：真实 durable 提交逐轮递增 → 健康任务第 4 轮不被
+# REASON_NO_NEW_EVIDENCE 虚假让出；WAL 启用但落盘失败（无 durable 提交）→ 计数
+# 不递增 → 第 4 轮如实触发（保护仍有效）。不重跑 600 轮纯判据回归。
+
+_FUNNEL_SID = "sess-c31-wal-funnel"
+
+
+class _RealFunnelHost(_EventsMixin):
+    """真实 events.py 回执漏斗宿主（真实 journal + 真实 WAL + 真实守卫事实源）。"""
+
+    def __init__(self, store, data_dir, bucket):
+        self._event_store = store
+        self.settings = SimpleNamespace(data_dir=str(data_dir))
+        self.session = None
+        self._run_state = lambda: bucket
+        # 置 None：让 journal 直接走真实 store（含落盘失败吞没 → event=None）
+        self._event_append = None
+        self._append_message_event = None
+        self._tool_cycle = SimpleNamespace(_goal_frontier_counts=lambda sid: (0, 0))
+        self.registry = SimpleNamespace(async_obligations=lambda sid, **kw: [])
+
+
+def _funnel_bucket():
+    return SimpleNamespace(
+        stagnation_state={"fp": None, "count": 0, "empty_count": 0},
+        last_breakdown={},
+        round_progress_ledger=None,
+        round_progress_receipts=0,
+        yield_continuation=None,
+        cancel_reason="",
+        run_ingress_facts={"channel": "web", "entry": "web", "delegated": False},
+        continuation_round_budget_set=False,
+        continuation_round_budget=None,
+    )
+
+
+class _WalDownStore:
+    """WAL 启用但落盘失败：真实 _append_event 吞异常 → event=None → committed=False。"""
+
+    enabled = True
+    last_read_skipped = 0
+
+    def append(self, session_id, event_type, payload):
+        raise OSError("wal down")
+
+    def exists(self, session_id):
+        return False
+
+    def read(self, session_id):
+        return []
+
+
+def _drive_four_rounds(host, bucket):
+    rows = []
+    for r in range(1, 5):
+        committed = host._tool_execution_receipt_committed(
+            _FUNNEL_SID,
+            execution_id=f"ex-{r}",
+            round_no=r,
+            tool_call_id=f"call-{r}",
+            tool_name="read_file",
+            result_state_sha256="sha",
+        )
+        verdict = guard.observe_round_progress(host, _FUNNEL_SID, r)
+        rows.append((committed, int(bucket.round_progress_receipts), verdict))
+    return rows
+
+
+def test_real_wal_receipts_increment_and_guard_never_trips_no_new_evidence(tmp_path):
+    store = EventStore(tmp_path / "events")
+    bucket = _funnel_bucket()
+    host = _RealFunnelHost(store, tmp_path / "data", bucket)
+    rows = _drive_four_rounds(host, bucket)
+    assert [row[0] for row in rows] == [True, True, True, True]
+    assert [row[1] for row in rows] == [1, 2, 3, 4]
+    for r, (_committed, _total, verdict) in enumerate(rows, start=1):
+        assert verdict.trip is False, (r, verdict.reasons)
+        assert guard.REASON_NO_NEW_EVIDENCE not in verdict.reasons, (r, verdict.reasons)
+
+
+def test_wal_active_without_durable_commit_never_increments_and_guard_trips(tmp_path):
+    bucket = _funnel_bucket()
+    host = _RealFunnelHost(_WalDownStore(), tmp_path / "data", bucket)
+    rows = _drive_four_rounds(host, bucket)
+    assert [row[0] for row in rows] == [False, False, False, False]
+    assert [row[1] for row in rows] == [0, 0, 0, 0]
+    assert [row[2].trip for row in rows] == [False, False, False, True]
+    assert guard.REASON_NO_NEW_EVIDENCE in rows[-1][2].reasons

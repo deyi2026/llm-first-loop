@@ -380,7 +380,7 @@ class QueueServerFallback:
                         row.get("queue_id"),
                         row.get("handoff_id"),
                     )
-        except (OSError, RuntimeError, ValueError):
+        except Exception:  # noqa: BLE001 — 单次巡检失败不退出循环，下一 tick 重试
             logger.exception("direct overload handoff establishment held")
 
     def _settle_approval_resumes(self, settings: Any) -> None:

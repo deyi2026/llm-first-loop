@@ -9,11 +9,16 @@
 
 from __future__ import annotations
 
+import inspect
+import re
+from types import SimpleNamespace
 from typing import TypedDict
 from unittest import mock
 
 import pytest
 
+from llm_loop.core.loop.engine import LoopEngine
+from llm_loop.core.loop.engine_services.routing import RoutingService
 from llm_loop.llm.client import LLMClient, LLMResponse
 from llm_loop.llm.errors import LLMProjectionError
 from llm_loop.llm.output_budget import (
@@ -269,3 +274,90 @@ class TestPerRequestFact:
     def test_no_shared_last_output_budget_attribute(self):
         _resp, _payload, _n, client, _error = _chat({"max_tokens": 8192})
         assert not hasattr(client, "last_output_budget"), "预算事实不得落在共享 client 属性"
+
+
+# ── V12-C31（独审 pair15/pair16 P1）：L02.1 每请求预算接线的真实 RoutingService 证据 ──
+#
+# 独审未能核实 RoutingService 私有方法签名（含 registry_snapshot）与 engine._routing
+# 绑定。本组用**真实** RoutingService（真实 registry 形状，非桩替换降级链）按
+# fallback.py:292 / recovery_controller.py:213-214 的真实调用形状取事实：签名不匹配
+# 会直接 TypeError；候选必须用**自身**物理窗口/投影密度；err1210 重试与首请求同源。
+
+
+def _real_routing():
+    primary_model = SimpleNamespace(context=200000, max_tokens=8192, max_input_tokens=None)
+    fallback_model = SimpleNamespace(context=65536, max_tokens=4096, max_input_tokens=None)
+    primary = SimpleNamespace(
+        base_url="https://primary.invalid/v1",
+        history_budget_chars=None,
+        max_input_tokens=184000,
+        max_tokens=None,
+        chars_per_token=0.6,
+        models={"model-a": primary_model},
+    )
+    fallback = SimpleNamespace(
+        base_url="https://fallback.invalid/v1",
+        history_budget_chars=None,
+        max_input_tokens=60000,
+        max_tokens=None,
+        chars_per_token=0.9,
+        models={"model-b": fallback_model},
+    )
+    registry = SimpleNamespace(providers={"primary": primary, "fallback": fallback})
+    pool = SimpleNamespace(registry_snapshot=lambda: registry)
+    host = SimpleNamespace(
+        settings=SimpleNamespace(history_max_chars=None, llm_max_tokens=8192, data_dir=""),
+        llm_pool=pool,
+        runtime=None,
+    )
+    return RoutingService(host), registry
+
+
+def test_fallback_budget_request_uses_candidate_own_window_and_density():
+    """fallback.py:292 的真实调用形状（带 registry_snapshot）→ 候选自身事实。"""
+    routing, registry = _real_routing()
+    fallback_label = "fallback/model-b"
+    request = OutputBudgetRequest(
+        context_window=routing._current_context_limit(
+            fallback_label, registry_snapshot=registry
+        ),
+        chars_per_token=routing._provider_chars_per_token(
+            fallback_label, registry_snapshot=registry
+        ),
+    )
+    assert request.context_window == 65536
+    assert request.chars_per_token == 0.9
+    # 不是主模型的窗口/密度（每候选自身事实，不得沿用主模型）
+    assert request.context_window != routing._current_context_limit(
+        "primary/model-a", registry_snapshot=registry
+    )
+    assert request.chars_per_token != routing._provider_chars_per_token(
+        "primary/model-a", registry_snapshot=registry
+    )
+
+
+def test_err1210_retry_budget_request_uses_same_source_facts_without_snapshot():
+    """recovery_controller.py:213-214 的真实调用形状（不带 registry_snapshot，合法默认）。"""
+    routing, _registry = _real_routing()
+    label = "primary/model-a"
+    first = OutputBudgetRequest(
+        context_window=routing._current_context_limit(label),
+        chars_per_token=routing._provider_chars_per_token(label),
+    )
+    retry = OutputBudgetRequest(
+        context_window=routing._current_context_limit(label),
+        chars_per_token=routing._provider_chars_per_token(label),
+    )
+    assert first.context_window == 200000
+    assert first.chars_per_token == 0.6
+    # 重试与首请求同源（不丢窗口收敛，不发越界请求）
+    assert (retry.context_window, retry.chars_per_token) == (
+        first.context_window,
+        first.chars_per_token,
+    )
+
+
+def test_engine_binds_real_routing_service_for_budget_wiring():
+    """engine 侧 _routing 绑定（fallback/err1210 预算接线的属性前提）。"""
+    src = inspect.getsource(LoopEngine.__init__)
+    assert re.search(r"self\._routing\s*(?::[^=]+)?=\s*RoutingService\(\s*self\s*\)", src)
