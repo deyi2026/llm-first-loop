@@ -74,6 +74,86 @@ def _installed_authority_root() -> Path | None:
     return None
 
 
+def resolve_signed_run_workspace(
+    *,
+    session_id: str,
+    workspace_root: str,
+    data_dir: str,
+    authority_root: Path | None = None,
+) -> str:
+    """Bind a bound session's Run to the lane worktree its Host lease signed.
+
+    A session without a Host-owned binding keeps ``workspace_root`` exactly as
+    the engine resolved it (legacy execution, zero behaviour change). A bound
+    session must resolve to the ONE worktree the trusted Lane ledger names for
+    the signed lane, and that path must be a writable signed project root;
+    anything else is HOLD, never a downgrade to the ambient workspace.
+
+    The path is derived only from the root-owned authority plus the Host Lane
+    ledger. No model argument, request field or ambient workspace can select
+    it. This function only *proposes* the Run workspace: the unchanged
+    ``resolve_task_execution_for_run`` gate re-verifies lane, signature, Git
+    CAS and Goal/Task state before any tool or effect exists.
+    """
+    root = authority_root if authority_root is not None else _installed_authority_root()
+    if root is None or not root.exists():
+        return workspace_root
+    if not root.is_absolute() or os.path.realpath(root) != str(root):
+        raise TaskRuntimeActivationError("task_authority_root_untrusted")
+    # An empty staged Host directory grants nothing. Once either anchor
+    # exists, losing its counterpart is suspicious: HOLD, never downgrade.
+    has_trust = os.path.lexists(root / "trust.json")
+    has_bindings = os.path.lexists(root / "bindings")
+    if not has_trust and not has_bindings:
+        return workspace_root
+    if not has_trust or not has_bindings:
+        raise TaskRuntimeActivationError("task_authority_bootstrap_incomplete")
+    authority = RootOwnedTaskAuthority(root)
+    try:
+        claims = authority.discover_for_session(session_id)
+    except TaskAuthorityError as exc:
+        raise TaskRuntimeActivationError(exc.reason_code) from exc
+    if claims is None:
+        return workspace_root
+    if claims.parent_lease_id is not None:
+        raise TaskRuntimeActivationError("task_parent_lease_chain_unverified")
+    audit = Path(data_dir).expanduser().resolve() / "audit"
+    if not audit.is_dir():
+        raise TaskRuntimeActivationError("task_lane_audit_unavailable")
+    lanes = LaneStore(
+        audit,
+        lock_strict=True,
+        enforce_cross_goal=True,
+        repo_root=audit.parent.parent,
+    )
+    lane = lanes.get(claims.lane_id)
+    if (
+        not lane
+        or lane.get("status") not in ("active", "verifying", "merging")
+        or lane.get("goal_id") != claims.goal_id
+        or lane.get("owner_session_id") != session_id
+        or type(lane.get("version")) is not int
+        or not lane.get("head_sha")
+    ):
+        raise TaskRuntimeActivationError("task_lane_binding_mismatch")
+    lane_worktree = lane.get("worktree")
+    if (
+        not isinstance(lane_worktree, str)
+        or not lane_worktree
+        or not os.path.isabs(lane_worktree)
+        or os.path.realpath(lane_worktree) != lane_worktree
+    ):
+        raise TaskRuntimeActivationError("task_workspace_invalid")
+    if not any(
+        resource.kind == "project"
+        and resource.identity == lane_worktree
+        and "write" in resource.verbs
+        for resource in claims.resources
+    ):
+        raise TaskRuntimeActivationError("task_workspace_not_signed")
+    return lane_worktree
+
+
 def resolve_task_execution_for_run(
     *,
     session_id: str,
