@@ -69,6 +69,15 @@ def _resolve_run_task(session_id: str, run_workspace: str, data_dir: Any) -> Any
     )
 
 
+def _resolve_run_workspace(session_id: str, run_workspace: str, data_dir: Any) -> str:
+    """A Host-signed Task Lease binds this Run to the lane worktree it signed."""
+    from llm_loop.tools.task_runtime import resolve_signed_run_workspace
+
+    return resolve_signed_run_workspace(
+        session_id=session_id, workspace_root=run_workspace, data_dir=data_dir
+    )
+
+
 def _dispatch_operator_event_budget(
     *,
     engine_event_store: Any,
@@ -321,6 +330,12 @@ class _RunEntrypointMixin:
                         _rearm(session_id, _human_ingress)
                     except Exception:  # noqa: BLE001 - rearm must never block a human run
                         logger.warning("wake grant re-arm 失败（fail-open）", exc_info=True)
+            # A bound session's Run workspace comes from the signed Lane, never
+            # from the ambient engine root; unbound sessions are unchanged. The
+            # activation gate below still re-verifies every authority fact.
+            run_workspace = _resolve_run_workspace(
+                session_id, run_workspace, self.settings.data_dir
+            )
             _task_execution = _resolve_run_task(session_id, run_workspace, self.settings.data_dir)
             # I5-A: a separately operator-signed, zero-send Web intent may be
             # consumed only after the real Run lease, generation and human
