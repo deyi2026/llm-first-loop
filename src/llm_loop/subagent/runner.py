@@ -11,6 +11,7 @@ import contextvars
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -144,6 +145,40 @@ _WIRE_NON_ASCII_CHARS_PER_TOKEN = 1.432
 # minority character (the merges happen where the two classes meet), so a
 # single-class wire is left exactly at its measured class ratio.
 _WIRE_CROSS_CLASS_SAVING_TOKENS = 0.198811
+# D21 (V12-D-06): the reviewer's existing strict read-only wire domain. The
+# Host verify issuer spawns its reviewer ``review_isolated=True`` with
+# ``required_tools=["read_file", "search_files"]`` (host_verify_issuer
+# ``_READ_ONLY_TOOLS``); the composition estimator applies to that domain and
+# to the tool-less reviewer wire only. Any other tool — including
+# ``search_archive``, which would enable the compaction path — keeps the
+# registry ratio.
+_REVIEWER_READ_ONLY_WIRE_TOOLS = frozenset({"read_file", "search_files"})
+
+
+def _wire_measured_texts(message: dict) -> list[str]:
+    """Every text volume ``dict_wire_chars`` charges for one wire item.
+
+    The wire budget compares ``sum(dict_wire_chars(m))`` (content + reasoning /
+    provider-replay reasoning_details + tool_calls name/arguments), so the
+    composition estimator MUST measure that same volume. A ratio derived from
+    ``content`` alone can be MORE permissive than the real wire whenever the
+    unmeasured payload is denser than the content (ASCII content with CJK
+    reasoning, or a tool-call turn whose volume lives entirely in
+    ``tool_calls``), which would under-charge tokens for exactly the
+    tool-bearing reviewer wires this estimator now prices.
+    """
+    texts = [str(message.get("content") or "")]
+    replay = message.get("_provider_replay")
+    replay_fields = replay.get("fields") if isinstance(replay, dict) else None
+    if isinstance(replay_fields, dict) and replay_fields.get("reasoning_details") is not None:
+        texts.append(json.dumps(replay_fields["reasoning_details"], ensure_ascii=False))
+    else:
+        texts.append(str(message.get("reasoning_content") or ""))
+    for tool_call in message.get("tool_calls") or []:
+        function = (tool_call or {}).get("function") or {}
+        texts.append(str(function.get("arguments") or ""))
+        texts.append(str(function.get("name") or ""))
+    return texts
 
 
 def _wire_chars_per_token(messages: list[dict], registry_ratio: float) -> float:
@@ -163,6 +198,9 @@ def _wire_chars_per_token(messages: list[dict], registry_ratio: float) -> float:
     keeps the registry's conservative rate, so a measurement can only ever
     correct an over-charge, never invent a discount. The cross-class saving
     is likewise a measured correction of the per-class sum.
+
+    The character mix is taken over the whole wire volume the budget charges
+    (see ``_wire_measured_texts``), never over ``content`` alone.
     """
     if registry_ratio <= 0:
         return registry_ratio
@@ -171,14 +209,12 @@ def _wire_chars_per_token(messages: list[dict], registry_ratio: float) -> float:
     for message in messages:
         if not isinstance(message, dict):
             continue
-        content = message.get("content")
-        if not isinstance(content, str):
-            continue
-        for ch in content:
-            if ord(ch) < 128:
-                ascii_chars += 1
-            else:
-                non_ascii_chars += 1
+        for text in _wire_measured_texts(message):
+            for ch in text:
+                if ord(ch) < 128:
+                    ascii_chars += 1
+                else:
+                    non_ascii_chars += 1
     total = ascii_chars + non_ascii_chars
     if total <= 0:
         return registry_ratio
@@ -3143,21 +3179,31 @@ class SubAgentRunner:
         return int(allowed * chars_per_token)
 
     def _is_reviewer_wire(self, sess: Session, tools: list[dict]) -> bool:
-        """True only for a reviewer-isolated, tool-less child wire.
+        """True only for a reviewer-isolated child wire inside the read-only domain.
 
-        EVO-20261023-fc5c34b9. Two independent conditions must hold:
-        the child handle was started with ``review_isolated=True`` (the
-        genuine reviewer never accepts a parent steer), and the wire carries
-        an empty tool scope. A normal subagent that happens to run without
-        tools keeps the registry ratio untouched.
+        EVO-20261023-fc5c34b9 + D21. Two independent conditions must hold: the
+        child handle was started with ``review_isolated=True`` (the genuine
+        reviewer never accepts a parent steer), and the wire's tool scope stays
+        inside the reviewer's existing strict read-only domain — empty, or only
+        ``read_file`` / ``search_files``. A normal subagent that happens to run
+        without tools keeps the registry ratio untouched, and any unparseable
+        or out-of-domain tool entry fails closed to the registry ratio: the
+        measured composition ratio is never widened beyond this domain.
         """
-        if tools:
-            return False
         handles = getattr(self, "_handles", None)
         if not isinstance(handles, dict):
             return False
         handle = handles.get(getattr(sess, "session_id", "") or "")
-        return bool(handle is not None and getattr(handle, "review_isolated", False))
+        if handle is None or not getattr(handle, "review_isolated", False):
+            return False
+        for tool in tools or []:
+            if not isinstance(tool, dict):
+                return False
+            function = tool.get("function")
+            name = function.get("name") if isinstance(function, dict) else None
+            if not isinstance(name, str) or name not in _REVIEWER_READ_ONLY_WIRE_TOOLS:
+                return False
+        return True
 
     def _bounded_child_wire(
         self,
@@ -3199,16 +3245,19 @@ class SubAgentRunner:
         if limits is None:
             return messages, ""
         context_window, provider_input_limit, chars_per_token = limits
-        # EVO-20261023-fc5c34b9: a reviewer-isolated child carries an empty
-        # tool scope and one huge frozen artifact (code/JSON diffs). The
-        # registry chars_per_token is a Chinese-mixed calibration and
+        registry_chars_per_token = chars_per_token
+        # EVO-20261023-fc5c34b9 + D21: a reviewer-isolated child carries one
+        # huge frozen artifact (code/JSON diffs) and, since the Host verify
+        # issuer, a strict read-only tool scope (read_file / search_files).
+        # The registry chars_per_token is a Chinese-mixed calibration and
         # overstates the token cost of ASCII-heavy material by ~5.8x, which
         # made the reviewer wire budget unsatisfiable for real code.
-        # For THIS child only, the ratio is derived from the actual message
-        # composition. The override is never more permissive than the
-        # registry ratio for non-ASCII content (non-ASCII keeps the registry
-        # ratio), so a CJK-heavy reviewer wire behaves exactly as before and
-        # the physical window (allowed_input_tokens) is unchanged.
+        # For THIS child only, the ratio is derived from the actual wire
+        # composition (see ``_is_reviewer_wire`` for the exact domain). Every
+        # class ratio stays floored at the registry ratio, so a measurement
+        # can only correct an over-charge; the physical window
+        # (allowed_input_tokens), the output reserve and the provider input
+        # limit are unchanged.
         #
         # The check is defensive: a compatible/legacy runner stand-in may not
         # implement the reviewer probe, and a missing probe must leave the
@@ -3244,6 +3293,11 @@ class SubAgentRunner:
                     tool_tokens = measured
             except Exception:  # noqa: BLE001 — remote tokenizer not mandatory
                 logging.getLogger(__name__).debug("child tool tokenizer unavailable", exc_info=True)
+        if tool_tokens is None and is_reviewer_wire and registry_chars_per_token > 0:
+            # The measured composition ratio prices the MESSAGE wire only. The
+            # tool schema keeps the registry's conservative rate, so the
+            # estimator can never shrink the schema reservation.
+            tool_tokens = math.ceil(tool_chars / registry_chars_per_token)
         reservation = reserve_history_after_tools(
             allowed_input_tokens=allowed_input_tokens,
             pre_tool_history_budget_chars=max(1, int(allowed_input_tokens * chars_per_token)),
