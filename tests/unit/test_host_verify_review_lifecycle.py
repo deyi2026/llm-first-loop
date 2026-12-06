@@ -184,12 +184,67 @@ def test_expired_revise_still_blocks_local_validation_and_survives_restart(candi
         restarted.start_local_validation(candidate["lane_id"])
 
 
-def test_expired_pass_record_requires_rereview_not_local_validation(candidate):
-    authority = build_authority(candidate, FakeRunner(terminal=terminal_for(candidate)))
+def test_expired_settled_pass_stays_trusted_reuse_and_never_local_validation(candidate):
+    """R6.4：已结清 PASS 的**证据**时钟不设上限（执行窗口与审批时钟独立）——
+    超时后仍按可信复用处理，绝不降级为 local_validation，也不得另起 Reviewer。
+
+    旧断言 ``independent_review_expired_rereview_required`` 与真实安全边界不符：
+    过期只作用于**未完成单元**（见下一用例）；已结清 PASS 的有效性由精确冻结身份
+    （lane/base/head/worktree/diff_sha256）绑定决定，不由时间决定。
+    """
+    runner = FakeRunner(terminal=terminal_for(candidate))
+    authority = build_authority(candidate, runner)
     out = authority.start_review(candidate["lane_id"])
     expire(authority, out["child_id"])
+    obligation = authority.plan_local_validation(candidate["lane_id"])["independent_review_obligation"]
+    assert obligation["state"] == "pass"
+    assert obligation["reason_code"] == "independent_review_pass_use_trusted_reuse"
+    with pytest.raises(HostVerifyError, match="independent_review_pass_use_trusted_reuse"):
+        authority.start_local_validation(candidate["lane_id"])
+    again = authority.start_review(candidate["lane_id"])
+    assert again["child_id"] == out["child_id"] and again.get("resumed_terminal") is True
+    assert runner.start_calls == 1, "可信复用不得另起 Reviewer"
+
+
+def test_expired_incomplete_unit_still_requires_rereview_not_local_validation(candidate):
+    """未完成单元已过执行窗口 → 必须重审；义务不因超时消失，也不得降级本地验证。"""
+    runner = FakeRunner()  # 无可信终态（orphaned）
+    authority = build_authority(candidate, runner)
+    out = authority.start_review(candidate["lane_id"])
+    expire(authority, out["child_id"])
+    obligation = authority.plan_local_validation(candidate["lane_id"])["independent_review_obligation"]
+    assert obligation["state"] == "expired"
+    assert obligation["reason_code"] == "independent_review_expired_rereview_required"
     with pytest.raises(HostVerifyError, match="independent_review_expired_rereview_required"):
         authority.start_local_validation(candidate["lane_id"])
+
+
+def test_disk_pass_row_without_trusted_terminal_is_not_evidence(candidate):
+    """磁盘上的 PASS 本身不是证明：重启后无真实 Host 终态 → 义务未知，禁止本地验证。"""
+    runner = FakeRunner(terminal=terminal_for(candidate))
+    authority = build_authority(candidate, runner)
+    authority.start_review(candidate["lane_id"])
+    restarted = build_authority(candidate, FakeRunner())
+    obligation = restarted.plan_local_validation(candidate["lane_id"])["independent_review_obligation"]
+    assert obligation["state"] == "unknown_after_restart"
+    with pytest.raises(HostVerifyError, match="independent_review_obligation_unknown_after_restart"):
+        restarted.start_local_validation(candidate["lane_id"])
+
+
+def test_policy_change_after_pass_does_not_reuse_durable_pass(candidate):
+    """当前 Reviewer 模型策略变更 → 持久 PASS 不得按可信复用，必须重审/按未知处理。"""
+    runner = FakeRunner(terminal=terminal_for(candidate))
+    authority = build_authority(candidate, runner)
+    authority.start_review(candidate["lane_id"])
+    other = HostVerifyAuthority(
+        audit_dir=candidate["audit"], repo_root=candidate["repo"],
+        runner=FakeRunner(terminal=terminal_for(candidate)),
+        escalation_store=candidate["escalation"], reviewer_models_raw="other/model",
+    )
+    obligation = other.plan_local_validation(candidate["lane_id"])["independent_review_obligation"]
+    assert obligation["state"] != "pass", "策略变更后不得复用旧 PASS"
+    with pytest.raises(HostVerifyError):
+        other.start_local_validation(candidate["lane_id"])
 
 
 def test_valid_pass_points_to_trusted_reuse_without_new_reviewer(candidate):
