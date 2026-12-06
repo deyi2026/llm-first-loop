@@ -979,12 +979,61 @@ class HostVerifyAuthority:
             with self._lock:
                 self._obligation_states[child] = state
 
-    def _structured_execution_failure(self, child: str, parent: str) -> str:
+    def _reviewer_terminal_answer(self, child: str, parent: str) -> tuple[str, str]:
+        """可信 review_isolated 终态答案的三态事实。
+
+        ("isolated", answer)：该 child 存在 review_isolated 终态记录；
+        ("untrusted", "")：存在终态记录但不是 review_isolated（不可信，不得据此恢复）；
+        ("absent", "")：没有任何可用终态记录（无 Reviewer 结论证据）。
+        只读结构化字段；查询异常一律按 untrusted 处理（fail-closed）。
+        """
+        getter = getattr(self.runner, "review_terminal_current", None)
+        if not callable(getter):
+            return "absent", ""
+        try:
+            terminal = getter(child, parent)
+        except (OSError, RuntimeError, ValueError):
+            return "untrusted", ""
+        if not isinstance(terminal, dict):
+            return "absent", ""
+        if terminal.get("review_isolated") is not True:
+            return "untrusted", ""
+        return "isolated", str(terminal.get("final_answer") or "")
+
+    def _terminal_carries_real_conclusion(
+        self, answer: str, identity: tuple[str, str, str],
+        plan: dict[str, Any] | None,
+    ) -> bool:
+        """该终态答案是否已承载真实审查结论（verdict / 身份矛盾 / 可解析结论）。
+
+        一律按精确冻结身份判定：身份不符即 contradiction，同样算「已有结论」，
+        调用方据此绝不把该单元降级为可重派的 unavailable。
+        """
+        lane_id, base, head = identity
+        try:
+            _parse_review(
+                answer, lane_id=lane_id, base=base, head=head, **_plan_identity(plan),
+            )
+        except HostVerifyError:
+            return _classify_review_answer(
+                answer, lane_id=lane_id, base=base, head=head, **_plan_identity(plan),
+            ) in ("verdict", "contradiction")
+        return True
+
+    def _structured_execution_failure(
+        self, child: str, parent: str,
+        identity: tuple[str, str, str] | None = None,
+        plan: dict[str, Any] | None = None,
+    ) -> str:
         """可信结构化事实：该 child 是否「未取得审查结论」而结束。
 
-        只读 runner 的结构化终态字段（outcome/state），绝不解析 final_answer：
+        只读 runner 的结构化终态字段（outcome/state），绝不解析 final_answer 文本：
         模型输出字符串不是可重试判据。仍在运行、已完成、事实未知一律返回 ""，
         调用方据此不得降级任何既有阻断。
+
+        B37 加固：结构化失败**不足以**证明未取得结论。若该 child 已存在
+        review_isolated 终态且承载真实结论（verdict / 身份矛盾 / 可解析结论），
+        或终态记录不可信，一律返回 ""（fail-closed，绝不降级真实 REVISE）。
         """
         query = getattr(self.runner, "result_current", None)
         if not callable(query):
@@ -1002,7 +1051,17 @@ class HostVerifyAuthority:
             return ""
         result = state.get("result")
         outcome = str(getattr(result, "outcome", "") or state.get("state") or "").strip()
-        return outcome if outcome in _EXECUTION_FAILURE_OUTCOMES else ""
+        if outcome not in _EXECUTION_FAILURE_OUTCOMES:
+            return ""
+        if identity is not None:
+            kind, answer = self._reviewer_terminal_answer(child, parent)
+            if kind == "untrusted":
+                return ""
+            if kind == "isolated" and self._terminal_carries_real_conclusion(
+                answer, identity, plan,
+            ):
+                return ""
+        return outcome
 
     def _reclassify_execution_failure(
         self, child: str, row: dict, parent: str,
@@ -1016,7 +1075,14 @@ class HostVerifyAuthority:
         current = str(row.get("state") or "")
         if current != _OBLIGATION_REVISE_OR_FAIL:
             return current
-        outcome = self._structured_execution_failure(child, parent)
+        outcome = self._structured_execution_failure(
+            child, parent,
+            identity=(
+                str(row.get("lane_id") or ""), str(row.get("base") or ""),
+                str(row.get("head") or ""),
+            ),
+            plan=_row_plan_identity(row),
+        )
         if not outcome:
             return _OBLIGATION_REVISE_OR_FAIL
         new_row = dict(row)
@@ -1060,10 +1126,19 @@ class HostVerifyAuthority:
                             getattr(result, "outcome", "") or state.get("state") or ""
                         ).strip()
                         if outcome in _EXECUTION_FAILURE_OUTCOMES:
-                            # 结构化执行失败（含「带失败串的 result」）：未取得任何审查
-                            # 结论 → 可恢复（UNAVAILABLE）。绝不把 runner 的失败文本当作
-                            # Reviewer 结论去分类；真实 verdict / 身份矛盾仍走下方逐字
-                            # 分类并永久阻断。
+                            # 结构化执行失败（含「带失败串的 result」）：默认未取得任何
+                            # 审查结论 → 可恢复（UNAVAILABLE）。绝不把 runner 的失败文本
+                            # 当作 Reviewer 结论去分类。
+                            # B37 加固：若该 child 已存在 review_isolated 终态且承载真实
+                            # 结论（verdict / 身份矛盾 / 可解析结论），结构化失败与真实
+                            # 结论冲突 → 永久阻断，绝不降级；终态不可信 → 未知（fail-closed）。
+                            kind, answer = self._reviewer_terminal_answer(child, parent)
+                            if kind == "isolated" and self._terminal_carries_real_conclusion(
+                                answer, identity, plan,
+                            ):
+                                return _OBLIGATION_REVISE_OR_FAIL
+                            if kind == "untrusted":
+                                return _OBLIGATION_UNKNOWN
                             return _OBLIGATION_UNAVAILABLE
         getter = getattr(self.runner, "review_terminal_current", None)
         terminal = None
