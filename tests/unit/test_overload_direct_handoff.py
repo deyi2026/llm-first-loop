@@ -231,9 +231,11 @@ def test_bind_binds_unique_queue_and_refuses_second_ledger():
     first, second = object(), object()
     assert oh.bind_overload_handoff_queue(engine, first) is True
     assert engine.overload_handoff_queue is first
+    assert engine.overload_handoff_recorder is oh.record_overload_handoff
     assert oh.bind_overload_handoff_queue(engine, first) is True  # 同实例幂等
     assert oh.bind_overload_handoff_queue(engine, second) is False  # 拒绝双账本
     assert engine.overload_handoff_queue is first
+    assert engine.overload_handoff_recorder is oh.record_overload_handoff
     assert oh.bind_overload_handoff_queue(None, first) is False
     assert oh.bind_overload_handoff_queue(engine, None) is False
 

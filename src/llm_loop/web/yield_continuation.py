@@ -764,8 +764,12 @@ def _reclaim_undispatched_claims(
     revoked_ids = _ids(scan.get("revocations"))
     consumed_ids = _ids(scan.get("continuations"))
     anchored = str(item.get("handoff_claim_id") or "")
+    raw_expected_seq = verdict.get("handoff_seq")
+    if raw_expected_seq is None:
+        out["reason"] = "verdict_handoff_seq_unreadable"
+        return out
     try:
-        expected_seq = int(verdict.get("handoff_seq"))
+        expected_seq = int(raw_expected_seq)
     except (TypeError, ValueError):
         out["reason"] = "verdict_handoff_seq_unreadable"
         return out
@@ -795,8 +799,11 @@ def _reclaim_undispatched_claims(
             continue
         if str(payload.get("ingress_channel") or "") != str(verdict.get("ingress_channel") or ""):
             continue
+        raw_payload_seq = payload.get("handoff_seq")
+        if raw_payload_seq is None:
+            continue
         try:
-            if int(payload.get("handoff_seq")) != expected_seq:
+            if int(raw_payload_seq) != expected_seq:
                 continue
         except (TypeError, ValueError):
             continue

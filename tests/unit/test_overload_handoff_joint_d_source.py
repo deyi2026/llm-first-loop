@@ -128,6 +128,9 @@ def make_engine(store, hq=None):
     eng = LoopEngine.__new__(LoopEngine)
     eng._event_store = store
     eng.overload_handoff_queue = hq
+    if hq is not None:
+        # 生产同口径：记录器随唯一账本一并绑定（engine 不 import web 账本模块）。
+        assert oh.bind_overload_handoff_queue(eng, hq) is True
     bucket = SimpleNamespace(
         current_turn_ref=0,
         cancel_reason="",

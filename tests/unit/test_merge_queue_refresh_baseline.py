@@ -356,6 +356,7 @@ def test_refresh_baseline_rejects_unknown_probe_without_mutating_entry(
         },
     )
     assert "main_head_unknown" in result.content
+    assert result.status is ToolResultStatus.FAILURE, result.content
     after = store.get(lane_id)
     assert after == before
 
@@ -377,6 +378,7 @@ def test_refresh_baseline_requires_aligned_lane_base(audit: Path, repo: Path) ->
         },
     )
     assert "lane_base_not_aligned" in result.content
+    assert result.status is ToolResultStatus.FAILURE, result.content
     assert store.get(lane_id)["status"] == "ready_for_confirm"
 
 
@@ -396,6 +398,7 @@ def test_refresh_baseline_rejects_stale_lane_version(audit: Path, repo: Path) ->
         },
     )
     assert "lane_version_conflict" in result.content
+    assert result.status is ToolResultStatus.FAILURE, result.content
     assert store.get(lane_id)["status"] == "ready_for_confirm"
 
 

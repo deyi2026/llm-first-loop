@@ -731,7 +731,11 @@ def run_lane_queue_confirm(ctx: Any, host: Any, args: dict) -> ToolResult:
                 expected_owner=str(args.get("expected_owner") or ""),
             )
             if not res.get("ok"):
-                return _ok(res, tool, f"[未刷新] {res.get('reason_code')}")
+                return _fail(
+                    json.dumps(res, ensure_ascii=False, default=str),
+                    tool,
+                    str(res.get("reason_code") or "refresh_baseline_refused"),
+                )
             return _ok(res, tool, f"[已刷新基线] lane={lane_id} → {res.get('reason_code')}")
         if action == "confirm":
             res = store.request_merge(

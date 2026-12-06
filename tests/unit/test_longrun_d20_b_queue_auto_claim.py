@@ -42,7 +42,10 @@ from llm_loop.web.human_turn_queue import (  # noqa: E402,I001 — importorskip 
     YIELD_CONTINUATION_ORIGIN,
     HumanTurnQueue,
 )
-from llm_loop.web.overload_handoff import promote_due_handoffs  # noqa: E402
+from llm_loop.web.overload_handoff import (  # noqa: E402
+    bind_overload_handoff_queue,
+    promote_due_handoffs,
+)
 
 _PARTIAL = ("已投递正文片段" * 10)[:49]
 _REAL_MESSAGE = "unknown error, 722 (1000)"
@@ -155,7 +158,8 @@ def _engine(tmp_path, script, *, store, episode_store, hq=None):
     )
     engine._event_store = store
     if hq is not None:
-        engine.overload_handoff_queue = hq
+        # 生产同口径：唯一账本与记录器一并绑定（engine 不 import web 账本模块）。
+        assert bind_overload_handoff_queue(engine, hq) is True
     return engine, tool, llm
 
 

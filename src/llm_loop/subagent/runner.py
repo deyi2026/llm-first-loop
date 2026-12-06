@@ -3791,7 +3791,9 @@ class SubAgentRunner:
                     # 父代理据此提高模型级预算/缩小任务，而不是原样重派同一 wire。
                     _budget = getattr(exc, "output_budget", None)
                     _budget_meta = (
-                        _budget.as_metadata() if hasattr(_budget, "as_metadata") else {}
+                        _budget.as_metadata()
+                        if _budget is not None and hasattr(_budget, "as_metadata")
+                        else {}
                     )
                     _budget_text = ""
                     if _budget_meta.get("output_budget_tokens") is not None or _budget_meta.get(

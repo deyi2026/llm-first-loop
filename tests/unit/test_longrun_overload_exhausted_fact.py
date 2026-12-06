@@ -12,8 +12,6 @@
 - 同一 run 至多一条权威事实（幂等）；payload 不含凭据、响应体与消息正文。
 """
 import json
-import sys
-import types
 from collections.abc import Callable
 from types import SimpleNamespace
 
@@ -184,16 +182,12 @@ class _Recorder:
         }
 
 
-class _OverloadHandoffModule(types.ModuleType):
-    """llm_loop.web.overload_handoff 替身模块（B 侧账本入口显式声明）."""
-
-    record_overload_handoff: Callable[..., dict[str, object]]
+_RECORDER_SLOT: dict[str, object] = {}
 
 
 def _install_recorder(monkeypatch, recorder: _Recorder) -> None:
-    module = _OverloadHandoffModule("llm_loop.web.overload_handoff")
-    module.record_overload_handoff = recorder
-    monkeypatch.setitem(sys.modules, "llm_loop.web.overload_handoff", module)
+    """D 侧依赖注入：把 B 侧记录器绑到 engine（与 web 装配 bind_overload_handoff_queue 同口径）."""
+    monkeypatch.setitem(_RECORDER_SLOT, "recorder", recorder)
 
 
 def _bucket(**over):
@@ -241,6 +235,7 @@ class _FactEngine(LoopEngine):
 def _engine(*, store=None, hq=None, bucket=None, budget=True, runner=None):
     eng = _FactEngine.__new__(_FactEngine)
     eng.overload_handoff_queue = hq
+    eng.overload_handoff_recorder = _RECORDER_SLOT.get("recorder")
     eng._event_store = store
     stable_bucket = bucket if bucket is not None else _bucket()
     eng._run_state = lambda: stable_bucket

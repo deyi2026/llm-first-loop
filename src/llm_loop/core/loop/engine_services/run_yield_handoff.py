@@ -439,12 +439,19 @@ def _current_generation() -> str:
 
 
 def _cancel_reason(engine: Any, session_id: str) -> str:
-    """复用引擎既有取消事实源（``""`` = 未取消）；读不到一律 unknown（调用方拒绝接续）."""
+    """复用引擎既有取消事实源（``""`` = 未取消）；读不到一律 unknown（调用方拒绝接续）.
+
+    V12-C43 依赖反转：优先经 engine 暴露的 ``_cancel_reason_for_session`` 读取
+    （与 engine 内部判定同一模块级事实源，测试可 patch），**不 import engine 模块**；
+    duck-typed engine（无该方法）回落到本层纯读取
+    ``claim_mod.background_cancel_reason``——同一实现，行为不漂移。
+    """
 
     try:
-        from llm_loop.core.loop.engine import _background_cancel_reason
-
-        return str(_background_cancel_reason(engine, session_id) or "")
+        reader = getattr(engine, "_cancel_reason_for_session", None)
+        if callable(reader):
+            return str(reader(session_id) or "")
+        return str(claim_mod.background_cancel_reason(engine, session_id) or "")
     except Exception:  # noqa: BLE001 — 取消事实不可读即未知：不得自动复活
         return UNKNOWN
 

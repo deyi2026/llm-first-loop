@@ -64,6 +64,20 @@ R_NOT_YET_VALID = "continuation_claim_not_yet_valid"
 R_EXPIRED = "continuation_claim_expired"
 
 
+def background_cancel_reason(engine: Any, session_id: str) -> str:
+    """该会话取消原因（"" = 未取消）——engine 与续跑/让出跨层契约共用的纯读取事实.
+
+    只读 ``engine.runner`` 的登记事实（registry 命中读 handle.cancel_reason，未命中读同步
+    登记值）；不匹配错误文本、不写任何状态。V12-C43 依赖反转：本函数是唯一实现，
+    engine 侧模块级入口与 handoff 侧回落路径都指到这里，避免两处漂移。
+    """
+    runner = getattr(engine, "runner", None)
+    if runner is None or not runner.enabled:
+        return ""
+    fn = getattr(runner, "cancel_reason", None)
+    return str(fn(session_id) or "") if callable(fn) else ""
+
+
 class YieldContinuationRefusedError(RuntimeError):
     """接续不可核验：调用方必须 HOLD（不得把固定继续提示当普通用户消息执行）."""
 

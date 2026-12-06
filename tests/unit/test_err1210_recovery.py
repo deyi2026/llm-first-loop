@@ -11,11 +11,15 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import os
+import subprocess
 import time
 from datetime import datetime
 from pathlib import Path
+
+import pytest
 
 from llm_loop.core.cache_health import CacheHealthMonitor
 from llm_loop.core.loop.engine_services.recovery_controller import RecoveryController
@@ -41,6 +45,180 @@ _ERR1210_BODY = '{"error":{"code":"1210","message":"Invalid parameter"}}'
 
 def _e1210() -> LLMHTTPError:
     return LLMHTTPError("400 Invalid parameter", status_code=400, body=_ERR1210_BODY)
+
+
+# ── payload_trace 读取方固化守卫（精确语义判定，非文件名/子串放行） ──
+#
+# 事实边界（本守卫不是安全保证）：只钉住"src/ 内不得出现 payload_trace 的代码读取方"
+# 这一回归事实，防止未来新增读取方忽略跨分片聚合；它不证明写入侧行为正确，也不替代
+# 对读取方的人工审查。
+#
+# 允许的引用只有三类，且都必须按**精确模块 + AST 形状**判定：
+#   ① ``src/llm_loop/llm/client.py`` 的写入侧本体（该语句内不得出现读取调用）；
+#   ② 任意文件的注释性提及（既有边界：注释不构成读取方）；
+#   ③ ``src/llm_loop/runtime/manifest.py`` 中唯一一处**声明式 writer-root 视图登记**
+#      ``_add("payload_trace_override", <根表达式>, "<来源>", containment=True)``
+#      —— 它登记"写入方根"供隔离实例判定，不是读取 payload_trace。
+# 扫描面失效（git 不可用 / 退出码非 0-1 / 零命中）一律 fail-closed，不得静默通过。
+
+_PAYLOAD_TRACE = "payload_trace"
+_CLIENT_WRITER = "src/llm_loop/llm/client.py"
+_MANIFEST_MODULE = "src/llm_loop/runtime/manifest.py"
+_DECLARATIVE_VIEW = "payload_trace_override"
+_READ_CALL_ATTRS = frozenset({"read", "read_text", "read_bytes", "readline", "readlines"})
+
+
+def _git_grep_payload_trace(root: Path) -> list[tuple[str, int, str]]:
+    """枚举 tracked ``src/`` 内的 payload_trace 引用；扫描失败必须抛错（fail-closed）。"""
+    r = subprocess.run(
+        ["git", "-C", str(root), "grep", "-n", _PAYLOAD_TRACE, "--", "src/"],
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode not in (0, 1):
+        raise AssertionError(
+            f"payload_trace 扫描失败（fail-closed）: rc={r.returncode} stderr={r.stderr[:300]}"
+        )
+    hits: list[tuple[str, int, str]] = []
+    for line in r.stdout.splitlines():
+        if _PAYLOAD_TRACE not in line:
+            continue
+        path, lineno, content = line.split(":", 2)
+        hits.append((path, int(lineno), content))
+    if not hits:
+        raise AssertionError(
+            "payload_trace 扫描零命中：扫描面失效（fail-closed），不得静默通过"
+        )
+    return hits
+
+
+def _covering_stmt(tree: ast.AST, lineno: int) -> ast.stmt | None:
+    """覆盖该行的最内层语句节点（用于精确判定引用所处的调用形状）。"""
+    best: ast.stmt | None = None
+    best_span = None
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.stmt):
+            continue
+        end = getattr(node, "end_lineno", node.lineno) or node.lineno
+        if node.lineno <= lineno <= end:
+            span = end - node.lineno
+            if best is None or span < best_span:
+                best, best_span = node, span
+    return best
+
+
+def _has_read_call(node: ast.AST) -> bool:
+    """结构化读取判定：读取方法调用，或以读模式打开文件。"""
+    for sub in ast.walk(node):
+        if not isinstance(sub, ast.Call):
+            continue
+        func = sub.func
+        if isinstance(func, ast.Attribute) and func.attr in _READ_CALL_ATTRS:
+            return True
+        if isinstance(func, ast.Name) and func.id == "open":
+            mode = None
+            if len(sub.args) >= 2 and isinstance(sub.args[1], ast.Constant):
+                mode = sub.args[1].value
+            for kw in sub.keywords:
+                if kw.arg == "mode" and isinstance(kw.value, ast.Constant):
+                    mode = kw.value.value
+            if isinstance(mode, str) and "r" in mode:
+                return True
+    return False
+
+
+def _payload_trace_refs(node: ast.AST) -> list[ast.AST]:
+    """子树内所有 payload_trace 代码引用（字符串字面量 / 名字 / 属性）。"""
+    refs: list[ast.AST] = []
+    for sub in ast.walk(node):
+        if ((isinstance(sub, ast.Constant) and isinstance(sub.value, str)
+             and _PAYLOAD_TRACE in sub.value)
+                or (isinstance(sub, ast.Name) and _PAYLOAD_TRACE in sub.id)
+                or (isinstance(sub, ast.Attribute) and _PAYLOAD_TRACE in sub.attr)):
+            refs.append(sub)
+    return refs
+
+
+def _is_declarative_writer_root_registration(tree: ast.AST, lineno: int) -> bool:
+    """manifest.py 中唯一允许的 payload_trace 代码引用：writer-root 视图登记调用。
+
+    精确形状：``_add("payload_trace_override", <根表达式>, "<来源>", containment=True)``
+    —— 首参必须是固定 view 名字面量、第三个位置参数必须是字符串字面量（来源标注）、
+    必须带 ``containment=True`` 关键字、该调用必须真的覆盖命中行；且所在语句内
+    不得出现任何其它 payload_trace 引用、不得出现读取调用（改成读调用即拒绝）。
+    """
+    stmt = _covering_stmt(tree, lineno)
+    if stmt is None:
+        return False
+    for node in ast.walk(stmt):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if not (isinstance(func, ast.Name) and func.id == "_add"):
+            continue
+        if not node.args or not isinstance(node.args[0], ast.Constant):
+            continue
+        if node.args[0].value != _DECLARATIVE_VIEW:
+            continue
+        if len(node.args) < 3 or not isinstance(node.args[2], ast.Constant) \
+                or not isinstance(node.args[2].value, str):
+            continue
+        if not any(kw.arg == "containment" and isinstance(kw.value, ast.Constant)
+                   and kw.value.value is True for kw in node.keywords):
+            continue
+        end = getattr(node, "end_lineno", node.lineno) or node.lineno
+        if not (node.lineno <= lineno <= end):
+            continue
+        if _has_read_call(stmt):
+            return False
+        refs = _payload_trace_refs(stmt)
+        return len(refs) == 1 and refs[0] is node.args[0]
+    return False
+
+
+def _payload_trace_violations(root: Path, hits: list[tuple[str, int, str]]) -> list[str]:
+    """把命中行按精确语义分类，返回违规说明（空 = 无读取方）。"""
+    trees: dict[str, ast.AST] = {}
+    violations: list[str] = []
+    for path, lineno, content in hits:
+        if content.lstrip().startswith("#"):
+            continue  # 注释性提及：既有边界保留
+        if "read" in content.lower():
+            violations.append(f"{path}:{lineno}: 含 read 字样（疑似读取方） {content.strip()}")
+            continue
+        if path not in trees:
+            trees[path] = ast.parse((root / path).read_text(encoding="utf-8"))
+        tree = trees[path]
+        stmt = _covering_stmt(tree, lineno)
+        if path == _CLIENT_WRITER:
+            if stmt is not None and _has_read_call(stmt):
+                violations.append(
+                    f"{path}:{lineno}: 写入侧出现读取调用 {content.strip()}"
+                )
+            continue
+        if path == _MANIFEST_MODULE and _is_declarative_writer_root_registration(tree, lineno):
+            continue
+        violations.append(
+            f"{path}:{lineno}: 写入侧/声明式 writer-root 登记之外的引用 {content.strip()}"
+        )
+    return violations
+
+
+def _scan_payload_trace(root: Path) -> list[str]:
+    return _payload_trace_violations(root, _git_grep_payload_trace(root))
+
+
+def _make_src_repo(tmp_path: Path, files: dict[str, str]) -> Path:
+    """最小 tracked 仓库（git init + add，不提交），供负例使用。"""
+    root = tmp_path / "repo"
+    root.mkdir()
+    for rel, body in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body, encoding="utf-8")
+    subprocess.run(["git", "-C", str(root), "init", "-q"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(root), "add", "-A"], check=True, capture_output=True)
+    return root
 
 
 # ── T1.3: payload_trace 轮转 ──
@@ -98,41 +276,15 @@ class TestTraceRotation:
         assert fresh.exists()
 
     def test_no_code_reader_regression(self):
-        """固化'全仓无 payload_trace 代码读取方'事实（防未来新增读取方忽略跨分片聚合）."""
-        import subprocess
-        import sys
+        """固化'全仓无 payload_trace 代码读取方'事实（防未来新增读取方忽略跨分片聚合）.
 
+        判定按精确模块 + AST 形状（见上方守卫说明）：client.py 写入侧本体、注释性提及、
+        manifest.py 的声明式 writer-root 视图登记三类之外的一切引用都算违规；
+        扫描失败或零命中一律 fail-closed，不得静默通过。
+        """
         root = Path(__file__).resolve().parents[2]
-        r = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                "import subprocess,sys\n"
-                "out = subprocess.run(['git','-C',sys.argv[1],'grep','-n','payload_trace','--','src/'],\n"
-                "                     capture_output=True, text=True).stdout\n"
-                "lines = [l for l in out.splitlines() if 'payload_trace' in l]\n"
-                "print('\\n'.join(lines))",
-                str(root),
-            ],
-            capture_output=True,
-            text=True,
-        )
-        hits = [line for line in r.stdout.splitlines() if line.strip()]
-
-        def _is_comment_ref(line: str) -> bool:
-            # git grep 输出格式 src/path:lineno:content——注释行（# 开头）是说明性引用非读取方
-            content = line.split(":", 2)[-1].lstrip()
-            return content.startswith("#")
-
-        # 允许: ① client.py 写入侧本体（trace 函数/轮转/清理/诊断）② 任意文件的注释性提及
-        # （如 err1210.py trace_key 注释——git grep 只搜 tracked 文件，e9a2e6b 落库后
-        # 该注释进入扫描范围；本测试防的是"读取方代码"，注释不构成读取）
-        allowed = all(
-            (("llm/client.py" in line or "llm\\client.py" in line) or _is_comment_ref(line))
-            and "read" not in line.lower()
-            for line in hits
-        )
-        assert allowed, f"payload_trace 出现了写入侧之外的引用:\n{chr(10).join(hits)}"
+        violations = _scan_payload_trace(root)
+        assert not violations, "payload_trace 出现了写入侧之外的引用:\n" + "\n".join(violations)
 
     def test_wildcard_aggregation(self, tmp_path, monkeypatch):
         """轮转后 payload_trace*.jsonl 通配聚合可覆盖活跃+历史分片（离线消费习惯）."""
@@ -143,6 +295,90 @@ class TestTraceRotation:
         for p in sorted(tmp_path.glob("payload_trace*.jsonl")):
             rows.extend(json.loads(x) for x in p.read_text(encoding="utf-8").splitlines() if x.strip())
         assert [r["i"] for r in rows] == [0, 1]
+
+
+class TestPayloadTraceReaderGuard:
+    """守卫边界契约：允许面必须靠精确形状命中，其余一律拒绝（含扫描失败）。"""
+
+    def test_manifest_real_read_is_violation(self, tmp_path):
+        root = _make_src_repo(tmp_path, {
+            "src/llm_loop/runtime/manifest.py": (
+                "def load(root):\n"
+                "    return (root / \"payload_trace.jsonl\").read_text()\n"
+            ),
+        })
+        violations = _scan_payload_trace(root)
+        assert violations, violations
+        assert any("manifest.py" in v for v in violations), violations
+
+    def test_other_module_reference_is_violation(self, tmp_path):
+        root = _make_src_repo(tmp_path, {
+            "src/llm_loop/other/mod.py": "TRACE = \"payload_trace.jsonl\"\n",
+        })
+        assert _scan_payload_trace(root)
+
+    def test_manifest_extra_reference_is_violation(self, tmp_path):
+        root = _make_src_repo(tmp_path, {
+            "src/llm_loop/runtime/manifest.py": (
+                "_TRACE_FILE = \"payload_trace.jsonl\"\n"
+                "def views(trace):\n"
+                "    _add(\"payload_trace_override\", trace.parent,\n"
+                "         \"llm/client.py:964\", containment=True)\n"
+            ),
+        })
+        violations = _scan_payload_trace(root)
+        assert any("payload_trace.jsonl" in v for v in violations), violations
+
+    def test_registration_turned_into_read_call_is_violation(self, tmp_path):
+        root = _make_src_repo(tmp_path, {
+            "src/llm_loop/runtime/manifest.py": (
+                "def views(trace):\n"
+                "    _add(\"payload_trace_override\", open(trace, \"rb\"),\n"
+                "         \"llm/client.py:964\", containment=True)\n"
+            ),
+        })
+        assert _scan_payload_trace(root)
+
+    def test_client_read_call_is_violation(self, tmp_path):
+        root = _make_src_repo(tmp_path, {
+            "src/llm_loop/llm/client.py": (
+                "def load():\n"
+                "    with open(\"payload_trace.jsonl\", \"rb\") as fh:\n"
+                "        return fh\n"
+            ),
+        })
+        assert _scan_payload_trace(root)
+
+    def test_scan_failure_fails_closed(self, tmp_path, monkeypatch):
+        class _R:
+            returncode = 128
+            stdout = ""
+            stderr = "fatal: not a git repository"
+
+        monkeypatch.setattr(subprocess, "run", lambda *a, **k: _R())
+        with pytest.raises(AssertionError):
+            _git_grep_payload_trace(tmp_path)
+
+    def test_zero_hit_scan_fails_closed(self, tmp_path):
+        root = _make_src_repo(tmp_path, {"src/llm_loop/llm/client.py": "x = 1\n"})
+        with pytest.raises(AssertionError):
+            _scan_payload_trace(root)
+
+    def test_shape_based_allowance(self, tmp_path):
+        root = _make_src_repo(tmp_path, {
+            "src/llm_loop/llm/client.py": (
+                "def write(path):\n"
+                "    with open(path, \"a\") as fh:\n"
+                "        fh.write(\"payload_trace\")\n"
+            ),
+            "src/llm_loop/runtime/manifest.py": (
+                "def views(trace):\n"
+                "    _add(\"payload_trace_override\", trace.parent,\n"
+                "         \"llm/client.py:964\", containment=True)\n"
+            ),
+            "src/llm_loop/core/loop/note.py": "# payload_trace 关联键说明\n",
+        })
+        assert _scan_payload_trace(root) == []
 
 
 # ── T2.4: 三函数边界 ──

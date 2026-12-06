@@ -5,14 +5,11 @@
   engine 不得从 HTTP 状态自行推断（client 事实是唯一来源）；
 - 只在存在可信 ingress 绑定（user_metadata["human_turn_queue_id"]）时调用；
   无绑定不伪造 claim、不造 queue 条目（普通直接发送的入口绑定属 B 侧 queue/route）；
-- hq 未绑定 / run_generation 缺失 / B 模块不可用 / 记录器异常 → 一律 fail-closed：
+- hq 未绑定 / run_generation 缺失 / 记录器未绑定 / 记录器异常 → 一律 fail-closed：
   不登记、不改变本 run 终态（llm_error 如实保留）、不重放、不静默切模型；
 - 严格模型（会话显式 override）不因交接被改写；交接不构成「原轮已恢复」的宣称。
 """
 import inspect
-import sys
-import types
-from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
 
@@ -147,16 +144,16 @@ class _EventStore:
         return len(self.events)
 
 
-class _HandoffModule(types.ModuleType):
-    """B 侧账本模块替身：显式声明被测导入入口（仍是真实模块对象，import 机制逐字不变）."""
-
-    record_overload_handoff: Callable[..., dict[str, Any]]
+_RECORDER_SLOT: dict[str, Any] = {}
 
 
 def _install_recorder(monkeypatch, recorder) -> None:
-    module = _HandoffModule("llm_loop.web.overload_handoff")
-    module.record_overload_handoff = recorder
-    monkeypatch.setitem(sys.modules, "llm_loop.web.overload_handoff", module)
+    """D 侧依赖注入：把 B 侧记录器绑到 engine（与 web 装配 bind_overload_handoff_queue 同口径）.
+
+    engine 不再 import web 账本模块（core/loop 不依赖 web）；记录器由装配方注入，
+    未绑定即 fail-closed（不登记、零副作用）。
+    """
+    monkeypatch.setitem(_RECORDER_SLOT, "recorder", recorder)
 
 
 _HQ_SENTINEL = object()
@@ -165,6 +162,7 @@ _HQ_SENTINEL = object()
 def _engine(*, hq=_HQ_SENTINEL, event_store=None) -> LoopEngine:
     eng = LoopEngine.__new__(LoopEngine)
     eng.overload_handoff_queue = hq
+    eng.overload_handoff_recorder = _RECORDER_SLOT.get("recorder")
     eng._event_store = event_store
     # V12-529-D4: 权威事实需要真实轮次预算来源（本测试显式提供，不伪造）
     eng.settings = Settings(
@@ -315,8 +313,8 @@ def test_missing_run_generation_never_records(monkeypatch):
     assert recorder.calls == []
 
 
-def test_missing_handoff_module_fails_closed(generation, monkeypatch):
-    monkeypatch.setitem(sys.modules, "llm_loop.web.overload_handoff", None)
+def test_unbound_handoff_recorder_fails_closed(generation, monkeypatch):
+    monkeypatch.setitem(_RECORDER_SLOT, "recorder", None)
     eng = _engine()
     assert (
         eng._record_overload_exhaustion_handoff(

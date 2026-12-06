@@ -1073,9 +1073,11 @@ RC_DIRECT_FACTS_UNAVAILABLE = "overload_direct_facts_unavailable"
 
 
 def bind_overload_handoff_queue(engine: Any, hq: Any) -> bool:
-    """把唯一 HumanTurnQueue 绑定到 engine.overload_handoff_queue（web 装配共用）。
+    """把唯一 HumanTurnQueue 与其记录器绑定到 engine（web 装配共用）。
 
     已有不同实例时拒绝（fail-closed：绝不静默换账本，也绝不产生双账本）。
+    V12-C43 依赖反转：记录器 ``record_overload_handoff`` 随唯一账本一并注入
+    （engine 不 import 本模块；未绑定记录器即 fail-closed 不登记）。
     """
     if engine is None or hq is None:
         return False
@@ -1084,6 +1086,7 @@ def bind_overload_handoff_queue(engine: Any, hq: Any) -> bool:
         if current is not None and current is not hq:
             return False
         engine.overload_handoff_queue = hq
+        engine.overload_handoff_recorder = record_overload_handoff
     except Exception:  # noqa: BLE001 — 绑定失败即不登记（engine 侧 fail-closed）
         logger.warning("overload handoff queue 绑定失败", exc_info=True)
         return False

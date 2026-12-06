@@ -35,6 +35,9 @@ from llm_loop.core.injection_labels import (
     origin_metadata,
 )
 from llm_loop.core.loop.build import _BuildMixin  # EVO-20260817-e63f712f: 消息构建拆分
+from llm_loop.core.loop.engine_services import output_budget_recovery as _obr
+from llm_loop.core.loop.engine_services import overload_exhausted_fact as _oef
+from llm_loop.core.loop.engine_services import run_yield_handoff as _yh
 from llm_loop.core.loop.engine_services import (  # L01.3 接续凭据常量（验真在 attach 内）
     yield_continuation_claim as claim_mod,
 )
@@ -54,7 +57,11 @@ from llm_loop.core.loop.engine_services.nonconvergence_guard import (
 from llm_loop.core.loop.engine_services.observation_visibility import (
     ensure_latest_observation_visible,
 )
+from llm_loop.core.loop.engine_services.overload_exhausted_fact import (
+    record_overload_exhausted_fact,
+)
 from llm_loop.core.loop.engine_services.recovery_controller import RecoveryController
+from llm_loop.core.loop.engine_services.round_progress_guard import observe_round_progress
 from llm_loop.core.loop.engine_services.routing import (
     _CHARS_PER_TOKEN_EST,  # noqa: F401 — M53 拆分 re-export（原路径可导入，REQ-REF-06）
     _CONTEXT_SAFETY_MARGIN,  # noqa: F401 — M53 拆分 re-export（原路径可导入，REQ-REF-06）
@@ -62,6 +69,11 @@ from llm_loop.core.loop.engine_services.routing import (
 )
 from llm_loop.core.loop.engine_services.run_finalizer import RunFinalizer
 from llm_loop.core.loop.engine_services.run_state import RunStateManager
+from llm_loop.core.loop.engine_services.run_yield_handoff import (
+    REASON_BOUNDED_PROTECTION,
+    REASON_ROUND_BUDGET_EXHAUSTED,
+    attach_pending_yield,
+)
 from llm_loop.core.loop.engine_services.runtime_params import RuntimeParamsService
 from llm_loop.core.loop.engine_services.schema_capacity import (
     admit_request_schema_capacity,
@@ -69,6 +81,9 @@ from llm_loop.core.loop.engine_services.schema_capacity import (
 from llm_loop.core.loop.engine_services.session_lifecycle import SessionLifecycle
 from llm_loop.core.loop.engine_services.termination_controller import TerminationController
 from llm_loop.core.loop.engine_services.tool_cycle import ToolCycleService
+from llm_loop.core.loop.engine_services.yield_continuation_claim import (
+    YieldContinuationRefusedError,
+)
 from llm_loop.core.loop.events import _EventsMixin
 from llm_loop.core.loop.kpi import _KpiMixin
 from llm_loop.core.loop.lifecycle import _RunEntrypointMixin
@@ -90,6 +105,7 @@ from llm_loop.core.run_context import current_reasoning_mode as _current_reasoni
 from llm_loop.core.run_context import current_run_generation as _current_run_generation
 from llm_loop.core.session import SessionStore, first_human_ingress_channel
 from llm_loop.core.trace_leak import leak_events
+from llm_loop.core.trace_leak.ingress_token import IngressToken
 from llm_loop.core.trace_leak.invariant import (
     correct_mislabeled_metadata,
     metadata_satisfies_invariant,
@@ -109,6 +125,9 @@ from llm_loop.llm.errors import (
     LLMError,
     LLMProjectionError,
     LLMRequestTooLargeError,
+    LLMStreamProviderError,
+    classify_llm_error,
+    is_explicitly_permanent_error,
     is_settled_output_budget_exhaustion,
 )
 from llm_loop.llm.output_budget import OutputBudgetRequest  # L02.1 每请求预算事实
@@ -196,12 +215,13 @@ def _background_cancelled(engine: Any, session_id: str) -> bool:
 def _background_cancel_reason(engine: Any, session_id: str) -> str:
     """该会话取消原因（""=未取消；与 _background_cancelled 同构，双路径：registry 命中
     读 handle.cancel_reason，未命中读同步登记值）——检查点原因捕获与伴生异常归因
-    拦截的判定依据（标记位查询，禁止匹配错误文本）."""
-    runner = getattr(engine, "runner", None)
-    if runner is None or not runner.enabled:
-        return ""
-    fn = getattr(runner, "cancel_reason", None)
-    return str(fn(session_id) or "") if callable(fn) else ""
+    拦截的判定依据（标记位查询，禁止匹配错误文本）.
+
+    V12-C43 依赖反转：纯读取事实下沉到
+    ``engine_services.yield_continuation_claim.background_cancel_reason``（engine 与
+    续跑/让出跨层契约同源，不两处实现）；本模块级入口与 patch 面保持不变。
+    """
+    return claim_mod.background_cancel_reason(engine, session_id)
 
 
 def _background_note_active(engine: Any, session_id: str, round_no: int) -> None:
@@ -347,6 +367,17 @@ class LoopResult:
     # 原请求（durable human ingress）事件序号——每 run 重置，见 _reset_run_buckets。
     overload_exhausted_fact_recorded: bool = False
     active_run_ingress_event_seq: int | None = None
+
+
+def _settle_shadow_error(coordinator: Any, provider_call: Any) -> None:
+    """shadow call 以 ERROR 结算（原 ``if coordinator is not None`` 内联块原样外提）.
+
+    逐字等价：coordinator 为 None 时零副作用；否则以同一 ``ProviderCallOutcome.ERROR``
+    结算同一 ``provider_call``。仅用于本 delta 新增的已结算输出预算耗尽路径。
+    """
+
+    if coordinator is not None:
+        coordinator.settle_shadow_call(provider_call, ProviderCallOutcome.ERROR)
 
 
 def _make_fallback_request_builder(
@@ -552,6 +583,9 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
         # web/queue 入口绑定；未绑定（None）时耗尽点 fail-closed：如实 llm_error、
         # 不伪造 claim、不重放、不静默切模型。
         self.overload_handoff_queue = overload_handoff_queue
+        # V12-C43 依赖反转：交接记录器由装配方注入（web 侧 bind_overload_handoff_queue
+        # 随唯一账本一并绑定）；未绑定即 fail-closed，engine 不 import web 账本模块。
+        self.overload_handoff_recorder: Any | None = None
         # Set only at Web bootstrap after an administrator's one-Run config
         # is verified. Alternate ingress paths for that exact session must
         # not bypass the durable CAS simply by omitting a Web request scope.
@@ -847,6 +881,15 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
                 final = f"{final}\n{stream_note}"
         return final, None
 
+    def _cancel_reason_for_session(self, session_id: str) -> str:
+        """跨层接续契约读取点：该会话取消原因（"" = 未取消）.
+
+        run_yield_handoff 经本方法读取消事实（依赖注入），不再 import engine 模块——
+        core 不反向依赖 engine 实现细节；模块级 ``_background_cancel_reason`` 仍是唯一
+        事实源（测试可 patch）。duck-typed engine 无本方法时由 handoff 侧纯读取兜底。
+        """
+        return _background_cancel_reason(self, session_id)
+
     def _record_overload_exhausted_fact(
         self,
         *,
@@ -865,10 +908,6 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
         事实——同链有界即时尝试；达上限 → 事实记 ``chain_bounded`` + 可见退避/可恢复等待
         （不写可接续交接、不是 Goal 永久终止）。既有 http_overload 形态不传链闸（契约不变）。
         """
-        from llm_loop.core.loop.engine_services.overload_exhausted_fact import (
-            record_overload_exhausted_fact,
-        )
-
         try:
             run_cancelled: Any = bool(_background_cancel_reason(self, session_id))
         except Exception:  # noqa: BLE001 — 取消权威不可核验 → 不得宣称可恢复
@@ -887,8 +926,6 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
     def _is_zero_delivered_stream_error(self, exc: Any) -> bool:
         """client 标注的「零已投递流内错误」判定（只读 client 标注事实，不从状态推断）."""
 
-        from llm_loop.llm.errors import LLMStreamProviderError
-
         if not isinstance(exc, LLMStreamProviderError):
             return False
         if bool(getattr(exc, "delivered_output", False)):
@@ -904,8 +941,6 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
 
         if not self._is_zero_delivered_stream_error(exc):
             return None
-        from llm_loop.core.loop.engine_services import output_budget_recovery as _obr
-
         prior, reason, _facts = self._count_chain_facts(
             str(session_id), _obr.NO_PROGRESS_SCOPES
         )
@@ -920,12 +955,11 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
     ) -> str:
         """零已投递流内错误的如实尾注（可接续 / 可见退避 / 需属主处置）."""
 
-        from llm_loop.core.loop.engine_services import overload_exhausted_fact as _oef
-
         payload = exhausted_fact.get("payload") if isinstance(exhausted_fact, dict) else None
         payload = payload if isinstance(payload, dict) else {}
         reasons = [str(code) for code in (payload.get("not_recoverable_reasons") or [])]
-        chain = payload.get("chain") if isinstance(payload.get("chain"), dict) else {}
+        raw_chain = payload.get("chain")
+        chain = raw_chain if isinstance(raw_chain, dict) else {}
         head = (
             "[流内错误·零已投递] 事实: HTTP "
             f"{int(getattr(exc, 'status_code', 0) or 0)} + 流内 error 事件"
@@ -965,10 +999,6 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
         """采集本轮机械进展事实并返回判定；观测失败返回 None（不改变既有行为）."""
 
         try:
-            from llm_loop.core.loop.engine_services.round_progress_guard import (
-                observe_round_progress,
-            )
-
             return observe_round_progress(
                 self,
                 str(sess.session_id),
@@ -998,8 +1028,6 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
         ``truncation_facts`` 缺省时只读扫描本会话 durable 截断事实，使**任何**交接
         事实都携带真实未完成工作与精确完整源引用。
         """
-
-        from llm_loop.core.loop.engine_services import run_yield_handoff as _yh
 
         session_id = str(sess.session_id)
         if truncation_facts is None:
@@ -1072,8 +1100,6 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
         （零副作用：不伪造 claim、不造第二类接续项、不重放、不静默换模型）。
         """
 
-        from llm_loop.core.loop.engine_services import run_yield_handoff as _yh
-
         try:
             facts = _yh.overload_continuation_facts(
                 self, str(session_id), generation=str(_current_run_generation.get() or "")
@@ -1109,8 +1135,6 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
         截断回执未可靠落盘（``_truncation_receipt_undurable``）、无 durable 截断事实、
         回读未校验或子任务未结算 → 不写（保持 HOLD，不发明机械判据）。
         """
-
-        from llm_loop.core.loop.engine_services import run_yield_handoff as _yh
 
         if bool(getattr(self, "_truncation_receipt_undurable", False)):
             self._record_action("run.yield", "refused", "reason=truncation_receipt_not_durable")
@@ -1163,8 +1187,6 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
         无进展事实（跨失败类型同样有界）。
         """
 
-        from llm_loop.core.loop.engine_services import output_budget_recovery as _obr
-
         store = getattr(self, "_event_store", None)
         if store is None:
             return None, "event_store_unavailable", {}
@@ -1175,7 +1197,7 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
         try:
             reader = getattr(store, "read_matching", None)
             if callable(reader):
-                events = list(reader(str(session_id), _is_chain_relevant) or [])
+                events = list(cast(Any, reader(str(session_id), _is_chain_relevant) or []))
             else:
                 events = [e for e in (store.read(str(session_id)) or []) if _is_chain_relevant(e)]
         except Exception as exc:  # noqa: BLE001 — 读不到即不可判定
@@ -1190,9 +1212,29 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
     ) -> tuple[int | None, str, dict[str, Any]]:
         """V12-D-03 口径：只计已结算输出预算耗尽（既有行为不变）."""
 
-        from llm_loop.core.loop.engine_services import output_budget_recovery as _obr
-
         return self._count_chain_facts(str(session_id), (_obr.SCOPE_OUTPUT_BUDGET_EXHAUSTED,))
+
+    def _apply_output_budget_recovery_effort(self) -> None:
+        """V12-D-03：接续 run 的有界请求变化（降档）在本 run 每轮生效（内联块原样外提）.
+
+        只作用于本 run，不跨 run 泄漏、不改模型/预算/权限。逐字等价：读同一 run 桶字段、
+        真值时对同一 ``_current_reasoning_effort`` contextvar 执行同一 ``set(str(...))``。
+        """
+
+        _recovery_effort = getattr(self._run_state(), "output_budget_recovery_effort", None)
+        if _recovery_effort:
+            _current_reasoning_effort.set(str(_recovery_effort))
+
+    def _output_budget_recovery_round_gate(self, llm_client: Any, rounds: Any) -> str | None:
+        """V12-D-03：首个 provider 请求前的有界 wire 变化门（内联 pending 判定原样外提）.
+
+        未挂起（``output_budget_recovery_pending`` 非真）即**零副作用**返回 None——与原内联
+        ``if`` 短路完全等价：未挂起时绝不调用 :meth:`_apply_output_budget_recovery_plan`。
+        """
+
+        if bool(getattr(self._run_state(), "output_budget_recovery_pending", False)):
+            return self._apply_output_budget_recovery_plan(llm_client, rounds)
+        return None
 
     def _apply_output_budget_recovery_plan(self, llm_client: Any, rounds: Any) -> str | None:
         """接续 run 的**有界请求变化**：只在可证明 wire 会变化时降推理档位，否则退避.
@@ -1200,8 +1242,6 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
         返回非 None 的终态文案 = 本 run 不得发相同 wire（fail-closed 退避，零 provider 请求）。
         只改本 run 的推理档位：不换模型、不改预算、不改权限、不重放已结算工具。
         """
-
-        from llm_loop.core.loop.engine_services import output_budget_recovery as _obr
 
         bucket = self._run_state()
         bucket.output_budget_recovery_pending = False
@@ -1259,7 +1299,9 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
         )
         budget = getattr(exc, "output_budget", None)
         budget_meta: dict[str, Any] = (
-            budget.as_metadata() if hasattr(budget, "as_metadata") else {}
+            budget.as_metadata()
+            if budget is not None and hasattr(budget, "as_metadata")
+            else {}
         )
         extra_payload: dict[str, Any] = {
             "output_budget_tokens": budget_meta.get("output_budget_tokens"),
@@ -1378,13 +1420,6 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
         **不伪造 partial source**。未标注耗尽事实的零已投递仍 fail-closed（不推断、不伪造）。
         """
 
-        from llm_loop.core.loop.engine_services import output_budget_recovery as _obr
-        from llm_loop.llm.errors import (
-            LLMStreamProviderError,
-            classify_llm_error,
-            is_explicitly_permanent_error,
-        )
-
         if not isinstance(exc, LLMStreamProviderError):
             return ""
         sem = classify_llm_error(exc)
@@ -1412,9 +1447,8 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
                 )
                 payload = payload if isinstance(payload, dict) else {}
                 reasons = [str(code) for code in (payload.get("not_recoverable_reasons") or [])]
-                chain = payload.get("chain") if isinstance(payload.get("chain"), dict) else {}
-                from llm_loop.core.loop.engine_services import overload_exhausted_fact as _oef
-
+                raw_chain = payload.get("chain")
+                chain = raw_chain if isinstance(raw_chain, dict) else {}
                 if _oef.NR_CHAIN_BOUNDED in reasons:
                     self._record_action(
                         "run.yield",
@@ -1563,10 +1597,6 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
         """
 
         try:
-            from llm_loop.core.loop.engine_services.run_yield_handoff import (
-                attach_pending_yield,
-            )
-
             out = attach_pending_yield(
                 self,
                 str(session_id),
@@ -1641,7 +1671,7 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
 
         只在 client 标注的真实「整响应级过载拒绝 + 有界重试耗尽」事实上登记；
         engine 不从 HTTP 状态自行推断。无可信 ingress 绑定（human_turn_queue_id）、
-        未绑定账本、无 run_generation、模块不可用或记录器异常 → 返回 None，
+        未绑定账本、无 run_generation、记录器未绑定或记录器异常 → 返回 None，
         零副作用：不伪造 claim、不造 queue 条目、不重放、不静默切模型，
         本 run 终态（llm_error）如实保留。严格模型（会话显式 override）不被本路径改写。
         """
@@ -1656,15 +1686,14 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
         run_generation = str(_current_run_generation.get() or "")
         if not run_generation:
             return None
-        try:
-            from llm_loop.web.overload_handoff import record_overload_handoff
-        except Exception:  # noqa: BLE001 — 账本模块不可用即不登记（fail-closed）
-            logger.warning("过载耗尽交接模块不可用（fail-closed，不登记）", exc_info=True)
+        recorder = getattr(self, "overload_handoff_recorder", None)
+        if not callable(recorder):
+            logger.warning("过载耗尽交接记录器未绑定（fail-closed，不登记）")
             return None
         attempts = max(0, int(getattr(exc, "overload_attempts", 0) or 0))
         retry_after_s = getattr(exc, "retry_after_seconds", None)
         try:
-            receipt = record_overload_handoff(
+            receipt = recorder(
                 hq,
                 session_id=str(session_id),
                 queue_id=queue_id,
@@ -1810,8 +1839,6 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
 
         _ingress_facts: dict[str, Any] | None = None
         try:
-            from llm_loop.core.trace_leak.ingress_token import IngressToken
-
             if isinstance(ingress, IngressToken):
                 _ingress_facts = {
                     "channel": str(ingress.channel or ""),
@@ -1831,10 +1858,6 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
             claim_source="user_metadata" if _claim_present else "absent",
         )
         if _claim_present and not bool((_attach_out or {}).get("attached")):
-            from llm_loop.core.loop.engine_services.yield_continuation_claim import (
-                YieldContinuationRefusedError,
-            )
-
             _reason = str((_attach_out or {}).get("reason") or "continuation_not_attached")
             self._record_action("run.yield", "continuation_hold", _reason)
             raise YieldContinuationRefusedError(
@@ -1893,10 +1916,6 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
         verdict = self._observe_round_progress(sess, rounds)
         if verdict is None or not verdict.trip:
             return None
-        from llm_loop.core.loop.engine_services.run_yield_handoff import (
-            REASON_BOUNDED_PROTECTION,
-        )
-
         yield_reasons = [*verdict.reasons, REASON_BOUNDED_PROTECTION]
         if not self._record_round_boundary_handoff(
             sess, rounds, yield_reasons, verdict.as_dict()
@@ -1919,10 +1938,6 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
         接续需新 generation、不重置原预算、不重放已执行工具；未可靠落盘或子任务未结算
         → 不宣称可接续（由 ``_record_round_boundary_handoff`` 返回值判定）。
         """
-
-        from llm_loop.core.loop.engine_services.run_yield_handoff import (
-            REASON_ROUND_BUDGET_EXHAUSTED,
-        )
 
         self._record_round_boundary_handoff(
             sess,
@@ -2341,10 +2356,9 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
             elif _run_effort_baseline is not None:
                 _current_reasoning_effort.set(_run_effort_baseline)
             # V12-D-03：接续 run 的有界请求变化（降档）在本 run 每轮生效；只作用于本 run，
-            # 不跨 run 泄漏、不改模型/预算/权限。
-            _recovery_effort = getattr(self._run_state(), "output_budget_recovery_effort", None)
-            if _recovery_effort:
-                _current_reasoning_effort.set(str(_recovery_effort))
+            # 不跨 run 泄漏、不改模型/预算/权限（原内联块原样外提为
+            # _apply_output_budget_recovery_effort）。
+            self._apply_output_budget_recovery_effort()
             # H-UI: 每轮思考开始（实时状态条）
             self._notify_action("thinking", round=rounds)
             self._phase("comprehension")
@@ -2386,12 +2400,13 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
             _response_max_output_tokens = max(0, int(getattr(llm_client, "max_tokens", 0) or 0))
             # V12-D-03：承接"已结算输出预算耗尽"交接的 run 必须在首个请求前给出可证明的
             # wire 变化（降档）；不可证明即退避（本 run 零 provider 请求，不得相同 wire 空转）。
-            if bool(getattr(self._run_state(), "output_budget_recovery_pending", False)):
-                _recovery_terminal = self._apply_output_budget_recovery_plan(llm_client, rounds)
-                if _recovery_terminal is not None:
-                    _run_end_reason = "output_budget_recovery_wire_unchangeable"
-                    final_answer = _recovery_terminal
-                    break
+            # 未挂起即零副作用（原内联 pending 判定原样外提为
+            # _output_budget_recovery_round_gate）。
+            _recovery_terminal = self._output_budget_recovery_round_gate(llm_client, rounds)
+            if _recovery_terminal is not None:
+                _run_end_reason = "output_budget_recovery_wire_unchangeable"
+                final_answer = _recovery_terminal
+                break
             if routing.final_answer_override is not None:
                 self._tool_cycle._reachability_finalize("route_rejected_before_provider")
                 _run_end_reason = "routing_override"
@@ -3552,10 +3567,8 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
                 # 预算边界事实，不是可用性故障 → 不得走 fallback 链静默换模型、不得原样重试；
                 # 纳入既有 continuation contract（durable 事实 + 同一 handoff/claim 路径）。
                 if is_settled_output_budget_exhaustion(exc):
-                    if _provider_call_coordinator is not None:
-                        _provider_call_coordinator.settle_shadow_call(
-                            _provider_call, ProviderCallOutcome.ERROR
-                        )
+                    # shadow call 结算（原内联 None 判定原样外提为 _settle_shadow_error）。
+                    _settle_shadow_error(_provider_call_coordinator, _provider_call)
                     # 已结算用量如实计入本 run（真实计费事实，不因异常路径消失）。
                     tokens_in += max(0, int(getattr(exc, "prompt_tokens", 0) or 0))
                     tokens_out += max(0, int(getattr(exc, "completion_tokens", 0) or 0))
