@@ -400,3 +400,40 @@ def test_cas_auto_continue_requires_same_identity_and_unchanged_head(tmp_path):
         )
         is False
     )
+
+
+# --- runtime wiring: observation-only probe -----------------------------------
+
+
+def test_runtime_probe_is_noop_by_default(monkeypatch):
+    from llm_loop.tools import task_runtime
+
+    monkeypatch.delenv("LFL_V13_PROJECTION", raising=False)
+    # Disabled probe is a pure no-op: even garbage input never raises and
+    # the projection module is never touched.
+    task_runtime._v13_shadow_probe(object())
+
+
+def test_runtime_probe_enabled_swallows_malformed_input(monkeypatch):
+    from llm_loop.tools import task_runtime
+
+    monkeypatch.setenv("LFL_V13_PROJECTION", "1")
+    # Shadow observation is fail-silent by contract: malformed claims must
+    # never break the real Host-signed activation path.
+    task_runtime._v13_shadow_probe(object())
+
+
+def test_runtime_probe_enabled_projects_verified_claims(monkeypatch, tmp_path):
+    from llm_loop.tools import task_runtime
+    from llm_loop.tools.task_authority import verify_signed_task_lease
+
+    approval = _approval(tmp_path)
+    public, lease, state, _ = _signed(approval)
+    claims = verify_signed_task_lease(
+        public, lease, state, _request(approval), now=NOW
+    )
+    assert claims.goal_id == "GOAL-test"
+    monkeypatch.setenv("LFL_V13_PROJECTION", "1")
+    # Real issuer-signed claims run the full shrink-projection inside the
+    # probe; the probe itself has no effect on the caller.
+    task_runtime._v13_shadow_probe(claims)

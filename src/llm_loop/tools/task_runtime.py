@@ -74,6 +74,27 @@ def _installed_authority_root() -> Path | None:
     return None
 
 
+def _v13_shadow_probe(claims: TaskLeaseClaims) -> None:
+    """Observation-only V13 projection over the REAL verified lease chain.
+
+    Shadow validation only: default OFF (``LFL_V13_PROJECTION=1`` to
+    enable). It never gates, grants or alters the activation verdict —
+    any failure is swallowed so the Host-signed decision always stands.
+    The purpose is to exercise the candidate V13 shrink-projection
+    against real issuer-signed claims before any formal V13 install.
+    """
+    if os.environ.get("LFL_V13_PROJECTION", "") != "1":
+        return
+    try:
+        from datetime import UTC, datetime
+
+        from llm_loop.tools.v13_trusted_projection import project_signed_lease
+
+        project_signed_lease(claims, now=datetime.now(UTC))
+    except Exception:  # noqa: BLE001 - shadow observation must never gate
+        return
+
+
 def resolve_signed_run_workspace(
     *,
     session_id: str,
@@ -188,6 +209,7 @@ def resolve_task_execution_for_run(
         return None
     if claims.parent_lease_id is not None:
         raise TaskRuntimeActivationError("task_parent_lease_chain_unverified")
+    _v13_shadow_probe(claims)
     if (
         not workspace_root
         or not os.path.isabs(workspace_root)
