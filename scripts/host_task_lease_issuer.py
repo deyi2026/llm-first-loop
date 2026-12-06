@@ -363,14 +363,20 @@ def _lane_snapshot(
                 and not any(ord(c) < 32 for c in path) for path in paths),
         "lane_request_scope_invalid",
     )
+    workspace_real = os.path.realpath(workspace)
+    root_real = os.path.realpath(str(root))
     for other in lanes:
         if other is lane or other.get("status") not in ("open", "active", "verifying", "merging"):
             continue
-        other_root = other.get("worktree")
+        other_raw = other.get("worktree")
+        if not isinstance(other_raw, str) or not other_raw:
+            continue
+        other_root = os.path.realpath(
+            other_raw if os.path.isabs(other_raw) else os.path.join(root_real, other_raw)
+        )
         require(
-            not isinstance(other_root, str) or not other_root
-            or os.path.commonpath((workspace, os.path.realpath(other_root))) not in
-            (workspace, os.path.realpath(other_root)),
+            os.path.commonpath((workspace_real, other_root)) not in
+            (workspace_real, other_root),
             "lane_request_other_lane_overlap",
         )
     common = _lane_git(worktree, "rev-parse", "--git-common-dir")

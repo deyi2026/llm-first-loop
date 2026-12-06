@@ -562,3 +562,42 @@ def test_lane_gitconfig_bootstrap_dispatch_never_loads_crypto(tmp_path, monkeypa
     assert issuer.main(["--mode", "init-lane-gitconfig"]) == 0
     assert json.loads(capsys.readouterr().out) == {"decision": "ALREADY_INITIALIZED"}
     assert checks == [{"bootstrap": True}]
+
+
+def test_lane_snapshot_other_lane_relative_worktree_anchored_to_repo_root(
+    lane_request_fixture, monkeypatch,
+):
+    """H15: a repo-relative other-lane worktree resolves against the trusted
+    repo root for every CWD — never against the caller's CWD. Before the fix,
+    resolving from inside the lane workspace mis-denied an unrelated lane as
+    lane_request_other_lane_overlap."""
+    args, lanes, *_ = lane_request_fixture
+    lanes.create(
+        branch="fix/rel-other",
+        worktree=".worktrees/rel-other",
+        base_main_sha="a" * 40,
+        goal_id="GOAL-rel-other",
+        owner_session_id="another-owner",
+        paths=["rel.txt"],
+    )
+    request = None
+    for cwd in (args["repo"], args["workspace"]):
+        monkeypatch.chdir(cwd)
+        request, _raw, _digest = _draft(args)
+    assert request["snapshot"]["head_sha"]
+
+
+def test_lane_snapshot_other_lane_true_overlap_still_denied(lane_request_fixture):
+    """H15 non-weakening: a genuinely nested other-lane worktree is still
+    rejected as lane_request_other_lane_overlap."""
+    args, lanes, *_ = lane_request_fixture
+    lanes.create(
+        branch="fix/nested",
+        worktree=args["workspace"] + "/nested",
+        base_main_sha="b" * 40,
+        goal_id="GOAL-nested",
+        owner_session_id="another-owner",
+        paths=["n.txt"],
+    )
+    with pytest.raises(issuer.IssuerHoldError, match="lane_request_other_lane_overlap"):
+        issuer.lane_request(**args, now=NOW)

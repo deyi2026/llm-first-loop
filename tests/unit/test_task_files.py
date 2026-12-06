@@ -315,3 +315,66 @@ def test_fd_pinned_edit_rejects_parent_directory_swap_after_wal_prepared(cross_p
     assert (b / "moved" / "file.txt").read_text() == "original text\n"
     assert sink.prepared_count == 1
     assert sink.observed_count == 0
+
+
+def test_other_lane_relative_worktree_resolves_against_repo_root_regardless_of_cwd(
+    cross_project, monkeypatch,
+):
+    """H15: a relative other-lane worktree resolves against the LaneStore
+    repo_root, not the caller's CWD; the genuine overlap stays denied in
+    every CWD and the original bytes are preserved."""
+    a, b, _c, _audit, lanes, _authority, _ctx, adapter, sink, target = cross_project
+    lanes.create(
+        branch="rel-overlap",
+        worktree="..",  # repo_root-relative → the parent directory of a and b
+        base_main_sha="c" * 40,
+        goal_id="GOAL-rel-overlap",
+        owner_session_id="another-owner",
+        paths=["rel.txt"],
+    )
+    for cwd in (a, b):
+        monkeypatch.chdir(cwd)
+        with pytest.raises(TaskFileError, match="task_other_lane_worktree_conflict"):
+            _edit(adapter, sink, target)
+    assert target.read_text() == "original text\n"
+
+
+def test_other_lane_relative_worktree_unrelated_target_not_misdenied(
+    cross_project, monkeypatch,
+):
+    """H15: repo-root-anchored resolution must not mis-deny an unrelated
+    target when a relative other-lane worktree resolves away from it."""
+    a, b, _c, _audit, lanes, _authority, _ctx, adapter, sink, target = cross_project
+    lanes.create(
+        branch="rel-unrelated",
+        worktree="sub/dir",  # → a/sub/dir; unrelated to the target under b
+        base_main_sha="d" * 40,
+        goal_id="GOAL-rel-unrelated",
+        owner_session_id="another-owner",
+        paths=["x.txt"],
+    )
+    for cwd in (a, b):
+        monkeypatch.chdir(cwd)
+        _edit(adapter, sink, target)
+        assert target.read_text() == "approved text\n"
+        target.write_text("original text\n")
+
+
+def test_other_lane_relative_worktree_without_repo_root_fails_closed(
+    cross_project, monkeypatch,
+):
+    """H15 fail-closed: a relative other-lane worktree with no usable repo_root
+    raises a distinct reason code, never silently skips the overlap fence."""
+    a, b, _c, _audit, lanes, _authority, _ctx, adapter, sink, target = cross_project
+    lanes.create(
+        branch="rel-noroot",
+        worktree="..",
+        base_main_sha="e" * 40,
+        goal_id="GOAL-rel-noroot",
+        owner_session_id="another-owner",
+        paths=["x.txt"],
+    )
+    monkeypatch.setattr(lanes, "_repo_root", None)
+    with pytest.raises(TaskFileError, match="task_lane_repo_root_unavailable"):
+        _edit(adapter, sink, target)
+    assert target.read_text() == "original text\n"
