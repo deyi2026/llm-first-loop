@@ -2968,3 +2968,288 @@ def test_b39_wire_facts_change_between_start_and_issue_is_fail_closed(batched_ho
     runner.live_budget_chars = 400_000
     with pytest.raises(HostVerifyError, match="review_plan_changed"):
         authority.request(lane_id=lane_id, child_id=out["child_id"], scope="merge")
+
+
+# ---------------------------------------------------------------------------
+# B40：可证明格式错误 ≠ 真实 REVISE。
+# 真实 batch1 终态（63 字符 full_diff_sha256，漏一个 c）绑定权威账本身份做
+# RED→GREEN；真实 REVISE / 合法但不同的身份 / 跨单元跨计划冒充 / 不可信或缺失终态 /
+# 伪造账本身份一律不降级；重派有界；已结清兄弟单元与旧记录不受影响。
+# ---------------------------------------------------------------------------
+
+_B40_LANE = "lane-62511115"
+_B40_BASE = "4ad52c92563da4e73c81bf75916bf26847f8d110"
+_B40_HEAD = "3d912dc47f42d690fc83d17edff51331d018ca15"
+_B40_PLAN = "9c53018c05db0f49b126021c793c549b71c8948a01b78c41983ee0574f0696a6"
+_B40_PATHS_SHA = "0f12f0de76220ad6fe0370b82bd76d071ce7cbafdba842f60ae8b61267e55e4c"
+_B40_DIFF_SHA = "611dc21ba4719eb65b242a9ca86fdb96854d107c26d2bfd4dd768a48961eac5b"
+_B40_FULL_SHA = "96bd53cf76654372f3ca3fa0bc1cc1e93edea376e3000a61e38d26c99a8eec91"
+# 真实 child subagent_8d1c942ec0af 的终态原文：full_diff_sha256 只有 63 个字符。
+_B40_REAL_ANSWER = (
+    '{"gate":"merge","verdict":"PASS","p0":0,"p1":0,"lane_id":"lane-62511115",'
+    '"base_sha":"4ad52c92563da4e73c81bf75916bf26847f8d110",'
+    '"head_sha":"3d912dc47f42d690fc83d17edff51331d018ca15",'
+    '"plan_id":"9c53018c05db0f49b126021c793c549b71c8948a01b78c41983ee0574f0696a6",'
+    '"batch_kind":"batch","batch_index":1,'
+    '"batch_paths_sha256":"0f12f0de76220ad6fe0370b82bd76d071ce7cbafdba842f60ae8b61267e55e4c",'
+    '"batch_diff_sha256":"611dc21ba4719eb65b242a9ca86fdb96854d107c26d2bfd4dd768a48961eac5b",'
+    '"full_diff_sha256":"96bd53cf76654372f3ca3fa0bc1c1e93edea376e3000a61e38d26c99a8eec91"}'
+)
+
+
+def _b40_identity():
+    return {
+        "plan_id": _B40_PLAN, "batch_kind": "batch", "batch_index": 1,
+        "batch_paths_sha256": _B40_PATHS_SHA, "batch_diff_sha256": _B40_DIFF_SHA,
+        "full_diff_sha256": _B40_FULL_SHA,
+    }
+
+
+def _b40_answer(**overrides):
+    payload = json.loads(_B40_REAL_ANSWER)
+    for key, value in overrides.items():
+        if value is None:
+            payload.pop(key, None)
+        else:
+            payload[key] = value
+    return json.dumps(payload)
+
+
+def _b40_row(state="revise_or_fail", child="subagent_8d1c942ec0af", **overrides):
+    row = {
+        "child_id": child, "lane_id": _B40_LANE, "base": _B40_BASE, "head": _B40_HEAD,
+        "branch": "fix/v12-c20-final-combo-20261205", "worktree": "/tmp/c20",
+        "parent": "owner-session", "model": "glm/glm-5.3-flash",
+        "diff_sha256": _B40_FULL_SHA, "expires_at": "2026-12-06T12:50:11",
+        "reused_from": "", "state": state, "receipt_ref": "", "detail": "",
+        "recorded_at": "2026-12-06T11:59:58",
+        "plan_id": _B40_PLAN, "plan_mode": "batch_pair_global", "batch_kind": "batch",
+        "batch_index": 1, "batch_paths_sha256": _B40_PATHS_SHA,
+        "batch_diff_sha256": _B40_DIFF_SHA, "full_diff_sha256": _B40_FULL_SHA,
+        "generation": 0,
+    }
+    row.update(overrides)
+    return row
+
+
+def _b40_classify(text):
+    from llm_loop.introspection.host_verify_issuer import _classify_review_answer
+
+    return _classify_review_answer(
+        text, lane_id=_B40_LANE, base=_B40_BASE, head=_B40_HEAD, **_b40_identity(),
+    )
+
+
+def _b40_break_unit_hash(runner, index):
+    """让指定单元的每个 child 都回显 63 字符 full_diff_sha256（可证明格式错误）。"""
+    original = runner.review_terminal_current
+
+    def terminal(child, parent):
+        out = original(child, parent)
+        if not isinstance(out, dict) or not out.get("final_answer"):
+            return out
+        task = str(runner.tasks.get(child, {}).get("task") or "")
+        if "batch_index=" not in task:
+            return out
+        unit_index = int(task.split("batch_index=", 1)[1].split("\n", 1)[0])
+        if unit_index != index:
+            return out
+        payload = json.loads(out["final_answer"])
+        payload["full_diff_sha256"] = str(payload.get("full_diff_sha256") or "")[:63]
+        return {**out, "final_answer": json.dumps(payload)}
+
+    runner.review_terminal_current = terminal
+
+
+def test_b40_real_63_char_hash_is_unsettled_and_never_issuable():
+    """真实 batch1：63 字符 hash 是可证明格式错误 → 未结清；签发仍逐字拒绝。"""
+    payload = json.loads(_B40_REAL_ANSWER)
+    assert len(_B40_FULL_SHA) == 64
+    assert len(payload["full_diff_sha256"]) == 63
+    assert _b40_classify(_B40_REAL_ANSWER) == "unsettled"
+    with pytest.raises(HostVerifyError, match="review_batch_identity_invalid"):
+        _parse_review(
+            _B40_REAL_ANSWER, lane_id=_B40_LANE, base=_B40_BASE, head=_B40_HEAD,
+            **_b40_identity(),
+        )
+
+
+def test_b40_legal_64_hex_wrong_hash_is_still_contradiction():
+    """合法但不同的完整身份（64 位 sha256）必须继续 fail-closed。"""
+    wrong = "a" * 64
+    text = _b40_answer(full_diff_sha256=wrong)
+    assert _b40_classify(text) == "contradiction"
+    with pytest.raises(HostVerifyError, match="review_batch_identity_invalid"):
+        _parse_review(
+            text, lane_id=_B40_LANE, base=_B40_BASE, head=_B40_HEAD, **_b40_identity(),
+        )
+
+
+def test_b40_cross_plan_and_cross_unit_impersonation_still_contradiction():
+    assert _b40_classify(_b40_answer(plan_id="b" * 64)) == "contradiction"
+    assert _b40_classify(_b40_answer(batch_index=2)) == "contradiction"
+    assert _b40_classify(_b40_answer(batch_kind="pair")) == "contradiction"
+    assert _b40_classify(_b40_answer(batch_paths_sha256="c" * 64)) == "contradiction"
+    assert _b40_classify(_b40_answer(head_sha="d" * 40)) == "contradiction"
+
+
+def test_b40_negative_conclusion_is_never_downgraded_by_format_error():
+    """格式错误不能洗掉真实负面结论：verdict/p0/p1/findings 一律继续阻断。"""
+    assert _b40_classify(_b40_answer(verdict="REVISE", p0=1)) == "verdict"
+    assert _b40_classify(_b40_answer(p0=1)) == "verdict"
+    assert _b40_classify(_b40_answer(p1=2)) == "verdict"
+    assert _b40_classify(_b40_answer(findings=[{"severity": "P1"}])) == "verdict"
+    # 结论字段类型非法：无法证明「无负面结论」，继续按矛盾阻断。
+    assert _b40_classify(_b40_answer(p0="0")) == "contradiction"
+    assert _b40_classify(_b40_answer(verdict=None)) == "contradiction"
+
+
+def test_b40_missing_identity_field_stays_unsettled():
+    assert _b40_classify(_b40_answer(full_diff_sha256=None)) == "unsettled"
+    assert _b40_classify(_b40_answer(batch_index=None)) == "unsettled"
+    assert _b40_classify(_b40_answer(batch_index="1")) == "unsettled"
+    assert _b40_classify(_b40_answer(gate=7)) == "unsettled"
+
+
+def test_b40_probe_never_records_blocking_obligation_for_format_error(
+    batched_host, monkeypatch,
+):
+    from llm_loop.introspection.host_verify_issuer import (
+        _OBLIGATION_REVISE_OR_FAIL,
+        _OBLIGATION_UNKNOWN,
+    )
+
+    authority, runner, _store, _lane_id, _repo, _audit = batched_host
+    monkeypatch.setattr(
+        runner, "review_terminal_current",
+        lambda *_a: {"review_isolated": True, "final_answer": _B40_REAL_ANSWER},
+    )
+    state = authority._probe_obligation(
+        "subagent_8d1c942ec0af", (_B40_LANE, _B40_BASE, _B40_HEAD),
+        "owner-session", _b40_identity(),
+    )
+    assert state != _OBLIGATION_REVISE_OR_FAIL
+    assert state == _OBLIGATION_UNKNOWN
+
+
+def test_b40_existing_revise_row_is_reclassified_append_only(batched_host, monkeypatch):
+    from llm_loop.introspection.host_verify_issuer import (
+        _FORMAT_ERROR_RECLASSIFY_DETAIL,
+        _OBLIGATION_REVISE_OR_FAIL,
+        _OBLIGATION_UNAVAILABLE,
+    )
+
+    authority, runner, _store, _lane_id, _repo, audit = batched_host
+    assert authority._append_obligation(_b40_row()) is True
+    ledger = audit / "review_obligations.jsonl"
+    before = ledger.read_text(encoding="utf-8").splitlines()
+    monkeypatch.setattr(
+        runner, "review_terminal_current",
+        lambda *_a: {"review_isolated": True, "final_answer": _B40_REAL_ANSWER},
+    )
+    assert authority._plan_blocked_by_verdict(_B40_PLAN, "owner-session") is False
+    after = ledger.read_text(encoding="utf-8").splitlines()
+    # append-only：旧错分行逐字保留，只追加一条新行。
+    assert after[: len(before)] == before
+    assert len(after) == len(before) + 1
+    newest = json.loads(after[-1])
+    assert newest["state"] == _OBLIGATION_UNAVAILABLE
+    assert newest["detail"] == _FORMAT_ERROR_RECLASSIFY_DETAIL
+    assert newest["reclassified_from"] == _OBLIGATION_REVISE_OR_FAIL
+    assert json.loads(before[-1])["state"] == _OBLIGATION_REVISE_OR_FAIL
+    # 幂等：同一 child 至多追加一次。
+    assert authority._plan_blocked_by_verdict(_B40_PLAN, "owner-session") is False
+    assert len(ledger.read_text(encoding="utf-8").splitlines()) == len(after)
+
+
+def test_b40_untrusted_or_absent_terminal_never_reclassifies(batched_host, monkeypatch):
+    authority, runner, _store, _lane_id, _repo, audit = batched_host
+    assert authority._append_obligation(_b40_row()) is True
+    ledger = audit / "review_obligations.jsonl"
+    before = ledger.read_text(encoding="utf-8").splitlines()
+    for terminal in (None, {"review_isolated": False, "final_answer": _B40_REAL_ANSWER}):
+        monkeypatch.setattr(runner, "review_terminal_current", lambda *_a, t=terminal: t)
+        assert authority._plan_blocked_by_verdict(_B40_PLAN, "owner-session") is True
+    assert ledger.read_text(encoding="utf-8").splitlines() == before
+
+
+def test_b40_real_negative_and_wrong_identity_rows_stay_blocked(batched_host, monkeypatch):
+    authority, runner, _store, _lane_id, _repo, audit = batched_host
+    assert authority._append_obligation(_b40_row()) is True
+    ledger = audit / "review_obligations.jsonl"
+    before = ledger.read_text(encoding="utf-8").splitlines()
+    answers = (
+        _b40_answer(full_diff_sha256="a" * 64),          # 合法但不同的身份
+        _b40_answer(plan_id="b" * 64),                  # 跨计划冒充
+        _b40_answer(verdict="REVISE", p0=1),            # 真实负面结论
+        _b40_answer(p1=1),                              # 真实 P1
+        "I refuse to answer.",                          # 不可解析
+    )
+    for answer in answers:
+        monkeypatch.setattr(
+            runner, "review_terminal_current",
+            lambda *_a, a=answer: {"review_isolated": True, "final_answer": a},
+        )
+        assert authority._plan_blocked_by_verdict(_B40_PLAN, "owner-session") is True
+    assert ledger.read_text(encoding="utf-8").splitlines() == before
+
+
+def test_b40_malformed_frozen_row_identity_stays_blocked(batched_host, monkeypatch):
+    """账本行自身的冻结身份格式非法 → 精确冻结绑定不成立，不得重分类。"""
+    authority, runner, _store, _lane_id, _repo, audit = batched_host
+    assert authority._append_obligation(_b40_row(full_diff_sha256=_B40_FULL_SHA[:63])) is True
+    ledger = audit / "review_obligations.jsonl"
+    before = ledger.read_text(encoding="utf-8").splitlines()
+    monkeypatch.setattr(
+        runner, "review_terminal_current",
+        lambda *_a: {"review_isolated": True, "final_answer": _B40_REAL_ANSWER},
+    )
+    assert authority._plan_blocked_by_verdict(_B40_PLAN, "owner-session") is True
+    assert ledger.read_text(encoding="utf-8").splitlines() == before
+
+
+def test_b40_format_error_redispatch_is_bounded_and_siblings_survive(batched_host):
+    """有界重派：超限即 fail-closed；兄弟单元 PASS 与既有记录原样保留。"""
+    from llm_loop.introspection.host_verify_issuer import (
+        _FORMAT_ERROR_RECLASSIFY_DETAIL,
+        _UNIT_FORMAT_ERROR_REDISPATCH_MAX,
+    )
+
+    authority, runner, _store, lane_id, _repo, audit = batched_host
+    authority.start_review(lane_id)
+    ledger = audit / "review_obligations.jsonl"
+    before = ledger.read_text(encoding="utf-8").splitlines()
+    _b40_break_unit_hash(runner, index=0)
+    codes = []
+    for _ in range(12):
+        try:
+            authority.start_review(lane_id)
+        except HostVerifyError as exc:
+            codes.append(str(exc))
+            break
+    assert codes == ["review_unit_format_error_redispatch_exhausted"]
+    after = ledger.read_text(encoding="utf-8").splitlines()
+    # append-only：既有行逐字保留。
+    assert after[: len(before)] == before
+    rows = [json.loads(line) for line in after if line.strip()]
+    # 格式错误绝不落成阻断义务。
+    assert not [r for r in rows if r.get("state") == "revise_or_fail"]
+    markers = [
+        r for r in rows
+        if r.get("detail") == _FORMAT_ERROR_RECLASSIFY_DETAIL
+        and r.get("batch_kind") == "batch" and r.get("batch_index") == 0
+    ]
+    # 上限按（plan_id, kind, index）分别计数：同索引的 pair 单元另有自己的有界额度。
+    assert len(markers) == _UNIT_FORMAT_ERROR_REDISPATCH_MAX
+    assert all(
+        sum(
+            1 for r in rows
+            if r.get("detail") == _FORMAT_ERROR_RECLASSIFY_DETAIL
+            and r.get("batch_kind") == kind and r.get("batch_index") == index
+        ) <= _UNIT_FORMAT_ERROR_REDISPATCH_MAX
+        for kind, index in {(r.get("batch_kind"), r.get("batch_index")) for r in rows}
+    )
+    # 兄弟单元的 PASS 不受重派影响。
+    passes = [r for r in rows if r.get("state") == "pass"]
+    assert passes
+    assert all(r.get("batch_index") != 0 for r in passes)
