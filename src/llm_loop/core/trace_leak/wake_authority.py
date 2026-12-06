@@ -77,6 +77,12 @@ def _scope(entry: dict[str, Any], *, bind_event: bool = True) -> str:
         pool = str(entry.get("wake_pool") or "")
         if pool:
             fields["wake_pool"] = pool
+    # V13 P0-5：持久任务绑定进入签名 scope——仅显式登记的条目受影响；存量无字段
+    # 条目的 scope 逐字节不变。绑定一旦登记即被签名固定，事后篡改必使 scope
+    # mismatch → invalid（fail closed），不存在「改绑定不破坏签名」的路径。
+    tid = str(entry.get("wake_task_id") or "")
+    if tid:
+        fields["wake_task_id"] = tid
     fields["subject_refs"] = entry.get("subject_refs") or []
     # Preserve the historical digest for ordinary timers. New event grants
     # bind both immutable event identifiers; mutable delivery state is not scope.
@@ -233,6 +239,10 @@ class WakeAuthorizationStore:
             isinstance(record, dict)
             and record.get("version") == 1
             and record.get("sid") == entry.get("sid")
+            # V13 P0-5：签发时固化的持久任务绑定必须与当前条目逐字一致。
+            # 存量 record/entry 均无该键（"" == ""）→ legacy 行为不变；
+            # 任何一侧被改写都会在此或 scope 校验失败（fail closed）。
+            and str(record.get("wake_task_id") or "") == str(entry.get("wake_task_id") or "")
             and record.get("scope") in {_scope(entry), _scope(entry, bind_event=False)}
             and hmac.compare_digest(str(record.get("signature") or ""), self._sign(record, key))
         )
@@ -298,6 +308,9 @@ class WakeAuthorizationStore:
                     else None
                 ),
                 "pool": pool,
+                # V13 P0-5：持久任务绑定随签发固化进签名 record（_sign 全量覆盖）；
+                # 恢复/复验路径经 _valid 与 scope 双通道核验该绑定。
+                "wake_task_id": str(entry.get("wake_task_id") or ""),
                 "fires_used": (
                     int((records.get(_pool_key(pool)) or {}).get("fires_used") or 0)
                     if pool

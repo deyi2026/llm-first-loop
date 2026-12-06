@@ -297,12 +297,15 @@ class ScheduleWakeDelivery:
 
         Task identity (V13 contract): the entry-side task binding must come
         from the persisted schedule entry, bound at creation time by the
-        registered creation path. ``ScheduleEntry`` carries no persisted task
-        column today, so every ON-gate evaluation currently fails closed with
+        registered creation path. ``ScheduleEntry.wake_task_id`` is that
+        persisted column: the ``schedule`` tool writes it only from the
+        runtime's real signed task context (never model parameters), the
+        wake-authority ledger fixes it into the signed record at issue time,
+        and ``_valid``/scope reject any later divergence. Entries without a
+        persisted binding (legacy rows) fail closed with
         ``wake_task_binding_missing``. The signed lease's own task id is
         never echoed back as proof, and arbitrary ad-hoc entry attributes are
-        not trusted signatures either — only the registered creation path may
-        produce the persisted binding (formally registered in a later batch).
+        not trusted signatures either.
         """
         if not _v13_wake_eligibility.V13_WAKE_ELIGIBILITY_ENABLED:
             return None
@@ -328,7 +331,7 @@ class ScheduleWakeDelivery:
             if claimed and os.path.realpath(claimed) in normalized_signed
             else "unknown"
         )
-        entry_task_id = str(getattr(entry, "task_id", "") or "")
+        entry_task_id = str(getattr(entry, "wake_task_id", "") or "")
         verdict = _v13_wake_eligibility.evaluate_wake_eligibility(
             _v13_wake_eligibility.WakeEligibilityRequest(
                 session_id=entry.session_id,
