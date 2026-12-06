@@ -116,6 +116,17 @@ def _ops_root(tmp_path: Path, name: str = "ops", *, data_dir: Path | None = None
 
 def _run_launch(monkeypatch, argv: list[str], *, workspace: Path, runtime_root: Path):
     """真实 launch.main；runpy 劫持记录"是否启动过 service"。"""
+    # 冷启动事实（实测）：真实新服务进程在 F3 闸前**不加载** ``llm_loop.core.scheduler``
+    # ——launch import + resolve_effective/check_identity/build_manifest/authorize/
+    # engine_target 全链路后 ``sys.modules`` 仍无该模块。pytest 进程内若已加载**真实**
+    # scheduler，其 import 时冻结根来自本进程 env（实测指向仓库 data），属测试污染而非
+    # 真实启动事实，此处移除以还原冷启动；测试显式注入的冻结事实桩（SimpleNamespace，
+    # 非 ModuleType）保留，供 materialized 分裂负例使用（不削弱门禁）。
+    import types as _types
+
+    loaded_scheduler = sys.modules.get("llm_loop.core.scheduler")
+    if isinstance(loaded_scheduler, _types.ModuleType):
+        monkeypatch.delitem(sys.modules, "llm_loop.core.scheduler", raising=False)
     started: list[str] = []
     monkeypatch.setattr(
         launch_mod.runpy, "run_module",

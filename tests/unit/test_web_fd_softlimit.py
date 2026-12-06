@@ -51,12 +51,23 @@ def test_web_fd_limit_failure_does_not_prevent_startup(monkeypatch: pytest.Monke
 
 
 def test_only_live_web_launch_adjusts_fd_limit(monkeypatch: pytest.MonkeyPatch, tmp_path):
+    # 冷启动事实（实测）：真实新服务进程在 F3 闸前不加载 llm_loop.core.scheduler；
+    # pytest 进程内若已加载真实模块，其 import 时冻结根来自本进程 env，会被
+    # materialized 视图判为写方分裂（测试污染，非真实启动事实）。显式冻结事实桩
+    # （非 ModuleType）保留，不削弱 materialized 分裂负例。
+    import types as _types
+
+    loaded = sys.modules.get("llm_loop.core.scheduler")
+    if isinstance(loaded, _types.ModuleType):
+        monkeypatch.delitem(sys.modules, "llm_loop.core.scheduler", raising=False)
     calls: list[str] = []
     ec = SimpleNamespace(
         values={}, runtime_root=tmp_path, config_file=None, ignored_shell_env=[],
         to_summary=lambda: {},
     )
-    report = SimpleNamespace(ok=True, data_dir=tmp_path)
+    # 授权根必须与 conftest isolated_data_dir 注入的 DATA_DIR/LFL_DATA_DIR 同一根，
+    # 否则 stub 授权根与真实写方视图分裂 → F3 误判拒启。
+    report = SimpleNamespace(ok=True, data_dir=tmp_path / "data")
     monkeypatch.setattr(launch, "resolve_effective", lambda *_args, **_kw: ec)
     monkeypatch.setattr(launch, "legacy_env_snapshot", lambda _ec: {})
     monkeypatch.setattr(launch, "check_identity", lambda **_kw: report)

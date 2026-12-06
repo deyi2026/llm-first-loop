@@ -53,6 +53,11 @@ def test_runtime_launch_keeps_manifest_and_real_settings_on_one_toml_snapshot(
                 "HISTORY_MAX_CHARS=222222",
                 "WEB_PORT=8992",
                 "LLM_API_KEY=dotenv-secret-placeholder",
+                # 权威数据根（既有 C4 写法）：本用例的授权根就是临时 runtime-data，
+                # 缺 LFL_DATA_DIR/DATA_DIR 时 resolver 只把 conftest 注入的 env 记为
+                # ignored、不投影，F3 写方视图与授权根分裂 → 误判拒启。
+                f"LFL_DATA_DIR={data_dir}",
+                f"DATA_DIR={data_dir}",
                 "",
             ]
         ),
@@ -68,6 +73,17 @@ def test_runtime_launch_keeps_manifest_and_real_settings_on_one_toml_snapshot(
     monkeypatch.setenv("LLM_API_KEY", "shell-secret-placeholder")
     monkeypatch.delenv("LFL_ALLOW_RUNTIME_OVERRIDE", raising=False)
     monkeypatch.delenv("PYTHONPATH", raising=False)
+
+    # 冷启动事实（实测）：真实新服务进程在 F3 闸前不加载 llm_loop.core.scheduler；
+    # pytest 进程内若已加载真实模块，其 import 时冻结根来自本进程 env（实测指向仓库
+    # data），会被 materialized 视图判为写方分裂（测试污染，非真实启动事实）。显式
+    # 冻结事实桩（非 ModuleType）保留，不削弱 materialized 分裂负例。
+    import sys as _sys
+    import types as _types
+
+    loaded = _sys.modules.get("llm_loop.core.scheduler")
+    if isinstance(loaded, _types.ModuleType):
+        monkeypatch.delitem(_sys.modules, "llm_loop.core.scheduler", raising=False)
 
     observed: dict[str, object] = {}
 

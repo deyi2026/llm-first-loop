@@ -42,6 +42,22 @@ _PROVIDERS = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _cold_start_scheduler(monkeypatch):
+    """还原真实新服务进程的冷启动事实：F3 闸前不加载 scheduler（实测）。
+
+    pytest 进程内若已加载**真实** ``llm_loop.core.scheduler``，其 import 时冻结根来自
+    本进程 env（实测指向仓库 data），会让 launch 端到端用例被 materialized 视图误判为
+    写方分裂；显式注入的冻结事实桩（非 ModuleType）保留，不削弱 materialized 负例。
+    """
+    import sys as _sys
+    import types as _types
+
+    loaded = _sys.modules.get("llm_loop.core.scheduler")
+    if isinstance(loaded, _types.ModuleType):
+        monkeypatch.delitem(_sys.modules, "llm_loop.core.scheduler", raising=False)
+
+
 def _mk(tmp_path: Path, env_lines: list[str]) -> Path:
     (tmp_path / ".env").write_text("\n".join(env_lines) + "\n", encoding="utf-8")
     (tmp_path / "pyproject.toml").write_text("[project]\nname='t'\n")
