@@ -433,6 +433,7 @@ class ScheduleTool:
         # 绝不接受模型参数自报；context 缺失或 Goal 不一致时保持空=legacy 行为
         # （wake gate 对缺绑定条目 fail closed，不放宽任何现行路径）。
         wake_task_id = ""
+        wake_lease_revision = 0
         if wake:
             try:
                 from llm_loop.tools.task_execution import current_task_execution
@@ -445,6 +446,7 @@ class ScheduleTool:
                 exec_task = str(getattr(execution, "task_id", "") or "")
                 if exec_goal and exec_task and exec_goal == wake_goal_id:
                     wake_task_id = exec_task
+                    wake_lease_revision = int(getattr(execution, "revision", 0) or 0)
 
         try:
             sid = self._get_store().add(
@@ -463,6 +465,7 @@ class ScheduleTool:
                 wake_workdir=str(current_workspace_root.get() or os.getcwd()),
                 wake_pool=pool_id,
                 wake_task_id=wake_task_id,
+                wake_lease_revision=wake_lease_revision,
             )
         except ValueError as exc:  # M4：闭集/授权约束在落盘前拒绝
             return ToolResult(

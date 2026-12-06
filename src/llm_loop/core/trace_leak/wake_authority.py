@@ -83,6 +83,9 @@ def _scope(entry: dict[str, Any], *, bind_event: bool = True) -> str:
     tid = str(entry.get("wake_task_id") or "")
     if tid:
         fields["wake_task_id"] = tid
+    rev = int(entry.get("wake_lease_revision") or 0)
+    if rev:
+        fields["wake_lease_revision"] = rev
     fields["subject_refs"] = entry.get("subject_refs") or []
     # Preserve the historical digest for ordinary timers. New event grants
     # bind both immutable event identifiers; mutable delivery state is not scope.
@@ -243,6 +246,8 @@ class WakeAuthorizationStore:
             # 存量 record/entry 均无该键（"" == ""）→ legacy 行为不变；
             # 任何一侧被改写都会在此或 scope 校验失败（fail closed）。
             and str(record.get("wake_task_id") or "") == str(entry.get("wake_task_id") or "")
+            and int(record.get("wake_lease_revision") or 0)
+            == int(entry.get("wake_lease_revision") or 0)
             and record.get("scope") in {_scope(entry), _scope(entry, bind_event=False)}
             and hmac.compare_digest(str(record.get("signature") or ""), self._sign(record, key))
         )
@@ -311,6 +316,7 @@ class WakeAuthorizationStore:
                 # V13 P0-5：持久任务绑定随签发固化进签名 record（_sign 全量覆盖）；
                 # 恢复/复验路径经 _valid 与 scope 双通道核验该绑定。
                 "wake_task_id": str(entry.get("wake_task_id") or ""),
+                "wake_lease_revision": int(entry.get("wake_lease_revision") or 0),
                 "fires_used": (
                     int((records.get(_pool_key(pool)) or {}).get("fires_used") or 0)
                     if pool

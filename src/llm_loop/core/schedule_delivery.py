@@ -346,6 +346,10 @@ class ScheduleWakeDelivery:
                 signed_worktrees=signed_projects,
                 lease_not_after=claims.expires_at,
                 workspace_kind=workspace_kind,
+                signed_lease_revision=int(claims.revision),
+                entry_revision=(
+                    int(getattr(entry, "wake_lease_revision", 0) or 0) or None
+                ),
             ),
             now=system_local_now(),
         )

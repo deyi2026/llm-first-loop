@@ -36,6 +36,8 @@ def _request(**overrides) -> WakeEligibilityRequest:
         lease_not_after=LEASE_NOT_AFTER,
         lease_revoked=False,
         workspace_kind="task_isolated",
+        signed_lease_revision=1,
+        entry_revision=1,
     )
     base.update(overrides)
     return WakeEligibilityRequest(**base)
@@ -119,6 +121,25 @@ def test_boundary_expiry_at_exact_not_after_rejected():
 def test_revoked_lease_rejected():
     verdict = evaluate_wake_eligibility(_request(lease_revoked=True), now=NOW)
     assert verdict.reason_code == "wake_lease_revoked"
+
+def test_revision_binding_missing_fails_closed():
+    # Legacy rows without a persisted revision can never ride a fresh lease.
+    verdict = evaluate_wake_eligibility(_request(entry_revision=None), now=NOW)
+    assert verdict.reason_code == "wake_revision_binding_missing"
+    verdict = evaluate_wake_eligibility(
+        _request(signed_lease_revision=None), now=NOW
+    )
+    assert verdict.reason_code == "wake_revision_binding_missing"
+
+def test_revision_binding_mismatch_rejected():
+    # A re-signed lease is a new authorization: an entry created under
+    # revision 1 must never be delivered by a revision-2 lease.
+    verdict = evaluate_wake_eligibility(_request(entry_revision=2), now=NOW)
+    assert verdict.reason_code == "wake_revision_binding_mismatch"
+    verdict = evaluate_wake_eligibility(
+        _request(signed_lease_revision=2), now=NOW
+    )
+    assert verdict.reason_code == "wake_revision_binding_mismatch"
 
 def test_classify_workspace_kind_is_total():
     assert classify_workspace_kind("service") == "service"

@@ -10,7 +10,8 @@ honoured for a Host-signed task Run. This is a V13 candidate module:
 
 Contract: a wake request may only be honoured when the exact signed lease
 still binds the same session, goal, task and a *task-isolated* workspace,
-the lease is unrevoked and unexpired at evaluation time. Service runtimes
+the lease revision matches the one persisted at entry creation, and the
+lease is unrevoked and unexpired at evaluation time. Service runtimes
 (web/feishu/... deployment roots) are a different workspace kind and are
 never eligible for task standing wakes under this contract.
 """
@@ -57,6 +58,8 @@ class WakeEligibilityRequest:
     lease_not_after: datetime | None = None
     lease_revoked: bool = False
     workspace_kind: str = "task_isolated"
+    signed_lease_revision: int | None = None
+    entry_revision: int | None = None
 
 
 @dataclass(frozen=True)
@@ -123,6 +126,14 @@ def evaluate_wake_eligibility(
         return _reject("wake_task_binding_missing")
     if request.signed_task_id != request.task_id:
         return _reject("wake_task_binding_mismatch")
+    # Lease revision binding: an entry created under revision N must never
+    # ride a different revision of the lease — a re-signed lease is a new
+    # authorization, not an extension of the old one. Legacy rows without a
+    # persisted revision fail closed (same precedent as the task binding).
+    if request.signed_lease_revision is None or request.entry_revision is None:
+        return _reject("wake_revision_binding_missing")
+    if request.signed_lease_revision != request.entry_revision:
+        return _reject("wake_revision_binding_mismatch")
     claimed = _canonical_worktree(request.worktree)
     if claimed is None:
         return _reject("wake_worktree_malformed")

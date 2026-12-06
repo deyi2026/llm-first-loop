@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -48,8 +49,10 @@ from llm_loop.core.task_capabilities import TaskLeaseClaims
 from llm_loop.tools.task_authority import TaskAuthorityError, verify_signed_task_lease
 from llm_loop.tools.v13_shadow_authorization import (
     MIN_PROTECTED_CATEGORIES,
+    AuthorizationRejectedError,
     DeliveryPreset,
     GoalAuthorization,
+    _require_root_live,
     preset_actions,
 )
 
@@ -428,3 +431,158 @@ def should_auto_continue_after_cas_change(
     if lane.get("version") == expected_version:
         return False
     return lane.get("head_sha") == expected_head_sha
+
+
+# --- renewal decision (verified claims only, fail-closed) ---------------------
+
+
+@dataclass(frozen=True)
+class RenewalDecision:
+    allowed: bool
+    reason_code: str | None = None
+    projected_expiry: float | None = None
+
+
+def decide_lease_renewal(
+    claims: TaskLeaseClaims | None,
+    root_authorization: GoalAuthorization,
+    *,
+    now: datetime,
+    requested_duration_s: int,
+) -> RenewalDecision:
+    """Decide a short-lease renewal from the *independently verified* claims.
+
+    Fail-closed order: verified claims must exist (a revoked, tampered or
+    otherwise failed verification yields ``None`` and can never be
+    renewed); the verified window must still be open at ``now`` — an
+    expired lease means a fresh Owner authorization is required, not a
+    self-extension; the root authorization must be live; and the
+    projected expiry is clamped to the root ``not_after`` so a renewal
+    can never outlive the Owner-approved window. This decides nothing by
+    itself: the actual successor lease still goes through the real Host
+    issuer path.
+    """
+    if claims is None:
+        return RenewalDecision(False, "authority_claims_missing")
+    now_ts = now.timestamp()
+    if now_ts >= claims.expires_at.timestamp():
+        return RenewalDecision(False, "authority_lease_expired")
+    try:
+        _require_root_live(root_authorization, now_ts)
+    except AuthorizationRejectedError as exc:
+        return RenewalDecision(False, exc.reason_code)
+    projected_expiry = min(
+        claims.expires_at.timestamp() + max(int(requested_duration_s), 0),
+        root_authorization.not_after,
+    )
+    if projected_expiry <= now_ts:
+        return RenewalDecision(False, "renewal_window_empty")
+    return RenewalDecision(True, "renewal_within_root_window", projected_expiry)
+
+
+# --- rework reactivation plan (verifying → active, formal steps only) ---------
+
+REWORK_REACTIVATION_SCHEMA = "lfl.rework-reactivation-plan/v1"
+
+REWORK_STEP_FORMAL_LANE_UPDATE = "formal_lane_update_verifying_to_active"
+REWORK_STEP_OWNER_REWORK_LEASE = "owner_lane_request_new_rework_lease"
+REWORK_STEP_NARROW_REREVIEW = "narrow_rereview_of_revise_unit"
+
+
+@dataclass(frozen=True)
+class ReworkReactivationPlan:
+    allowed: bool
+    reason_code: str | None
+    required_steps: tuple[str, ...]
+    schema: str = REWORK_REACTIVATION_SCHEMA
+
+
+def plan_rework_reactivation(
+    *,
+    lane_status: str,
+    revise_resolved: bool,
+    revise_evidence_digest: str | None,
+    worktree_clean: bool,
+    owner_session_id: str,
+    requested_by_session_id: str,
+) -> ReworkReactivationPlan:
+    """Plan (never perform) the verifying→active rework reactivation.
+
+    Fail-closed: only the lane's own owner session may request it; the
+    lane must actually be parked in ``verifying``; any REVISE evidence
+    must be explicitly resolved; and the worktree must be clean. The
+    plan lists the ordinary formal steps — a CAS-protected lane_update,
+    a fresh Owner-approved lane_request lease, and a narrow re-review
+    of the revise unit — it never mutates the ledger and never grants
+    write authority by itself.
+    """
+    def _reject(code: str) -> ReworkReactivationPlan:
+        return ReworkReactivationPlan(False, code, ())
+
+    if not owner_session_id or requested_by_session_id != owner_session_id:
+        return _reject("rework_owner_session_mismatch")
+    if lane_status != "verifying":
+        return _reject("rework_lane_not_verifying")
+    if revise_evidence_digest and not revise_resolved:
+        return _reject("rework_revise_pending")
+    if not worktree_clean:
+        return _reject("rework_worktree_dirty")
+    return ReworkReactivationPlan(
+        True,
+        "rework_reactivation_planned",
+        (
+            REWORK_STEP_FORMAL_LANE_UPDATE,
+            REWORK_STEP_OWNER_REWORK_LEASE,
+            REWORK_STEP_NARROW_REREVIEW,
+        ),
+    )
+
+
+# --- real workspace-owner eligibility (dev writes) ----------------------------
+
+
+@dataclass(frozen=True)
+class WorkspaceOwnerVerdict:
+    eligible: bool
+    reason_code: str | None = None
+
+
+def verify_workspace_owner_eligibility(
+    *,
+    lane: Mapping[str, Any],
+    claims: TaskLeaseClaims,
+    worktree_realpath: str,
+    now: datetime,
+) -> WorkspaceOwnerVerdict:
+    """Check the real workspace-owner eligibility for development writes.
+
+    Every input comes from an independently verified source: the ledger
+    lane row, the Host-verified claims, and the physical ``realpath`` of
+    the worktree (never a model-provided path). Fail-closed order: live
+    lease window, active lane, goal/session identity, worktree realpath
+    agreement, signed project resource carrying the write verb.
+    """
+    def _reject(code: str) -> WorkspaceOwnerVerdict:
+        return WorkspaceOwnerVerdict(False, code)
+
+    if now.timestamp() >= claims.expires_at.timestamp():
+        return _reject("workspace_owner_lease_expired")
+    if lane.get("status") != "active":
+        return _reject("workspace_owner_lane_not_active")
+    if lane.get("goal_id") != claims.goal_id:
+        return _reject("workspace_owner_goal_mismatch")
+    if lane.get("owner_session_id") != claims.owner_session_id:
+        return _reject("workspace_owner_session_mismatch")
+    lane_worktree = lane.get("worktree")
+    if (
+        not isinstance(lane_worktree, str)
+        or not lane_worktree
+        or os.path.realpath(lane_worktree) != worktree_realpath
+    ):
+        return _reject("workspace_owner_worktree_mismatch")
+    project = next((r for r in claims.resources if r.kind == "project"), None)
+    if project is None or project.identity != worktree_realpath:
+        return _reject("workspace_owner_not_signed")
+    if "write" not in project.verbs:
+        return _reject("workspace_owner_write_verb_missing")
+    return WorkspaceOwnerVerdict(True, "workspace_owner_verified")

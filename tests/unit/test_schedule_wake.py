@@ -700,6 +700,7 @@ def test_v13_gate_enabled_passes_with_matching_signed_lease(tmp_path, monkeypatc
     store, delivery, captured = _v13_delivery(tmp_path, resolver=lambda s: claims)
     entry = _v13_entry(store)
     entry.wake_task_id = "TASK-v13"  # persisted binding from the registered creation path
+    entry.wake_lease_revision = 1  # pinned at creation (matches claims.revision)
     store._set_wake_grant(entry.sid, object())
     result, grant, standing = delivery._admission_preflight(entry)
     assert result is None and grant is not None and standing is False
@@ -729,6 +730,7 @@ def test_v13_gate_defers_on_expired_lease(tmp_path, monkeypatch):
     store, delivery, captured = _v13_delivery(tmp_path, resolver=lambda s: claims)
     entry = _v13_entry(store)
     entry.wake_task_id = "TASK-v13"  # 持久绑定一致，隔离过期语义本身
+    entry.wake_lease_revision = 1  # pinned at creation (matches claims.revision)
     store._set_wake_grant(entry.sid, object())
     result, _, _ = delivery._admission_preflight(entry)
     assert result is WAKE_DEFERRED
@@ -843,10 +845,33 @@ def test_v13_gate_allows_reissued_lease_for_same_task(tmp_path, monkeypatch):
     store, delivery, captured = _v13_delivery(tmp_path, resolver=lambda s: reissued)
     entry = _v13_entry(store)
     entry.wake_task_id = claims.task_id
+    entry.wake_lease_revision = 1
     store._set_wake_grant(entry.sid, object())
     result, _, _ = delivery._admission_preflight(entry)
     assert result is None
     assert not any("v13_wake_rejected" in detail for _, _, detail in captured)
+
+
+def test_v13_gate_defers_on_revision_binding_mismatch(tmp_path, monkeypatch):
+    """同 task 但 revision 漂移的重签 lease 不得服务旧条目（fail closed）。"""
+    import dataclasses
+
+    import llm_loop.tools.v13_wake_eligibility as v13_we
+
+    claims, _ = _v13_claims(tmp_path)
+    bumped = dataclasses.replace(claims, lease_id="lease-v13-newgen", revision=2)
+    monkeypatch.setattr(v13_we, "V13_WAKE_ELIGIBILITY_ENABLED", True)
+    store, delivery, captured = _v13_delivery(tmp_path, resolver=lambda s: bumped)
+    entry = _v13_entry(store)
+    entry.wake_task_id = claims.task_id
+    entry.wake_lease_revision = 1  # entry pinned at revision 1
+    store._set_wake_grant(entry.sid, object())
+    result, _, _ = delivery._admission_preflight(entry)
+    assert result is WAKE_DEFERRED
+    assert any(
+        "v13_wake_rejected:wake_revision_binding_mismatch" in detail
+        for _, _, detail in captured
+    )
 
 
 def test_v13_reverify_rejects_lease_revoked_while_queueing(tmp_path, monkeypatch):
