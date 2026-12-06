@@ -209,3 +209,96 @@ def test_revoked_root_authorization_rejects_renewal(tmp_path):
     )
     assert decision.allowed is False
     assert decision.reason_code == "root_revoked"
+
+
+# --- V13 candidate renewal: real issuer → real runtime discovery ------------
+
+
+def test_candidate_renewal_full_chain_is_discoverable_by_runtime(tmp_path, monkeypatch):
+    """issue → renew → ``RootOwnedTaskAuthority.discover_for_session`` sees
+    exactly the successor; the revoked prior lease is skipped by the real
+    loader, and the successor verifies under the runtime verifier."""
+    import hashlib
+    import os
+    from datetime import datetime as _dt
+
+    from llm_loop.tools.task_authority import RootOwnedTaskAuthority
+
+    real_now = _dt.now(UTC)
+    root = tmp_path / "task-authority"
+    for rel in ("leases", "states", "bindings", "private"):
+        (root / rel).mkdir(parents=True)
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    key = ECC.generate(curve="Ed25519")
+    pem = key.public_key().export_key(format="PEM").encode()
+    monkeypatch.setattr(
+        RootOwnedTaskAuthority, "_trust", lambda self: (os.getuid(), pem)
+    )
+    monkeypatch.setattr(issuer, "_BASE", root)
+    monkeypatch.setattr(issuer, "_ISSUER_UID", os.getuid())
+
+    session = "owner-session-int"
+    prior = {
+        "schema": "lfl.task-capability-lease/v1",
+        "lease_id": "lease-integprior000000000000000000001",
+        "goal_id": "GOAL-20261206-5f9fcaa8",
+        "task_id": "TASK-5f9fcaa8-001",
+        "owner_session_id": session,
+        "agent_id": "lane-owner",
+        "lane_id": "lane-7c2cfa52",
+        "revision": 1,
+        "issued_at": (real_now - timedelta(hours=1)).isoformat(),
+        "expires_at": (real_now + timedelta(hours=2)).isoformat(),
+        "authority_epoch": 1,
+        "parent_lease_id": None,
+        "resources": [
+            {
+                "kind": "project",
+                "identity": str(worktree),
+                "verbs": ["read", "write", "create", "rename", "build", "git_commit"],
+            }
+        ],
+    }
+    lease_doc, state_doc, ident = issuer._v13_sign_lease_pair(prior, key, eddsa)
+    (root / "leases" / f"{ident}.json").write_bytes(lease_doc)
+    (root / "states" / f"{ident}.json").write_bytes(state_doc)
+    binding_dir = root / "bindings" / hashlib.sha256(session.encode()).hexdigest()
+    binding_dir.mkdir()
+    (binding_dir / f"{ident}.json").write_bytes(
+        issuer.canonical(
+            {
+                "schema": "lfl.task-session-binding/v1",
+                "owner_session_id": session,
+                "lease_id": ident,
+            }
+        )
+    )
+
+    authority = RootOwnedTaskAuthority(root)
+    claims_before = authority.discover_for_session(session)
+    assert claims_before.lease_id == ident
+    assert claims_before.revision == 1
+
+    result = issuer.renew_lease_v13_candidate(
+        lease_doc, state_doc, key, eddsa,
+        now=real_now, ttl_seconds=3600,
+    )
+    assert result["decision"] == "SIGNED"
+    assert result["idempotent"] is False
+
+    claims_after = authority.discover_for_session(session)
+    assert claims_after.lease_id == result["lease_id"]
+    assert claims_after.revision == 2
+    request = CapabilityRequest(
+        prior["goal_id"], prior["task_id"], session, prior["agent_id"],
+        prior["lane_id"], 2, "project", str(worktree), "write",
+    )
+    verdict = verify_signed_task_lease(
+        pem,
+        (root / "leases" / f"{result['lease_id']}.json").read_bytes(),
+        (root / "states" / f"{result['lease_id']}.json").read_bytes(),
+        request,
+        now=real_now + timedelta(minutes=6),
+    )
+    assert verdict.revision == 2

@@ -759,3 +759,290 @@ def test_recovery_plan_rejects_malformed_requests_and_unknown_states():
     assert _plan(healthy, _recovery_request())[
         "reason_code"
     ] == "recovery_prior_lease_state_unknown"
+
+
+# --- V13 candidate real issuance: renewal / recovery ------------------------
+
+
+def _v13_base(monkeypatch, tmp_path):
+    """Isolated issuer store layout; the store uid is the test user.
+
+    ``bindings/`` is created here because the installed-issuer contract
+    provides it (same assumption as ``_issue_approved``); only the
+    per-session subdirectory is issuer-created at publication time.
+    """
+    base = tmp_path / "task-authority"
+    for rel in ("leases", "states", "bindings", "private"):
+        (base / rel).mkdir(parents=True)
+    monkeypatch.setattr(issuer, "_BASE", base)
+    monkeypatch.setattr(issuer, "_ISSUER_UID", os.getuid())
+    return base
+
+
+def _v13_payload(worktree, **over):
+    base = {
+        "schema": "lfl.task-capability-lease/v1",
+        "lease_id": "lease-v13prior00000000000000000000001",
+        "goal_id": "GOAL-test",
+        "task_id": "TASK-test",
+        "owner_session_id": "owner-session",
+        "agent_id": "lane-owner",
+        "lane_id": "lane-12345678",
+        "revision": 1,
+        "issued_at": NOW.isoformat(),
+        "expires_at": (NOW + timedelta(hours=2)).isoformat(),
+        "authority_epoch": 3,
+        "parent_lease_id": None,
+        "resources": [
+            {
+                "kind": "project",
+                "identity": str(worktree),
+                "verbs": ["read", "write", "create", "rename", "build", "git_commit"],
+            }
+        ],
+    }
+    base.update(over)
+    return base
+
+
+def _v13_store(base, lease, key):
+    lease_doc, state_doc, ident = issuer._v13_sign_lease_pair(lease, key, eddsa)
+    (base / "leases" / f"{ident}.json").write_bytes(lease_doc)
+    (base / "states" / f"{ident}.json").write_bytes(state_doc)
+    return lease_doc, state_doc, ident
+
+
+def _v13_successor_payload(base, lease_id):
+    return json.loads((base / "leases" / f"{lease_id}.json").read_bytes())["payload"]
+
+
+def test_v13_renewal_successor_pins_scope_and_revokes_prior(monkeypatch, tmp_path):
+    base = _v13_base(monkeypatch, tmp_path)
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    key = ECC.generate(curve="Ed25519")
+    prior = _v13_payload(worktree)
+    lease_doc, state_doc, ident = _v13_store(base, prior, key)
+    result = issuer.renew_lease_v13_candidate(
+        lease_doc, state_doc, key, eddsa,
+        now=NOW + timedelta(minutes=5), ttl_seconds=3600,
+    )
+    assert result["decision"] == "SIGNED"
+    assert result["idempotent"] is False
+    assert result["renewed_from"] == prior["lease_id"]
+    successor = _v13_successor_payload(base, result["lease_id"])
+    for field in (
+        "goal_id", "task_id", "owner_session_id", "agent_id", "lane_id",
+        "authority_epoch", "parent_lease_id", "resources",
+    ):
+        assert successor[field] == prior[field]
+    assert successor["revision"] == prior["revision"] + 1
+    assert successor["lease_id"] != prior["lease_id"]
+    prior_state = json.loads((base / "states" / f"{prior['lease_id']}.json").read_bytes())["payload"]
+    assert prior_state["status"] == "revoked"
+    digest = hashlib.sha256(b"owner-session").hexdigest()
+    binding = json.loads((base / "bindings" / digest / f"{result['lease_id']}.json").read_bytes())
+    assert binding == {
+        "schema": "lfl.task-session-binding/v1",
+        "owner_session_id": "owner-session",
+        "lease_id": result["lease_id"],
+    }
+    request = CapabilityRequest(
+        prior["goal_id"], prior["task_id"], prior["owner_session_id"],
+        prior["agent_id"], prior["lane_id"], successor["revision"],
+        "project", str(worktree), "write",
+    )
+    pem = key.public_key().export_key(format="PEM").encode()
+    claims = verify_signed_task_lease(
+        pem,
+        (base / "leases" / f"{result['lease_id']}.json").read_bytes(),
+        (base / "states" / f"{result['lease_id']}.json").read_bytes(),
+        request,
+        now=NOW + timedelta(minutes=6),
+    )
+    assert claims.lease_id == result["lease_id"]
+    assert claims.revision == 2
+
+
+def test_v13_renewal_hold_matrix(monkeypatch, tmp_path):
+    base = _v13_base(monkeypatch, tmp_path)
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    key = ECC.generate(curve="Ed25519")
+    prior = _v13_payload(worktree)
+    lease_doc, state_doc, ident = _v13_store(base, prior, key)
+
+    def renew(now=NOW, ttl=3600, lease=lease_doc, state=state_doc):
+        return issuer.renew_lease_v13_candidate(lease, state, key, eddsa, now=now, ttl_seconds=ttl)
+
+    assert renew(ttl=0)["reason_code"] == "renewal_ttl_invalid"
+    assert renew(ttl=issuer._LANE_MAX_TTL + 1)["reason_code"] == "renewal_ttl_invalid"
+    assert renew(ttl=True)["reason_code"] == "renewal_ttl_invalid"
+    forged = json.loads(lease_doc)
+    forged["payload"]["goal_id"] = "GOAL-evil"
+    assert renew(lease=json.dumps(forged).encode())["reason_code"] == "v13_lease_signature_invalid"
+    assert renew(lease=b"{not json")["reason_code"] == "v13_lease_document_invalid"
+    other = dict(_v13_payload(worktree), lease_id="lease-v13other0000000000000000000001")
+    _, other_state, _ = issuer._v13_sign_lease_pair(other, key, eddsa)
+    assert renew(state=other_state)["reason_code"] == "renewal_state_document_invalid"
+    revoked_payload = dict(
+        json.loads(state_doc)["payload"],
+        status="revoked",
+    )
+    revoked_doc = json.loads(issuer._envelope(key, revoked_payload, b"lfl.task-lease-state.v1", eddsa))
+    assert renew(state=json.dumps(revoked_doc).encode())["reason_code"] == "renewal_lease_revoked"
+    expired = _v13_payload(worktree, expires_at=(NOW - timedelta(hours=1)).isoformat())
+    e_doc, e_state, _ = _v13_store(base, expired, key)
+    assert issuer.renew_lease_v13_candidate(
+        e_doc, e_state, key, eddsa, now=NOW, ttl_seconds=3600,
+    )["reason_code"] == "renewal_lease_expired"
+
+
+def test_v13_renewal_idempotent_completes_binding(monkeypatch, tmp_path):
+    base = _v13_base(monkeypatch, tmp_path)
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    key = ECC.generate(curve="Ed25519")
+    prior = _v13_payload(worktree)
+    lease_doc, state_doc, ident = _v13_store(base, prior, key)
+    # Interrupted-crash shape: the successor lease document already exists,
+    # but no binding was published and the prior state is still active.
+    successor_id = issuer._v13_successor_id("renewal", ident, 1)
+    successor = dict(prior, lease_id=successor_id, revision=2)
+    s_doc, s_state, _ = issuer._v13_sign_lease_pair(successor, key, eddsa)
+    (base / "leases" / f"{successor_id}.json").write_bytes(s_doc)
+    (base / "states" / f"{successor_id}.json").write_bytes(s_state)
+    result = issuer.renew_lease_v13_candidate(
+        lease_doc, state_doc, key, eddsa, now=NOW, ttl_seconds=3600,
+    )
+    assert result == {
+        "decision": "SIGNED",
+        "lease_id": successor_id,
+        "renewed_from": ident,
+        "idempotent": True,
+    }
+    digest = hashlib.sha256(b"owner-session").hexdigest()
+    assert (base / "bindings" / digest / f"{successor_id}.json").exists()
+
+
+def _v13_recovery_facts(worktree, lease_doc, state_doc, **over):
+    facts = {
+        "lane": _recovery_lane(worktree=str(worktree)),
+        "task": _recovery_task(),
+        "prior_lease_state": "expired",
+        "revise_evidence_digest": "a" * 64,
+        "prior_lease_document": lease_doc,
+        "prior_state_document": state_doc,
+    }
+    facts.update(over)
+    return facts
+
+
+def test_v13_recovery_rework_signs_verified_scope(monkeypatch, tmp_path):
+    base = _v13_base(monkeypatch, tmp_path)
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    key = ECC.generate(curve="Ed25519")
+    prior = _v13_payload(worktree, expires_at=(NOW - timedelta(minutes=1)).isoformat())
+    lease_doc, state_doc, ident = _v13_store(base, prior, key)
+    request = _recovery_request()
+    result = issuer.issue_v13_recovery(
+        _v13_recovery_facts(worktree, lease_doc, state_doc), request, key, eddsa, now=NOW,
+    )
+    assert result["decision"] == "SIGNED"
+    assert result["plan"]["recovery_kind"] == "REWORK_FROM_VERIFYING"
+    successor = _v13_successor_payload(base, result["lease_id"])
+    assert successor["task_id"] == "TASK-test"
+    assert successor["revision"] == 2
+    assert successor["resources"] == prior["resources"]
+    assert successor["authority_epoch"] == prior["authority_epoch"]
+    assert successor["parent_lease_id"] is None
+    digest = hashlib.sha256(b"owner-session").hexdigest()
+    assert (base / "bindings" / digest / f"{result['lease_id']}.json").exists()
+
+
+def test_v13_recovery_declared_state_must_match_reality(monkeypatch, tmp_path):
+    base = _v13_base(monkeypatch, tmp_path)
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    key = ECC.generate(curve="Ed25519")
+    request = _recovery_request()
+    # Declared expired but actually live: the verified documents disagree.
+    live = _v13_payload(worktree)
+    l_doc, s_doc, l_id = _v13_store(base, live, key)
+    lie = _v13_recovery_facts(worktree, l_doc, s_doc, prior_lease_state="expired")
+    assert issuer.issue_v13_recovery(lie, request, key, eddsa, now=NOW)[
+        "reason_code"
+    ] == "recovery_prior_lease_state_mismatch"
+    # Declared active never reaches signing (the pure plan holds first).
+    truth = _v13_recovery_facts(worktree, l_doc, s_doc, prior_lease_state="active")
+    assert issuer.issue_v13_recovery(truth, request, key, eddsa, now=NOW)[
+        "reason_code"
+    ] == "recovery_prior_lease_still_active"
+    # Declared revoked must match a truly revoked state document.
+    expired = _v13_payload(worktree, expires_at=(NOW - timedelta(hours=1)).isoformat())
+    e_doc, e_state, e_id = _v13_store(base, expired, key)
+    wrong = _v13_recovery_facts(worktree, e_doc, e_state, prior_lease_state="revoked")
+    assert issuer.issue_v13_recovery(wrong, request, key, eddsa, now=NOW)[
+        "reason_code"
+    ] == "recovery_prior_lease_state_mismatch"
+
+
+def test_v13_recovery_holds_on_ineligible_workspace_or_missing_documents(
+    monkeypatch, tmp_path
+):
+    base = _v13_base(monkeypatch, tmp_path)
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    key = ECC.generate(curve="Ed25519")
+    request = _recovery_request()
+    # Prior lease binds a different worktree than the registering lane.
+    prior = _v13_payload(other, expires_at=(NOW - timedelta(minutes=1)).isoformat())
+    lease_doc, state_doc, _ = _v13_store(base, prior, key)
+    facts = _v13_recovery_facts(worktree, lease_doc, state_doc)
+    assert issuer.issue_v13_recovery(facts, request, key, eddsa, now=NOW)[
+        "reason_code"
+    ] == "recovery_workspace_owner_ineligible"
+    # Verbs narrowed below the development set are ineligible too.
+    narrowed = _v13_payload(
+        worktree,
+        expires_at=(NOW - timedelta(minutes=1)).isoformat(),
+        resources=[{"kind": "project", "identity": str(worktree), "verbs": ["read"]}],
+    )
+    n_doc, n_state, _ = _v13_store(base, narrowed, key)
+    assert issuer.issue_v13_recovery(
+        _v13_recovery_facts(worktree, n_doc, n_state), request, key, eddsa, now=NOW,
+    )["reason_code"] == "recovery_workspace_owner_ineligible"
+    # Missing or forged prior documents are a HOLD, never a signing.
+    assert issuer.issue_v13_recovery(
+        _v13_recovery_facts(worktree, b"", state_doc), request, key, eddsa, now=NOW,
+    )["reason_code"] == "v13_lease_document_invalid"
+    # Pure-plan HOLDs pass through untouched.
+    plan_hold = _v13_recovery_facts(
+        worktree, lease_doc, state_doc, revise_evidence_digest="b" * 64,
+    )
+    assert issuer.issue_v13_recovery(plan_hold, request, key, eddsa, now=NOW)[
+        "reason_code"
+    ] == "recovery_evidence_mismatch"
+
+
+def test_v13_recovery_is_idempotent(monkeypatch, tmp_path):
+    base = _v13_base(monkeypatch, tmp_path)
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    key = ECC.generate(curve="Ed25519")
+    prior = _v13_payload(worktree, expires_at=(NOW - timedelta(minutes=1)).isoformat())
+    lease_doc, state_doc, ident = _v13_store(base, prior, key)
+    request = _recovery_request()
+    facts = _v13_recovery_facts(worktree, lease_doc, state_doc)
+    first = issuer.issue_v13_recovery(facts, request, key, eddsa, now=NOW)
+    assert first["decision"] == "SIGNED" and first["idempotent"] is False
+    second = issuer.issue_v13_recovery(facts, request, key, eddsa, now=NOW)
+    assert second == {
+        "decision": "SIGNED",
+        "lease_id": first["lease_id"],
+        "idempotent": True,
+        "plan": first["plan"],
+    }

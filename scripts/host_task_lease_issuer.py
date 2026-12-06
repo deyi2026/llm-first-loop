@@ -1176,3 +1176,333 @@ def v13_shadow_recovery_plan(facts, request, *, now):
             ),
         },
     }
+
+
+# ---------------------------------------------------------------------------
+# V13 candidate real issuance: renewal and recovery (REWORK/RESUME).
+#
+# Function-level API only. The installed production CLI (main) never routes
+# here: enabling these paths is a trusted-Host installation decision
+# (DESIGN-20261206-LFL-V13 §13.1). Signing keys are injected parameters —
+# a production caller passes the root-owned issuer key, tests pass ephemeral
+# keys — so this file alone never mints a production credential.
+#
+# Scope is always inherited verbatim from a cryptographically verified prior
+# lease: goal, task identity comes from the validated plan, session/agent/
+# lane/resources/authority-epoch are pinned, revision advances, and the
+# parent chain stays None because the runtime refuses unverified chains.
+#
+# Crash-safety ordering (every intermediate state is fail-closed):
+#   renewal: verify prior → persist successor (not yet discoverable) →
+#     revoke the prior state durably → publish the successor binding. A
+#     crash before the last step leaves either the still-prior lease or
+#     zero discoverable authority; a re-run converges idempotently via the
+#     deterministic successor id. Double authority is unreachable.
+#   recovery: pure plan gate → verify prior documents → pin scope →
+#     persist successor → publish binding. No live prior lease can be
+#     shadowed: the plan holds on prior == "active" and the fresh state is
+#     re-checked under the publication lock.
+# ---------------------------------------------------------------------------
+
+
+def _v13_sign_lease_pair(lease: dict[str, Any], key: Any, eddsa: Any) -> tuple[bytes, bytes, str]:
+    """Sign one lease payload into the fixed lease/state document pair."""
+    require(bool(_ID.fullmatch(lease.get("lease_id") or "")), "lease_id_invalid")
+    state = {
+        "schema": "lfl.task-lease-state/v1",
+        "lease_id": lease["lease_id"],
+        "lease_revision": lease["revision"],
+        "lease_sha256": hashlib.sha256(canonical(lease)).hexdigest(),
+        "authority_epoch": lease["authority_epoch"],
+        "status": "active",
+    }
+    return (
+        _envelope(key, lease, b"lfl.task-lease.v1", eddsa),
+        _envelope(key, state, b"lfl.task-lease-state.v1", eddsa),
+        lease["lease_id"],
+    )
+
+
+def _v13_verify_lease_document(document: bytes, key: Any, eddsa: Any) -> dict[str, Any]:
+    """Parse and cryptographically verify one lease envelope against key."""
+    try:
+        doc = json.loads(document)
+        payload = doc["payload"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise IssuerHoldError("v13_lease_document_invalid") from exc
+    require(
+        isinstance(payload, dict)
+        and payload.get("schema") == "lfl.task-capability-lease/v1"
+        and isinstance(payload.get("lease_id"), str)
+        and bool(_ID.fullmatch(payload["lease_id"])),
+        "v13_lease_document_invalid",
+    )
+    expected = json.loads(_envelope(key, payload, b"lfl.task-lease.v1", eddsa))
+    require(expected["signature"] == doc.get("signature"), "v13_lease_signature_invalid")
+    return payload
+
+
+def _v13_verify_state_document(document: bytes, key: Any, eddsa: Any) -> dict[str, Any]:
+    """Parse and cryptographically verify one lease-state envelope."""
+    try:
+        doc = json.loads(document)
+        payload = doc["payload"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise IssuerHoldError("v13_state_document_invalid") from exc
+    require(
+        isinstance(payload, dict)
+        and payload.get("schema") == "lfl.task-lease-state/v1"
+        and isinstance(payload.get("lease_id"), str)
+        and bool(_ID.fullmatch(payload["lease_id"])),
+        "v13_state_document_invalid",
+    )
+    expected = json.loads(_envelope(key, payload, b"lfl.task-lease-state.v1", eddsa))
+    require(expected["signature"] == doc.get("signature"), "v13_state_signature_invalid")
+    return payload
+
+
+def _v13_successor_id(kind: str, prior_lease_id: str, prior_revision: int) -> str:
+    """Deterministic successor id so identical requests are idempotent."""
+    material = canonical(
+        {"kind": kind, "prior_lease_id": prior_lease_id, "prior_revision": prior_revision}
+    )
+    return "lease-" + hashlib.sha256(material).hexdigest()[:32]
+
+
+def _v13_publish_binding(owner_session_id: str, lease_id: str) -> None:
+    """Publish the session binding that makes one lease discoverable.
+
+    The binding payload is fully determined by (session, lease id), so an
+    existing identical file from an interrupted prior call is equivalent
+    to a fresh write: re-publication is idempotent by construction.
+    """
+    digest = hashlib.sha256(owner_session_id.encode("utf-8")).hexdigest()
+    binding_dir = _BASE / "bindings" / digest
+    with contextlib.suppress(FileExistsError):
+        binding_dir.mkdir(mode=0o755)
+    _publish_binding_directory(binding_dir)
+    with contextlib.suppress(FileExistsError):
+        _create(
+            binding_dir / f"{lease_id}.json",
+            canonical(
+                {
+                    "schema": "lfl.task-session-binding/v1",
+                    "owner_session_id": owner_session_id,
+                    "lease_id": lease_id,
+                }
+            ),
+            0o644,
+        )
+
+
+def _v13_revoke_prior(prior: dict[str, Any], document: bytes, key: Any, eddsa: Any) -> None:
+    """Durably swap the prior lease state to revoked (irreversible)."""
+    revoked_doc, _revoked_id = revoked_state(document, key, eddsa)
+    state_path = _BASE / "states" / f"{prior['lease_id']}.json"
+    temporary = state_path.with_name(state_path.name + ".v13-renew-tmp")
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    try:
+        with os.fdopen(fd, "wb", closefd=False) as stream:
+            written = stream.write(revoked_doc)
+            require(written == len(revoked_doc), "issuer_write_incomplete")
+            stream.flush()
+            os.fsync(stream.fileno())
+    finally:
+        os.close(fd)
+    try:
+        _replace_state_durable(temporary, state_path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        raise
+
+
+def renew_lease_v13_candidate(
+    prior_lease_document: bytes,
+    prior_state_document: bytes,
+    key: Any,
+    eddsa: Any,
+    *,
+    now: datetime,
+    ttl_seconds: int,
+) -> dict[str, Any]:
+    """Renew one exact active lease: revoke-then-replace, identity pinned.
+
+    Candidate real issuance for the approved V13 §4.3 short-lease renewal.
+    Every identity and scope field of the verified prior lease is carried
+    over verbatim; only the revision advances and the window moves. An
+    expired prior lease never renews here (owner recovery path instead)
+    and a revoked one stays revoked (irreversible).
+    """
+    clock = now
+    require(clock.tzinfo is not None and clock.utcoffset() is not None, "approval_time_invalid")
+    clock = clock.astimezone(UTC)
+    if (
+        not isinstance(ttl_seconds, int)
+        or isinstance(ttl_seconds, bool)
+        or not 1 <= ttl_seconds <= _LANE_MAX_TTL
+    ):
+        return {"decision": "HOLD", "reason_code": "renewal_ttl_invalid"}
+    try:
+        prior = _v13_verify_lease_document(prior_lease_document, key, eddsa)
+        prior_state = _v13_verify_state_document(prior_state_document, key, eddsa)
+    except IssuerHoldError as exc:
+        return {"decision": "HOLD", "reason_code": str(exc)}
+    if prior_state.get("lease_id") != prior["lease_id"]:
+        return {"decision": "HOLD", "reason_code": "renewal_state_document_invalid"}
+    if prior_state.get("lease_sha256") != hashlib.sha256(canonical(prior)).hexdigest():
+        return {"decision": "HOLD", "reason_code": "renewal_state_document_invalid"}
+    successor_id = _v13_successor_id("renewal", prior["lease_id"], prior["revision"])
+    with _session_issue_lock(prior["owner_session_id"]):
+        if os.path.lexists(_BASE / "leases" / f"{successor_id}.json"):
+            # Idempotent completion of an interrupted call: finish the
+            # binding publication, report the already-signed successor.
+            _v13_publish_binding(prior["owner_session_id"], successor_id)
+            _audit("v13_renew_idempotent", successor_id)
+            return {
+                "decision": "SIGNED",
+                "lease_id": successor_id,
+                "renewed_from": prior["lease_id"],
+                "idempotent": True,
+            }
+        if prior_state.get("status") == "revoked":
+            return {"decision": "HOLD", "reason_code": "renewal_lease_revoked"}
+        if prior_state.get("status") != "active":
+            return {"decision": "HOLD", "reason_code": "renewal_state_invalid"}
+        if _utc(prior["expires_at"]) <= clock:
+            return {"decision": "HOLD", "reason_code": "renewal_lease_expired"}
+        fresh = json.loads(
+            _read_owned(_BASE / "states" / f"{prior['lease_id']}.json", mode_private=False)
+        )["payload"]
+        if fresh != prior_state:
+            raise IssuerHoldError("renewal_state_changed_under_lock")
+        successor = dict(prior)
+        successor["lease_id"] = successor_id
+        successor["revision"] = int(prior["revision"]) + 1
+        successor["issued_at"] = clock.isoformat()
+        successor["expires_at"] = (clock + timedelta(seconds=ttl_seconds)).isoformat()
+        lease_doc, state_doc, ident = _v13_sign_lease_pair(successor, key, eddsa)
+        require(ident == successor_id, "v13_successor_identity_invalid")
+        _create(_BASE / "leases" / f"{ident}.json", lease_doc, 0o644)
+        _create(_BASE / "states" / f"{ident}.json", state_doc, 0o644)
+        _audit("v13_renew_intent", ident, prior["lease_id"])
+        _v13_revoke_prior(prior, prior_lease_document, key, eddsa)
+        _v13_publish_binding(prior["owner_session_id"], ident)
+        _audit("v13_renew_published", ident, prior["lease_id"])
+        return {
+            "decision": "SIGNED",
+            "lease_id": ident,
+            "renewed_from": prior["lease_id"],
+            "idempotent": False,
+        }
+
+
+def issue_v13_recovery(
+    facts: dict[str, Any],
+    request: dict[str, Any],
+    key: Any,
+    eddsa: Any,
+    *,
+    now: datetime,
+) -> dict[str, Any]:
+    """Issue a real recovery (REWORK/RESUME) lease for a validated plan.
+
+    The pure plan ``v13_shadow_recovery_plan`` stays the single decision
+    point. This function adds what the plan deliberately does not inspect:
+    the exact prior lease/state documents are verified cryptographically,
+    the declared prior state must match reality, workspace owner
+    eligibility is re-checked against the registered lane worktree, scope
+    is pinned to the verified prior resources, and publication is atomic
+    under the per-session issuer lock.
+    """
+    plan = v13_shadow_recovery_plan(facts, request, now=now)
+    if plan.get("decision") != "PLAN_OK":
+        return plan
+    clock = now.astimezone(UTC)
+    try:
+        prior = _v13_verify_lease_document(facts.get("prior_lease_document"), key, eddsa)
+        prior_state = _v13_verify_state_document(facts.get("prior_state_document"), key, eddsa)
+    except IssuerHoldError as exc:
+        return {"decision": "HOLD", "reason_code": str(exc)}
+    if prior_state.get("lease_id") != prior["lease_id"]:
+        return {"decision": "HOLD", "reason_code": "recovery_prior_lease_mismatch"}
+    declared = facts.get("prior_lease_state")
+    if declared == "revoked":
+        actual_active = False
+        actual_matches = prior_state.get("status") == "revoked"
+    else:  # declared == "expired" (the plan only accepts these two)
+        actual_active = prior_state.get("status") == "active" and _utc(
+            prior["expires_at"]
+        ) > clock
+        actual_matches = _utc(prior["expires_at"]) <= clock
+    if not actual_matches:
+        return {"decision": "HOLD", "reason_code": "recovery_prior_lease_state_mismatch"}
+    if actual_active:
+        return {"decision": "HOLD", "reason_code": "recovery_prior_lease_still_active"}
+    lane = facts.get("lane") or {}
+    worktree = lane.get("worktree")
+    dev_verbs = {"read", "write", "create", "rename", "build", "git_commit"}
+    projects = [
+        resource
+        for resource in prior.get("resources") or ()
+        if isinstance(resource, dict) and resource.get("kind") == "project"
+    ]
+    if (
+        not isinstance(worktree, str)
+        or not worktree
+        or os.path.realpath(worktree) != worktree
+        or not any(
+            resource.get("identity") == worktree
+            and dev_verbs.issubset(set(resource.get("verbs") or ()))
+            for resource in projects
+        )
+    ):
+        return {"decision": "HOLD", "reason_code": "recovery_workspace_owner_ineligible"}
+    successor_id = _v13_successor_id("recovery", prior["lease_id"], prior["revision"])
+    with _session_issue_lock(request["owner_session_id"]):
+        if os.path.lexists(_BASE / "leases" / f"{successor_id}.json"):
+            _v13_publish_binding(request["owner_session_id"], successor_id)
+            _audit("v13_recovery_idempotent", successor_id)
+            return {
+                "decision": "SIGNED",
+                "lease_id": successor_id,
+                "idempotent": True,
+                "plan": plan["plan"],
+            }
+        fresh = json.loads(
+            _read_owned(_BASE / "states" / f"{prior['lease_id']}.json", mode_private=False)
+        )["payload"]
+        if (
+            fresh.get("status") == "active"
+            and _utc(prior["expires_at"]) > clock
+            and fresh.get("lease_sha256") == hashlib.sha256(canonical(prior)).hexdigest()
+        ):
+            raise IssuerHoldError("recovery_prior_lease_still_active")
+        successor = {
+            "schema": "lfl.task-capability-lease/v1",
+            "lease_id": successor_id,
+            "goal_id": plan["plan"]["goal_id"],
+            "task_id": plan["plan"]["task_id"],
+            "owner_session_id": request["owner_session_id"],
+            "agent_id": prior["agent_id"],
+            "lane_id": request["lane_id"],
+            "revision": int(prior["revision"]) + 1,
+            "issued_at": clock.isoformat(),
+            "expires_at": (
+                clock + timedelta(seconds=int(request["ttl_seconds"]))
+            ).isoformat(),
+            "authority_epoch": prior["authority_epoch"],
+            "parent_lease_id": None,
+            "resources": prior["resources"],
+        }
+        lease_doc, state_doc, ident = _v13_sign_lease_pair(successor, key, eddsa)
+        _create(_BASE / "leases" / f"{ident}.json", lease_doc, 0o644)
+        _create(_BASE / "states" / f"{ident}.json", state_doc, 0o644)
+        _v13_publish_binding(request["owner_session_id"], ident)
+        _audit("v13_recovery_published", ident)
+        return {
+            "decision": "SIGNED",
+            "lease_id": ident,
+            "idempotent": False,
+            "plan": plan["plan"],
+        }
