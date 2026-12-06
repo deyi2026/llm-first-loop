@@ -829,3 +829,64 @@ def test_v13_gate_rejects_same_goal_different_task(tmp_path, monkeypatch):
         "v13_wake_rejected:wake_task_binding_mismatch" in detail
         for _, _, detail in captured
     )
+
+
+def test_v13_gate_allows_reissued_lease_for_same_task(tmp_path, monkeypatch):
+    """同 (session, goal, task) 换发新 lease 不构成漂移——绑定不针对 lease_id。"""
+    import dataclasses
+
+    import llm_loop.tools.v13_wake_eligibility as v13_we
+
+    claims, _ = _v13_claims(tmp_path)
+    reissued = dataclasses.replace(claims, lease_id="lease-v13-reissued")
+    monkeypatch.setattr(v13_we, "V13_WAKE_ELIGIBILITY_ENABLED", True)
+    store, delivery, captured = _v13_delivery(tmp_path, resolver=lambda s: reissued)
+    entry = _v13_entry(store)
+    entry.task_id = claims.task_id
+    store._set_wake_grant(entry.sid, object())
+    result, _, _ = delivery._admission_preflight(entry)
+    assert result is None
+    assert not any("v13_wake_rejected" in detail for _, _, detail in captured)
+
+
+def test_v13_reverify_rejects_lease_revoked_while_queueing(tmp_path, monkeypatch):
+    """排队期间撤销：admission 边界复验 fail closed，不消费旧授权。"""
+    import llm_loop.tools.v13_wake_eligibility as v13_we
+
+    monkeypatch.setattr(v13_we, "V13_WAKE_ELIGIBILITY_ENABLED", True)
+    store, delivery, captured = _v13_delivery(tmp_path, resolver=lambda s: None)
+    entry = _v13_entry(store)
+    reason = delivery._v13_reverify_before_admission(entry, standing=False)
+    assert reason == "v13_signature_invalidated"
+    assert any("v13_signature_lease_missing" in d for _, _, d in captured)
+
+
+def test_v13_reverify_rejects_lease_expired_while_queueing(tmp_path, monkeypatch):
+    """排队期间过期：同一边界 fail closed。"""
+    import llm_loop.tools.v13_wake_eligibility as v13_we
+
+    expired, _ = _v13_claims(tmp_path, expires_hours=-1.0)
+    monkeypatch.setattr(v13_we, "V13_WAKE_ELIGIBILITY_ENABLED", True)
+    store, delivery, captured = _v13_delivery(tmp_path, resolver=lambda s: expired)
+    entry = _v13_entry(store)
+    reason = delivery._v13_reverify_before_admission(entry, standing=False)
+    assert reason == "v13_signature_invalidated"
+
+
+def test_v13_reverify_is_neutral_when_gate_disabled(tmp_path):
+    """OFF：复验恒 None，现行准入路径零变化。"""
+    store, delivery, _ = _v13_delivery(tmp_path, resolver=lambda s: None)
+    entry = _v13_entry(store)
+    assert delivery._v13_reverify_before_admission(entry, standing=False) is None
+
+
+def test_v13_gate_on_leaves_plain_reminders_untouched(tmp_path, monkeypatch):
+    """ON 只约束开发唤醒：普通非开发提醒（wake=False）不进 gate、照常通知。"""
+    import llm_loop.tools.v13_wake_eligibility as v13_we
+
+    monkeypatch.setattr(v13_we, "V13_WAKE_ELIGIBILITY_ENABLED", True)
+    e = ScheduleEntry(sid="sched-plain", message="m", trigger_at=0)
+    assert e.wake is False
+    SchedulerThread._notify_via_interop(e, data_dir=tmp_path)
+    (msg,) = _inbox_files(tmp_path)
+    assert msg["topic"] == "notify"
