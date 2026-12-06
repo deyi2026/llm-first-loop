@@ -103,7 +103,6 @@ def evaluate_wake_eligibility(
     if (
         not request.session_id
         or not request.goal_id
-        or not request.task_id
         or request.wake_kind not in WAKE_KINDS
     ):
         return _reject("wake_request_malformed")
@@ -115,8 +114,15 @@ def evaluate_wake_eligibility(
         return _reject("wake_owner_mismatch")
     if request.signed_goal_id != request.goal_id:
         return _reject("wake_goal_mismatch")
+    # Task identity must come from the persisted schedule entry (bound at
+    # creation time). Echoing the signed lease's own task id back as proof
+    # is self-attestation and proves nothing: a stale entry must not ride a
+    # fresh lease of the same goal, and a same-goal new task must not consume
+    # an old entry. Legacy rows without a persisted binding fail closed.
+    if not request.task_id:
+        return _reject("wake_task_binding_missing")
     if request.signed_task_id != request.task_id:
-        return _reject("wake_task_mismatch")
+        return _reject("wake_task_binding_mismatch")
     claimed = _canonical_worktree(request.worktree)
     if claimed is None:
         return _reject("wake_worktree_malformed")

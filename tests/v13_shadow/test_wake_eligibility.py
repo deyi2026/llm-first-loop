@@ -60,8 +60,9 @@ def test_symlink_equivalent_worktree_passes():
     assert verdict.eligible is True
 
 def test_malformed_request_rejected():
+    # 空持久 task 绑定不再是 malformed，而是独立的 fail-closed 缺口2 reason
     verdict = evaluate_wake_eligibility(_request(task_id=""), now=NOW)
-    assert verdict.reason_code == "wake_request_malformed"
+    assert verdict.reason_code == "wake_task_binding_missing"
     verdict = evaluate_wake_eligibility(_request(wake_kind="wake_pool"), now=NOW)
     assert verdict.reason_code == "wake_request_malformed"
 
@@ -93,7 +94,7 @@ def test_goal_mismatch_rejected():
 
 def test_task_mismatch_rejected():
     verdict = evaluate_wake_eligibility(_request(signed_task_id="TASK-other"), now=NOW)
-    assert verdict.reason_code == "wake_task_mismatch"
+    assert verdict.reason_code == "wake_task_binding_mismatch"
 
 def test_worktree_mismatch_rejected():
     verdict = evaluate_wake_eligibility(

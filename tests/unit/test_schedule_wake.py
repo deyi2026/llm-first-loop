@@ -692,12 +692,14 @@ def test_v13_gate_enabled_resolver_error_defers_fail_closed(tmp_path, monkeypatc
 
 
 def test_v13_gate_enabled_passes_with_matching_signed_lease(tmp_path, monkeypatch):
+    """合同修正后：entry 必须带持久 task 绑定（模拟已登记的创建路径产物）。"""
     import llm_loop.tools.v13_wake_eligibility as v13_we
 
     claims, _ = _v13_claims(tmp_path)
     monkeypatch.setattr(v13_we, "V13_WAKE_ELIGIBILITY_ENABLED", True)
     store, delivery, captured = _v13_delivery(tmp_path, resolver=lambda s: claims)
     entry = _v13_entry(store)
+    entry.task_id = "TASK-v13"  # persisted binding from the registered creation path
     store._set_wake_grant(entry.sid, object())
     result, grant, standing = delivery._admission_preflight(entry)
     assert result is None and grant is not None and standing is False
@@ -726,6 +728,7 @@ def test_v13_gate_defers_on_expired_lease(tmp_path, monkeypatch):
     monkeypatch.setattr(v13_we, "V13_WAKE_ELIGIBILITY_ENABLED", True)
     store, delivery, captured = _v13_delivery(tmp_path, resolver=lambda s: claims)
     entry = _v13_entry(store)
+    entry.task_id = "TASK-v13"  # 持久绑定一致，隔离过期语义本身
     store._set_wake_grant(entry.sid, object())
     result, _, _ = delivery._admission_preflight(entry)
     assert result is WAKE_DEFERRED
@@ -789,5 +792,40 @@ def test_v13_gate_defers_on_unsigned_workdir(tmp_path, monkeypatch):
     assert result is WAKE_DEFERRED
     assert any(
         "v13_wake_rejected:wake_workspace_not_task_isolated" in detail
+        for _, _, detail in captured
+    )
+
+
+def test_v13_gate_fails_closed_without_persisted_task_binding(tmp_path, monkeypatch):
+    """缺口2：缺持久 task 绑定的 entry fail closed，绝不用签名 lease 字段自证。"""
+    import llm_loop.tools.v13_wake_eligibility as v13_we
+
+    claims, _ = _v13_claims(tmp_path)
+    monkeypatch.setattr(v13_we, "V13_WAKE_ELIGIBILITY_ENABLED", True)
+    store, delivery, captured = _v13_delivery(tmp_path, resolver=lambda s: claims)
+    entry = _v13_entry(store)  # ScheduleEntry 今日无持久 task 列 → 无绑定
+    store._set_wake_grant(entry.sid, object())
+    result, _, _ = delivery._admission_preflight(entry)
+    assert result is WAKE_DEFERRED
+    assert any(
+        "v13_wake_rejected:wake_task_binding_missing" in detail
+        for _, _, detail in captured
+    )
+
+
+def test_v13_gate_rejects_same_goal_different_task(tmp_path, monkeypatch):
+    """缺口2：同 Goal 下新 Task 不能复用陈旧排程——持久 task 绑定必须一致。"""
+    import llm_loop.tools.v13_wake_eligibility as v13_we
+
+    claims, _ = _v13_claims(tmp_path)
+    monkeypatch.setattr(v13_we, "V13_WAKE_ELIGIBILITY_ENABLED", True)
+    store, delivery, captured = _v13_delivery(tmp_path, resolver=lambda s: claims)
+    entry = _v13_entry(store)
+    entry.task_id = "TASK-new"  # 同 Goal 新 Task 的持久绑定 ≠ 签名 TASK-v13
+    store._set_wake_grant(entry.sid, object())
+    result, _, _ = delivery._admission_preflight(entry)
+    assert result is WAKE_DEFERRED
+    assert any(
+        "v13_wake_rejected:wake_task_binding_mismatch" in detail
         for _, _, detail in captured
     )

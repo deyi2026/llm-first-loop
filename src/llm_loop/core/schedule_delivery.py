@@ -220,12 +220,29 @@ class ScheduleWakeDelivery:
         if not self.runner.enabled:
             return self._degrade(entry, "runner_disabled"), None, False
         standing = task_grant.is_standing(entry)
-        if (
+        r7_mismatch = (
             standing
             and entry.wake_workdir
             and self.workspace_root
             and os.path.realpath(entry.wake_workdir) != os.path.realpath(self.workspace_root)
-        ):
+        )
+        if r7_mismatch and _v13_wake_eligibility.V13_WAKE_ELIGIBILITY_ENABLED:
+            # V13 P0-5 (default OFF): when enabled, a standing wake whose
+            # persisted binding fully matches the signed lease (same session,
+            # goal, persisted task identity, lane worktree, unexpired,
+            # unrevoked) may be honoured by THIS process even though the
+            # runtime workspace differs — the precise R7 exemption for
+            # task-isolated worktrees. Any gate rejection keeps the legacy
+            # yield-to-capable-owner path below unchanged.
+            exemption = self._v13_wake_gate(entry, standing=True)
+            if exemption is None:
+                self.record_action(
+                    "schedule.wake", "v13_r7_precise_exemption",
+                    f"sid={entry.sid};wake_workdir={entry.wake_workdir}"
+                    f";runtime_workspace_root={self.workspace_root}",
+                )
+                r7_mismatch = False
+        if r7_mismatch:
             # R7：授权时钉死工作目录；换了目录就是另一份代价函数，本进程不得代跑。
             # 同区多进程时工作区会随启动参数漂移（CLI 以临时 goal worktree 启动），
             # 抢到 claim 的未必是能兑现该目录的进程；直接降级通知会把「谁抢到
@@ -275,7 +292,17 @@ class ScheduleWakeDelivery:
         it. Signed fields come only from the injected resolver (assembler
         wires ``RootOwnedTaskAuthority.discover_for_session``); they are never
         taken from the entry payload, environment or model parameters. The
-        legacy R7 workdir check above remains untouched and independent.
+        legacy R7 workdir check above remains independent; the only override
+        is the explicit precise-exemption branch above (ON only).
+
+        Task identity (V13 contract): the entry-side task binding must come
+        from the persisted schedule entry, bound at creation time by the
+        registered creation path. ``ScheduleEntry`` carries no persisted task
+        column today, so every ON-gate evaluation currently fails closed with
+        ``wake_task_binding_missing``. The signed lease's own task id is
+        never echoed back as proof, and arbitrary ad-hoc entry attributes are
+        not trusted signatures either — only the registered creation path may
+        produce the persisted binding (formally registered in a later batch).
         """
         if not _v13_wake_eligibility.V13_WAKE_ELIGIBILITY_ENABLED:
             return None
@@ -301,14 +328,12 @@ class ScheduleWakeDelivery:
             if claimed and os.path.realpath(claimed) in normalized_signed
             else "unknown"
         )
-        # The persisted entry carries no task identity today; the signed task
-        # binding is owned by the resolver's lease. Goal identity IS checked
-        # against the entry below, so a stale entry cannot ride a fresh lease.
+        entry_task_id = str(getattr(entry, "task_id", "") or "")
         verdict = _v13_wake_eligibility.evaluate_wake_eligibility(
             _v13_wake_eligibility.WakeEligibilityRequest(
                 session_id=entry.session_id,
                 goal_id=entry.goal_id,
-                task_id=claims.task_id,
+                task_id=entry_task_id,
                 worktree=claimed,
                 wake_kind="standing" if standing else "task_once",
                 signed_lease_present=True,
@@ -325,12 +350,35 @@ class ScheduleWakeDelivery:
             return self._defer(entry, f"v13_wake_rejected:{verdict.reason_code}")
         return None
 
+    def _v13_reverify_before_admission(
+        self, entry: ScheduleEntry, *, standing: bool,
+    ) -> str | None:
+        """Re-run the full V13 gate at the real run-admission boundary.
+
+        排队等待真实 run 槽位期间，签名可能被撤销、过期或目标漂移。admission
+        复验失败返回原因（调用方 fail closed，不消费授权）；OFF 时恒为 None，
+        现行行为不变。
+        """
+        if not _v13_wake_eligibility.V13_WAKE_ELIGIBILITY_ENABLED:
+            return None
+        return (
+            "v13_signature_invalidated"
+            if self._v13_wake_gate(entry, standing=standing) is not None
+            else None
+        )
+
     def __call__(self, entry: ScheduleEntry) -> object:
         short_circuit, grant, standing = self._admission_preflight(entry)
         if short_circuit is not None:
             return short_circuit
         target_session = entry.session_id
         if standing and task_grant.dispatch(entry) == task_grant.DISPATCH_NEW_SESSION:
+            if _v13_wake_eligibility.V13_WAKE_ELIGIBILITY_ENABLED:
+                # A signed task lease binds the owner session only. A spawned
+                # new session is a different principal and must not inherit
+                # the signed permission; fail closed without spawning and
+                # without consuming the standing grant.
+                return self._defer(entry, "v13_new_session_not_signed")
             target_session = self._spawn_session(entry)
             if not target_session:
                 return self._defer(entry, "new_session_unavailable")
@@ -350,6 +398,13 @@ class ScheduleWakeDelivery:
             # Re-check lifecycle after a queued worker actually acquires the run.
             if wake_goal_binding_state(entry, self.goal_binding_resolver) not in {"active", "unbound"}:
                 raise ValueError("wake Goal changed before admission")
+            reverify = self._v13_reverify_before_admission(entry, standing=standing)
+            if reverify:
+                # Signature revoked/expired or target drifted while queued:
+                # fail closed at the real admission boundary without
+                # consuming the grant (same non-consumption semantics as the
+                # Goal-change rejection above).
+                raise ValueError("wake signature invalidated before admission")
             self.store.note_wake_started(entry.sid, owner=entry.lease_owner)
             admitted.set()
             self.store.mark_triggered(entry.sid, owner=entry.lease_owner)
