@@ -22,6 +22,9 @@ from llm_loop.core.run_context import (
 from llm_loop.introspection.host_verify_issuer import (
     _BATCH_MAX_CONCURRENCY,
     _BATCHED_FROZEN_DIFF_LIMIT,
+    _GLOBAL_STREAM_CHARS,
+    _REVIEW_UNIT_ROUNDS_FALLBACK,
+    _REVIEW_UNIT_ROUNDS_MAX,
     HostVerifyAuthority,
     HostVerifyError,
     _batch_plan,
@@ -29,6 +32,7 @@ from llm_loop.introspection.host_verify_issuer import (
     _global_brief_text,
     _global_payload,
     _parse_review,
+    _reviewer_wire_budget,
     _split_frozen_sections,
 )
 from llm_loop.introspection.lane import LaneStore
@@ -2160,3 +2164,807 @@ def test_scale51_restart_redispatches_only_unfinished_unit(scale51_host):
     assert redispatched[0]["child_id"] != victim
     assert again["global_unit_state"] == "blocked_by_incomplete_units"
     assert runner.counter == before + 1
+
+
+# ---------------------------------------------------------------------------
+# B35：结构化执行失败 ≠ Reviewer 结论。真实 failed/no-verdict 必须 UNAVAILABLE
+# （可按代数重派），真实 REVISE / 身份矛盾 / 未知事实仍然 fail-closed。
+# ---------------------------------------------------------------------------
+
+
+class _FailedChildResult:
+    """runner 结构化终态：执行失败且带失败串（batch1 的真实形态）。"""
+
+    outcome = "failed"
+    final_answer = (
+        "[状态: failure] 子代理上下文预检: 模型输入接近实际窗口，但当前子代理没有"
+        "可调用的 search_archive 或持久 ArchiveStore；已保留完整会话，拒绝静默截断"
+    )
+
+
+def _structured_state(child, *, outcome="failed", result=None, local_active=False):
+    return (
+        True, "ok",
+        {
+            "child_id": child, "parent_id": "owner-session", "state": outcome,
+            "local_active": local_active, "result": result,
+        },
+    )
+
+
+def _identity_of(authority, lane_id):
+    lane = LaneStore(authority.audit_dir).get(lane_id)
+    return (lane_id, str(lane["base_main_sha"]), str(lane["head_sha"]))
+
+
+def test_structured_execution_failure_is_unavailable_not_revise_or_fail(
+    batched_host, monkeypatch,
+):
+    from llm_loop.introspection.host_verify_issuer import _OBLIGATION_UNAVAILABLE
+
+    authority, runner, _store, lane_id, *_ = batched_host
+    monkeypatch.setattr(
+        runner, "result_current",
+        lambda child, wait_seconds=0: _structured_state(
+            child, outcome="failed", result=_FailedChildResult(),
+        ),
+        raising=False,
+    )
+    monkeypatch.setattr(runner, "review_terminal_current", lambda *_a: None)
+    state = authority._probe_obligation(
+        "subagent-failed-unit", _identity_of(authority, lane_id), "owner-session", None,
+    )
+    assert state == _OBLIGATION_UNAVAILABLE
+
+
+def test_completed_child_with_unparsable_answer_still_blocks(batched_host, monkeypatch):
+    from llm_loop.introspection.host_verify_issuer import _OBLIGATION_REVISE_OR_FAIL
+
+    authority, runner, _store, lane_id, *_ = batched_host
+    monkeypatch.setattr(
+        runner, "result_current",
+        lambda child, wait_seconds=0: _structured_state(child, outcome="completed"),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        runner, "review_terminal_current",
+        lambda *_a: {"review_isolated": True, "final_answer": "I refuse to answer."},
+    )
+    state = authority._probe_obligation(
+        "subagent-prose-unit", _identity_of(authority, lane_id), "owner-session", None,
+    )
+    assert state == _OBLIGATION_REVISE_OR_FAIL
+
+
+def test_real_revise_verdict_still_blocks(batched_host, monkeypatch):
+    from llm_loop.introspection.host_verify_issuer import _OBLIGATION_REVISE_OR_FAIL
+
+    authority, runner, _store, lane_id, *_ = batched_host
+    lane_id_, base, head = _identity_of(authority, lane_id)
+    payload = {
+        "gate": "merge", "verdict": "REVISE", "p0": 1, "p1": 0,
+        "lane_id": lane_id_, "base_sha": base, "head_sha": head,
+        "findings": [_finding("P0")],
+    }
+    monkeypatch.setattr(
+        runner, "review_terminal_current",
+        lambda *_a: {"review_isolated": True, "final_answer": json.dumps(payload)},
+    )
+    state = authority._probe_obligation(
+        "subagent-revise-unit", (lane_id_, base, head), "owner-session", None,
+    )
+    assert state == _OBLIGATION_REVISE_OR_FAIL
+
+
+def test_identity_contradiction_still_blocks(batched_host, monkeypatch):
+    from llm_loop.introspection.host_verify_issuer import _OBLIGATION_REVISE_OR_FAIL
+
+    authority, runner, _store, lane_id, *_ = batched_host
+    lane_id_, base, head = _identity_of(authority, lane_id)
+    payload = {
+        "gate": "merge", "verdict": "PASS", "p0": 0, "p1": 0,
+        "lane_id": lane_id_, "base_sha": base, "head_sha": "c" * 40,
+    }
+    monkeypatch.setattr(
+        runner, "review_terminal_current",
+        lambda *_a: {"review_isolated": True, "final_answer": json.dumps(payload)},
+    )
+    state = authority._probe_obligation(
+        "subagent-contradiction-unit", (lane_id_, base, head), "owner-session", None,
+    )
+    assert state == _OBLIGATION_REVISE_OR_FAIL
+
+
+def _seed_wrong_revise_row(authority, lane_id, child="subagent-wrong-unit"):
+    """落一条「把结构化执行失败错记成 revise_or_fail」的既有账本行。"""
+    from llm_loop.introspection.host_verify_issuer import _OBLIGATION_REVISE_OR_FAIL
+
+    lane_id_, base, head = _identity_of(authority, lane_id)
+    row = {
+        "child_id": child, "lane_id": lane_id_, "base": base, "head": head,
+        "branch": "fix/host-verify-batched", "worktree": str(lane_id),
+        "parent": "owner-session", "model": "glm/glm-5.3-flash",
+        "diff_sha256": "0" * 64, "expires_at": "2026-12-06T00:00:00",
+        "reused_from": "", "state": _OBLIGATION_REVISE_OR_FAIL,
+        "receipt_ref": "", "detail": "",
+        "recorded_at": "2026-12-06T00:00:00",
+        "plan_id": "p" * 64, "plan_mode": "batched", "batch_kind": "batch",
+        "batch_index": 1, "batch_paths_sha256": "1" * 64,
+        "batch_diff_sha256": "2" * 64, "full_diff_sha256": "3" * 64,
+        "generation": 0,
+    }
+    assert authority._append_obligation(row) is True
+    return row
+
+
+def test_wrong_revise_row_is_reclassified_append_only_and_unblocks_plan(
+    batched_host, monkeypatch,
+):
+    from llm_loop.introspection.host_verify_issuer import (
+        _OBLIGATION_REVISE_OR_FAIL,
+        _OBLIGATION_UNAVAILABLE,
+    )
+
+    authority, runner, _store, lane_id, _repo, audit = batched_host
+    _seed_wrong_revise_row(authority, lane_id)
+    ledger = audit / "review_obligations.jsonl"
+    before_lines = ledger.read_text(encoding="utf-8").splitlines()
+    monkeypatch.setattr(
+        runner, "result_current",
+        lambda child, wait_seconds=0: _structured_state(
+            child, outcome="failed", result=_FailedChildResult(),
+        ),
+        raising=False,
+    )
+    blocked = authority._plan_blocked_by_verdict("p" * 64, "owner-session")
+    assert blocked is False
+    after_lines = ledger.read_text(encoding="utf-8").splitlines()
+    # append-only：旧错分行逐字保留，只追加一条新行。
+    assert after_lines[: len(before_lines)] == before_lines
+    assert len(after_lines) == len(before_lines) + 1
+    newest = json.loads(after_lines[-1])
+    assert newest["state"] == _OBLIGATION_UNAVAILABLE
+    assert newest["reclassified_from"] == _OBLIGATION_REVISE_OR_FAIL
+    assert newest["structured_outcome"] == "failed"
+    assert newest["child_id"] == "subagent-wrong-unit"
+
+
+def test_unknown_facts_never_downgrade_a_recorded_verdict(batched_host, monkeypatch):
+    authority, runner, _store, lane_id, _repo, audit = batched_host
+    _seed_wrong_revise_row(authority, lane_id)
+    ledger = audit / "review_obligations.jsonl"
+    before = ledger.read_text(encoding="utf-8").splitlines()
+    monkeypatch.setattr(
+        runner, "result_current",
+        lambda *_a, **_k: (False, "child handle 不存在", {}), raising=False,
+    )
+    assert authority._plan_blocked_by_verdict("p" * 64, "owner-session") is True
+    assert ledger.read_text(encoding="utf-8").splitlines() == before
+
+
+def test_reclassification_is_idempotent_and_never_spawns_a_reviewer(
+    batched_host, monkeypatch,
+):
+    authority, runner, _store, lane_id, _repo, audit = batched_host
+    _seed_wrong_revise_row(authority, lane_id)
+    ledger = audit / "review_obligations.jsonl"
+    monkeypatch.setattr(
+        runner, "result_current",
+        lambda child, wait_seconds=0: _structured_state(
+            child, outcome="failed", result=_FailedChildResult(),
+        ),
+        raising=False,
+    )
+    for _ in range(4):
+        assert authority._plan_blocked_by_verdict("p" * 64, "owner-session") is False
+    lines = ledger.read_text(encoding="utf-8").splitlines()
+    reclassified = [json.loads(x) for x in lines if "reclassified_from" in x]
+    assert len(reclassified) == 1
+    assert runner.counter == 0 and runner.tasks == {}
+
+
+def test_recovery_survives_restart_from_durable_ledger(batched_host, monkeypatch):
+    from llm_loop.introspection.host_verify_issuer import _OBLIGATION_UNAVAILABLE
+
+    authority, runner, escalation, lane_id, repo, audit = batched_host
+    _seed_wrong_revise_row(authority, lane_id)
+    monkeypatch.setattr(
+        runner, "result_current",
+        lambda child, wait_seconds=0: _structured_state(
+            child, outcome="failed", result=_FailedChildResult(),
+        ),
+        raising=False,
+    )
+    # 重启后的新 Host：进程内 _reviews 为空，只能凭持久账本 + runner 真实终态对账。
+    restarted = HostVerifyAuthority(
+        audit_dir=audit, repo_root=repo, runner=runner, escalation_store=escalation,
+        reviewer_models_raw="glm/glm-5.3-flash",
+    )
+    assert restarted._reviews == {}
+    state, _detail = restarted._independent_review_obligation(
+        _identity_of(authority, lane_id), "owner-session",
+    )
+    assert state == _OBLIGATION_UNAVAILABLE
+
+
+def test_recovered_unit_respawns_without_touching_sibling_pass_units(
+    batched_host, monkeypatch,
+):
+    """同 plan 已结清兄弟单元的 PASS 持久复用：只重派被复核恢复的那一个单元。"""
+    from llm_loop.introspection.host_verify_issuer import _OBLIGATION_REVISE_OR_FAIL
+
+    authority, runner, _store, lane_id, *_ = batched_host
+    out = _drive(authority, lane_id)
+    passed = {unit["child_id"] for unit in out["resumed_pass"]}
+    assert len(passed) >= 2
+    victim = sorted(passed)[0]
+    frozen = authority._reviews[victim]
+    # 模拟旧缺陷：把一个「结构化执行失败」的单元错记成 revise_or_fail。
+    authority._record_obligation(victim, frozen, state=_OBLIGATION_REVISE_OR_FAIL)
+    with authority._lock:
+        authority._obligation_states[victim] = _OBLIGATION_REVISE_OR_FAIL
+    original_terminal = runner.review_terminal_current
+    monkeypatch.setattr(
+        runner, "review_terminal_current",
+        lambda child, parent: None if child == victim else original_terminal(child, parent),
+    )
+    monkeypatch.setattr(
+        runner, "result_current",
+        lambda child, wait_seconds=0: (
+            _structured_state(child, outcome="failed", result=_FailedChildResult())
+            if child == victim else (False, "child handle 不存在", {})
+        ),
+        raising=False,
+    )
+    recovered = authority.start_review(lane_id)
+    assert {unit["child_id"] for unit in recovered["resumed_pass"]} == passed - {victim}
+    assert len(recovered["spawned"]) == 1
+    assert recovered["spawned"][0]["child_id"] not in passed
+    assert recovered["global_unit_state"] == "blocked_by_incomplete_units"
+
+
+def test_real_revise_is_never_downgraded_by_structured_failure(batched_host, monkeypatch):
+    """B37 RED→GREEN：结构化失败（truncated）不得把已存在的真实 REVISE 降级为可重派。"""
+    from llm_loop.introspection.host_verify_issuer import (
+        _OBLIGATION_REVISE_OR_FAIL,
+        _OBLIGATION_UNAVAILABLE,
+    )
+
+    authority, runner, _store, lane_id, *_ = batched_host
+    lane_id_, base, head = _identity_of(authority, lane_id)
+    payload = {
+        "gate": "merge", "verdict": "REVISE", "p0": 1, "p1": 0,
+        "lane_id": lane_id_, "base_sha": base, "head_sha": head,
+        "findings": [_finding("P0")],
+    }
+    monkeypatch.setattr(
+        runner, "result_current",
+        lambda child, wait_seconds=0: _structured_state(child, outcome="truncated"),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        runner, "review_terminal_current",
+        lambda *_a: {"review_isolated": True, "final_answer": json.dumps(payload)},
+    )
+    state = authority._probe_obligation(
+        "subagent-revise-truncated", (lane_id_, base, head), "owner-session", None,
+    )
+    assert state != _OBLIGATION_UNAVAILABLE
+    assert state == _OBLIGATION_REVISE_OR_FAIL
+
+
+def test_identity_contradiction_is_never_downgraded_by_structured_failure(
+    batched_host, monkeypatch,
+):
+    """B37：身份矛盾（head 不符）在结构化失败下仍永久阻断，不得降级。"""
+    from llm_loop.introspection.host_verify_issuer import (
+        _OBLIGATION_REVISE_OR_FAIL,
+        _OBLIGATION_UNAVAILABLE,
+    )
+
+    authority, runner, _store, lane_id, *_ = batched_host
+    lane_id_, base, head = _identity_of(authority, lane_id)
+    payload = {
+        "gate": "merge", "verdict": "PASS", "p0": 0, "p1": 0,
+        "lane_id": lane_id_, "base_sha": base, "head_sha": "c" * 40,
+    }
+    monkeypatch.setattr(
+        runner, "result_current",
+        lambda child, wait_seconds=0: _structured_state(child, outcome="failed"),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        runner, "review_terminal_current",
+        lambda *_a: {"review_isolated": True, "final_answer": json.dumps(payload)},
+    )
+    state = authority._probe_obligation(
+        "subagent-contradiction-failed", (lane_id_, base, head), "owner-session", None,
+    )
+    assert state != _OBLIGATION_UNAVAILABLE
+    assert state == _OBLIGATION_REVISE_OR_FAIL
+
+
+def test_untrusted_terminal_does_not_unlock_recovery(batched_host, monkeypatch):
+    """B37：终态记录非 review_isolated（不可信）时不得据此恢复，按未知 fail-closed。"""
+    from llm_loop.introspection.host_verify_issuer import (
+        _OBLIGATION_UNAVAILABLE,
+        _OBLIGATION_UNKNOWN,
+    )
+
+    authority, runner, _store, lane_id, *_ = batched_host
+    monkeypatch.setattr(
+        runner, "result_current",
+        lambda child, wait_seconds=0: _structured_state(child, outcome="failed"),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        runner, "review_terminal_current",
+        lambda *_a: {"review_isolated": False, "final_answer": "{}"},
+    )
+    state = authority._probe_obligation(
+        "subagent-untrusted-terminal", _identity_of(authority, lane_id),
+        "owner-session", None,
+    )
+    assert state != _OBLIGATION_UNAVAILABLE
+    assert state == _OBLIGATION_UNKNOWN
+
+
+def test_wrong_revise_row_with_real_verdict_is_not_reclassified(batched_host, monkeypatch):
+    """B37：既有 revise_or_fail 行若已有真实结论，append-only 复核不得改写、不得解锁计划。"""
+    authority, runner, _store, lane_id, _repo, audit = batched_host
+    row = _seed_wrong_revise_row(authority, lane_id)
+    ledger = audit / "review_obligations.jsonl"
+    before_lines = ledger.read_text(encoding="utf-8").splitlines()
+    payload = {
+        "gate": "merge", "verdict": "REVISE", "p0": 1, "p1": 0,
+        "lane_id": row["lane_id"], "base_sha": row["base"], "head_sha": row["head"],
+        "findings": [_finding("P0")],
+    }
+    monkeypatch.setattr(
+        runner, "result_current",
+        lambda child, wait_seconds=0: _structured_state(child, outcome="failed"),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        runner, "review_terminal_current",
+        lambda *_a: {"review_isolated": True, "final_answer": json.dumps(payload)},
+    )
+    assert authority._plan_blocked_by_verdict("p" * 64, "owner-session") is True
+    after_lines = ledger.read_text(encoding="utf-8").splitlines()
+    assert after_lines == before_lines
+
+
+# ---------------------------------------------------------------------------
+# B39：Host 门禁容量修复——Reviewer 实测 wire 预算派生 ceiling/轮次 + 全局契约分片。
+# 硬不变量：不截断任何材料或契约；静态上界（3600s × 100 chars/s）与 8 轮上界不放宽；
+# wire 事实测不到只退回静态上界 + 最保守轮次；新拒绝路径全部 fail-closed 且带精确
+# reason_code；全局每片都是必需单元（缺任一片即拒绝签发）。
+# ---------------------------------------------------------------------------
+
+
+class _ReadOnlyRegistry:
+    """只读工具面替身：schemas(lazy=True) 返回 runner 子代理同形的工具 schema。"""
+
+    def __init__(self, *, names=("read_file", "search_files"), result=None, raises=False):
+        self._names = tuple(names)
+        self._result = result
+        self._raises = raises
+        self.calls = 0
+
+    def schemas(self, lazy=False):
+        self.calls += 1
+        if lazy is not True:
+            raise AssertionError("wire probe must read the lazy tool surface")
+        if self._raises:
+            raise RuntimeError("tool surface unavailable")
+        if self._result is not None:
+            return self._result
+        return [
+            {"name": name, "description": "read-only tool",
+             "parameters": {"type": "object", "properties": {}}}
+            for name in self._names
+        ]
+
+
+class WireBatchedReviewRunner(BatchedReviewRunner):
+    """可测 wire 事实的 Reviewer 替身：live 输入预算 + 只读工具面。"""
+
+    def __init__(self, *, live_budget_chars=540_000, registry=None):
+        super().__init__()
+        self.live_budget_chars = live_budget_chars
+        self.registry = _ReadOnlyRegistry() if registry is None else registry
+
+    def child_input_budget_chars(self, model):
+        if self.live_budget_chars is None:
+            raise RuntimeError("live input budget unavailable")
+        return self.live_budget_chars
+
+
+def _wire_runner_for(shape):
+    """按 shape 构造「wire 事实不可测」的 runner；每一种都必须退回静态上界。"""
+    if shape == "no_getter":
+        return BatchedReviewRunner()
+    runner = WireBatchedReviewRunner(live_budget_chars=540_000)
+    if shape == "getter_raises":
+        runner.live_budget_chars = None
+    elif shape == "live_not_int":
+        runner.live_budget_chars = "540000"
+    elif shape == "live_bool":
+        runner.live_budget_chars = True
+    elif shape == "live_non_positive":
+        runner.live_budget_chars = 0
+    elif shape == "no_registry":
+        runner.registry = None
+    elif shape == "schemas_raises":
+        runner.registry = _ReadOnlyRegistry(raises=True)
+    elif shape == "schemas_not_list":
+        runner.registry = _ReadOnlyRegistry(result={"read_file": {}})
+    elif shape == "no_read_only_tools":
+        runner.registry = _ReadOnlyRegistry(names=("write_file", "shell"))
+    else:  # 参数表与实现必须一致
+        raise AssertionError(shape)
+    return runner
+
+
+@pytest.fixture
+def dense_shard_host(tmp_path):
+    """12 路径 × 1800 行（每行都是变更声明）：契约密度高 → 全局整合必须分片（>1 片）。"""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-b", "main")
+    git(repo, "config", "user.email", "test@example.org")
+    git(repo, "config", "user.name", "Test")
+    (repo / "seed.txt").write_text("seed\n", encoding="utf-8")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "base")
+    base = git(repo, "rev-parse", "HEAD")
+    git(repo, "update-ref", "refs/remotes/origin/main", base)
+    worktree = tmp_path / "lane"
+    git(repo, "worktree", "add", "-b", "fix/host-verify-dense", str(worktree))
+    names = [f"src/pkg/mod_{i:03d}.py" for i in range(12)]
+    for name in names:
+        path = worktree / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        rows = []
+        for i in range(1800):
+            if i % 2 == 0:
+                rows.append(f"def handler_{i}(arg):\n")
+            else:
+                rows.append(f"CONST_{i} = {i}\n")
+        path.write_text("".join(rows), encoding="utf-8")
+    git(worktree, "add", ".")
+    git(worktree, "commit", "-m", "dense")
+    head = git(worktree, "rev-parse", "HEAD")
+    audit = tmp_path / "data" / "audit"
+    lane_store = LaneStore(audit)
+    lane = lane_store.create(
+        branch="fix/host-verify-dense", worktree=str(worktree),
+        base_main_sha=base, goal_id="goal-test", paths=names,
+    )
+    lane_store.update(lane.lane_id, expected_version=1, status="verifying", head_sha=head)
+    escalation = EscalationStore(audit / "escalation_requests.json")
+    runner = BatchedReviewRunner()
+    authority = HostVerifyAuthority(
+        audit_dir=audit, repo_root=repo, runner=runner, escalation_store=escalation,
+        reviewer_models_raw="glm/glm-5.3-flash",
+    )
+    tok = current_session_id.set("owner-session")
+    try:
+        yield authority, runner, escalation, lane.lane_id, repo, audit
+    finally:
+        current_session_id.reset(tok)
+
+
+def _drive_to_global_pass(authority, lane_id, limit=24):
+    """逐轮 start 直到全部全局分片都已核验 PASS。"""
+    out = authority.start_review(lane_id)
+    for _ in range(limit):
+        if out["global_unit_state"] == "pass":
+            return out
+        out = authority.start_review(lane_id)
+    raise AssertionError("plan did not settle every global shard")
+
+
+def _task_kind(task):
+    """任务文本里的 batch_kind 行（逐行解析，避免命中提示词里的 batch_kind='global'）。"""
+    for line in str(task).splitlines():
+        if line.startswith("batch_kind="):
+            return line.split("=", 1)[1]
+    raise AssertionError("task carries no batch_kind line")
+
+
+def _global_tasks(runner):
+    return [
+        started["task"] for started in runner.tasks.values()
+        if _task_kind(started["task"]) == "global"
+    ]
+
+
+def test_b39_wire_budget_derives_ceiling_rounds_and_plan_identity(batched_host):
+    """(a) 正例：实测 wire 预算派生 ceiling/轮次；静态上界与 8 轮上界都不放宽。"""
+    authority, _runner, _, lane_id, *_ = batched_host
+    lane, names, diff, (static_id, _mode, static_ceiling, _units, _brief) = _plan_of(
+        authority, lane_id,
+    )
+    binding = _binding(lane)
+    runner = WireBatchedReviewRunner(live_budget_chars=540_000)
+    wb = _reviewer_wire_budget(runner, "glm/glm-5.3-flash")
+    assert wb is not None
+    assert (wb.live_budget_chars, wb.tool_count) == (540_000, 2)
+    assert wb.tool_schema_chars > 0 and wb.receipt_cap_chars > 0
+    assert wb.per_round_reserve == wb.tool_count * wb.receipt_cap_chars
+    plan_id, mode, ceiling, units, brief = _batch_plan(diff, names, binding, wire_budget=wb)
+    assert mode == "batch_pair_global"
+    assert 0 < ceiling <= static_ceiling <= _GLOBAL_STREAM_CHARS
+    assert 1 <= brief.unit_rounds <= _REVIEW_UNIT_ROUNDS_MAX
+    assert {u.kind for u in units} == {"batch", "pair"} and len(brief.shards) >= 1
+    assert all(len(u.material) <= ceiling for u in units)
+    assert review_coverage_complete(names, [u.paths for u in units if u.kind == "batch"])
+    # wire 事实进入计划身份：测不到与测得到、live 预算不同，都是不同计划。
+    assert plan_id != static_id
+    smaller = _reviewer_wire_budget(
+        WireBatchedReviewRunner(live_budget_chars=400_000), "glm/glm-5.3-flash",
+    )
+    other_id, _m, other_ceiling, _u, other_brief = _batch_plan(
+        diff, names, binding, wire_budget=smaller,
+    )
+    assert other_id != plan_id and 0 < other_ceiling <= ceiling
+    assert 1 <= other_brief.unit_rounds <= brief.unit_rounds
+
+
+def test_b39_wire_rounds_reach_every_spawned_unit(batched_host):
+    """(a) 派发接线：批/对单元用计划轮次，全局分片用整段文本可用的轮次。"""
+    authority, _runner, _, lane_id, *_ = batched_host
+    runner = WireBatchedReviewRunner(live_budget_chars=540_000)
+    authority.runner = runner
+    lane, names, diff, *_ = _plan_of(authority, lane_id)
+    wb = _reviewer_wire_budget(runner, "glm/glm-5.3-flash")
+    _pid, _mode, _ceiling, units, brief = _batch_plan(
+        diff, names, _binding(lane), wire_budget=wb,
+    )
+    out = _drive(authority, lane_id)
+    assert out["plan_units"] == len(units) + len(brief.shards)
+    assert out["global_unit_state"] == "spawned"
+    kinds = set()
+    for child, started in runner.tasks.items():
+        kind = _task_kind(started["task"])
+        kinds.add(kind)
+        rounds = started["max_rounds"]
+        assert 1 <= rounds <= _REVIEW_UNIT_ROUNDS_MAX
+        if kind == "global":
+            assert rounds == wb.rounds_for_text(text_chars=len(started["task"]))
+        else:
+            assert rounds == brief.unit_rounds
+        assert authority._reviews[child].plan_units == out["plan_units"]
+    assert kinds == {"batch", "pair", "global"}
+
+
+@pytest.mark.parametrize(("live", "reason"), [
+    (10_000, "review_batch_capacity_unsatisfiable"),
+    (200_000, "review_batch_path_oversized:src/a.py"),
+])
+def test_b39_too_small_live_budget_fails_closed_before_any_spawn(batched_host, live, reason):
+    """(b) 反例：live 预算过小 → 精确 reason_code，且绝不静默截断后派发任何单元。"""
+    authority, _runner, _, lane_id, *_ = batched_host
+    runner = WireBatchedReviewRunner(live_budget_chars=live)
+    authority.runner = runner
+    with pytest.raises(HostVerifyError) as exc:
+        authority.start_review(lane_id)
+    assert str(exc.value) == reason
+    assert runner.counter == 0 and runner.tasks == {}
+    assert not any(row.plan_id for row in authority._reviews.values())
+
+
+@pytest.mark.parametrize("shape", [
+    "no_getter", "getter_raises", "live_not_int", "live_bool", "live_non_positive",
+    "no_registry", "schemas_raises", "schemas_not_list", "no_read_only_tools",
+])
+def test_b39_unmeasurable_wire_falls_back_to_static_ceiling_and_min_rounds(batched_host, shape):
+    """(c) 反例：wire 事实测不到 → 静态 ceiling + 最保守轮次（绝不放宽）。"""
+    authority, _runner, _, lane_id, *_ = batched_host
+    lane, names, diff, (static_id, _mode, static_ceiling, _units, _brief) = _plan_of(
+        authority, lane_id,
+    )
+    runner = _wire_runner_for(shape)
+    wb = _reviewer_wire_budget(runner, "glm/glm-5.3-flash")
+    assert wb is None
+    plan_id, _mode, ceiling, units, brief = _batch_plan(
+        diff, names, _binding(lane), wire_budget=wb,
+    )
+    assert plan_id == static_id and ceiling == static_ceiling <= _GLOBAL_STREAM_CHARS
+    assert brief.unit_rounds == _REVIEW_UNIT_ROUNDS_FALLBACK == 1
+    assert review_coverage_complete(names, [u.paths for u in units if u.kind == "batch"])
+
+
+def test_b39_unmeasurable_runner_spawns_units_with_fallback_rounds(batched_host):
+    """(c) 派发接线：测不到 wire 事实时每个单元（含全局分片）都只用最保守轮次。"""
+    authority, runner, _, lane_id, *_ = batched_host
+    out = _drive(authority, lane_id)
+    assert out["global_unit_state"] == "spawned"
+    assert {started["max_rounds"] for started in runner.tasks.values()} == {
+        _REVIEW_UNIT_ROUNDS_FALLBACK,
+    }
+
+
+def test_b39_dense_contracts_split_into_exact_global_shards(dense_shard_host):
+    """(d) 正例：契约密度高 → 多分片；拼接逐字等于全量契约、路径无重叠全覆盖、每片 ≤ 流式上界。"""
+    authority, _runner, _, lane_id, *_ = dense_shard_host
+    lane, names, diff, (plan_id, _mode, ceiling, units, brief) = _plan_of(authority, lane_id)
+    assert len(brief.shards) > 1
+    assert "\n".join(brief.shard_contracts) == brief.contracts
+    assert [path for shard in brief.shards for path in shard] == names
+    assert review_coverage_complete(names, list(brief.shards))
+    assert len(brief.shard_contracts_sha256) == len(brief.shards)
+    evidence = [
+        {"kind": u.kind, "index": u.index, "child_id": f"c{i}",
+         "paths_sha256": u.paths_sha256, "material_sha256": u.material_sha256,
+         "answer_sha256": "0" * 64}
+        for i, u in enumerate(units)
+    ]
+    for index, shard_paths in enumerate(brief.shards):
+        contracts = brief.shard_contracts[index]
+        contracts_sha = brief.shard_contracts_sha256[index]
+        paths_sha = hashlib.sha256(
+            json.dumps(list(shard_paths), ensure_ascii=False).encode()
+        ).hexdigest()
+        payload = _global_payload(
+            paths_sha256=brief.paths_sha256, contracts_sha256=contracts_sha,
+            contracts_chars=len(contracts), evidence=evidence,
+            full_diff_sha256="a" * 64, shard_paths_sha256=paths_sha, shard_index=index,
+        )
+        text = _global_brief_text(
+            lane_id=str(lane["lane_id"]), base=str(lane["base_main_sha"]),
+            head=str(lane["head_sha"]), worktree="/", plan_id=plan_id, owner="",
+            models=("glm/glm-5.3-flash",), paths=brief.paths,
+            paths_sha256=brief.paths_sha256, contracts=contracts,
+            contracts_sha256=contracts_sha, evidence=evidence,
+            full_diff_sha256="a" * 64,
+            payload_sha256=hashlib.sha256(payload.encode()).hexdigest(),
+            total_units=len(units) + len(brief.shards),
+            shard_paths_sha256=paths_sha, shard_index=index,
+        )
+        assert len(text) <= _GLOBAL_STREAM_CHARS
+        assert f"batch_index={index}" in text
+        assert f"global_shard_paths_sha256={paths_sha}" in text
+    out = authority.start_review(lane_id)
+    assert out["plan_units"] == len(units) + len(brief.shards)
+    assert out["ceiling_chars"] == ceiling
+    assert out["global_unit_state"] == "blocked_by_incomplete_units"
+
+
+def test_b39_every_global_shard_is_dispatched_and_required_for_issuance(dense_shard_host):
+    """(d) 端到端：每片都独立派发且契约逐字不截断；全片 PASS 后才可签发整计划凭证。"""
+    authority, runner, store, lane_id, *_ = dense_shard_host
+    _lane, _names, _diff, (_pid, _mode, _ceiling, _units, brief) = _plan_of(
+        authority, lane_id,
+    )
+    out = _drive_to_global_pass(authority, lane_id)
+    children = out["global_unit_children"]
+    assert len(children) == len(brief.shards) > 1
+    assert out["global_unit_child_id"] == children[0]
+    assert len(set(children)) == len(children)
+    dispatched = {}
+    for child in children:
+        task = str(runner.tasks[child]["task"])
+        index = int(task.split("batch_index=", 1)[1].split("\n", 1)[0])
+        body = task.split("<interface_contracts>\n", 1)[1]
+        contracts = body[: body.rindex("\n</interface_contracts>")]
+        assert contracts == brief.shard_contracts[index]
+        assert len(task) <= _GLOBAL_STREAM_CHARS
+        dispatched[index] = child
+    assert sorted(dispatched) == list(range(len(brief.shards)))
+    rec = authority.request(lane_id=lane_id, child_id=out["child_id"], scope="merge")
+    approved, reason = human_decide(store, rec, authority)
+    assert reason == "" and approved["verify_receipt_id"]
+
+
+def test_b39_missing_one_global_shard_blocks_issuance(dense_shard_host):
+    """(d) 反例：缺任一全局分片 → review_global_unit_missing（每片都是必需单元）。"""
+    authority, _runner, _, lane_id, *_ = dense_shard_host
+    out = _drive_to_global_pass(authority, lane_id)
+    victim = out["global_unit_children"][-1]
+    del authority._reviews[victim]
+    authority._obligation_rows.pop(victim, None)
+    with pytest.raises(HostVerifyError, match="review_global_unit_missing"):
+        authority.request(lane_id=lane_id, child_id=out["child_id"], scope="merge")
+
+
+def test_b39_tampered_global_shard_binding_blocks_issuance(dense_shard_host):
+    """(d) 反例：任一分片绑定被改 → review_global_material_changed。"""
+    authority, _runner, _, lane_id, *_ = dense_shard_host
+    out = _drive_to_global_pass(authority, lane_id)
+    victim = out["global_unit_children"][1]
+    frozen = authority._reviews[victim]
+    authority._reviews[victim] = dataclasses.replace(frozen, batch_diff_sha256="0" * 64)
+    with pytest.raises(HostVerifyError, match="review_global_material_changed"):
+        authority.request(lane_id=lane_id, child_id=out["child_id"], scope="merge")
+
+
+def test_b39_single_path_contracts_over_budget_is_fail_closed(batched_host):
+    """(e) 反例：单路径契约超分片预算 → 精确拒绝，绝不截断契约。"""
+    authority, _, _, lane_id, *_ = batched_host
+    lane, *_ = _plan_of(authority, lane_id)
+    name = "src/pkg/mod_000.py"
+    body = "".join("+@\n" for _ in range(20_000))
+    diff = (
+        f"diff --git a/{name} b/{name}\n--- a/{name}\n+++ b/{name}\n"
+        f"@@ -0,0 +1,20000 @@\n{body}"
+    )
+    with pytest.raises(HostVerifyError) as exc:
+        _batch_plan(diff, [name], _binding(lane))
+    assert str(exc.value) == "review_global_contract_path_oversized"
+
+
+@pytest.mark.parametrize("loss", ["drop_contract_bytes", "drop_shard_path"])
+def test_b39_global_contracts_must_rejoin_exactly(dense_shard_host, monkeypatch, loss):
+    """(e) 反例：分片契约拼接不精确 / 分片路径覆盖不全 → review_global_contracts_not_exact。"""
+    import llm_loop.introspection.host_verify_issuer as hvi
+
+    authority, _runner, _, lane_id, *_ = dense_shard_host
+    lane, names, diff, *_ = _plan_of(authority, lane_id)
+    real = hvi._shard_global_contracts
+
+    def lossy(by_path, all_names, binding, unit_count):
+        shards, contracts = real(by_path, all_names, binding, unit_count)
+        if loss == "drop_contract_bytes":
+            return shards, tuple(text[:-1] for text in contracts)
+        return shards[:-1] + (shards[-1][:-1],), contracts[:-1] + (contracts[-1],)
+
+    monkeypatch.setattr(hvi, "_shard_global_contracts", lossy)
+    with pytest.raises(HostVerifyError) as exc:
+        _batch_plan(diff, names, _binding(lane))
+    assert str(exc.value) == "review_global_contracts_not_exact"
+
+
+def test_b39_global_shard_text_over_stream_bound_is_fail_closed(dense_shard_host, monkeypatch):
+    """(f) 反例：派发前整段全局文本超静态流式上界 → 精确拒绝，绝不截断后派发。"""
+    import llm_loop.introspection.host_verify_issuer as hvi
+
+    authority, runner, _, lane_id, *_ = dense_shard_host
+    real = hvi._global_brief_text
+
+    def padded(**kwargs):
+        text = real(**kwargs)
+        if kwargs.get("contracts"):
+            return text + "x" * (_GLOBAL_STREAM_CHARS - len(text) + 1)
+        return text
+
+    monkeypatch.setattr(hvi, "_global_brief_text", padded)
+    codes = []
+    for _ in range(24):
+        try:
+            authority.start_review(lane_id)
+        except HostVerifyError as exc:
+            codes.append(str(exc))
+            break
+    assert codes == ["review_global_brief_over_budget"]
+    assert _global_tasks(runner) == []
+
+
+def test_b39_global_shard_text_without_one_wire_round_is_fail_closed(dense_shard_host):
+    """(f) 反例：live 预算下整段全局文本连 1 轮都放不下 → 同一 reason_code，绝不派发。"""
+    authority, _runner, _, lane_id, *_ = dense_shard_host
+    runner = WireBatchedReviewRunner(live_budget_chars=200_000)
+    authority.runner = runner
+    codes = []
+    for _ in range(24):
+        try:
+            authority.start_review(lane_id)
+        except HostVerifyError as exc:
+            codes.append(str(exc))
+            break
+    assert codes == ["review_global_brief_over_budget"]
+    assert _global_tasks(runner) == []
+    assert runner.tasks  # 批/对单元照常推进：拒绝只发生在放不下的全局分片上
+
+
+def test_b39_wire_facts_change_between_start_and_issue_is_fail_closed(batched_host):
+    """签发前同式重算：wire 事实（live 预算）变化 → 计划身份变化 → review_plan_changed。"""
+    authority, _runner, _, lane_id, *_ = batched_host
+    runner = WireBatchedReviewRunner(live_budget_chars=540_000)
+    authority.runner = runner
+    out = _drive(authority, lane_id)
+    assert out["global_unit_state"] == "spawned"
+    runner.live_budget_chars = 400_000
+    with pytest.raises(HostVerifyError, match="review_plan_changed"):
+        authority.request(lane_id=lane_id, child_id=out["child_id"], scope="merge")

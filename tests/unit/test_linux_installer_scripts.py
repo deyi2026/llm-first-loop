@@ -1508,10 +1508,8 @@ def _fixture_handler(state: _FixtureState, assets: dict[str, Path]):
                     self.wfile.write(data[: size // 2])
                     self.wfile.flush()
                     self.close_connection = True
-                    try:
+                    with contextlib.suppress(OSError):
                         self.connection.close()
-                    except OSError:
-                        pass
                     return
                 if rng and state.wheel_mode != "no_range":
                     start = int(rng.split("=", 1)[1].split("-")[0])
