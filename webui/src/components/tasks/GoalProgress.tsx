@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { fetchRead } from "../../core/api";
 import { useGoalFocus } from "../../core/goalFocus";
 
@@ -12,6 +12,18 @@ interface PlanTask {id:string;title?:string;state:string;target_session?:string;
 interface GoalDetail extends GoalSummary { dispatch_plan?:PlanTask[]; plan_completion_receipt?:boolean; task_data_available: boolean; task_count?: number; done_count?: number; open_count?: number; ready_count?: number; tasks: GoalTask[]; tasks_truncated?: boolean; degraded: string[] }
 const labels: Record<string,string> = {active:"进行中",blocked:"阻塞",complete:"已完成",ready:"可执行",pending:"待执行",in_progress:"执行中",done:"已完成",waiting_cross_goal:"等待其他目标",blocked_upstream:"上游阻塞",unreachable:"不可达",verified:"验收证据已核验",waiting_dependencies:"等待前置任务",awaiting_dispatch:"等待后台调度",goal_active:"子目标进行中（不等于 Run 已启动）",goal_blocked:"子目标阻塞",goal_complete:"子目标已关闭，验收仍待核对",scope_unavailable:"会话不在当前范围",binding_conflict:"任务绑定冲突",queued:"已排队",run_ended_unverified:"Run 已结束，验收证据待补齐",dispatch_terminal_unverified:"派工已失败或取消，待处置",dispatch_hold:"派工阻塞",followup_sent:"验收跟进已送达（等待 owner 核对证据）",followup_in_flight:"验收跟进待投递（尚未送达 owner）",followup_retry_due:"跟进失败（等待下一次有界巡查）",followup_hold:"验收跟进暂停（待核对原因）",waiting_batch:"等待本轮调度批次"};
 const label = (s: string) => labels[s] ?? s;
+// V12-D2-30①：重新对齐的有界参数（时间窗 + 次数上界）——不轮询、不无限滚动、不抢用户滚动焦点。
+const FOCUS_REALIGN_WINDOW_MS = 4000;
+const FOCUS_REALIGN_MAX = 5;
+function scrollableAncestor(el: HTMLElement|null): HTMLElement|null {
+  let p = el?.parentElement ?? null;
+  while (p) {
+    const oy = typeof getComputedStyle === "function" ? getComputedStyle(p).overflowY : "";
+    if (oy === "auto" || oy === "scroll" || oy === "overlay") return p;
+    p = p.parentElement;
+  }
+  return null;
+}
 export function GoalProgress({openSession, knownSessionIds, canAssist, onAssist, refreshKey}: {openSession: (id:string)=>void; knownSessionIds: ReadonlySet<string>; canAssist:(id:string)=>boolean; onAssist:(id:string,label:string)=>void; refreshKey?:object|null}) {
   const [status,setStatus] = useState("active");
   const [offset,setOffset] = useState(0);
@@ -22,7 +34,51 @@ export function GoalProgress({openSession, knownSessionIds, canAssist, onAssist,
   const [error,setError] = useState("");
   const [detailError,setDetailError] = useState("");
   // V12-D2-04（UI-01）：接续行「在任务中心打开目标详情」→ 本组件按 id 读取权威详情。
-  useGoalFocus((goalId)=>{setDetail(null);setSelected(goalId);});
+  const focusedRowRef = useRef<HTMLDivElement|null>(null);
+  // V12-D2-30①：跳转聚焦后的对齐会话——首次无条件滚动；其后只在上方内容异步增长（DOM 变更）
+  // 且用户尚未滚动时重新对齐，受时间窗与次数上界约束；不轮询、不无限 setTimeout、不抢用户滚动焦点。
+  const focusAlign = useRef<{pending:boolean;startedAt:number;realigns:number;userScrolled:boolean;stop:(()=>void)|null}>({pending:false,startedAt:0,realigns:0,userScrolled:false,stop:null});
+  useGoalFocus((goalId)=>{
+    setDetail(null);setSelected(goalId);
+    focusAlign.current.stop?.();
+    focusAlign.current={pending:true,startedAt:Date.now(),realigns:0,userScrolled:false,stop:null};
+  });
+  // V12-D2-27（详情定位）+ V12-D2-30①（异步增长后重新对齐）：任务中心主体是滚动容器
+  // （conversation.css .v2-evo-body overflow-y:auto / .v2-lane-board-scroll overflow:auto）。
+  // 手动点行不滚动（用户已在可见区）；行未渲染时等下一次渲染再试。
+  useEffect(()=>{
+    const st=focusAlign.current;
+    if(!st.pending||st.stop)return;
+    const el=focusedRowRef.current;
+    if(!el||typeof el.scrollIntoView!=="function")return;
+    el.scrollIntoView({block:"start",inline:"nearest"});
+    const finish=()=>{st.pending=false;st.stop?.();st.stop=null;};
+    const onUserScroll=()=>{st.userScrolled=true;finish();};
+    const realign=()=>{
+      if(!st.pending||st.userScrolled)return;
+      if(Date.now()-st.startedAt>FOCUS_REALIGN_WINDOW_MS||st.realigns>=FOCUS_REALIGN_MAX){finish();return;}
+      const row=focusedRowRef.current;
+      if(!row||typeof row.scrollIntoView!=="function")return;
+      st.realigns+=1;
+      row.scrollIntoView({block:"start",inline:"nearest"});
+    };
+    const root=scrollableAncestor(el)??document.body;
+    const observer=typeof MutationObserver==="function"?new MutationObserver(()=>realign()):null;
+    observer?.observe(root,{childList:true,subtree:true,attributes:true,characterData:true});
+    window.addEventListener("wheel",onUserScroll,{passive:true});
+    window.addEventListener("touchmove",onUserScroll,{passive:true});
+    window.addEventListener("keydown",onUserScroll,{passive:true});
+    window.addEventListener("pointerdown",onUserScroll,{passive:true});
+    st.stop=()=>{
+      observer?.disconnect();
+      window.removeEventListener("wheel",onUserScroll);
+      window.removeEventListener("touchmove",onUserScroll);
+      window.removeEventListener("keydown",onUserScroll);
+      window.removeEventListener("pointerdown",onUserScroll);
+    };
+  });
+  // 卸载（含 StrictMode 重挂）只拆监听/observer，保留 pending：重挂后仍能完成对齐。
+  useEffect(()=>()=>{focusAlign.current.stop?.();focusAlign.current.stop=null;},[]);
   // 聚焦目标不在当前列表页时补一行：不伪造列表事实，只按 id 读详情并如实标注。
   const focusedRow: GoalSummary[] | null = selected && page && !page.goals.some((g)=>g.goal_id===selected)
     ? [{ goal_id: selected, objective: "", status: "", owner_session_id: "", blocked_reason: "不在当前列表页；按 id 经鉴权详情入口读取" }]
@@ -56,7 +112,7 @@ export function GoalProgress({openSession, knownSessionIds, canAssist, onAssist,
     {error?<p role="alert">{error}</p>:!page?<p role="status">读取目标中…</p>:<>
       <p>当前工作区可见 {page.visible_count} 个目标{page.window_truncated?" · 历史窗口已截断":""}</p>
       {page.goals.length===0?<p>当前快照没有匹配目标</p>:null}
-      {(focusedRow?[...page.goals,...focusedRow]:page.goals).map(g=><div key={g.goal_id} className="v2-task-row" data-testid="goal-row" style={{flexWrap:"wrap"}}>
+      {(focusedRow?[...page.goals,...focusedRow]:page.goals).map(g=><div key={g.goal_id} ref={g.goal_id===selected?focusedRowRef:undefined} className="v2-task-row" data-testid="goal-row" style={{flexWrap:"wrap"}}>
         <div className="v2-task-main"><button type="button" className="v2-btn ghost" style={{minHeight:44,whiteSpace:"normal",textAlign:"left"}} aria-expanded={selected===g.goal_id} onClick={()=>{setDetail(null);setSelected(selected===g.goal_id?null:g.goal_id);}}>{g.objective||g.goal_id}</button><span className="v2-task-meta">{g.goal_id} · {label(g.status)}</span><span className="v2-task-meta">最后更新：{g.updated_at||"未提供"}</span>{g.blocked_reason?<span className="v2-task-blocked">{g.blocked_reason}</span>:null}</div>
         {g.aggregate_plan?<span className="v2-task-meta">自主协作计划</span>:<button type="button" className="v2-btn ghost" style={{minHeight:44}} disabled={!knownSessionIds.has(g.owner_session_id)} onClick={()=>openSession(g.owner_session_id)}>打开会话</button>}
         {!g.aggregate_plan&&canAssist(g.owner_session_id)?<button type="button" className="v2-btn ghost" style={{minHeight:44}} onClick={()=>onAssist(g.owner_session_id,`${g.goal_id} · ${g.objective.slice(0,80)}`)}>协调目标</button>:null}

@@ -3944,6 +3944,11 @@ select.v2-control-pill {
   width: 100%;
   max-width: var(--dsh-composer-card-max-width, 780px);
   padding: 0 var(--dsw-space-5) 6px;
+  /* V12-D2-30②：长 handoff/接续内容会溢出到 .v2-shell（overflow:hidden）的裁剪区外，
+     用户普通滚动到不了操作按钮（只有 scrollIntoView 能程序化滚动 shell）。dock 有界高度 +
+     内部纵向滚动，保证按钮与下方 Composer 都可由用户普通滚动到达。 */
+  max-height: 40vh;
+  overflow-y: auto;
 }
 .v2-chat-queue-bar {
   display: flex;
