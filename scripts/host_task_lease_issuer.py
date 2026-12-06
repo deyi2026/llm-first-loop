@@ -1026,3 +1026,153 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+# --- V13 candidate (P0-1/2): shadow recovery plan (pure; unused by main) ------
+#
+# Unified deadlock recovery drafts (Owner-directed 2026-12-06):
+#
+# Case-D1 RESUME_AFTER_TASK_DONE: the task reached "done" while its Host
+# lease is still binding, so the ordinary lane_request snapshot gate
+# (task must be in_progress) plus _require_no_active_binding deadlock the
+# original owner. The plan requires the prior lease to be already expired
+# or revoked (an ACTIVE prior lease must first go through the real
+# revoked_state path) and a real in_progress successor task on the same
+# goal; the done task is never revived.
+#
+# Case-D2 REWORK_FROM_VERIFYING: the lane is parked in "verifying"
+# (independent review returned REVISE) while the lease already expired;
+# _lane_snapshot only accepts "active", so no rework lease can be
+# requested either. The plan binds the Host-collected REVISE evidence
+# digest and stays strictly inside the lane's registered paths.
+#
+# This function is a pure specification with executable counterexamples:
+# facts must come from a trusted Host reading the protected ledgers; it
+# never reads, signs, mutates or widens anything, and the ordinary
+# issuance path (main) never calls it until the V13 candidate is
+# formally installed and enabled by the trusted Host.
+
+_RECOVERY_SCHEMA = "lfl.lease-recovery-request/v1"
+_RECOVERY_KINDS = ("REWORK_FROM_VERIFYING", "RESUME_AFTER_TASK_DONE")
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+
+
+def _recovery_hold(reason_code):
+    return {"decision": "HOLD", "reason_code": reason_code, "plan": None}
+
+
+def _v13_valid_request_paths(paths):
+    return (
+        isinstance(paths, list)
+        and bool(paths)
+        and all(
+            isinstance(p, str)
+            and 0 < len(p) <= 512
+            and not Path(p).is_absolute()
+            and p != "."
+            and not {"..", ".git"}.intersection(Path(p).parts)
+            and not any(ord(c) < 32 for c in p)
+            for p in paths
+        )
+    )
+
+
+def v13_shadow_recovery_plan(facts, request, *, now):
+    """Validate one lfl.lease-recovery-request/v1 draft against
+    Host-collected facts and return the plan the issuer WOULD follow.
+
+    Returns {"decision": "PLAN_OK"|"HOLD", "reason_code": ..., "plan"}.
+    Fail-closed: any malformed field, identity mismatch, scope expansion,
+    still-active prior lease or missing evidence holds with a stable
+    reason code. Pure: no ledger access, no signing, no mutation.
+    """
+    del now  # facts are Host-collected snapshots; the plan itself is not time-gated
+    if not isinstance(facts, dict) or not isinstance(request, dict):
+        return _recovery_hold("recovery_request_invalid")
+    if (
+        request.get("schema") != _RECOVERY_SCHEMA
+        or request.get("recovery_kind") not in _RECOVERY_KINDS
+    ):
+        return _recovery_hold("recovery_request_invalid")
+    kind = request["recovery_kind"]
+    for field in ("lane_id", "goal_id", "task_id", "owner_session_id"):
+        value = request.get(field)
+        if not isinstance(value, str) or not _ID.fullmatch(value):
+            return _recovery_hold("recovery_request_invalid")
+    ttl = request.get("ttl_seconds")
+    if not isinstance(ttl, int) or isinstance(ttl, bool) or not 1 <= ttl <= _LANE_MAX_TTL:
+        return _recovery_hold("recovery_ttl_invalid")
+    paths = request.get("requested_paths")
+    if not _v13_valid_request_paths(paths):
+        return _recovery_hold("recovery_scope_invalid")
+
+    lane = facts.get("lane") or {}
+    task = facts.get("task") or {}
+    lane_paths = lane.get("paths")
+    if not isinstance(lane_paths, list) or not lane.get("lane_id"):
+        return _recovery_hold("recovery_lane_state_invalid")
+    if any(p not in lane_paths for p in paths):
+        return _recovery_hold("recovery_scope_expansion_denied")
+    if (
+        lane.get("lane_id") != request["lane_id"]
+        or lane.get("goal_id") != request["goal_id"]
+        or lane.get("owner_session_id") != request["owner_session_id"]
+        or task.get("task_id") != request["task_id"]
+        or task.get("goal_id") != request["goal_id"]
+    ):
+        return _recovery_hold("recovery_identity_mismatch")
+    if task.get("status") not in ("in_progress", "done"):
+        return _recovery_hold("recovery_task_inactive")
+
+    if kind == "REWORK_FROM_VERIFYING":
+        if lane.get("status") != "verifying":
+            return _recovery_hold("recovery_lane_state_invalid")
+        if task.get("status") != "in_progress":
+            return _recovery_hold("recovery_task_inactive")
+        host_digest = facts.get("revise_evidence_digest")
+        if not isinstance(host_digest, str) or not _HEX64.fullmatch(host_digest):
+            return _recovery_hold("recovery_evidence_missing")
+        if request.get("evidence_digest") != host_digest:
+            return _recovery_hold("recovery_evidence_mismatch")
+        bound_task = request["task_id"]
+    else:  # RESUME_AFTER_TASK_DONE
+        if lane.get("status") != "active":
+            return _recovery_hold("recovery_lane_state_invalid")
+        if task.get("status") != "done":
+            return _recovery_hold("recovery_task_inactive")
+        successor = facts.get("successor_task") or {}
+        if (
+            not successor.get("task_id")
+            or successor.get("task_id") == request["task_id"]
+            or successor.get("goal_id") != request["goal_id"]
+            or successor.get("status") != "in_progress"
+        ):
+            return _recovery_hold("recovery_successor_task_missing")
+        bound_task = successor["task_id"]
+
+    prior = facts.get("prior_lease_state")
+    if prior == "active":
+        # an unexpired binding must first be revoked through the real
+        # revoked_state path; never silently rebind over a live lease
+        return _recovery_hold("recovery_prior_lease_still_active")
+    if prior not in ("expired", "revoked"):
+        return _recovery_hold("recovery_prior_lease_state_unknown")
+
+    return {
+        "decision": "PLAN_OK",
+        "reason_code": "recovery_plan_validated",
+        "plan": {
+            "recovery_kind": kind,
+            "lane_id": request["lane_id"],
+            "goal_id": request["goal_id"],
+            "task_id": bound_task,
+            "scope": sorted(paths),
+            "ttl_seconds": ttl,
+            "lane_version": lane.get("version"),
+            "next_step": (
+                "host_lane_request"
+                if kind == "REWORK_FROM_VERIFYING"
+                else "host_lane_request_after_successor_binding"
+            ),
+        },
+    }

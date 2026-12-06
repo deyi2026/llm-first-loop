@@ -159,7 +159,7 @@ def approval(tmp_path):
         "task_id": "TASK-test",
         "owner_session_id": "owner-session",
         "agent_id": "agent-1",
-        "lane_id": "lane-1",
+        "lane_id": "lane-12345678",
         "revision": 1,
         "authority_epoch": 3,
         "ttl_seconds": 3600,
@@ -601,3 +601,161 @@ def test_lane_snapshot_other_lane_true_overlap_still_denied(lane_request_fixture
     )
     with pytest.raises(issuer.IssuerHoldError, match="lane_request_other_lane_overlap"):
         issuer.lane_request(**args, now=NOW)
+
+
+# --- V13 candidate (P0-1/2): shadow recovery plan counterexamples --------------
+
+
+def _recovery_lane(**over):
+    base = {
+        "lane_id": "lane-12345678",
+        "goal_id": "GOAL-test",
+        "owner_session_id": "owner-session",
+        "status": "verifying",
+        "version": 4,
+        "paths": ["src/a.py", "tests/test_a.py"],
+    }
+    base.update(over)
+    return base
+
+
+def _recovery_task(status="in_progress", **over):
+    base = {"task_id": "TASK-test", "goal_id": "GOAL-test", "status": status}
+    base.update(over)
+    return base
+
+
+def _recovery_request(kind="REWORK_FROM_VERIFYING", **over):
+    base = {
+        "schema": "lfl.lease-recovery-request/v1",
+        "recovery_kind": kind,
+        "lane_id": "lane-12345678",
+        "goal_id": "GOAL-test",
+        "task_id": "TASK-test",
+        "owner_session_id": "owner-session",
+        "evidence_digest": "a" * 64,
+        "requested_paths": ["src/a.py"],
+        "ttl_seconds": 3600,
+    }
+    base.update(over)
+    return base
+
+
+def _plan(facts, request):
+    return issuer.v13_shadow_recovery_plan(facts, request, now=NOW)
+
+
+def test_recovery_plan_accepts_verifying_expired_rework():
+    facts = {
+        "lane": _recovery_lane(),
+        "task": _recovery_task(),
+        "prior_lease_state": "expired",
+        "revise_evidence_digest": "a" * 64,
+    }
+    plan = _plan(facts, _recovery_request())
+    assert plan["decision"] == "PLAN_OK"
+    assert plan["plan"]["scope"] == ["src/a.py"]
+    assert plan["plan"]["task_id"] == "TASK-test"
+    assert plan["plan"]["next_step"] == "host_lane_request"
+
+
+def test_recovery_plan_rework_fails_closed_on_real_defects():
+    healthy = {
+        "lane": _recovery_lane(),
+        "task": _recovery_task(),
+        "prior_lease_state": "expired",
+        "revise_evidence_digest": "a" * 64,
+    }
+    # prior lease still active: must revoke first, never rebind over it
+    active_prior = dict(healthy, prior_lease_state="active")
+    assert _plan(
+        active_prior, _recovery_request()
+    )["reason_code"] == "recovery_prior_lease_still_active"
+    # Host evidence missing entirely
+    assert _plan(
+        dict(healthy, revise_evidence_digest=None), _recovery_request()
+    )["reason_code"] == "recovery_evidence_missing"
+    # draft digest does not match the Host-collected REVISE evidence
+    assert _plan(
+        healthy, _recovery_request(evidence_digest="b" * 64)
+    )["reason_code"] == "recovery_evidence_mismatch"
+    # scope expansion beyond the lane's registered paths
+    assert _plan(
+        healthy,
+        _recovery_request(requested_paths=["src/a.py", "docs/extra.md"]),
+    )["reason_code"] == "recovery_scope_expansion_denied"
+    # lane no longer verifying (already back to active or closed)
+    assert _plan(
+        dict(healthy, lane=_recovery_lane(status="active")), _recovery_request()
+    )["reason_code"] == "recovery_lane_state_invalid"
+    # task left in_progress
+    assert _plan(
+        dict(healthy, task=_recovery_task(status="done")), _recovery_request()
+    )["reason_code"] == "recovery_task_inactive"
+    # identity drift: another session may never recover this lane
+    other = _recovery_request(owner_session_id="someone-else")
+    assert _plan(healthy, other)[
+        "reason_code"
+    ] == "recovery_identity_mismatch"
+
+
+def test_recovery_plan_resume_requires_done_task_successor_and_released_lease():
+    facts = {
+        "lane": _recovery_lane(status="active"),
+        "task": _recovery_task(status="done"),
+        "successor_task": {
+            "task_id": "TASK-test-002",
+            "goal_id": "GOAL-test",
+            "status": "in_progress",
+        },
+        "prior_lease_state": "expired",
+    }
+    request = _recovery_request(kind="RESUME_AFTER_TASK_DONE", evidence_digest="")
+    plan = _plan(facts, request)
+    assert plan["decision"] == "PLAN_OK"
+    assert plan["plan"]["task_id"] == "TASK-test-002"
+    assert plan["plan"]["next_step"] == "host_lane_request_after_successor_binding"
+    # an ACTIVE prior lease must first be revoked via the real path
+    assert _plan(
+        dict(facts, prior_lease_state="active"), request
+    )["reason_code"] == "recovery_prior_lease_still_active"
+    # no real in_progress successor on the same goal
+    assert _plan(
+        dict(facts, successor_task=None), request
+    )["reason_code"] == "recovery_successor_task_missing"
+    # the done task itself is never revived as the binding target
+    same_task = dict(facts, successor_task={"task_id": "TASK-test", "goal_id": "GOAL-test", "status": "in_progress"})
+    assert _plan(
+        same_task, request
+    )["reason_code"] == "recovery_successor_task_missing"
+
+
+def test_recovery_plan_rejects_malformed_requests_and_unknown_states():
+    assert _plan(None, None)[
+        "reason_code"
+    ] == "recovery_request_invalid"
+    assert _plan(
+        {},
+        _recovery_request(schema="lfl.unknown/v9"),
+    )["reason_code"] == "recovery_request_invalid"
+    assert _plan(
+        {},
+        _recovery_request(recovery_kind="SOMETHING_ELSE"),
+    )["reason_code"] == "recovery_request_invalid"
+    assert _plan(
+        {},
+        _recovery_request(ttl_seconds=issuer._LANE_MAX_TTL + 1),
+    )["reason_code"] == "recovery_ttl_invalid"
+    assert _plan(
+        {},
+        _recovery_request(requested_paths=["../escape"]),
+    )["reason_code"] == "recovery_scope_invalid"
+    healthy = {
+        "lane": _recovery_lane(),
+        "task": _recovery_task(),
+        "prior_lease_state": "quantum",
+        "revise_evidence_digest": "a" * 64,
+    }
+    assert _plan(healthy, _recovery_request())[
+        "reason_code"
+    ] == "recovery_prior_lease_state_unknown"
