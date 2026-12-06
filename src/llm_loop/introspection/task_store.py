@@ -402,8 +402,8 @@ class TaskStore:
                     report = self._evidence_verifier.verify(task.evidence_refs)
                     if report.status != "verified":
                         raise TaskEvidenceVerificationError(
-                            report.status,
-                            failing_ref=report.failing_ref,
+                            report.status, failing_ref=report.failing_ref,
+                            reason=getattr(report, "reason", ""),
                         )
                     task.evidence_verification_status = report.status
                     task.evidence_verified_at = report.checked_at
