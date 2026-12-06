@@ -59,6 +59,7 @@ from llm_loop.tools.review_risk import (
 
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
 _LANE = re.compile(r"lane-[0-9a-f]{8}\Z")
+_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _REVIEW_TTL_S = 3600
 _READ_ONLY_TOOLS = ["read_file", "search_files"]
 
@@ -94,6 +95,13 @@ _OBLIGATION_TERMINAL_STATES = (
 _EXECUTION_FAILURE_OUTCOMES = frozenset({
     "failed", "cancelled", "canceled", "refused", "truncated",
 })
+# B40：可证明格式错误 ≠ 真实结论。Reviewer 回显的身份字段若在类型/长度/字符集上
+# 根本不可能是任何合法身份（例如 63 字符的 sha256），那是抄写/序列化缺陷，既不是
+# 「合法但不同的身份」，也不是负面结论：该单元仍一律拒绝签发（_parse_review 的逐字
+# 判定完全不变），但不得把整计划永久钉死，可按代数有界重派。
+_FORMAT_ERROR_RECLASSIFY_DETAIL = "reclassified_provable_format_error"
+# 同一单元因可证明格式错误被重派的上限（含本次）；超出即 fail-closed 拒绝再派。
+_UNIT_FORMAT_ERROR_REDISPATCH_MAX = 2
 # 最严格优先：阻断性结论与未知义务绝不被更新的记录覆盖；过期记录不会变成 PASS。
 _OBLIGATION_PRECEDENCE = (
     _OBLIGATION_REVISE_OR_FAIL, _OBLIGATION_IN_FLIGHT,
@@ -234,6 +242,49 @@ def _row_plan_identity(row: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+def _identity_value_malformed(key: str, value: Any) -> bool:
+    """该回显值是否「可证明不是该身份字段的任何合法取值」（类型/长度/字符集非法）。
+
+    只判定格式上不可能成立；合法但不同的取值一律返回 False —— 那是身份矛盾
+    （含跨单元/跨计划冒充），必须 fail-closed。绝不模糊匹配、绝不补字符、绝不
+    据此放行签发：是否 PASS 仍由 :func:`_parse_review` 逐字判定。
+    """
+    if key in ("base_sha", "head_sha"):
+        return not (isinstance(value, str) and _SHA.match(value))
+    if key == "lane_id":
+        return not (isinstance(value, str) and _LANE.match(value))
+    if key == "batch_index":
+        return type(value) is not int
+    if key in ("plan_id", "batch_paths_sha256", "batch_diff_sha256", "full_diff_sha256"):
+        return not (isinstance(value, str) and _SHA256.match(value))
+    if key in ("gate", "batch_kind"):
+        return not (isinstance(value, str) and value.strip())
+    return False
+
+
+def _row_frozen_identity_wellformed(row: dict[str, Any]) -> bool:
+    """账本行自身的冻结身份是否格式合法；否则「精确冻结绑定」无从成立，一律不放行。"""
+    lane_id, base, head = row.get("lane_id"), row.get("base"), row.get("head")
+    if not (isinstance(lane_id, str) and _LANE.match(lane_id)):
+        return False
+    if not (isinstance(base, str) and _SHA.match(base)):
+        return False
+    if not (isinstance(head, str) and _SHA.match(head)):
+        return False
+    if not str(row.get("plan_id") or ""):
+        return True
+    for key in (
+        "plan_id", "batch_paths_sha256", "batch_diff_sha256", "full_diff_sha256",
+    ):
+        value = row.get(key)
+        if not (isinstance(value, str) and _SHA256.match(value)):
+            return False
+    kind = row.get("batch_kind")
+    if not (isinstance(kind, str) and kind.strip()):
+        return False
+    return type(row.get("batch_index")) is int
+
+
 def _load_review_payload(text: str) -> Any:
     """解析 Reviewer 结论为 JSON 值；只容忍"单个 JSON 围栏且无前后散文"。
 
@@ -270,11 +321,13 @@ def _classify_review_answer(
     只用于"是否记录阻断义务"；是否 PASS 永远由 :func:`_parse_review` 逐字判定。
     - ``verdict``：身份一致且结论明确非 PASS（verdict 非 PASS、p0/p1 非零或带
       findings）。签发路径据此落阻断义务并返回 R6 reason_code。
-    - ``contradiction``：不可解析、身份字段存在但取值不符（含跨单元/跨计划冒充）、
-      字段类型非法。start 路径按既有加固记阻断；签发路径沿用既有契约抛具体
-      reason_code（如 review_batch_identity_invalid），不冒充"结论需重审"。
-    - ``unsettled``：其余全部一致、仅缺某个身份回显字段的良性格式疏漏——既不构成
-      PASS，也不永久阻断计划，可按代数重派。
+    - ``contradiction``：不可解析、身份字段存在且取值合法但不符（含跨单元/跨计划
+      冒充）、结论字段类型非法。start 路径按既有加固记阻断；签发路径沿用既有契约
+      抛具体 reason_code（如 review_batch_identity_invalid），不冒充"结论需重审"。
+    - ``unsettled``：其余全部一致且无任何负面结论，仅存在可证明的格式错误——身份
+      回显字段缺失，或其取值在类型/长度/字符集上根本不可能是合法身份（如 63 字符
+      的 sha256）。既不构成 PASS（签发仍逐字拒绝），也不永久阻断计划，可按代数
+      有界重派。
     """
     try:
         payload = _load_review_payload(text)
@@ -289,11 +342,15 @@ def _classify_review_answer(
         if key not in payload:
             omission = True
         elif payload[key] != value:
-            return "contradiction"
+            if _identity_value_malformed(key, payload[key]):
+                # 可证明格式错误：既非 PASS 也非身份矛盾 → 未结清（有界重派）。
+                omission = True
+            else:
+                return "contradiction"
     if plan_id:
-        if "batch_index" not in payload:
+        if "batch_index" not in payload or type(payload["batch_index"]) is not int:
             omission = True
-        elif type(payload["batch_index"]) is not int or payload["batch_index"] != batch_index:
+        elif payload["batch_index"] != batch_index:
             return "contradiction"
         for key, value in (
             ("plan_id", plan_id), ("batch_kind", batch_kind),
@@ -304,7 +361,10 @@ def _classify_review_answer(
             if key not in payload:
                 omission = True
             elif payload[key] != value:
-                return "contradiction"
+                if _identity_value_malformed(key, payload[key]):
+                    omission = True
+                else:
+                    return "contradiction"
     verdict = payload.get("verdict")
     if not isinstance(verdict, str) or not verdict.strip():
         return "contradiction"
@@ -1359,6 +1419,78 @@ class HostVerifyAuthority:
             self._obligation_states[child] = _OBLIGATION_UNAVAILABLE
         return _OBLIGATION_UNAVAILABLE
 
+    def _reclassify_format_error(
+        self, child: str, row: dict, parent: str,
+    ) -> str:
+        """按可信终态复核既有 revise_or_fail 行：可证明格式错误 → 未结清（append-only）。
+
+        仅当同时满足：①本行自身冻结身份格式合法（精确冻结绑定成立）；②runner 存在
+        review_isolated 可信终态（untrusted/absent 一律 fail-closed）；③该终态答案按本行
+        精确冻结身份分类为 ``unsettled``（无负面结论、无合法但不同的身份、无跨单元/跨
+        计划冒充，仅缺字段或字段类型/长度非法），才追加一条 unavailable 新行；旧行原样
+        保留为证据。本路径永不产出 PASS、永不派发 Reviewer、永不改写既有行；同一 child
+        至多追加一次（末行胜出后状态不再是 revise_or_fail）。
+        """
+        current = str(row.get("state") or "")
+        if current != _OBLIGATION_REVISE_OR_FAIL:
+            return current
+        if not _row_frozen_identity_wellformed(row):
+            return _OBLIGATION_REVISE_OR_FAIL
+        kind, answer = self._reviewer_terminal_answer(child, parent)
+        if kind != "isolated":
+            # 无终态或终态不可信：不得据此降级任何既有阻断。
+            return _OBLIGATION_REVISE_OR_FAIL
+        if _classify_review_answer(
+            answer,
+            lane_id=str(row.get("lane_id") or ""),
+            base=str(row.get("base") or ""),
+            head=str(row.get("head") or ""),
+            **(_row_plan_identity(row) or {}),
+        ) != "unsettled":
+            return _OBLIGATION_REVISE_OR_FAIL
+        new_row = dict(row)
+        new_row.update({
+            "state": _OBLIGATION_UNAVAILABLE,
+            "detail": _FORMAT_ERROR_RECLASSIFY_DETAIL,
+            "reclassified_from": _OBLIGATION_REVISE_OR_FAIL,
+            "recorded_at": system_local_now().isoformat(timespec="seconds"),
+        })
+        if not self._append_obligation(new_row):
+            return _OBLIGATION_REVISE_OR_FAIL
+        with self._lock:
+            self._obligation_states[child] = _OBLIGATION_UNAVAILABLE
+        return _OBLIGATION_UNAVAILABLE
+
+    def _unit_unsettled_terminal(
+        self, child: str, frozen: _FrozenReview, parent: str,
+    ) -> bool:
+        """该单元是否存在「可信终态 + 可证明格式错误」（未结清，可有界重派）。"""
+        kind, answer = self._reviewer_terminal_answer(child, parent)
+        if kind != "isolated":
+            return False
+        return _classify_review_answer(
+            answer, lane_id=frozen.lane_id, base=frozen.base, head=frozen.head,
+            plan_id=frozen.plan_id, batch_kind=frozen.batch_kind,
+            batch_index=frozen.batch_index,
+            batch_paths_sha256=frozen.batch_paths_sha256,
+            batch_diff_sha256=frozen.batch_diff_sha256,
+            full_diff_sha256=frozen.full_diff_sha256,
+        ) == "unsettled"
+
+    def _unit_format_error_redispatches(
+        self, plan_id: str, kind: str, index: int,
+    ) -> int:
+        """该单元已因可证明格式错误被重派的次数（按账本末行的重分类标记计数）。"""
+        with self._lock:
+            rows = list(self._obligation_rows.values())
+        return sum(
+            1 for row in rows
+            if str(row.get("plan_id") or "") == plan_id
+            and str(row.get("batch_kind") or "") == kind
+            and row.get("batch_index") == index
+            and str(row.get("detail") or "") == _FORMAT_ERROR_RECLASSIFY_DETAIL
+        )
+
     def _probe_obligation(
         self, child: str, identity: tuple[str, str, str], parent: str,
         plan: dict[str, Any] | None = None,
@@ -1509,6 +1641,11 @@ class HostVerifyAuthority:
                 state = self._reclassify_execution_failure(
                     child, self._obligation_row(child, frozen, state=state), parent,
                 )
+            if state == _OBLIGATION_REVISE_OR_FAIL and probe:
+                # B40：可信终态 + 可证明格式错误（无负面结论）同样只降为未结清。
+                state = self._reclassify_format_error(
+                    child, self._obligation_row(child, frozen, state=state), parent,
+                )
             if state not in _OBLIGATION_TERMINAL_STATES and probe:
                 state = self._observe_obligation(child, frozen, parent)
             if state != _OBLIGATION_PASS and state not in _OBLIGATION_TERMINAL_STATES and state != _OBLIGATION_IN_FLIGHT:
@@ -1538,6 +1675,9 @@ class HostVerifyAuthority:
             if state == _OBLIGATION_REVISE_OR_FAIL and probe:
                 # 错分复核：只在可信结构化证据证明「未取得结论」时降为 unavailable。
                 state = self._reclassify_execution_failure(child, row, parent)
+            if state == _OBLIGATION_REVISE_OR_FAIL and probe:
+                # B40：可信终态 + 可证明格式错误（无负面结论）同样只降为未结清。
+                state = self._reclassify_format_error(child, row, parent)
             if state not in (_OBLIGATION_REVISE_OR_FAIL, _OBLIGATION_UNAVAILABLE) and probe:
                 refined = self._probe_obligation(
                     child, key, parent, _row_plan_identity(row),
@@ -1927,6 +2067,12 @@ class HostVerifyAuthority:
                 child, row, parent,
             ) == _OBLIGATION_UNAVAILABLE:
                 continue
+            if parent and self._reclassify_format_error(
+                child, row, parent,
+            ) == _OBLIGATION_UNAVAILABLE:
+                # B40：可信终态 + 可证明格式错误（无负面结论）同样只降为未结清，
+                # 旧行原样保留为证据；真实 REVISE / 合法但不同的身份 / 未知事实继续阻断。
+                continue
             return True
         with self._lock:
             states = dict(self._obligation_states)
@@ -2075,6 +2221,21 @@ class HostVerifyAuthority:
                     running.append({"kind": unit.kind, "index": unit.index, "child_id": child})
                     active += 1
                 else:
+                    if self._unit_unsettled_terminal(child, frozen, parent):
+                        # B40：可证明格式错误的有界重派。旧 child 记未结清（append-only，
+                        # 旧行原样保留）；计数超限即 fail-closed 拒绝再派——绝不无限重试、
+                        # 绝不把格式错误洗成 PASS。
+                        used = self._unit_format_error_redispatches(
+                            plan_id, unit.kind, unit.index,
+                        )
+                        if used + 1 > _UNIT_FORMAT_ERROR_REDISPATCH_MAX:
+                            raise HostVerifyError(
+                                "review_unit_format_error_redispatch_exhausted",
+                            ) from None
+                        self._record_obligation(
+                            child, frozen, state=_OBLIGATION_UNAVAILABLE,
+                            detail=_FORMAT_ERROR_RECLASSIFY_DETAIL,
+                        )
                     # 未完成单元过执行窗口后可恢复：按代数重派，不作废已结清兄弟单元。
                     needs.append((unit, generation))
                 continue
@@ -2162,6 +2323,19 @@ class HostVerifyAuthority:
                         if (self._unit_running(gchild, parent, gfrozen.model)
                                 and time.monotonic() - gfrozen.created <= _UNIT_EXECUTION_TTL_S):
                             shard_state = "running"
+                        elif self._unit_unsettled_terminal(gchild, gfrozen, parent):
+                            # B40：全局分片的可证明格式错误同样有界重派（判据同批单元）。
+                            used = self._unit_format_error_redispatches(
+                                plan_id, "global", index,
+                            )
+                            if used + 1 > _UNIT_FORMAT_ERROR_REDISPATCH_MAX:
+                                raise HostVerifyError(
+                                    "review_unit_format_error_redispatch_exhausted",
+                                ) from None
+                            self._record_obligation(
+                                gchild, gfrozen, state=_OBLIGATION_UNAVAILABLE,
+                                detail=_FORMAT_ERROR_RECLASSIFY_DETAIL,
+                            )
                 if shard_state == "needs_dispatch":
                     text = _global_brief_text(
                         lane_id=lane_id, base=base, head=head,
