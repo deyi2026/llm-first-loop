@@ -18,6 +18,7 @@ from llm_loop.core.scheduler import (
     wake_goal_binding_state,
 )
 from llm_loop.timekeeping import system_local_now
+from llm_loop.tools import v13_wake_eligibility as _v13_wake_eligibility
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +40,7 @@ class ScheduleWakeDelivery:
         subject_facts: Callable[[ScheduleEntry], str] | None = None,
         new_session: Callable[[], str] | None = None,
         workspace_root: str = "",
+        wake_eligibility_facts: Callable[[str], Any] | None = None,
     ) -> None:
         self.store = store
         self.runner = runner
@@ -51,6 +53,11 @@ class ScheduleWakeDelivery:
         # 常驻授权每次触发开新会话执行（设计 §5.3）；缺省回退原会话，保持可测。
         self.new_session = new_session
         self.workspace_root = workspace_root
+        # V13 P0-5 candidate gate (default OFF): trusted signed-lease facts
+        # resolver, injected by the assembler only. The delivery never locates
+        # the authority root itself and never reads signature fields from the
+        # entry payload, environment or model parameters.
+        self.wake_eligibility_facts = wake_eligibility_facts
 
     def _degrade(self, entry: ScheduleEntry, reason: str) -> bool:
         # EVO-20261007-8057c39a 案2: 降级通知携带再锚定 payload——sid/原因之外
@@ -253,7 +260,70 @@ class ScheduleWakeDelivery:
                 if busy:
                     # 上一轮还没跑完（RSI 迭代可能超过间隔）：不并发跑同一任务。
                     return self._defer(entry, "previous_fire_running"), None, False
+        v13_gate = self._v13_wake_gate(entry, standing=standing)
+        if v13_gate is not None:
+            return v13_gate, None, False
         return None, grant, standing
+
+    def _v13_wake_gate(self, entry: ScheduleEntry, *, standing: bool) -> object | None:
+        """V13 P0-5 candidate wake eligibility gate (default OFF).
+
+        DESIGN-20261206-LFL-V13 §13.1(3): shadow first; enabling is a trusted
+        Host installation decision, never a code-local default. OFF keeps the
+        legacy admission path byte-identical. ON is fail-closed: a missing,
+        raising or empty facts resolver defers the wake instead of authorizing
+        it. Signed fields come only from the injected resolver (assembler
+        wires ``RootOwnedTaskAuthority.discover_for_session``); they are never
+        taken from the entry payload, environment or model parameters. The
+        legacy R7 workdir check above remains untouched and independent.
+        """
+        if not _v13_wake_eligibility.V13_WAKE_ELIGIBILITY_ENABLED:
+            return None
+        resolver = self.wake_eligibility_facts
+        if resolver is None:
+            return self._defer(entry, "v13_facts_resolver_missing")
+        try:
+            claims = resolver(entry.session_id)
+        except Exception:  # noqa: BLE001 - resolver failure cannot authorize a run
+            return self._defer(entry, "v13_facts_resolver_error")
+        if claims is None:
+            # discover_for_session yields None for missing/revoked leases.
+            return self._defer(entry, "v13_signature_lease_missing")
+        signed_projects = tuple(
+            resource.identity
+            for resource in claims.resources
+            if resource.kind == "project"
+        )
+        claimed = entry.wake_workdir or self.workspace_root
+        normalized_signed = {os.path.realpath(item) for item in signed_projects}
+        workspace_kind = (
+            "task_isolated"
+            if claimed and os.path.realpath(claimed) in normalized_signed
+            else "unknown"
+        )
+        # The persisted entry carries no task identity today; the signed task
+        # binding is owned by the resolver's lease. Goal identity IS checked
+        # against the entry below, so a stale entry cannot ride a fresh lease.
+        verdict = _v13_wake_eligibility.evaluate_wake_eligibility(
+            _v13_wake_eligibility.WakeEligibilityRequest(
+                session_id=entry.session_id,
+                goal_id=entry.goal_id,
+                task_id=claims.task_id,
+                worktree=claimed,
+                wake_kind="standing" if standing else "task_once",
+                signed_lease_present=True,
+                signed_owner_session_id=claims.owner_session_id,
+                signed_goal_id=claims.goal_id,
+                signed_task_id=claims.task_id,
+                signed_worktrees=signed_projects,
+                lease_not_after=claims.expires_at,
+                workspace_kind=workspace_kind,
+            ),
+            now=system_local_now(),
+        )
+        if not verdict.eligible:
+            return self._defer(entry, f"v13_wake_rejected:{verdict.reason_code}")
+        return None
 
     def __call__(self, entry: ScheduleEntry) -> object:
         short_circuit, grant, standing = self._admission_preflight(entry)

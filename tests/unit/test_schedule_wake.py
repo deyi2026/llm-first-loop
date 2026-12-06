@@ -583,3 +583,211 @@ def test_notify_only_schedule_receipt_has_no_fork_hint(tmp_path):
     assert r.status.value == "success"
     assert "分叉会话" not in r.content
     assert store.list()[0]["wake"] is False
+
+
+# ── V13 P0-5 wake eligibility gate（默认 OFF 的候选接线，DESIGN §13.1）──────
+# 契约：OFF=现行准入逐字节不变；ON=fail-closed，签名字段只来自注入 resolver
+# （装配层 RootOwnedTaskAuthority.discover_for_session），绝不取自 entry
+# payload/env/模型参数；resolver 缺失/异常/None 一律 defer；R7 检查原样保留。
+
+
+def _v13_claims(tmp_path, *, goal_id="GOAL-v13", session_id="sess-v13",
+                expires_hours=1.0, resources=None):
+    from datetime import UTC, datetime, timedelta
+
+    from llm_loop.core.task_capabilities import CapabilityResource, TaskLeaseClaims
+
+    worktree = tmp_path / "wt"
+    worktree.mkdir(parents=True, exist_ok=True)
+    if resources is None:
+        resources = (CapabilityResource(
+            kind="project",
+            identity=os.path.realpath(worktree),
+            verbs=frozenset({"read", "write", "create", "rename", "build", "git_commit"}),
+        ),)
+    claims = TaskLeaseClaims(
+        lease_id="lease-v13",
+        goal_id=goal_id,
+        task_id="TASK-v13",
+        owner_session_id=session_id,
+        agent_id="agent-v13",
+        lane_id="lane-v13",
+        revision=1,
+        expires_at=datetime.now(UTC) + timedelta(hours=expires_hours),
+        resources=resources,
+    )
+    return claims, worktree
+
+
+def _v13_delivery(tmp_path, *, resolver=None):
+    from types import SimpleNamespace
+
+    from llm_loop.core.schedule_delivery import ScheduleWakeDelivery
+
+    store = ScheduleStore(tmp_path / "schedule.json")
+    runner = SimpleNamespace(
+        enabled=True, is_running=lambda s: False, is_sync_active=lambda s: False,
+    )
+    captured: list[tuple] = []
+    delivery = ScheduleWakeDelivery(
+        store, runner, data_dir=str(tmp_path),
+        record_action=lambda event, outcome, detail="": captured.append(
+            (event, outcome, detail)
+        ),
+        goal_binding_resolver=lambda s: ("GOAL-v13", "gen-1"),
+        workspace_root=str(tmp_path / "wt"),
+        wake_eligibility_facts=resolver,
+    )
+    return store, delivery, captured
+
+
+def _v13_entry(store):
+    """Register a real task_once wake entry so defer paths hit the store."""
+    store.add(
+        message="continue", after=10, wake=True, session_id="sess-v13",
+        goal_id="GOAL-v13", goal_generation="gen-1", task_mode="task_once",
+    )
+    return ScheduleEntry.from_dict(store.list()[0])
+
+
+def test_v13_gate_off_keeps_default_admission(tmp_path):
+    """默认 OFF：无注入 resolver 也必须与现行准入一致（放行且零 defer）。"""
+    import llm_loop.tools.v13_wake_eligibility as v13_we
+
+    assert v13_we.V13_WAKE_ELIGIBILITY_ENABLED is False
+    store, delivery, captured = _v13_delivery(tmp_path, resolver=None)
+    entry = _v13_entry(store)
+    store._set_wake_grant(entry.sid, object())
+    result, grant, standing = delivery._admission_preflight(entry)
+    assert result is None
+    assert grant is not None and standing is False
+    assert captured == []
+
+
+def test_v13_gate_enabled_without_resolver_defers_fail_closed(tmp_path, monkeypatch):
+    import llm_loop.tools.v13_wake_eligibility as v13_we
+
+    monkeypatch.setattr(v13_we, "V13_WAKE_ELIGIBILITY_ENABLED", True)
+    store, delivery, captured = _v13_delivery(tmp_path, resolver=None)
+    entry = _v13_entry(store)
+    store._set_wake_grant(entry.sid, object())
+    result, grant, standing = delivery._admission_preflight(entry)
+    assert result is WAKE_DEFERRED and grant is None and standing is False
+    assert any("v13_facts_resolver_missing" in detail for _, _, detail in captured)
+
+
+def test_v13_gate_enabled_resolver_error_defers_fail_closed(tmp_path, monkeypatch):
+    import llm_loop.tools.v13_wake_eligibility as v13_we
+
+    def _boom(session_id):
+        raise RuntimeError("authority unavailable")
+
+    monkeypatch.setattr(v13_we, "V13_WAKE_ELIGIBILITY_ENABLED", True)
+    store, delivery, captured = _v13_delivery(tmp_path, resolver=_boom)
+    entry = _v13_entry(store)
+    store._set_wake_grant(entry.sid, object())
+    result, _, _ = delivery._admission_preflight(entry)
+    assert result is WAKE_DEFERRED
+    assert any("v13_facts_resolver_error" in detail for _, _, detail in captured)
+
+
+def test_v13_gate_enabled_passes_with_matching_signed_lease(tmp_path, monkeypatch):
+    import llm_loop.tools.v13_wake_eligibility as v13_we
+
+    claims, _ = _v13_claims(tmp_path)
+    monkeypatch.setattr(v13_we, "V13_WAKE_ELIGIBILITY_ENABLED", True)
+    store, delivery, captured = _v13_delivery(tmp_path, resolver=lambda s: claims)
+    entry = _v13_entry(store)
+    store._set_wake_grant(entry.sid, object())
+    result, grant, standing = delivery._admission_preflight(entry)
+    assert result is None and grant is not None and standing is False
+    assert captured == []
+
+
+def test_v13_gate_defers_on_goal_mismatch(tmp_path, monkeypatch):
+    import llm_loop.tools.v13_wake_eligibility as v13_we
+
+    claims, _ = _v13_claims(tmp_path, goal_id="GOAL-other")
+    monkeypatch.setattr(v13_we, "V13_WAKE_ELIGIBILITY_ENABLED", True)
+    store, delivery, captured = _v13_delivery(tmp_path, resolver=lambda s: claims)
+    entry = _v13_entry(store)
+    store._set_wake_grant(entry.sid, object())
+    result, _, _ = delivery._admission_preflight(entry)
+    assert result is WAKE_DEFERRED
+    assert any(
+        "v13_wake_rejected:wake_goal_mismatch" in detail for _, _, detail in captured
+    )
+
+
+def test_v13_gate_defers_on_expired_lease(tmp_path, monkeypatch):
+    import llm_loop.tools.v13_wake_eligibility as v13_we
+
+    claims, _ = _v13_claims(tmp_path, expires_hours=-1.0)
+    monkeypatch.setattr(v13_we, "V13_WAKE_ELIGIBILITY_ENABLED", True)
+    store, delivery, captured = _v13_delivery(tmp_path, resolver=lambda s: claims)
+    entry = _v13_entry(store)
+    store._set_wake_grant(entry.sid, object())
+    result, _, _ = delivery._admission_preflight(entry)
+    assert result is WAKE_DEFERRED
+    assert any(
+        "v13_wake_rejected:wake_lease_expired" in detail for _, _, detail in captured
+    )
+
+
+def test_v13_gate_defers_when_revoked_lease_is_filtered_by_discover(
+    tmp_path, monkeypatch,
+):
+    """撤销租约在真实 discover_for_session 中返回 None——门必须 fail-closed defer。"""
+    import llm_loop.tools.v13_wake_eligibility as v13_we
+
+    monkeypatch.setattr(v13_we, "V13_WAKE_ELIGIBILITY_ENABLED", True)
+    store, delivery, captured = _v13_delivery(tmp_path, resolver=lambda s: None)
+    entry = _v13_entry(store)
+    store._set_wake_grant(entry.sid, object())
+    result, _, _ = delivery._admission_preflight(entry)
+    assert result is WAKE_DEFERRED
+    assert any("v13_signature_lease_missing" in detail for _, _, detail in captured)
+
+
+def test_v13_gate_defers_on_service_workspace(tmp_path, monkeypatch):
+    import llm_loop.tools.v13_wake_eligibility as v13_we
+    from llm_loop.core.task_capabilities import CapabilityResource
+
+    claims, _ = _v13_claims(
+        tmp_path,
+        resources=(CapabilityResource(
+            kind="service", identity="web", verbs=frozenset({"status", "restart"}),
+        ),),
+    )
+    monkeypatch.setattr(v13_we, "V13_WAKE_ELIGIBILITY_ENABLED", True)
+    store, delivery, captured = _v13_delivery(tmp_path, resolver=lambda s: claims)
+    entry = _v13_entry(store)
+    store._set_wake_grant(entry.sid, object())
+    result, _, _ = delivery._admission_preflight(entry)
+    assert result is WAKE_DEFERRED
+    assert any(
+        "v13_wake_rejected:wake_workspace_not_task_isolated" in detail
+        for _, _, detail in captured
+    )
+
+
+def test_v13_gate_defers_on_unsigned_workdir(tmp_path, monkeypatch):
+    """陌生/未签名 wake_workdir：非签名 project 集 → fail-closed 陌生工作区拒绝。
+
+    语义：无法证明 claimed 是签名 task-isolated 工作区（服务工作区、任意
+    未授权路径同此），先于 worktree 比对被 workspace_kind 门拒绝。
+    """
+    import llm_loop.tools.v13_wake_eligibility as v13_we
+
+    claims, _ = _v13_claims(tmp_path)
+    monkeypatch.setattr(v13_we, "V13_WAKE_ELIGIBILITY_ENABLED", True)
+    store, delivery, captured = _v13_delivery(tmp_path, resolver=lambda s: claims)
+    entry = _v13_entry(store)
+    entry.wake_workdir = str(tmp_path / "elsewhere")
+    store._set_wake_grant(entry.sid, object())
+    result, _, _ = delivery._admission_preflight(entry)
+    assert result is WAKE_DEFERRED
+    assert any(
+        "v13_wake_rejected:wake_workspace_not_task_isolated" in detail
+        for _, _, detail in captured
+    )
