@@ -24,7 +24,6 @@ data_dir **静默重绑**到主工作树（``data_dir_auto_rebind=True``）—�
 from __future__ import annotations
 
 import json
-import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -91,7 +90,9 @@ def verify_startup_isolation(
     纯只读：不写任何文件、不启动任何服务。所有事实来自既有 identity / paths 解析。
     """
 
-    values: Mapping[str, str] = os.environ if env is None else env
+    from llm_loop.runtime.resolver import legacy_env_snapshot
+
+    values: Mapping[str, str] = legacy_env_snapshot(base_env=env)
     reasons: list[str] = []
     facts: dict[str, Any] = {}
     try:

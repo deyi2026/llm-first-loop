@@ -487,6 +487,27 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
         """当前会话状态桶（B5-W4-03：解析逻辑在 RunStateManager.bucket，薄委托）."""
         return self._run_state_mgr.bucket()
 
+    # ── V12-C51（分批独审 batch0 P1）：截断回执未落盘标记的 per-session 桥接 ──────
+    # 历史缺口：该标记原为 engine 实例属性，长生命周期 engine 下会跨 run、跨会话
+    # 残留——上一 run 的 WAL 写失败会让后续 run 与并行会话的 provider-error 路径误判
+    # fail-closed 终态。此处只把读写桥接到当前会话桶（run 入口归零见
+    # _reset_run_buckets）；真实写入方（engine / tool_cycle / run_finalizer）语义不变，
+    # 同一 run 内真实失败仍 fail-closed。
+    @property
+    def _truncation_receipt_undurable(self) -> bool:
+        try:
+            return bool(getattr(self._run_state(), "truncation_receipt_undurable", False))
+        except Exception:  # noqa: BLE001 — 无桶可解析（非 run 上下文）回退实例级缺省
+            return bool(self.__dict__.get("_truncation_receipt_undurable_fallback", False))
+
+    @_truncation_receipt_undurable.setter
+    def _truncation_receipt_undurable(self, value: bool) -> None:
+        flag = bool(value)
+        try:
+            self._run_state().truncation_receipt_undurable = flag
+        except Exception:  # noqa: BLE001 — 无桶可解析时保留实例级回退，不静默丢弃 fail-closed
+            self.__dict__["_truncation_receipt_undurable_fallback"] = flag
+
     runner: Any | None = None
     # DSH-PLUGINS-20260816 ②: 调度提醒线程（factory 装配；声明类型供 pyright 静态检查）
     scheduler: Any | None = None
@@ -1743,6 +1764,10 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
         # cross-run blocked/prewarm/no-progress 决策状态。
         bucket = self._run_state()
         bucket.fallback_receipt = None
+        # V12-C51（分批独审 batch0 P1）：截断回执未落盘标记每 run 归零——不继承上一 run
+        # 的 fail-closed 事实（上一 run 的权威事实已随事件流落盘）；同一 run 内真实
+        # WAL 失败仍由写入方置位并保持 fail-closed，并行会话各有独立桶。
+        bucket.truncation_receipt_undurable = False
         # V12-529-D4: 权威过载耗尽事实幂等标记与原请求事件序号每 run 归零
         # （不继承上一 run 的事实；上一 run 的权威事实已随事件流落盘）。
         bucket.overload_exhausted_fact_recorded = False

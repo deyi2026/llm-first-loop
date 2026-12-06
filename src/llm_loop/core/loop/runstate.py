@@ -105,6 +105,12 @@ class _RunState:
     # provider, model, source, partial_sha256}.  It is rebuilt from durable storage
     # at run ingress and reset every run.
     interruption_resume: dict[str, Any] | None = None
+    # V12-C51（分批独审 batch0 P1）：截断回执未能可靠落盘的 fail-closed 标记。
+    # 原为 engine 实例属性，长生命周期 engine 下会跨 run、跨会话残留（上一 run 的
+    # WAL 写失败会让后续 run 与并行会话误判 fail-closed 终态）。改为 per-session 桶
+    # 字段 + run 入口归零后：同一 run 内真实失败仍 fail-closed，后续/并行 run 互不
+    # 污染。读写桥接见 LoopEngine._truncation_receipt_undurable。
+    truncation_receipt_undurable: bool = False
     # T5(GPT 复审 P0 串台修复): turn 身份与预算归因入 per-session 桶
     # （此前是 Engine 实例全局 self._current_turn_ref/_last_budget_info——
     #   同一 Engine 服务多 session（Web/飞书/Headless）时并发 run 互相覆盖）

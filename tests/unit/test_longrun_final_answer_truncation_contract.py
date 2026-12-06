@@ -911,3 +911,45 @@ def test_capture_marks_undurable_when_event_not_durable():
 def test_claim_module_exposes_refusal_error():
     assert issubclass(yield_mod.YieldContinuationRefusedError, Exception)
     assert claim_mod.CLAIM_META_KEY
+
+
+# ── V12-C51（分批独审 batch0 P1）：截断回执未落盘标记必须 per-session/run-local ──
+# 缺陷：标记原为 engine 实例属性，长生命周期 engine 下会跨 run、跨会话残留——
+# 上一 run 的 WAL 写失败会让后续 run 与并行会话的 provider-error 路径误判
+# fail-closed 终态。修复后：同一 run 内真实失败仍 fail-closed；后续 run 与并行
+# 会话互不污染（不得用"共享 self 上再 reset 一次"掩盖并发泄漏）。
+
+
+def test_truncation_undurable_flag_is_session_and_run_local():
+    from llm_loop.core.loop.engine_services.run_state import RunStateManager
+    from llm_loop.core.run_context import current_session_id
+
+    eng = LoopEngine.__new__(LoopEngine)
+    eng._run_state_mgr = RunStateManager()
+    eng._routing = SimpleNamespace(_begin_run_routing_epoch=lambda: None)
+
+    tok_a = current_session_id.set("sess-A")
+    try:
+        eng._truncation_receipt_undurable = True
+        # 同一 run 内真实 WAL 失败必须保持 fail-closed（读写两侧同源）。
+        assert eng._truncation_receipt_undurable is True
+        assert bool(getattr(eng, "_truncation_receipt_undurable", False)) is True
+
+        tok_b = current_session_id.set("sess-B")
+        try:
+            assert eng._truncation_receipt_undurable is False, (
+                "并行会话不得继承其它会话的 fail-closed 事实"
+            )
+        finally:
+            current_session_id.reset(tok_b)
+
+        assert eng._truncation_receipt_undurable is True, (
+            "切回原会话后同一 run 的真实失败事实必须仍在"
+        )
+
+        eng._reset_run_buckets(eng._run_state())
+        assert eng._truncation_receipt_undurable is False, (
+            "后续 run 入口必须归零，不得继承上一 run 的 fail-closed 事实"
+        )
+    finally:
+        current_session_id.reset(tok_a)

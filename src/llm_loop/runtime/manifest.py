@@ -579,7 +579,9 @@ def engine_target_data_dir(env: Mapping[str, str] | None = None) -> Path | None:
     二者不同源时，manifest 声明的根与 engine 实际写入的根可能不同，这正是必须核对的
     "实际 target"。解析失败返回 None（调用方必须 fail-closed）。
     """
-    values = os.environ if env is None else env
+    from .resolver import legacy_env_snapshot
+
+    values = legacy_env_snapshot(base_env=env)
     try:
         from llm_loop.config import _CODE_ROOT
 
@@ -627,7 +629,9 @@ def engine_data_root_warnings(manifest: dict, env: Mapping[str, str] | None = No
     declared = _resolved_root(manifest.get("data_dir"))
     if declared is None:
         return []
-    values = os.environ if env is None else env
+    from .resolver import legacy_env_snapshot
+
+    values = legacy_env_snapshot(base_env=env)
     raw = str(values.get("LFL_DATA_DIR", "") or "").strip()
     if not raw:
         return [
@@ -753,7 +757,9 @@ def writer_root_views(env: Mapping[str, str] | None = None) -> list:
     ``engine_services/interop.py`` 的 inbox 基准来自 ``settings.data_dir``
     （factory.py:2910 / coordinator_light.py:812），已由 ``settings`` 视图覆盖。
     """
-    values = os.environ if env is None else env
+    from .resolver import legacy_env_snapshot
+
+    values = legacy_env_snapshot(base_env=env)
     views: list = []
 
     def _add(view: str, root: Path | None, source: str, *, containment: bool = False) -> None:
