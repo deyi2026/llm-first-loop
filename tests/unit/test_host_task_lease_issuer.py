@@ -1426,3 +1426,150 @@ def test_v13_renew_then_discover_run_continuation_end_to_end(
     with pytest.raises(task_authority.TaskAuthorityError) as exc:
         authority.discover_for_session(session)
     assert exc.value.reason_code == "authority_bindings_ambiguous"
+
+
+# --- P1 remediation (independent review pair0 subagent_044553fee610) ---------
+# Crash-window convergence stays owner-bounded and double authority must be
+# unreachable; the signed prior owner/lane pin every recovery request.
+
+
+def test_v13_renewal_crash_window_converges_without_dual_authority(monkeypatch, tmp_path):
+    """Successor persisted but prior still durably active (crash between the
+    two writes) -> a replay finishes the prior revocation BEFORE publishing
+    the binding, so only the successor is ever discoverable."""
+    base = _v13_base(monkeypatch, tmp_path)
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    key = ECC.generate(curve="Ed25519")
+    prior = _v13_payload(worktree)
+    lease_doc, state_doc, ident = _v13_store(base, prior, key)
+    successor_id = issuer._v13_successor_id("renewal", ident, prior["revision"])
+    # Simulate the crash window: successor documents persisted, prior state
+    # still active, no binding published.
+    successor = dict(prior, lease_id=successor_id, revision=prior["revision"] + 1)
+    successor_doc, successor_state_doc, _sid = issuer._v13_sign_lease_pair(successor, key, eddsa)
+    (base / "leases" / f"{successor_id}.json").write_bytes(successor_doc)
+    (base / "states" / f"{successor_id}.json").write_bytes(successor_state_doc)
+    result = issuer.renew_lease_v13_candidate(
+        lease_doc, state_doc, key, eddsa,
+        now=NOW + timedelta(minutes=5), ttl_seconds=3600,
+    )
+    assert result["decision"] == "SIGNED"
+    assert result["idempotent"] is True
+    assert result["lease_id"] == successor_id
+    # The prior is durably revoked before the binding exists: no dual authority.
+    prior_state = json.loads((base / "states" / f"{ident}.json").read_bytes())["payload"]
+    assert prior_state["status"] == "revoked"
+    digest = hashlib.sha256(b"owner-session").hexdigest()
+    binding = json.loads((base / "bindings" / digest / f"{successor_id}.json").read_bytes())
+    assert binding["lease_id"] == successor_id
+
+
+def test_v13_renewal_idempotent_rejects_cross_owner_successor(monkeypatch, tmp_path):
+    """A validly-signed successor for a DIFFERENT owner is never converged:
+    HOLD and no binding is published under this owner."""
+    base = _v13_base(monkeypatch, tmp_path)
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    key = ECC.generate(curve="Ed25519")
+    prior = _v13_payload(worktree)
+    lease_doc, state_doc, ident = _v13_store(base, prior, key)
+    successor_id = issuer._v13_successor_id("renewal", ident, prior["revision"])
+    foreign = dict(prior, lease_id=successor_id, revision=prior["revision"] + 1,
+                   owner_session_id="foreign-session")
+    foreign_doc, foreign_state_doc, _sid = issuer._v13_sign_lease_pair(foreign, key, eddsa)
+    (base / "leases" / f"{successor_id}.json").write_bytes(foreign_doc)
+    (base / "states" / f"{successor_id}.json").write_bytes(foreign_state_doc)
+    result = issuer.renew_lease_v13_candidate(
+        lease_doc, state_doc, key, eddsa,
+        now=NOW + timedelta(minutes=5), ttl_seconds=3600,
+    )
+    assert result == {"decision": "HOLD", "reason_code": "renewal_idempotent_owner_mismatch"}
+    digest = hashlib.sha256(b"owner-session").hexdigest()
+    assert not (base / "bindings" / digest / f"{successor_id}.json").exists()
+
+
+def test_v13_renewal_idempotent_rejects_forged_successor(monkeypatch, tmp_path):
+    """A successor document that does not verify against the issuer key is a
+    forged artifact: fail closed, publish nothing."""
+    base = _v13_base(monkeypatch, tmp_path)
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    key = ECC.generate(curve="Ed25519")
+    prior = _v13_payload(worktree)
+    lease_doc, state_doc, ident = _v13_store(base, prior, key)
+    successor_id = issuer._v13_successor_id("renewal", ident, prior["revision"])
+    other_key = ECC.generate(curve="Ed25519")
+    forged = dict(prior, lease_id=successor_id, revision=prior["revision"] + 1)
+    forged_doc, forged_state_doc, _sid = issuer._v13_sign_lease_pair(forged, other_key, eddsa)
+    (base / "leases" / f"{successor_id}.json").write_bytes(forged_doc)
+    (base / "states" / f"{successor_id}.json").write_bytes(forged_state_doc)
+    result = issuer.renew_lease_v13_candidate(
+        lease_doc, state_doc, key, eddsa,
+        now=NOW + timedelta(minutes=5), ttl_seconds=3600,
+    )
+    assert result == {"decision": "HOLD", "reason_code": "renewal_idempotent_owner_mismatch"}
+    digest = hashlib.sha256(b"owner-session").hexdigest()
+    assert not (base / "bindings" / digest / f"{successor_id}.json").exists()
+
+
+def test_v13_recovery_holds_on_prior_owner_or_lane_mismatch(monkeypatch, tmp_path):
+    """P1-1: the signed prior owner/lane pin the recovery request. A request
+    whose owner or lane differs from the verified prior documents must HOLD
+    before anything is minted or published."""
+    base = _v13_base(monkeypatch, tmp_path)
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    key = ECC.generate(curve="Ed25519")
+    request = _recovery_request()
+    # Signed prior belongs to another owner than the requesting lane/session.
+    foreign_owner = _v13_payload(
+        worktree,
+        owner_session_id="prior-owner",
+        expires_at=(NOW - timedelta(minutes=1)).isoformat(),
+    )
+    o_doc, o_state, _oid = _v13_store(base, foreign_owner, key)
+    owner_facts = _v13_recovery_facts(worktree, o_doc, o_state)
+    assert issuer.issue_v13_recovery(owner_facts, request, key, eddsa, now=NOW)[
+        "reason_code"
+    ] == "recovery_prior_owner_mismatch"
+    # Signed prior belongs to another lane than the request names.
+    foreign_lane = _v13_payload(
+        worktree,
+        lane_id="lane-99999999",
+        expires_at=(NOW - timedelta(minutes=1)).isoformat(),
+    )
+    l_doc, l_state, _lid = _v13_store(base, foreign_lane, key)
+    lane_facts = _v13_recovery_facts(worktree, l_doc, l_state)
+    assert issuer.issue_v13_recovery(lane_facts, request, key, eddsa, now=NOW)[
+        "reason_code"
+    ] == "recovery_prior_lane_mismatch"
+    # Nothing was published for either rejected request (the binding
+    # directory may not even exist when the issuer held before publishing).
+    digest = hashlib.sha256(b"owner-session").hexdigest()
+    owner_dir = base / "bindings" / digest
+    assert not owner_dir.exists() or not any(owner_dir.iterdir())
+
+
+def test_v13_recovery_idempotent_rejects_cross_owner_successor(monkeypatch, tmp_path):
+    """An existing successor document signed for a DIFFERENT owner is never
+    converged into this owner's bindings."""
+    base = _v13_base(monkeypatch, tmp_path)
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    key = ECC.generate(curve="Ed25519")
+    prior = _v13_payload(worktree, expires_at=(NOW - timedelta(minutes=1)).isoformat())
+    lease_doc, state_doc, ident = _v13_store(base, prior, key)
+    successor_id = issuer._v13_successor_id("recovery", ident, prior["revision"])
+    foreign = dict(prior, lease_id=successor_id, revision=prior["revision"] + 1,
+                   owner_session_id="foreign-session")
+    foreign_doc, foreign_state_doc, _sid = issuer._v13_sign_lease_pair(foreign, key, eddsa)
+    (base / "leases" / f"{successor_id}.json").write_bytes(foreign_doc)
+    (base / "states" / f"{successor_id}.json").write_bytes(foreign_state_doc)
+    result = issuer.issue_v13_recovery(
+        _v13_recovery_facts(worktree, lease_doc, state_doc),
+        _recovery_request(), key, eddsa, now=NOW,
+    )
+    assert result == {"decision": "HOLD", "reason_code": "recovery_idempotent_owner_mismatch"}
+    digest = hashlib.sha256(b"owner-session").hexdigest()
+    assert not (base / "bindings" / digest / f"{successor_id}.json").exists()

@@ -262,15 +262,18 @@ class GoalAuthorization:
         for key in ("goal_id", "repo_id", "owner_id", "policy_digest", "approval_id"):
             if not payload.get(key):
                 raise AuthorizationRejectedError("missing_field", key)
-        issued_at = payload.get("issued_at")
-        not_after = payload.get("not_after")
-        for name, value in (("issued_at", issued_at), ("not_after", not_after)):
+        def _finite_window(value: Any, field: str) -> float:
+            """Narrow one validity field to a finite float or fail closed."""
             if (
                 isinstance(value, bool)
                 or not isinstance(value, (int, float))
                 or not math.isfinite(float(value))
             ):
-                raise AuthorizationRejectedError("invalid_validity_window", f"non-finite {name}")
+                raise AuthorizationRejectedError("invalid_validity_window", f"non-finite {field}")
+            return float(value)
+
+        issued_at = _finite_window(payload.get("issued_at"), "issued_at")
+        not_after = _finite_window(payload.get("not_after"), "not_after")
         if not_after <= issued_at:
             raise AuthorizationRejectedError("invalid_validity_window", f"not_after={not_after}")
         try:
@@ -291,7 +294,8 @@ class GoalAuthorization:
         ):
             if not _HEX64.match(str(value)):
                 raise AuthorizationRejectedError("invalid_digest_format", name)
-        roots = tuple(payload.get("allowed_workspace_roots") or ())
+        raw_roots = payload.get("allowed_workspace_roots")
+        roots = tuple(raw_roots) if isinstance(raw_roots, (list, tuple)) else ()
         if not roots:
             raise AuthorizationRejectedError("missing_field", "allowed_workspace_roots")
         for r in roots:
@@ -308,8 +312,8 @@ class GoalAuthorization:
             actions=frozenset(actions),
             remote_targets=tuple(dict(t) for t in (payload.get("remote_targets") or ())),
             deploy_targets=tuple(str(t) for t in (payload.get("deploy_targets") or ())),
-            issued_at=float(issued_at),
-            not_after=float(not_after),
+            issued_at=issued_at,
+            not_after=not_after,
             limits=dict(payload.get("limits") or {}),
             policy_digest=str(payload["policy_digest"]),
             approval_id=str(payload["approval_id"]),

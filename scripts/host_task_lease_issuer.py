@@ -1477,6 +1477,29 @@ def _v13_revoke_prior(prior: dict[str, Any], document: bytes, key: Any, eddsa: A
         raise
 
 
+def _v13_existing_successor_owner(lease_id: str, key: Any, eddsa: Any) -> str | None:
+    """Cryptographically verify an existing successor lease; return its owner.
+
+    Idempotent convergence must never trust a bare filename: the on-disk
+    successor document is re-verified against the issuer key, and only a
+    validly-signed, well-formed owner_session_id may be converged with. Any
+    read, parse, signature or shape failure returns None so callers fail
+    closed instead of publishing a cross-owner binding.
+    """
+    try:
+        document = _read_owned(_BASE / "leases" / f"{lease_id}.json", mode_private=False)
+    except (OSError, IssuerHoldError):
+        return None
+    try:
+        payload = _v13_verify_lease_document(document, key, eddsa)
+    except IssuerHoldError:
+        return None
+    owner = payload.get("owner_session_id")
+    if not isinstance(owner, str) or not _ID.fullmatch(owner):
+        return None
+    return owner
+
+
 def renew_lease_v13_candidate(
     prior_lease_document: bytes,
     prior_state_document: bytes,
@@ -1515,8 +1538,28 @@ def renew_lease_v13_candidate(
     successor_id = _v13_successor_id("renewal", prior["lease_id"], prior["revision"])
     with _session_issue_lock(prior["owner_session_id"]):
         if os.path.lexists(_BASE / "leases" / f"{successor_id}.json"):
-            # Idempotent completion of an interrupted call: finish the
-            # binding publication, report the already-signed successor.
+            # Idempotent completion of an interrupted call. Convergence is
+            # bounded: the on-disk successor must re-verify to the SAME
+            # owner (never converge across owners), and the durable prior
+            # state must be revoked BEFORE the binding is published — a
+            # crash between persisting the successor and revoking the prior
+            # must not leave both discoverable (double authority).
+            if _v13_existing_successor_owner(successor_id, key, eddsa) != prior["owner_session_id"]:
+                return {"decision": "HOLD", "reason_code": "renewal_idempotent_owner_mismatch"}
+            try:
+                fresh = json.loads(
+                    _read_owned(
+                        _BASE / "states" / f"{prior['lease_id']}.json", mode_private=False
+                    )
+                )["payload"]
+            except (OSError, ValueError, KeyError, TypeError, IssuerHoldError):
+                return {"decision": "HOLD", "reason_code": "renewal_state_unreadable"}
+            if fresh.get("status") == "active":
+                if fresh.get("lease_sha256") != hashlib.sha256(canonical(prior)).hexdigest():
+                    return {"decision": "HOLD", "reason_code": "renewal_state_invalid"}
+                _v13_revoke_prior(prior, prior_lease_document, key, eddsa)
+            elif fresh.get("status") != "revoked":
+                return {"decision": "HOLD", "reason_code": "renewal_state_invalid"}
             _v13_publish_binding(prior["owner_session_id"], successor_id)
             _audit("v13_renew_idempotent", successor_id)
             return {
@@ -1586,6 +1629,14 @@ def issue_v13_recovery(
         return {"decision": "HOLD", "reason_code": str(exc)}
     if prior_state.get("lease_id") != prior["lease_id"]:
         return {"decision": "HOLD", "reason_code": "recovery_prior_lease_mismatch"}
+    # P1-1: the recovery request must be bound to the SIGNED prior identity.
+    # A stale request (or one aimed at a different lane) may never mint a
+    # successor lease under a different owner or lane than the verified
+    # prior documents pin.
+    if prior.get("owner_session_id") != request.get("owner_session_id"):
+        return {"decision": "HOLD", "reason_code": "recovery_prior_owner_mismatch"}
+    if prior.get("lane_id") != request.get("lane_id"):
+        return {"decision": "HOLD", "reason_code": "recovery_prior_lane_mismatch"}
     declared = facts.get("prior_lease_state")
     if declared == "revoked":
         actual_active = False
@@ -1621,6 +1672,11 @@ def issue_v13_recovery(
     successor_id = _v13_successor_id("recovery", prior["lease_id"], prior["revision"])
     with _session_issue_lock(request["owner_session_id"]):
         if os.path.lexists(_BASE / "leases" / f"{successor_id}.json"):
+            # Idempotent convergence is owner-bounded: the existing successor
+            # document must re-verify to the requesting owner, otherwise the
+            # binding for a foreign lease is never published.
+            if _v13_existing_successor_owner(successor_id, key, eddsa) != request["owner_session_id"]:
+                return {"decision": "HOLD", "reason_code": "recovery_idempotent_owner_mismatch"}
             _v13_publish_binding(request["owner_session_id"], successor_id)
             _audit("v13_recovery_idempotent", successor_id)
             return {
@@ -1637,7 +1693,9 @@ def issue_v13_recovery(
             and _utc(prior["expires_at"]) > clock
             and fresh.get("lease_sha256") == hashlib.sha256(canonical(prior)).hexdigest()
         ):
-            raise IssuerHoldError("recovery_prior_lease_still_active")
+            # Keep the CLI JSON contract: a HOLD is a returned dict, not an
+            # escaping exception that would bypass the result printer.
+            return {"decision": "HOLD", "reason_code": "recovery_prior_lease_still_active"}
         successor = {
             "schema": "lfl.task-capability-lease/v1",
             "lease_id": successor_id,

@@ -231,17 +231,22 @@ def reconcile_terminal_observation(
         return None
 
     state = str(receipt.get("state") or "")
-    workflows = receipt.get("workflows")
-    terminal_workflows = (
-        isinstance(workflows, dict) and bool(workflows)
-        and all(_run_id(k) is not None and isinstance(v, str) and v
-                for k, v in workflows.items())
-    )
-    if state == "terminal" and terminal_workflows:
+    raw_workflows = receipt.get("workflows")
+    # Narrow the receipt's workflow map into verified (run_id, state) pairs
+    # in one pass: any malformed key or value fails the whole map closed.
+    workflow_pairs: list[tuple[int, str]] = []
+    if isinstance(raw_workflows, dict) and raw_workflows:
+        for key, value in raw_workflows.items():
+            run_key = _run_id(key)
+            if run_key is None or not isinstance(value, str) or not value:
+                workflow_pairs = []
+                break
+            workflow_pairs.append((run_key, value))
+    if state == "terminal" and workflow_pairs:
         observation_state = (
-            "success" if all(v == "success" for v in workflows.values()) else "failure"
+            "success" if all(v == "success" for _, v in workflow_pairs) else "failure"
         )
-        run_ids = sorted(_run_id(k) for k in workflows)
+        run_ids = sorted(run_key for run_key, _ in workflow_pairs)
         run_id = ",".join(str(k) for k in run_ids)
     elif state == "pending":
         observation_state, run_id, run_ids = "pending", "", []
