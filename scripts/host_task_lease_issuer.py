@@ -924,9 +924,84 @@ def _issue_lane_request(raw: bytes, digest: str, key: Any, eddsa: Any) -> dict[s
         return _issue_approved(approval, key, eddsa)
 
 
+def _v13_installed_lease_documents(lease_id: str) -> tuple[bytes, bytes, dict[str, Any]]:
+    """Read the exact prior lease/state documents from the installed trust root."""
+    require(bool(_ID.fullmatch(lease_id)), "lease_id_invalid")
+    lease_doc = _read_owned(_BASE / "leases" / f"{lease_id}.json", mode_private=False)
+    state_doc = _read_owned(_BASE / "states" / f"{lease_id}.json", mode_private=False)
+    payload = json.loads(lease_doc)["payload"]
+    require(
+        isinstance(payload, dict) and payload.get("lease_id") == lease_id,
+        "v13_prior_lease_invalid",
+    )
+    return lease_doc, state_doc, payload
+
+
+def _v13_repo_audit_dir(workspace: str) -> Path:
+    """Derive the repo data/audit ledger root from a real linked worktree."""
+    require(bool(workspace), "v13_workspace_required")
+    common = Path(
+        _lane_git(Path(workspace), "rev-parse", "--path-format=absolute", "--git-common-dir")
+    )
+    require(common.name == ".git" and common.is_dir(), "v13_repo_root_untrusted")
+    audit = common.parent / "data" / "audit"
+    require(audit.is_dir(), "v13_audit_dir_unavailable")
+    return audit
+
+
+def _v13_ledger_rows(path: Path) -> list[dict[str, Any]]:
+    require(path.is_file(), "v13_ledger_missing")
+    return _lane_rows(path, path.stat().st_uid)
+
+
+def _v13_lane_row(audit: Path, lane_id: str) -> dict[str, Any]:
+    require(bool(_ID.fullmatch(lane_id or "")), "v13_request_invalid")
+    rows = [
+        row for row in _v13_ledger_rows(audit / "lanes.jsonl")
+        if row.get("lane_id") == lane_id
+    ]
+    require(bool(rows), "v13_lane_row_missing")
+    return rows[-1]
+
+
+def _v13_task_row(audit: Path, goal_id: str, task_id: str) -> dict[str, Any]:
+    require(
+        bool(_ID.fullmatch(goal_id or "")) and bool(_ID.fullmatch(task_id or "")),
+        "v13_request_invalid",
+    )
+    rows = [
+        row for row in _v13_ledger_rows(audit / "tasks" / f"{goal_id}.jsonl")
+        if row.get("task_id") == task_id
+    ]
+    require(bool(rows), "v13_task_row_missing")
+    return rows[-1]
+
+
+def _v13_latest_revise_digest(audit: Path, lane_id: str) -> str:
+    """Host-collected REVISE evidence digest from the review obligation ledger.
+
+    Returns "" when the ledger carries no revise_or_fail record for the
+    lane; the recovery plan then holds with ``recovery_evidence_missing``
+    (fail closed) instead of trusting a caller-supplied digest.
+    """
+    path = audit / "review_obligations.jsonl"
+    if not path.is_file():
+        return ""
+    digest = ""
+    recorded = ""
+    for row in _v13_ledger_rows(path):
+        if row.get("lane_id") != lane_id or row.get("state") != "revise_or_fail":
+            continue
+        value = row.get("batch_diff_sha256")
+        stamp = str(row.get("recorded_at") or "")
+        if isinstance(value, str) and _HEX64.fullmatch(value) and stamp >= recorded:
+            digest, recorded = value, stamp
+    return digest
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=("keygen", "issue", "revoke", "lane-request", "issue-lane", "init-lane-gitconfig"), required=True)
+    parser.add_argument("--mode", choices=("keygen", "issue", "revoke", "lane-request", "issue-lane", "init-lane-gitconfig", "renew-v13", "recovery-v13"), required=True)
     parser.add_argument("--approval-id", default="")
     parser.add_argument("--lease-id", default="")
     parser.add_argument("--repo", default="")
@@ -961,6 +1036,91 @@ def main(argv: list[str] | None = None) -> int:
             result = {"decision": _initialize_lane_gitconfig(_BASE, account.pw_gid)}
             print(json.dumps(result, sort_keys=True))
             return 0
+        if args.mode in ("renew-v13", "recovery-v13"):
+            # V13 candidate CLI entries: explicit opt-in, installed trust
+            # root only, zero change to the six legacy modes. The issuing
+            # logic lives in renew_lease_v13_candidate / issue_v13_recovery;
+            # this layer only loads the trusted key, reads the real prior
+            # documents and assembles Host-collected facts from the
+            # protected ledgers. It never widens scope or self-approves.
+            require(bool(_ID.fullmatch(args.lease_id)), "lease_id_invalid")
+            require(
+                not args.approval_id and not args.repo and not args.task_id
+                and not args.session_id and not args.lane_id,
+                "v13_arguments_invalid",
+            )
+            if args.mode == "renew-v13":
+                require(
+                    not args.workspace and not args.request_sha256,
+                    "v13_arguments_invalid",
+                )
+            else:
+                require(
+                    bool(args.workspace) and bool(args.request_sha256)
+                    and args.ttl_seconds == _LANE_DEFAULT_TTL,
+                    "v13_arguments_invalid",
+                )
+            _check_installed()
+            ecc_module, eddsa = _crypto()
+            key_path = _BASE / "private" / "task-ed25519.pem"
+            key = ecc_module.import_key(_read_owned(key_path, mode_private=True))
+            _verify_public_trust(key, ecc_module)
+            lease_doc, state_doc, prior = _v13_installed_lease_documents(args.lease_id)
+            if args.mode == "renew-v13":
+                result = renew_lease_v13_candidate(
+                    lease_doc, state_doc, key, eddsa,
+                    now=datetime.now(UTC), ttl_seconds=args.ttl_seconds,
+                )
+            else:
+                raw = sys.stdin.buffer.read(65537)
+                require(
+                    hashlib.sha256(raw).hexdigest() == args.request_sha256,
+                    "v13_request_digest_mismatch",
+                )
+                request_payload = json.loads(raw)
+                require(
+                    isinstance(request_payload, dict)
+                    and request_payload.get("schema") == _RECOVERY_SCHEMA,
+                    "v13_request_invalid",
+                )
+                require(
+                    request_payload.get("goal_id") == prior.get("goal_id"),
+                    "v13_prior_goal_mismatch",
+                )
+                audit = _v13_repo_audit_dir(args.workspace)
+                request_lane_id = str(request_payload.get("lane_id") or "")
+                facts: dict[str, Any] = {
+                    "prior_lease_document": lease_doc,
+                    "prior_state_document": state_doc,
+                    "prior_lease_state": (
+                        "revoked"
+                        if json.loads(state_doc)["payload"].get("status") == "revoked"
+                        else "expired"
+                    ),
+                    "lane": _v13_lane_row(audit, request_lane_id),
+                    "task": _v13_task_row(
+                        audit,
+                        str(request_payload.get("goal_id") or ""),
+                        str(request_payload.get("task_id") or ""),
+                    ),
+                    "revise_evidence_digest": _v13_latest_revise_digest(
+                        audit, request_lane_id
+                    ),
+                }
+                successor_id = str(request_payload.get("successor_task_id") or "")
+                if request_payload.get("recovery_kind") == "RESUME_AFTER_TASK_DONE":
+                    require(bool(_ID.fullmatch(successor_id)), "v13_request_invalid")
+                    facts["successor_task"] = _v13_task_row(
+                        audit,
+                        str(request_payload.get("goal_id") or ""),
+                        successor_id,
+                    )
+                result = issue_v13_recovery(
+                    facts, request_payload, key, eddsa, now=datetime.now(UTC),
+                )
+            print(json.dumps(result, sort_keys=True))
+            # A HOLD verdict is a refusal: report it and exit non-zero.
+            return 0 if result.get("decision") == "SIGNED" else 1
         _check_installed()
         ecc_module, eddsa = _crypto()
         key_path = _BASE / "private" / "task-ed25519.pem"

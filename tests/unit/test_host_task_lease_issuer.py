@@ -1046,3 +1046,268 @@ def test_v13_recovery_is_idempotent(monkeypatch, tmp_path):
         "idempotent": True,
         "plan": first["plan"],
     }
+
+
+# --- V13 candidate CLI entries (main: renew-v13 / recovery-v13) --------------
+#
+# The CLI layer must prove the real call chain: installed-trust key load,
+# real prior documents read from the store, Host-collected facts from the
+# protected repo ledgers, digest-bound stdin request, and non-zero exit on
+# every HOLD. Installation-shape and root-trust primitives are covered by
+# their own cases, so they are stubbed here.
+
+
+def _v13_cli_env(monkeypatch, tmp_path):
+    base = _v13_base(monkeypatch, tmp_path)
+    monkeypatch.setattr(issuer, "_check_installed", lambda *a, **k: None)
+    monkeypatch.setattr(issuer, "_crypto", lambda: (ECC, eddsa))
+    monkeypatch.setattr(issuer, "_verify_public_trust", lambda key, module: None)
+    return base
+
+
+def _v13_cli_key(base, key):
+    private = base / "private" / "task-ed25519.pem"
+    private.write_bytes(key.export_key(format="PEM").encode())
+    os.chmod(private, 0o600)
+
+
+def _v13_cli_repo(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["/usr/bin/git", "init", "-q", str(repo)], check=True,
+                   capture_output=True)
+    real = os.path.realpath(str(repo))
+    audit = Path(real) / "data" / "audit"
+    (audit / "tasks").mkdir(parents=True)
+    return real, audit
+
+
+def _v13_cli_ledgers(audit, *, lane_id, goal_id, task_id, worktree, revise_digest):
+    lane_row = {
+        "lane_id": lane_id, "goal_id": goal_id, "owner_session_id": "owner-session",
+        "status": "verifying", "worktree": worktree, "paths": ["src/x.py"],
+        "version": 7, "head_sha": "0" * 40,
+    }
+    (audit / "lanes.jsonl").write_text(json.dumps(lane_row) + "\n")
+    task_row = {"task_id": task_id, "goal_id": goal_id, "status": "in_progress"}
+    (audit / "tasks" / f"{goal_id}.jsonl").write_text(json.dumps(task_row) + "\n")
+    if revise_digest:
+        revise = {
+            "lane_id": lane_id, "state": "revise_or_fail",
+            "batch_diff_sha256": revise_digest,
+            "recorded_at": "2026-12-07T01:00:00+08:00",
+        }
+        (audit / "review_obligations.jsonl").write_text(json.dumps(revise) + "\n")
+
+
+def _v13_cli_recovery_request(**over):
+    request = {
+        "schema": issuer._RECOVERY_SCHEMA,
+        "recovery_kind": "REWORK_FROM_VERIFYING",
+        "lane_id": "lane-v13cli00001",
+        "goal_id": "GOAL-v13clitst",
+        "task_id": "TASK-v13clitst",
+        "owner_session_id": "owner-session",
+        "ttl_seconds": 3600,
+        "requested_paths": ["src/x.py"],
+        "evidence_digest": "a" * 64,
+    }
+    request.update(over)
+    return request
+
+
+def _v13_cli_stdin(monkeypatch, raw):
+    monkeypatch.setattr(
+        issuer.sys, "stdin",
+        SimpleNamespace(buffer=SimpleNamespace(read=lambda limit: raw)),
+    )
+
+
+def test_v13_cli_renew_replaces_active_lease(monkeypatch, tmp_path, capsys):
+    base = _v13_cli_env(monkeypatch, tmp_path)
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    key = ECC.generate(curve="Ed25519")
+    _v13_cli_key(base, key)
+    prior = _v13_payload(
+        worktree, expires_at=(datetime.now(UTC) + timedelta(hours=2)).isoformat()
+    )
+    _v13_store(base, prior, key)
+    rc = issuer.main(["--mode", "renew-v13", "--lease-id", prior["lease_id"],
+                      "--ttl-seconds", "3600"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["decision"] == "SIGNED" and out["renewed_from"] == prior["lease_id"]
+    assert len(list((base / "leases").glob("*.json"))) == 2
+    successor = json.loads(
+        (base / "leases" / f"{out['lease_id']}.json").read_bytes()
+    )["payload"]
+    assert successor["revision"] == prior["revision"] + 1
+    assert successor["resources"] == prior["resources"]
+    assert successor["goal_id"] == prior["goal_id"]
+    prior_state = json.loads(
+        (base / "states" / f"{prior['lease_id']}.json").read_bytes()
+    )["payload"]
+    assert prior_state["status"] == "revoked"
+
+
+def test_v13_cli_renew_holds_expired_prior_without_side_effect(
+    monkeypatch, tmp_path, capsys,
+):
+    base = _v13_cli_env(monkeypatch, tmp_path)
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    key = ECC.generate(curve="Ed25519")
+    _v13_cli_key(base, key)
+    prior = _v13_payload(worktree, expires_at=(NOW - timedelta(minutes=1)).isoformat())
+    _v13_store(base, prior, key)
+    rc = issuer.main(["--mode", "renew-v13", "--lease-id", prior["lease_id"],
+                      "--ttl-seconds", "3600"])
+    assert rc == 1
+    assert json.loads(capsys.readouterr().out)["reason_code"] == "renewal_lease_expired"
+    assert len(list((base / "leases").glob("*.json"))) == 1
+
+
+def test_v13_cli_rejects_legacy_argument_mix(monkeypatch, tmp_path, capsys):
+    _v13_cli_env(monkeypatch, tmp_path)
+    assert issuer.main(["--mode", "renew-v13",
+                        "--lease-id", "lease-v13prior00000000000000000000001",
+                        "--repo", "x"]) == 1
+    assert json.loads(capsys.readouterr().out)["reason"] == "v13_arguments_invalid"
+    with pytest.raises(SystemExit):
+        issuer.main(["--mode", "totally-unknown"])
+
+
+def test_v13_cli_recovery_signs_rework_from_real_ledgers(
+    monkeypatch, tmp_path, capsys,
+):
+    base = _v13_cli_env(monkeypatch, tmp_path)
+    key = ECC.generate(curve="Ed25519")
+    _v13_cli_key(base, key)
+    repo, audit = _v13_cli_repo(tmp_path)
+    _v13_cli_ledgers(audit, lane_id="lane-v13cli00001", goal_id="GOAL-v13clitst",
+                     task_id="TASK-v13clitst", worktree=repo, revise_digest="a" * 64)
+    prior = _v13_payload(
+        repo, goal_id="GOAL-v13clitst", lane_id="lane-v13cli00001",
+        owner_session_id="owner-session",
+        expires_at=(NOW - timedelta(minutes=1)).isoformat(),
+    )
+    _v13_store(base, prior, key)
+    request = _v13_cli_recovery_request()
+    raw = (json.dumps(request) + "\n").encode()
+    _v13_cli_stdin(monkeypatch, raw)
+    rc = issuer.main(["--mode", "recovery-v13", "--lease-id", prior["lease_id"],
+                      "--workspace", repo,
+                      "--request-sha256", hashlib.sha256(raw).hexdigest()])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["decision"] == "SIGNED" and out["idempotent"] is False
+    successor = json.loads(
+        (base / "leases" / f"{out['lease_id']}.json").read_bytes()
+    )["payload"]
+    assert successor["task_id"] == "TASK-v13clitst"
+    assert successor["revision"] == prior["revision"] + 1
+    assert successor["resources"] == prior["resources"]
+    prior_state = json.loads(
+        (base / "states" / f"{prior['lease_id']}.json").read_bytes()
+    )["payload"]
+    # REWORK issues a successor for an already-expired prior; the prior
+    # state stays untouched for audit and the runtime ignores expired
+    # leases, so no revoke step runs on this path.
+    assert prior_state["status"] == "active"
+
+
+def test_v13_cli_recovery_holds_active_prior(monkeypatch, tmp_path, capsys):
+    base = _v13_cli_env(monkeypatch, tmp_path)
+    key = ECC.generate(curve="Ed25519")
+    _v13_cli_key(base, key)
+    repo, audit = _v13_cli_repo(tmp_path)
+    _v13_cli_ledgers(audit, lane_id="lane-v13cli00001", goal_id="GOAL-v13clitst",
+                     task_id="TASK-v13clitst", worktree=repo, revise_digest="a" * 64)
+    prior = _v13_payload(repo, goal_id="GOAL-v13clitst",
+                         lane_id="lane-v13cli00001",
+                         owner_session_id="owner-session",
+                         expires_at=(datetime.now(UTC) + timedelta(hours=2)).isoformat())
+    _v13_store(base, prior, key)
+    request = _v13_cli_recovery_request()
+    raw = (json.dumps(request) + "\n").encode()
+    _v13_cli_stdin(monkeypatch, raw)
+    rc = issuer.main(["--mode", "recovery-v13", "--lease-id", prior["lease_id"],
+                      "--workspace", repo,
+                      "--request-sha256", hashlib.sha256(raw).hexdigest()])
+    assert rc == 1
+    assert json.loads(capsys.readouterr().out)["reason_code"] == (
+        "recovery_prior_lease_state_mismatch"
+    )
+    assert len(list((base / "leases").glob("*.json"))) == 1
+
+
+def test_v13_cli_recovery_rejects_digest_mismatch(monkeypatch, tmp_path, capsys):
+    base = _v13_cli_env(monkeypatch, tmp_path)
+    key = ECC.generate(curve="Ed25519")
+    _v13_cli_key(base, key)
+    repo, audit = _v13_cli_repo(tmp_path)
+    _v13_cli_ledgers(audit, lane_id="lane-v13cli00001", goal_id="GOAL-v13clitst",
+                     task_id="TASK-v13clitst", worktree=repo, revise_digest="a" * 64)
+    prior = _v13_payload(repo, goal_id="GOAL-v13clitst",
+                         lane_id="lane-v13cli00001",
+                         owner_session_id="owner-session",
+                         expires_at=(NOW - timedelta(minutes=1)).isoformat())
+    _v13_store(base, prior, key)
+    request = _v13_cli_recovery_request()
+    raw = (json.dumps(request) + "\n").encode()
+    _v13_cli_stdin(monkeypatch, raw)
+    rc = issuer.main(["--mode", "recovery-v13", "--lease-id", prior["lease_id"],
+                      "--workspace", repo,
+                      "--request-sha256", "b" * 64])
+    assert rc == 1
+    assert json.loads(capsys.readouterr().out)["reason"] == "v13_request_digest_mismatch"
+
+
+def test_v13_cli_recovery_rejects_goal_mismatch(monkeypatch, tmp_path, capsys):
+    base = _v13_cli_env(monkeypatch, tmp_path)
+    key = ECC.generate(curve="Ed25519")
+    _v13_cli_key(base, key)
+    repo, audit = _v13_cli_repo(tmp_path)
+    _v13_cli_ledgers(audit, lane_id="lane-v13cli00001", goal_id="GOAL-v13clitst",
+                     task_id="TASK-v13clitst", worktree=repo, revise_digest="a" * 64)
+    prior = _v13_payload(repo, goal_id="GOAL-v13clitst",
+                         lane_id="lane-v13cli00001",
+                         owner_session_id="owner-session",
+                         expires_at=(NOW - timedelta(minutes=1)).isoformat())
+    _v13_store(base, prior, key)
+    request = _v13_cli_recovery_request(goal_id="GOAL-v13other")
+    raw = (json.dumps(request) + "\n").encode()
+    _v13_cli_stdin(monkeypatch, raw)
+    rc = issuer.main(["--mode", "recovery-v13", "--lease-id", prior["lease_id"],
+                      "--workspace", repo,
+                      "--request-sha256", hashlib.sha256(raw).hexdigest()])
+    assert rc == 1
+    assert json.loads(capsys.readouterr().out)["reason"] == "v13_prior_goal_mismatch"
+
+
+def test_v13_cli_recovery_holds_without_revise_evidence(
+    monkeypatch, tmp_path, capsys,
+):
+    base = _v13_cli_env(monkeypatch, tmp_path)
+    key = ECC.generate(curve="Ed25519")
+    _v13_cli_key(base, key)
+    repo, audit = _v13_cli_repo(tmp_path)
+    _v13_cli_ledgers(audit, lane_id="lane-v13cli00001", goal_id="GOAL-v13clitst",
+                     task_id="TASK-v13clitst", worktree=repo, revise_digest="")
+    prior = _v13_payload(repo, goal_id="GOAL-v13clitst",
+                         lane_id="lane-v13cli00001",
+                         owner_session_id="owner-session",
+                         expires_at=(NOW - timedelta(minutes=1)).isoformat())
+    _v13_store(base, prior, key)
+    request = _v13_cli_recovery_request()
+    raw = (json.dumps(request) + "\n").encode()
+    _v13_cli_stdin(monkeypatch, raw)
+    rc = issuer.main(["--mode", "recovery-v13", "--lease-id", prior["lease_id"],
+                      "--workspace", repo,
+                      "--request-sha256", hashlib.sha256(raw).hexdigest()])
+    assert rc == 1
+    assert json.loads(capsys.readouterr().out)["reason_code"] == (
+        "recovery_evidence_missing"
+    )
+    assert len(list((base / "leases").glob("*.json"))) == 1
