@@ -175,3 +175,123 @@ class ReviewContinuationExecution(TrustedTaskExecution):
         if not changed or not set(changed.split("\0")).difference({""}).issubset(paths):
             raise TaskExecutionError("task_delivery_paths_mismatch")
         return store
+
+
+# --- V13 P0-3: narrow re-review reuse contract (candidate, default OFF) ---
+
+#: Default-OFF. Consuming this plan inside the live review admission requires
+#: the trusted V13 Host installation; see DESIGN-20261206-LFL-V13 §13.1(3).
+V13_NARROW_REREVIEW_ENABLED = False
+
+_UNIT_VERDICTS = frozenset({"pass", "revise", "block"})
+
+
+@dataclass(frozen=True)
+class ReviewUnitEvidence:
+    """One content-unit evidence row as recorded in the obligations ledger.
+
+    Identity is exact: obligation_id + candidate head + material digest +
+    policy version. Reuse is decided per unit, never per candidate.
+    """
+
+    obligation_id: str
+    candidate_head_sha: str
+    material_sha256: str
+    policy_version: str
+    verdict: str  # "pass" | "revise" | "block"
+    p0_count: int = 0
+    p1_count: int = 0
+    evidence_ref: str = ""
+
+
+@dataclass(frozen=True)
+class NarrowRereviewPlan:
+    """Reuse/rereview split for one frozen candidate; grants nothing.
+
+    ``allowed`` only means the split itself was decidable; it is never a
+    quality verdict and never an admission grant.
+    """
+
+    reuse_units: tuple[str, ...]
+    rereview_units: tuple[str, ...]
+    reason_codes: tuple[str, ...]
+    allowed: bool
+
+
+def plan_narrow_rereview(
+    *,
+    prior_units: tuple[ReviewUnitEvidence, ...],
+    current_head_sha: str,
+    current_tree_sha256: str,
+    policy_version: str,
+    base_advanced: bool,
+    unit_paths_by_obligation: dict[str, tuple[str, ...]] | None = None,
+    current_changed_paths: tuple[str, ...] = (),
+) -> NarrowRereviewPlan:
+    """Split prior unit evidence into reuse vs narrow re-review.
+
+    DESIGN-20261206-LFL-V13 §6.4: identical candidate + identical obligation
+    + identical policy and trusted source -> persistent reuse; a local fix or
+    a non-conflicting base advance re-audits only provably affected units;
+    any undecidable unit fails closed into re-review instead of being
+    silently reused. Pure function: touches no ledger, reviewer or gate.
+    """
+    def _plan(
+        reuse: list[str], rereview: list[str], reasons: list[str], allowed: bool = True,
+    ) -> NarrowRereviewPlan:
+        return NarrowRereviewPlan(
+            reuse_units=tuple(reuse),
+            rereview_units=tuple(rereview),
+            reason_codes=tuple(reasons),
+            allowed=allowed,
+        )
+
+    if not current_head_sha or not current_tree_sha256 or not policy_version:
+        return _plan(
+            [], [u.obligation_id for u in prior_units],
+            ["candidate_identity_missing"], allowed=False,
+        )
+    if not prior_units:
+        return _plan([], [], ["no_prior_evidence"], allowed=False)
+    reuse: list[str] = []
+    rereview: list[str] = []
+    reasons: list[str] = []
+    for unit in prior_units:
+        oid = unit.obligation_id
+        if (
+            not oid
+            or not unit.candidate_head_sha
+            or not unit.material_sha256
+            or not unit.policy_version
+            or unit.verdict not in _UNIT_VERDICTS
+        ):
+            rereview.append(oid)
+            reasons.append(f"{oid}:unit_identity_malformed")
+            continue
+        if unit.verdict != "pass" or unit.p0_count > 0 or unit.p1_count > 0:
+            rereview.append(oid)
+            reasons.append(f"{oid}:prior_verdict_not_pass")
+            continue
+        if unit.candidate_head_sha == current_head_sha:
+            if unit.policy_version == policy_version:
+                reuse.append(oid)
+            else:
+                rereview.append(oid)
+                reasons.append(f"{oid}:policy_version_changed")
+            continue
+        # Candidate moved: only a provably disjoint base advance may reuse.
+        if not base_advanced:
+            rereview.append(oid)
+            reasons.append(f"{oid}:candidate_changed_not_base_advance")
+            continue
+        paths = (unit_paths_by_obligation or {}).get(oid)
+        if not paths:
+            rereview.append(oid)
+            reasons.append(f"{oid}:unit_paths_unknown_fail_closed")
+            continue
+        if set(paths).isdisjoint(current_changed_paths):
+            reuse.append(oid)
+        else:
+            rereview.append(oid)
+            reasons.append(f"{oid}:affected_by_base_advance")
+    return _plan(reuse, rereview, reasons)

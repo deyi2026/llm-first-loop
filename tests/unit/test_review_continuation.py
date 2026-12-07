@@ -314,3 +314,101 @@ def test_closing_delivery_rejects_stale_queue_and_false_done(closing_delivery):
     with pytest.raises(TaskExecutionError, match="task_delivery_receipt_invalid"):
         d.ctx.authorize_review_tool("lane_queue_confirm", confirm)
     assert d.queue.get(d.row["lane_id"])["status"] == "ready_for_confirm"
+
+
+# --- V13 P0-3 narrow re-review reuse contract (pure, default OFF) ---
+
+from llm_loop.tools.review_continuation import (  # noqa: E402
+    ReviewUnitEvidence,
+    plan_narrow_rereview,
+)
+
+_HEAD = "a" * 40
+_TREE = "t" * 64
+
+
+def _unit(oid="u1", head=_HEAD, material="m" * 8, policy="p1", verdict="pass", p0=0, p1=0):
+    return ReviewUnitEvidence(
+        obligation_id=oid, candidate_head_sha=head, material_sha256=material,
+        policy_version=policy, verdict=verdict, p0_count=p0, p1_count=p1,
+    )
+
+
+def _plan(units, **overrides):
+    kwargs = dict(
+        prior_units=units, current_head_sha=_HEAD, current_tree_sha256=_TREE,
+        policy_version="p1", base_advanced=False,
+    )
+    kwargs.update(overrides)
+    return plan_narrow_rereview(**kwargs)
+
+
+def test_narrow_rereview_reuses_identical_candidate_and_policy():
+    plan = _plan((_unit("u1"), _unit("u2")))
+    assert plan.reuse_units == ("u1", "u2")
+    assert plan.rereview_units == () and plan.allowed
+
+
+def test_narrow_rereview_missing_candidate_identity_fails_closed():
+    plan = _plan((_unit("u1"),), current_head_sha="")
+    assert plan.reuse_units == () and plan.rereview_units == ("u1",)
+    assert plan.reason_codes == ("candidate_identity_missing",) and not plan.allowed
+
+
+def test_narrow_rereview_empty_prior_evidence_fails_closed():
+    plan = _plan(())
+    assert (plan.reuse_units, plan.rereview_units) == ((), ())
+    assert plan.reason_codes == ("no_prior_evidence",) and not plan.allowed
+
+
+@pytest.mark.parametrize("unit", [
+    _unit("u1", verdict="revise"),
+    _unit("u1", p0=1),
+    _unit("u1", p1=1),
+])
+def test_narrow_rereview_non_pass_or_open_findings_must_be_rereviewed(unit):
+    plan = _plan((unit,))
+    assert plan.reuse_units == () and plan.rereview_units == ("u1",)
+    assert plan.reason_codes == ("u1:prior_verdict_not_pass",)
+
+
+def test_narrow_rereview_malformed_identity_fails_closed_per_unit():
+    plan = _plan((_unit("u1", head=""), _unit("u2")))
+    assert plan.reuse_units == ("u2",)
+    assert plan.rereview_units == ("u1",)
+    assert plan.reason_codes == ("u1:unit_identity_malformed",)
+
+
+def test_narrow_rereview_policy_change_rereviews_affected_unit():
+    plan = _plan((_unit("u1", policy="p0"), _unit("u2")))
+    assert plan.reuse_units == ("u2",)
+    assert plan.rereview_units == ("u1",)
+    assert plan.reason_codes == ("u1:policy_version_changed",)
+
+
+def test_narrow_rereview_candidate_change_without_base_advance_rereviews():
+    plan = _plan((_unit("u1"),), current_head_sha="b" * 40)
+    assert plan.reuse_units == () and plan.rereview_units == ("u1",)
+    assert plan.reason_codes == ("u1:candidate_changed_not_base_advance",)
+
+
+def test_narrow_rereview_disjoint_base_advance_reuses_only_provable_units():
+    plan = _plan(
+        (_unit("keep"), _unit("touch"), _unit("unknown")),
+        current_head_sha="b" * 40, base_advanced=True,
+        unit_paths_by_obligation={
+            "keep": ("docs/x.md",),
+            "touch": ("src/llm_loop/tools/review_continuation.py",),
+        },
+        current_changed_paths=("src/llm_loop/tools/review_continuation.py",),
+    )
+    assert plan.reuse_units == ("keep",)
+    assert plan.rereview_units == ("touch", "unknown")
+    assert plan.reason_codes == (
+        "touch:affected_by_base_advance", "unknown:unit_paths_unknown_fail_closed",
+    )
+
+
+def test_narrow_rereview_default_constant_stays_off():
+    from llm_loop.tools.review_continuation import V13_NARROW_REREVIEW_ENABLED
+    assert V13_NARROW_REREVIEW_ENABLED is False
