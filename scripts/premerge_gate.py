@@ -146,8 +146,6 @@ def _evaluate_v13_push_preflight(path: str) -> dict[str, Any]:
         value = facts.get(key)
         if kind is bool and isinstance(value, bool):
             return value
-        if kind is bool and value is None and key == "history_scan_passed":
-            return None
         if kind is str and isinstance(value, str):
             return value
         if kind is list and isinstance(value, list):
@@ -157,6 +155,11 @@ def _evaluate_v13_push_preflight(path: str) -> dict[str, Any]:
     classify_update, bind_pending_set, push_preflight_checklist = (
         _load_v13_push_preflight_module()
     )
+    from llm_loop.tools.v13_push_preflight import (  # noqa: E501 candidate module
+        bind_receipt_evidence,
+        bind_scan_evidence,
+    )
+
     classification = classify_update(
         local_head=_fact("local_head", str),
         remote_head=_fact("remote_head", str),
@@ -176,14 +179,52 @@ def _evaluate_v13_push_preflight(path: str) -> dict[str, Any]:
     pending = bind_pending_set(
         _fact("commit_ids", list), first_push=_fact("first_push", bool),
     )
+
+    def _hold(reason_code: str) -> dict[str, Any]:
+        # Scan/receipt evidence that cannot be bound to this exact pending
+        # set is a HOLD, never a pass: a bare boolean or a foreign digest is
+        # caller input, not authority (design §7.2).
+        return {
+            "allowed": False,
+            "reason_code": reason_code,
+            "required_actions": [],
+            "classification": classification.kind,
+            "binding_digest": pending.binding_digest,
+            "commit_count": pending.commit_count,
+        }
+
+    secrets = bind_scan_evidence(
+        facts.get("secrets_scan"),
+        expected_objects_digest=pending.binding_digest,
+    )
+    if not secrets.ok:
+        return _hold(secrets.reason_code or "push_scan_evidence_unbound")
+    history_verdict = None
+    if _fact("first_push", bool):
+        declared = facts.get("history_scan")
+        if declared is None:
+            # Undeclared history evidence stays the checklist's own HOLD
+            # (push_full_history_scan_required); only a declared-but-unbound
+            # evidence object is an evidence defect.
+            history_verdict = None
+        else:
+            history = bind_scan_evidence(declared)
+            if not history.ok:
+                return _hold(history.reason_code or "push_scan_evidence_unbound")
+            history_verdict = history.verdict
+    receipts_closed, receipts_error = bind_receipt_evidence(
+        facts.get("receipts")
+    )
+    if receipts_error is not None:
+        return _hold(receipts_error)
     verdict = push_preflight_checklist(
         target_identity=_fact("target_identity", str),
         authorized_targets=_fact("authorized_targets", list),
         pending_set=pending,
         ancestry_is_fast_forward=_fact("ancestry_is_fast_forward", bool),
-        history_scan_passed=_fact("history_scan_passed", bool),
-        secrets_scan_passed=_fact("secrets_scan_passed", bool),
-        receipts_closed=_fact("receipts_closed", bool),
+        history_scan_passed=history_verdict,
+        secrets_scan_passed=bool(secrets.verdict),
+        receipts_closed=bool(receipts_closed),
     )
     return {
         "allowed": bool(verdict.allowed),

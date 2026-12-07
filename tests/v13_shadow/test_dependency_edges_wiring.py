@@ -6,12 +6,16 @@ Covers the new ``plan_full_test_dependency_edges`` contract and the
 - explicit dependency edges yield only cross-group pair units along real
   dependency edges; in-group edges are covered by the group's own batch;
 - unknown paths, malformed files and wrong shapes fail closed;
-- malformed opt-in input falls back to the legacy all-pairs plan, which is
-  strictly more units, never fewer;
+- V2 files must bind to the actual frozen candidate (material digest,
+  changed-paths digest, non-empty edge source); a legacy unbound v1 file or
+  any binding mismatch is rejected, never trusted;
+- malformed or unbound opt-in input falls back to the legacy all-pairs
+  plan, which is strictly more units, never fewer;
 - absent env var keeps the legacy plan identical.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 
 import pytest
@@ -25,6 +29,26 @@ from llm_loop.tools.review_batch_plan import (
     plan_full_test_dependency_edges,
     plan_full_test_pairs,
 )
+
+
+def _material_sha(diff: str) -> str:
+    return hashlib.sha256(diff.encode()).hexdigest()
+
+
+def _paths_sha(names) -> str:
+    return hashlib.sha256(
+        json.dumps(sorted(names), ensure_ascii=False).encode()
+    ).hexdigest()
+
+
+def _edges_v2(diff, names, edges, source="static-import-graph:v1"):
+    return {
+        "schema": "lfl.v13-dependency-edges/v2",
+        "material_sha256": _material_sha(diff),
+        "changed_paths_sha256": _paths_sha(names),
+        "edge_source": source,
+        "edges": edges,
+    }
 
 
 def _names(count: int) -> list[str]:
@@ -139,22 +163,57 @@ def test_dependency_plan_never_exceeds_all_pairs():
 
 
 def test_load_dependency_edges_validates_shape_and_normalizes(tmp_path):
-    good = {"edges": [["b", "a"], ["a", "b"], ["a", "a"], ["c", "d"]]}
+    names = ["a", "b", "c", "d"]
+    good = _edges_v2("diff-text", names, [["b", "a"], ["a", "b"], ["a", "a"], ["c", "d"]])
     # 出现顺序保留（b, a 先登记）；反序重复与自环折叠。
-    loaded = _load_dependency_edges_file(tmp_path, good, ["a", "b", "c", "d"])
+    loaded = _load_dependency_edges_file(tmp_path, good, names)
     assert loaded == (("b", "a"), ("c", "d"))
     with pytest.raises(ValueError):
-        _load_dependency_edges_file(tmp_path, {"edges": [["a"]]}, ["a"])
+        _load_dependency_edges_file(tmp_path, {"edges": [["a"]]}, names)
     with pytest.raises(ValueError):
-        _load_dependency_edges_file(tmp_path, {"edges": [["a", 1]]}, ["a"])
+        _load_dependency_edges_file(tmp_path, {"edges": [["a", 1]]}, names)
     with pytest.raises(ValueError):
-        _load_dependency_edges_file(tmp_path, {"edges": "nope"}, ["a"])
+        _load_dependency_edges_file(tmp_path, {"edges": "nope"}, names)
     with pytest.raises(ValueError):
-        _load_dependency_edges_file(tmp_path, ["not", "a", "dict"], ["a"])
+        _load_dependency_edges_file(tmp_path, ["not", "a", "dict"], names)
     with pytest.raises(ValueError):
         _load_dependency_edges_file(
-            tmp_path, {"edges": [["a", "ghost"]]}, ["a"],
+            tmp_path, {"edges": [["a", "ghost"]]}, names,
         )
+
+
+def test_load_dependency_edges_rejects_unbound_files(tmp_path):
+    names = ["a", "b", "c", "d"]
+    edges = [["a", "b"]]
+    # 旧 v1 无绑定文件：不再被信任。
+    with pytest.raises(ValueError) as exc:
+        _load_dependency_edges_file(tmp_path, {"edges": edges}, names)
+    assert "dependency_edges_schema_invalid" in str(exc.value)
+    # 绑定参数缺失：调用方错误，fail closed。
+    path = tmp_path / "edges-missing-binding.json"
+    path.write_text(json.dumps(_edges_v2("d", names, edges)), encoding="utf-8")
+    with pytest.raises(ValueError) as exc:
+        _load_dependency_edges(
+            str(path), names, material_sha256="", changed_paths_sha256="",
+        )
+    assert "dependency_edges_binding_missing" in str(exc.value)
+    # material digest 不匹配：文件不是为该候选生成。
+    with pytest.raises(ValueError) as exc:
+        _load_dependency_edges_file(
+            tmp_path, _edges_v2("other-diff", names, edges), names,
+        )
+    assert "dependency_edges_material_mismatch" in str(exc.value)
+    # 路径集合 digest 不匹配：图与实际变更集不符。
+    wrong = _edges_v2("diff-text", names, edges)
+    wrong["changed_paths_sha256"] = "0" * 64
+    with pytest.raises(ValueError) as exc:
+        _load_dependency_edges_file(tmp_path, wrong, names)
+    assert "dependency_edges_paths_mismatch" in str(exc.value)
+    # 无来源声明：无法归因生成器，拒绝。
+    nosource = _edges_v2("diff-text", names, edges, source="  ")
+    with pytest.raises(ValueError) as exc:
+        _load_dependency_edges_file(tmp_path, nosource, names)
+    assert "dependency_edges_source_missing" in str(exc.value)
 
 
 def _load_dependency_edges_file(tmp_path, payload, names):
@@ -163,7 +222,11 @@ def _load_dependency_edges_file(tmp_path, payload, names):
         payload if isinstance(payload, str) else json.dumps(payload),
         encoding="utf-8",
     )
-    return _load_dependency_edges(str(path), list(names))
+    return _load_dependency_edges(
+        str(path), list(names),
+        material_sha256=_material_sha("diff-text"),
+        changed_paths_sha256=_paths_sha(names),
+    )
 
 
 def test_batch_plan_absent_env_matches_legacy(monkeypatch):
@@ -183,13 +246,11 @@ def test_batch_plan_with_edges_file_uses_dependency_units(monkeypatch, tmp_path)
     monkeypatch.delenv("LFL_V13_DEPENDENCY_EDGES_FILE", raising=False)
     legacy = _batch_plan(diff, names, _binding())
     edge_file = tmp_path / "edges.json"
-    edge_file.write_text(json.dumps({
-        "edges": [
-            [names[0], names[40]],
-            [names[40], names[80]],
-            [names[1], names[81]],
-        ],
-    }), encoding="utf-8")
+    edge_file.write_text(json.dumps(_edges_v2(diff, names, [
+        [names[0], names[40]],
+        [names[40], names[80]],
+        [names[1], names[81]],
+    ])), encoding="utf-8")
     monkeypatch.setenv("LFL_V13_DEPENDENCY_EDGES_FILE", str(edge_file))
     plan_id, mode, _ceiling, units, _brief = _batch_plan(diff, names, _binding())
     assert mode == legacy[1]
@@ -227,8 +288,35 @@ def test_batch_plan_unknown_edge_path_falls_back_to_all_pairs(
     legacy = _batch_plan(diff, names, _binding())
     edge_file = tmp_path / "ghost.json"
     edge_file.write_text(
-        json.dumps({"edges": [[names[0], "src/ghost.py"]]}), encoding="utf-8",
+        json.dumps(_edges_v2(diff, names, [[names[0], "src/ghost.py"]])),
+        encoding="utf-8",
     )
     monkeypatch.setenv("LFL_V13_DEPENDENCY_EDGES_FILE", str(edge_file))
     _plan_id, _mode, _ceiling, units, _brief = _batch_plan(diff, names, _binding())
     assert _pair_units(units) == _pair_units(legacy[3])
+
+
+def test_batch_plan_unbound_edge_files_fall_back_to_all_pairs(
+    monkeypatch, tmp_path,
+):
+    """任一绑定缺陷（旧格式/material 不符/路径集不符/无来源）都回退全组合。"""
+    diff, names = _synthetic_diff(117, 30)
+    _fixed_ceiling(monkeypatch, 60_000)
+    monkeypatch.delenv("LFL_V13_DEPENDENCY_EDGES_FILE", raising=False)
+    legacy = _batch_plan(diff, names, _binding())
+    variants = {
+        "legacy-v1.json": {"edges": [[names[0], names[1]]]},
+        "material-mismatch.json": _edges_v2("other-diff", names, [[names[0], names[1]]]),
+        "paths-mismatch.json": (
+            lambda p: {**p, "changed_paths_sha256": "0" * 64})(
+            _edges_v2(diff, names, [[names[0], names[1]]])
+        ),
+        "no-source.json": _edges_v2(diff, names, [[names[0], names[1]]], source=""),
+    }
+    for filename, payload in variants.items():
+        edge_file = tmp_path / filename
+        edge_file.write_text(json.dumps(payload), encoding="utf-8")
+        monkeypatch.setenv("LFL_V13_DEPENDENCY_EDGES_FILE", str(edge_file))
+        plan_id, _mode, _c, units, _brief = _batch_plan(diff, names, _binding())
+        assert plan_id == legacy[0], filename
+        assert _pair_units(units) == _pair_units(legacy[3]), filename

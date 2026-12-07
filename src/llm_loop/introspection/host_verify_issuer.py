@@ -838,20 +838,46 @@ def _shard_global_contracts(
     return tuple(shards), tuple(shard_contracts)
 
 
-def _load_dependency_edges(path: str, names: list[str]) -> tuple[tuple[str, str], ...]:
+def _load_dependency_edges(
+    path: str,
+    names: list[str],
+    *,
+    material_sha256: str,
+    changed_paths_sha256: str,
+) -> tuple[tuple[str, str], ...]:
     """Load the V13 opt-in dependency-edge file; any defect is a ValueError.
 
-    The file must be strict JSON ``{"edges": [[a, b], ...]}`` where every
-    endpoint is a frozen candidate path. Unknown paths, wrong shapes, bad
-    JSON or an unreadable file all raise: the caller falls back to the
-    existing all-pairs plan, which is strictly more conservative.
+    V2 binds the file to the actual frozen candidate before any edge is
+    trusted: it must carry schema ``lfl.v13-dependency-edges/v2``, the exact
+    ``material_sha256`` of the frozen full diff, the ``changed_paths_sha256``
+    of the exact normalized changed-path set and a non-empty ``edge_source``
+    declaration. A file that was not generated for *this* candidate (or a
+    legacy unbound v1 file) is rejected, and the caller falls back to the
+    existing all-pairs plan, which is strictly more conservative. Edges
+    alone never shrink coverage: the batch units still cover every changed
+    path and the global integration unit stays mandatory.
+
+    Normalization contract: ``changed_paths_sha256`` is
+    ``sha256(json.dumps(sorted(names), ensure_ascii=False).encode("utf-8"))``
+    — the same normalization as the per-unit ``paths_sha256``.
     """
+    if not material_sha256 or not changed_paths_sha256:
+        raise ValueError("dependency_edges_binding_missing")
     try:
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise ValueError(f"dependency_edges_file_unreadable:{exc}") from exc
     if not isinstance(raw, dict):
         raise ValueError("dependency_edges_schema_invalid")
+    if raw.get("schema") != "lfl.v13-dependency-edges/v2":
+        raise ValueError("dependency_edges_schema_invalid")
+    if raw.get("material_sha256") != material_sha256:
+        raise ValueError("dependency_edges_material_mismatch")
+    if raw.get("changed_paths_sha256") != changed_paths_sha256:
+        raise ValueError("dependency_edges_paths_mismatch")
+    source = raw.get("edge_source")
+    if not (isinstance(source, str) and source.strip()):
+        raise ValueError("dependency_edges_source_missing")
     edges = raw.get("edges")
     if not isinstance(edges, list):
         raise ValueError("dependency_edges_schema_invalid")
@@ -929,7 +955,13 @@ def _batch_plan(
             if edges_env:
                 pairs = plan_full_test_dependency_edges(
                     sizes,
-                    dependency_edges=_load_dependency_edges(edges_env, names),
+                    dependency_edges=_load_dependency_edges(
+                        edges_env, names,
+                        material_sha256=_sha256_text(diff),
+                        changed_paths_sha256=_sha256_text(
+                            json.dumps(sorted(names), ensure_ascii=False),
+                        ),
+                    ),
                     ceiling_chars=ceiling, max_groups=_BATCH_PLAN_MAX_GROUPS,
                 )
             else:

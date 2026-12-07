@@ -128,6 +128,67 @@ def push_preflight_checklist(
     return PushPreflightVerdict(True, None, tuple(required))
 
 
+@dataclass(frozen=True)
+class ScanEvidenceBinding:
+    """Outcome of binding one declared scan verdict to its object set.
+
+    ``ok`` is False for malformed or unbound evidence (fail-closed): the
+    caller must HOLD instead of trusting the bare verdict. ``verdict`` is
+    the bounded boolean that may flow into ``push_preflight_checklist``.
+    """
+
+    ok: bool
+    verdict: bool | None
+    reason_code: str | None
+
+
+def bind_scan_evidence(
+    evidence, *, expected_objects_digest: str | None = None
+) -> ScanEvidenceBinding:
+    """Bind one declared scan verdict to the exact scanned object set.
+
+    A bare boolean is never trusted (design §7.2: the facts file is caller
+    input, not authority). The evidence must be an object carrying a boolean
+    ``verdict``, a non-empty ``objects_digest`` of the actually scanned set
+    and a non-empty ``scanner`` identity. When ``expected_objects_digest`` is
+    given (e.g. the pending-set binding), the declared digest must match it
+    exactly, otherwise the scan cannot be tied to this push and is unbound.
+    """
+    if not isinstance(evidence, dict):
+        return ScanEvidenceBinding(False, None, "push_scan_evidence_malformed")
+    verdict = evidence.get("verdict")
+    digest = evidence.get("objects_digest")
+    scanner = evidence.get("scanner")
+    if (
+        not isinstance(verdict, bool)
+        or not isinstance(digest, str)
+        or not isinstance(scanner, str)
+    ):
+        return ScanEvidenceBinding(False, None, "push_scan_evidence_malformed")
+    if not digest.strip() or not scanner.strip():
+        return ScanEvidenceBinding(False, None, "push_scan_evidence_unbound")
+    if expected_objects_digest is not None and digest != expected_objects_digest:
+        return ScanEvidenceBinding(False, None, "push_scan_evidence_unbound")
+    return ScanEvidenceBinding(True, verdict, None)
+
+
+def bind_receipt_evidence(evidence) -> tuple[bool | None, str | None]:
+    """Bind one declared receipt-closure claim to concrete receipt refs.
+
+    ``{"closed": true}`` without at least one non-empty ``receipt_refs``
+    entry is an unbound claim and fails closed.
+    """
+    if not isinstance(evidence, dict):
+        return None, "push_receipt_evidence_malformed"
+    closed = evidence.get("closed")
+    refs = evidence.get("receipt_refs")
+    if not isinstance(closed, bool) or not isinstance(refs, list):
+        return None, "push_receipt_evidence_malformed"
+    if closed and not any(isinstance(r, str) and r.strip() for r in refs):
+        return None, "push_receipt_evidence_missing"
+    return closed, None
+
+
 __all__ = [
     "V13_PUSH_PREFLIGHT_ENABLED",
     "UPDATE_FAST_FORWARD",
@@ -141,4 +202,7 @@ __all__ = [
     "bind_pending_set",
     "PushPreflightVerdict",
     "push_preflight_checklist",
+    "ScanEvidenceBinding",
+    "bind_scan_evidence",
+    "bind_receipt_evidence",
 ]
