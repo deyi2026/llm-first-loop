@@ -274,3 +274,67 @@ def test_registry_effectful_tools_stay_denied(closing_lane) -> None:
     ):
         result = _run(closing_lane, name, args)
         assert _denied(result), f"{name} must stay denied: {result.content}"
+
+
+def test_run_binding_refused_when_lease_invalid(closing_lane, tmp_path, monkeypatch) -> None:
+    """撤销/过期的租约在激活期即被真实权威拒绝：Run 拿不到执行上下文，恢复面不可达。"""
+    import llm_loop.tools.task_runtime as runtime
+    from llm_loop.tools.task_authority import TaskAuthorityError
+    from llm_loop.tools.task_runtime import TaskRuntimeActivationError
+
+    _ctx, _lanes, _row, worktree = closing_lane
+    data = (tmp_path / "data").resolve()
+    host = (tmp_path / "host").resolve()
+
+    def _refusing(reason_code: str):
+        class _Refusing:
+            def __init__(self, root) -> None:
+                self.root = root
+
+            def discover_for_session(self, session_id):
+                raise TaskAuthorityError(reason_code)
+
+        return _Refusing
+
+    for reason in ("authority_lease_revoked", "authority_lease_expired_or_not_yet_valid"):
+        monkeypatch.setattr(runtime, "RootOwnedTaskAuthority", _refusing(reason))
+        with pytest.raises(TaskRuntimeActivationError) as exc:
+            resolve_task_execution_for_run(
+                session_id="owner-1",
+                workspace_root=worktree,
+                data_dir=str(data),
+                authority_root=host,
+            )
+        assert reason in str(exc.value)
+
+
+def test_recovery_surface_denied_when_authority_refuses_mid_run(closing_lane) -> None:
+    """运行中租约失效：恢复面必须原样传播权威拒绝，不得转成 recovery 授权。"""
+    from llm_loop.tools.task_authority import TaskAuthorityError
+
+    ctx, _lanes, row, _worktree = closing_lane
+
+    class _Refusing:
+        def discover_for_session(self, session_id):
+            raise TaskAuthorityError("authority_lease_revoked")
+
+        def verify(self, lease_id, request):
+            raise TaskAuthorityError("authority_lease_revoked")
+
+    object.__setattr__(ctx, "authority", _Refusing())
+    for name, args in (
+        ("review_admission", {"action": "status", "child_id": "child-1"}),
+        (
+            "lane_update",
+            {"lane_id": row["lane_id"], "expected_version": row["version"], "status": "active"},
+        ),
+    ):
+        result = _run(
+            closing_lane,
+            name,
+            args,
+            obligations=lambda session_id, *, run_generation="": [],
+        )
+        assert _denied(result), f"{name} must stay denied: {result.content}"
+        assert "authority_lease_revoked" in result.content
+        assert "task_review_only" not in result.content
