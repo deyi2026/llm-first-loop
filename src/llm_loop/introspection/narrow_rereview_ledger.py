@@ -239,6 +239,14 @@ def build_narrow_verify_ref(
     ``seq`` is the 1-based position of ``row`` in ``load_narrow_rereview_rows``
     output (the append-only ledger sequence), so the reference pins both the
     file and the exact row.
+
+    Honesty boundary: the returned string is a *draft reconciliation
+    pointer* for humans to audit what this local candidate ledger claims.
+    It is NOT an authoritative ``verify_ref`` credential: the only
+    authoritative verify_ref accepted by the merge gate is issued by the
+    human ``verify_receipt_request`` flow after an independent reviewer
+    verdict. A draft-built string must never be presented, stored or
+    replayed as a signed verification credential.
     """
     name = Path(path).name
     return (
