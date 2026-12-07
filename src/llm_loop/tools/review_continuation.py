@@ -398,3 +398,59 @@ def bind_narrow_rereview(
     if str(binding.policy_version or "") != str(identity.get("policy_version") or ""):
         reasons.append("policy_version_mismatch")
     return (not reasons), tuple(reasons)
+
+
+@dataclass(frozen=True)
+class NarrowRereviewVerdict:
+    """The independent Reviewer's recovered verdict for one bound re-review.
+
+    Identity keys must echo the dispatch binding exactly and
+    ``unit_verdicts`` must cover exactly the bound re-review scope. This
+    object records a real verdict; it grants no admission by itself and the
+    obligations-ledger write stays with the trusted admission path.
+    """
+
+    lane_id: str
+    head_sha: str
+    tree_sha256: str
+    policy_version: str
+    unit_verdicts: dict
+    p0_count: int
+    p1_count: int
+
+
+def verify_narrow_rereview_verdict(
+    binding: NarrowRereviewerBinding, verdict: NarrowRereviewVerdict,
+) -> tuple[bool, tuple[str, ...]]:
+    """Fail-closed recovery reconciliation: one recovered verdict vs binding.
+
+    The recovered verdict must bind the exact lane/head/tree the re-review
+    was dispatched against, cover exactly the bound units, carry only known
+    per-unit outcomes and non-negative counts. Any drift yields specific
+    reason codes and accepts nothing; nothing is written from here.
+    """
+    reasons: list[str] = []
+    if not isinstance(verdict, NarrowRereviewVerdict):
+        reasons.append("verdict_malformed")
+        return False, tuple(reasons)
+    if str(verdict.lane_id or "") != str(binding.lane_id or ""):
+        reasons.append("lane_id_mismatch")
+    if str(verdict.head_sha or "") != str(binding.head_sha or ""):
+        reasons.append("head_sha_mismatch")
+    if str(verdict.tree_sha256 or "") != str(binding.tree_sha256 or ""):
+        reasons.append("tree_sha256_mismatch")
+    if str(verdict.policy_version or "") != str(binding.policy_version or ""):
+        reasons.append("policy_version_mismatch")
+    if not isinstance(verdict.unit_verdicts, dict) or not verdict.unit_verdicts:
+        reasons.append("verdict_units_missing")
+    else:
+        if set(verdict.unit_verdicts) != set(binding.rereview_units):
+            reasons.append("verdict_scope_mismatch")
+        for outcome in verdict.unit_verdicts.values():
+            if outcome not in _UNIT_VERDICTS:
+                reasons.append("unit_verdict_invalid")
+    for name in ("p0_count", "p1_count"):
+        value = getattr(verdict, name)
+        if type(value) is not int or value < 0:
+            reasons.append("verdict_counts_invalid")
+    return (not reasons), tuple(reasons)

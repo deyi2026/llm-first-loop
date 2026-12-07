@@ -525,3 +525,66 @@ def test_bind_narrow_rereview_mismatches_fail_closed():
         not_allowed, identity, NarrowRereviewerBinding(**base))
     assert bound is False
     assert reasons == ("plan_not_allowed",)
+
+
+def _verdict_binding():
+    from llm_loop.tools.review_continuation import NarrowRereviewerBinding
+
+    return NarrowRereviewerBinding(
+        lane_id="lane-x", head_sha="a" * 40, tree_sha256="b" * 64,
+        rereview_units=("u1", "u2"), policy_version="p1",
+    )
+
+
+def test_narrow_rereview_verdict_binds_dispatched_identity():
+    from llm_loop.tools.review_continuation import (
+        NarrowRereviewVerdict,
+        verify_narrow_rereview_verdict,
+    )
+
+    verdict = NarrowRereviewVerdict(
+        lane_id="lane-x", head_sha="a" * 40, tree_sha256="b" * 64,
+        policy_version="p1", unit_verdicts={"u1": "pass", "u2": "revise"},
+        p0_count=0, p1_count=1,
+    )
+    ok, reasons = verify_narrow_rereview_verdict(_verdict_binding(), verdict)
+    assert ok is True
+    assert reasons == ()
+
+
+def test_narrow_rereview_verdict_drift_fails_closed_per_key():
+    from llm_loop.tools.review_continuation import (
+        NarrowRereviewVerdict,
+        verify_narrow_rereview_verdict,
+    )
+
+    binding = _verdict_binding()
+    base = {
+        "lane_id": "lane-x", "head_sha": "a" * 40, "tree_sha256": "b" * 64,
+        "policy_version": "p1",
+        "unit_verdicts": {"u1": "pass", "u2": "revise"},
+        "p0_count": 0, "p1_count": 1,
+    }
+    drifts = {
+        "lane_id": "lane-y",
+        "head_sha": "c" * 40,
+        "tree_sha256": "d" * 64,
+        "policy_version": "p2",
+    }
+    for field, wrong in drifts.items():
+        verdict = NarrowRereviewVerdict(**{**base, field: wrong})
+        ok, reasons = verify_narrow_rereview_verdict(binding, verdict)
+        assert ok is False and reasons == (f"{field}_mismatch",), (field, reasons)
+    verdict = NarrowRereviewVerdict(
+        **{**base, "unit_verdicts": {"u1": "pass"}})
+    ok, reasons = verify_narrow_rereview_verdict(binding, verdict)
+    assert ok is False and reasons == ("verdict_scope_mismatch",)
+    verdict = NarrowRereviewVerdict(
+        **{**base, "unit_verdicts": {"u1": "pass", "u2": "maybe"}})
+    ok, reasons = verify_narrow_rereview_verdict(binding, verdict)
+    assert ok is False and reasons == ("unit_verdict_invalid",)
+    verdict = NarrowRereviewVerdict(**{**base, "p1_count": -1})
+    ok, reasons = verify_narrow_rereview_verdict(binding, verdict)
+    assert ok is False and reasons == ("verdict_counts_invalid",)
+    ok, reasons = verify_narrow_rereview_verdict(binding, {"lane_id": "lane-x"})
+    assert ok is False and reasons == ("verdict_malformed",)

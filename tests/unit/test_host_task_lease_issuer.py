@@ -1311,3 +1311,118 @@ def test_v13_cli_recovery_holds_without_revise_evidence(
         "recovery_evidence_missing"
     )
     assert len(list((base / "leases").glob("*.json"))) == 1
+
+
+def test_v13_renew_then_discover_run_continuation_end_to_end(
+    monkeypatch, tmp_path,
+):
+    """Real entry chain: issue -> discover -> renew-v13 -> discover again.
+
+    The run-side consumer (RootOwnedTaskAuthority at the same trust root)
+    must skip the revoked prior binding, find exactly the pinned successor,
+    reject the revoked prior by lease id, and HOLD ambiguous if a second
+    active binding appears. Only the OS privilege premises (root-owned
+    trust files, distinct issuer uid, /Library ancestor) are relaxed to the
+    test uid; signing, schemas, state binding and traversal run for real.
+    """
+    import llm_loop.tools.task_authority as task_authority
+
+    base = _v13_cli_env(monkeypatch, tmp_path)
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    key = ECC.generate(curve="Ed25519")
+    _v13_cli_key(base, key)
+    session = "owner-session"
+    real_uid = os.getuid()
+
+    # Same-root trust anchor for the run-side consumer.
+    public = key.public_key().export_key(format="PEM").encode()
+    (base / "public_key.pem").write_bytes(public)
+    os.chmod(base / "public_key.pem", 0o644)
+    trust = {
+        "schema": "lfl.task-authority-trust/v1",
+        "issuer_uid": real_uid,
+        "public_key_sha256": hashlib.sha256(public).hexdigest(),
+    }
+    (base / "trust.json").write_text(json.dumps(trust, sort_keys=True))
+    os.chmod(base / "trust.json", 0o644)
+
+    # Relax only the OS privilege premises of the read helpers.
+    monkeypatch.setattr(task_authority.os, "getuid", lambda: 4294967294)
+
+    def _relaxed_ancestor(path, info):
+        return stat.S_ISDIR(info.st_mode) and not info.st_mode & 0o002
+
+    monkeypatch.setattr(
+        task_authority, "_trusted_root_ancestor", _relaxed_ancestor)
+
+    def _relaxed_read_root(path):
+        path = Path(path)
+        parent = path.parent
+        while True:
+            info = os.lstat(parent)
+            if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o002:
+                raise task_authority.TaskAuthorityError(
+                    "authority_store_untrusted")
+            if parent == parent.parent:
+                break
+            parent = parent.parent
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid not in (0, real_uid)
+                or info.st_mode & 0o022
+                or info.st_nlink != 1
+            ):
+                raise task_authority.TaskAuthorityError(
+                    "authority_store_untrusted")
+            return path.read_bytes()
+        finally:
+            os.close(fd)
+
+    monkeypatch.setattr(
+        task_authority, "_read_root_owned", _relaxed_read_root)
+
+    authority = task_authority.RootOwnedTaskAuthority(base)
+
+    # v1 lease, published binding, discoverable (real wall-clock window).
+    prior = _v13_payload(
+        worktree, issued_at=datetime.now(UTC).isoformat(),
+        expires_at=(datetime.now(UTC) + timedelta(hours=2)).isoformat(),
+    )
+    lease_doc, state_doc, prior_id = _v13_store(base, prior, key)
+    issuer._v13_publish_binding(session, prior_id)
+    claims = authority.discover_for_session(session)
+    assert claims.lease_id == prior_id and claims.revision == 1
+
+    # renew-v13 on the real signed documents; successor pins scope.
+    result = issuer.renew_lease_v13_candidate(
+        lease_doc, state_doc, key, eddsa,
+        now=datetime.now(UTC) + timedelta(minutes=1), ttl_seconds=3600,
+    )
+    assert result["decision"] == "SIGNED"
+    successor_id = result["lease_id"]
+
+    # Run restart: revoked prior skipped, exactly the successor found.
+    claims = authority.discover_for_session(session)
+    assert claims.lease_id == successor_id
+    assert claims.revision == 2
+    assert claims.goal_id == prior["goal_id"]
+    assert claims.task_id == prior["task_id"]
+    assert claims.owner_session_id == session
+    assert claims.resources[0].identity == str(worktree)
+    with pytest.raises(task_authority.TaskAuthorityError) as exc:
+        authority.load(prior_id)
+    assert exc.value.reason_code == "authority_lease_revoked"
+
+    # A second active binding for the same session is ambiguous: HOLD.
+    twin = _v13_payload(worktree, lease_id="lease-v13twin0000000000000000001",
+                        issued_at=(datetime.now(UTC) - timedelta(minutes=2)).isoformat(),
+                        expires_at=(datetime.now(UTC) + timedelta(hours=3)).isoformat())
+    _v13_store(base, twin, key)
+    issuer._v13_publish_binding(session, twin["lease_id"])
+    with pytest.raises(task_authority.TaskAuthorityError) as exc:
+        authority.discover_for_session(session)
+    assert exc.value.reason_code == "authority_bindings_ambiguous"
