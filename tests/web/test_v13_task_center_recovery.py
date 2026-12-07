@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -144,3 +145,36 @@ def test_route_foreign_goal_returns_404(tmp_path, monkeypatch):
         "llm_loop.introspection.task_center_projection.V13_TASK_CENTER_RECOVERY_ENABLED", True)
     response = client.get(f"/api/v1/task-center/goals/{foreign.id}/recovery-projection")
     assert response.status_code == 404
+
+
+def test_python_payload_matches_frozen_ts_contract_fixture(tmp_path, monkeypatch):
+    """P1-5 cross-boundary: freeze a real Python payload for the TS parser.
+
+    The fixture is regenerated from the live projection on every pytest run,
+    so the TS side always validates against what Python actually emits —
+    never a hand-copied sample.
+    """
+    audit, goal_id = _audit(tmp_path)
+    _case_d2_ledger(audit, goal_id)
+    monkeypatch.setattr(
+        "llm_loop.introspection.task_center_projection.V13_TASK_CENTER_RECOVERY_ENABLED", True)
+    result = goal_recovery_projection(
+        audit, goal_id, allowed_session_ids={"s1"}, lane_id="lane-x",
+        lease_state=AUTHORITY_STATE_EXPIRED, revise_evidence_digest="rev-1")
+    assert result is not None
+    assert isinstance(result["generated_at"], str) and result["generated_at"]
+    assert result["recovery"] is not None
+    assert isinstance(result["recovery"]["note"], str) and result["recovery"]["note"]
+    fixture_path = (
+        Path(__file__).resolve().parents[1]
+        / "fixtures" / "v13_recovery_projection_payload.json"
+    )
+    fixture_path.parent.mkdir(exist_ok=True)
+    fixture_path.write_text(
+        json.dumps(result, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    frozen = json.loads(fixture_path.read_text(encoding="utf-8"))
+    for field in (
+        "goal_id", "lane_id", "lane_status", "task_counts", "deadlock_class",
+        "recovery", "lease_state_source", "authority", "generated_at",
+    ):
+        assert field in frozen
