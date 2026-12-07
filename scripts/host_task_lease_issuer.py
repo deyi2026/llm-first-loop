@@ -24,7 +24,7 @@ import sys
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 _ISSUER_UID = 462
 _BASE = Path("/Library/LFL-TaskHostIssuer/task-authority")
@@ -1221,7 +1221,7 @@ def _recovery_hold(reason_code):
     return {"decision": "HOLD", "reason_code": reason_code, "plan": None}
 
 
-def _v13_valid_request_paths(paths):
+def _v13_valid_request_paths(paths: object) -> TypeGuard[list[str]]:
     return (
         isinstance(paths, list)
         and bool(paths)
@@ -1383,7 +1383,7 @@ def _v13_sign_lease_pair(lease: dict[str, Any], key: Any, eddsa: Any) -> tuple[b
     )
 
 
-def _v13_verify_lease_document(document: bytes, key: Any, eddsa: Any) -> dict[str, Any]:
+def _v13_verify_lease_document(document: bytes | str, key: Any, eddsa: Any) -> dict[str, Any]:
     """Parse and cryptographically verify one lease envelope against key."""
     try:
         doc = json.loads(document)
@@ -1402,7 +1402,7 @@ def _v13_verify_lease_document(document: bytes, key: Any, eddsa: Any) -> dict[st
     return payload
 
 
-def _v13_verify_state_document(document: bytes, key: Any, eddsa: Any) -> dict[str, Any]:
+def _v13_verify_state_document(document: bytes | str, key: Any, eddsa: Any) -> dict[str, Any]:
     """Parse and cryptographically verify one lease-state envelope."""
     try:
         doc = json.loads(document)
@@ -1622,9 +1622,15 @@ def issue_v13_recovery(
     if plan.get("decision") != "PLAN_OK":
         return plan
     clock = now.astimezone(UTC)
+    prior_lease_bytes = facts.get("prior_lease_document")
+    prior_state_bytes = facts.get("prior_state_document")
+    if not isinstance(prior_lease_bytes, (bytes, str)):
+        return {"decision": "HOLD", "reason_code": "v13_lease_document_invalid"}
+    if not isinstance(prior_state_bytes, (bytes, str)):
+        return {"decision": "HOLD", "reason_code": "v13_state_document_invalid"}
     try:
-        prior = _v13_verify_lease_document(facts.get("prior_lease_document"), key, eddsa)
-        prior_state = _v13_verify_state_document(facts.get("prior_state_document"), key, eddsa)
+        prior = _v13_verify_lease_document(prior_lease_bytes, key, eddsa)
+        prior_state = _v13_verify_state_document(prior_state_bytes, key, eddsa)
     except IssuerHoldError as exc:
         return {"decision": "HOLD", "reason_code": str(exc)}
     if prior_state.get("lease_id") != prior["lease_id"]:
