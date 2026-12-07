@@ -153,6 +153,14 @@ _WITNESS_GIT_ENV = {
     "GIT_CONFIG_GLOBAL": os.devnull, "GIT_OPTIONAL_LOCKS": "0",
     "GIT_NO_REPLACE_OBJECTS": "1",
 }
+# 见证补扫（EscalationStore.scan_witness_requests；Web 宿主既有恢复 tick 是唯一生产入口）：
+# 单次最多处理的外进程来源卡数、同一来源卡两次评估的最小间隔、待见证请求文件所在目录名。
+# 请求文件是**未签名**的运营者提示（同用户可改写），不参与任何判定；节流表仅存内存。
+WITNESS_SCAN_LIMIT = 8
+WITNESS_SCAN_REFRESH_S = 60.0
+WITNESS_REQUEST_DIRNAME = "verify_receipt_witness_requests"
+_WITNESS_SCAN_ATTEMPTS: dict[str, tuple[float, bool]] = {}  # 来源卡 id → (上次评估时刻 monotonic, 是否已发布)
+_WITNESS_SCAN_LOGGED: dict[str, str] = {}  # 来源卡 id → 上次已记录的拒绝原因（日志去重）
 
 
 class WitnessError(IssueVerifyError):
@@ -786,8 +794,18 @@ class EscalationStore:
         return bound
 
     def pending_resumes(self, *, now_epoch: float | None = None) -> list[dict]:
-        """Signed, live approval candidates; no grant or token consumption."""
+        """Signed, live approval candidates; no grant or token consumption.
+
+        开头执行一次有界见证补扫（Web 宿主既有恢复 tick 是它唯一的生产调用方）：
+        只为「他进程签名的 pending verify_receipt」来源卡发布待见证请求、或依据有效
+        见证信封发起一张**待审**新卡；绝不签发凭证（签发只经 HostVerifyAuthority）。
+        补扫的任何异常都不得让审批接续补扫本身失效。
+        """
         now = time.time() if now_epoch is None else now_epoch
+        try:
+            self.scan_witness_requests()
+        except Exception:  # noqa: BLE001 — 旁路补扫永不打断审批接续
+            logger.warning("见证补扫异常（已忽略，不影响审批接续补扫）", exc_info=True)
         return [r for r in self._load() if r.get("session_id") and approval_resume_active(r, now_epoch=now, audit_dir=self._path.parent)]
 
     def get(self, rid: str) -> dict | None:
@@ -1153,15 +1171,12 @@ class EscalationStore:
         ):
             raise WitnessError("independent_review_obligation_unsettled")
 
-    def witness_resume_request(self, source_rid: str) -> dict:
-        """只读：为一张外进程 pending verify_receipt 卡导出「待见证」请求（未签名、非授权）。
-
-        供运营者在既有独立 Host 见证签发端对照签发；含本审批进程 nonce——信封只对
-        当前审批进程有效。来源卡/Lane 账本/git 事实任一不成立即 WitnessError。
-        """
-        source = self._witness_source(source_rid)
-        facts = _witness_facts(source, source_rid=source_rid, audit_dir=self._path.parent)
-        return {
+    def _witness_request(self, source_rid: str) -> tuple[dict, dict]:
+        """(绑定事实, 未签名请求)。来源卡/Lane 账本/git 事实任一不成立即 WitnessError。"""
+        facts = _witness_facts(
+            self._witness_source(source_rid), source_rid=source_rid, audit_dir=self._path.parent,
+        )
+        return facts, {
             "type": WITNESS_ENVELOPE_TYPE, "repo": WITNESS_REPO, **facts,
             "target_process_nonce": _WITNESS_PROCESS_NONCE,
             "envelope_name": witness_envelope_name(
@@ -1169,6 +1184,155 @@ class EscalationStore:
             ),
             "note": "未签名请求：不含任何授权。须由运营者经既有独立 Host 见证签发端核对后签发。",
         }
+
+    def witness_resume_request(self, source_rid: str) -> dict:
+        """只读：为一张外进程 pending verify_receipt 卡导出「待见证」请求（未签名、非授权）。
+
+        供运营者在既有独立 Host 见证签发端对照签发；含本审批进程 nonce——信封只对
+        当前审批进程有效。来源卡/Lane 账本/git 事实任一不成立即 WitnessError。
+        """
+        return self._witness_request(source_rid)[1]
+
+    def _witness_request_path(self, envelope_name: str) -> Path:
+        return (self._path.parent / WITNESS_REQUEST_DIRNAME
+                / (envelope_name[: -len(".json")] + ".request.json"))
+
+    def publish_witness_resume_request(self, source_rid: str) -> dict:
+        """把「待见证请求」原子写入审计目录（未签名、非授权、不参与任何判定）。
+
+        仅供运营者对照签发，内容即 witness_resume_request()。同一精确候选存在阻断性
+        审查义务（R6）时不发布：见证路径对该候选同样拒绝，不该请运营者白签一次。
+        目录/文件须为本进程用户私有（他人可读写或符号链接一律 WitnessError）。
+        """
+        facts, request = self._witness_request(source_rid)
+        self._witness_unblocked(facts, self._path.parent)
+        raw = json.dumps(request, ensure_ascii=False, sort_keys=True, indent=1).encode("utf-8")
+        directory = self._path.parent / WITNESS_REQUEST_DIRNAME
+        directory.mkdir(mode=0o700, exist_ok=True)
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise WitnessError("witness_request_dir_untrusted")
+        path = self._witness_request_path(str(request["envelope_name"]))
+        try:
+            if path.is_symlink() or (path.exists() and not path.is_file()):
+                raise WitnessError("witness_request_file_untrusted")
+            if path.is_file() and path.read_bytes() == raw:
+                return request  # 内容未变：不重写、不重复记审计
+        except OSError as exc:
+            raise WitnessError("witness_request_file_untrusted") from exc
+        tmp = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+        self._log("witness_request_published", {
+            "id": source_rid, "tool_name": "verify_receipt_issue",
+            "command_sha256": facts["source_record_sha256"], "status": "witness_request",
+        }, {"envelope_name": request["envelope_name"], "frozen_diff_sha256": facts["frozen_diff_sha256"]})
+        return request
+
+    def _publish_witness_request(
+        self, source_rid: str, envelope_name: str, clock: float, refresh_s: float,
+    ) -> list[str]:
+        """节流发布：refresh_s 窗口内不重复评估（不跑 git）；失败同样计入窗口。
+
+        唯一例外：上次已发布而请求文件已被删除 → 窗口内也立即重发。
+        """
+        path = self._witness_request_path(envelope_name)
+        last = _WITNESS_SCAN_ATTEMPTS.get(source_rid)
+        if (last is not None and clock - last[0] < max(0.0, float(refresh_s))
+                and (not last[1] or (path.is_file() and not path.is_symlink()))):
+            return []
+        if len(_WITNESS_SCAN_ATTEMPTS) >= 256:
+            _WITNESS_SCAN_ATTEMPTS.clear()
+        _WITNESS_SCAN_ATTEMPTS[source_rid] = (clock, False)
+        self.publish_witness_resume_request(source_rid)
+        _WITNESS_SCAN_ATTEMPTS[source_rid] = (clock, True)
+        return [source_rid]
+
+    @staticmethod
+    def _log_witness_held(source_rid: str, reason: str) -> None:
+        if _WITNESS_SCAN_LOGGED.get(source_rid) == reason:
+            return  # 同一原因不随 tick 重复刷日志
+        if len(_WITNESS_SCAN_LOGGED) >= 256:
+            _WITNESS_SCAN_LOGGED.clear()
+        _WITNESS_SCAN_LOGGED[source_rid] = reason
+        logger.warning("见证补扫未发起（零副作用）: source=%s reason=%s", source_rid, reason)
+
+    @staticmethod
+    def _witness_card_pending(records: list[dict], envelope_name: str) -> bool:
+        """本进程签名的待审见证卡是否已引用这份信封（幂等判据：只读、不抢锁、不重写账本）。"""
+        return any(
+            isinstance(r, dict) and not isinstance(r, _ForeignRecord)
+            and r.get("status") == "pending" and r.get("request_kind") == WITNESS_KIND
+            and str((r.get("host_witness") or {}).get("envelope_name") or "") == envelope_name
+            for r in records
+        )
+
+    def scan_witness_requests(
+        self, *, limit: int = WITNESS_SCAN_LIMIT, refresh_s: float = WITNESS_SCAN_REFRESH_S,
+        trust_root: str | Path | None = None,
+    ) -> dict:
+        """有界幂等见证补扫（仅审批进程；只发起待审卡，绝不签发凭证）。
+
+        对每张「他进程签名、pending、verify_receipt」来源卡（新→旧，至多 limit 张）：
+          · 信任根里尚无其信封 → 发布/刷新「待见证请求」（按 refresh_s 节流；R6 阻断不发布）；
+          · 已有信封 → originate_witnessed_verify 逐项复核后由本进程发起新卡（每份信封至多一张）。
+        任何单卡失败只计入 summary["held"]（有界原因码），零副作用、不向调用方抛异常；
+        信任根未安装/不可信时整轮 inert。本方法不写 verify_receipts.jsonl 与审查义务账本。
+        """
+        summary: dict[str, Any] = {
+            "trust_root": "", "scanned": 0, "published": [], "originated": [], "held": [],
+        }
+        root = WITNESS_TRUST_ROOT if trust_root is None else Path(trust_root)
+        try:
+            _witness_trusted_dir(root, WITNESS_TRUST_UID)
+            _witness_trusted_dir(root / "trust", WITNESS_TRUST_UID)
+            _witness_trusted_dir(root / "receipts", WITNESS_RECEIPTS_UID)
+        except WitnessError as exc:
+            summary["trust_root"] = exc.reason_code
+            return summary
+        clock = time.monotonic()
+        records = self._load()
+        for record in reversed(records):
+            if summary["scanned"] >= max(0, int(limit)):
+                break
+            if not (
+                isinstance(record, _ForeignRecord) and record.get("status") == "pending"
+                and record.get("request_kind") == "verify_receipt"
+            ):
+                continue
+            rid = str(record.get("id") or "")
+            name = witness_envelope_name(
+                witness_record_digest(record._disk_rec), _WITNESS_PROCESS_NONCE,
+            )
+            if self._witness_card_pending(records, name):
+                continue  # 该信封的待审卡已在：不重复发起（不抢锁、不重写账本），也不占单次上限
+            summary["scanned"] += 1
+            try:
+                try:
+                    load_witness_envelope(name, trust_root=trust_root)
+                except WitnessError as exc:
+                    if exc.reason_code != "witness_store_unavailable":
+                        raise  # 信封在但不被信任根接受：不发布请求，按原因码 held
+                    summary["published"] += self._publish_witness_request(rid, name, clock, refresh_s)
+                    continue
+                card = self.originate_witnessed_verify(
+                    source_rid=rid, witness_name=name, trust_root=trust_root,
+                )
+                summary["originated"].append(str(card.get("id") or ""))
+                _WITNESS_SCAN_LOGGED.pop(rid, None)
+            except (WitnessError, OSError, ValueError, RuntimeError) as exc:
+                code = str(getattr(exc, "reason_code", "") or type(exc).__name__)
+                summary["held"].append({"source_request_id": rid, "reason": code})
+                self._log_witness_held(rid, code)
+        return summary
 
     def originate_witnessed_verify(
         self, *, source_rid: str, witness_name: str, trust_root: str | Path | None = None,

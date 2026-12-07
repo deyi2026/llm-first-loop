@@ -1,11 +1,15 @@
 """Independent operator Host issuer: key isolation, live state and signature tests."""
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -510,3 +514,352 @@ def test_parallel_read_only_preflight_does_not_block_host_but_legacy_slot_does(t
         write("merge_queue.jsonl", [queue, legacy])
         with pytest.raises(IssuerHoldError, match="merge_slot_not_exclusive"):
             local_state(LANE, MAIN, CANDIDATE, audit_dir=audit, owner=os.geteuid(), board=board)
+
+
+# ── 跨进程 verify-receipt 审批见证签发端（候选模式）：只签短时信封，不授予审批/执行资格 ──────
+
+_W_OWNER = "session-cli-owner-00000001"
+_W_GOAL = "GOAL-test-witness-issuer"
+_W_MODEL = "glm/glm-5.3-flash"
+_W_BRANCH = "fix/witness-issuer-candidate"
+_W_CHILD = "subagent_22428ddb602f"
+_W_ORIGINATOR = '''
+import hashlib, json, sys
+from pathlib import Path
+from llm_loop.tools.escalation import EscalationStore, witness_record_digest
+
+audit, lane_id, base, head, child, review_sha, owner, goal = sys.argv[1:9]
+store = EscalationStore(Path(audit) / "escalation_requests.json")
+command = (f"[host-verify-receipt] lane={lane_id} base={base} head={head} child={child} "
+           f"review_sha256={review_sha} scope=local_merge")
+rec = store.create(
+    tool_name="verify_receipt_issue", command=command, justification="独立只读 merge Reviewer 已 PASS。",
+    session_id=owner, kind="verify_receipt", origin_goal_id=goal,
+    extra={"host_lane_id": lane_id, "host_base_sha": base, "host_head_sha": head,
+           "host_child_id": child, "host_review_sha256": review_sha, "host_scope": "local_merge",
+           "host_reviewer_model": "glm/glm-5.3-flash", "host_review_expires_at": "",
+           "host_approval_created_at": "", "host_approval_expires_at": "",
+           "host_plan_id": "", "host_plan_mode": ""},
+)
+disk = next(r for r in json.loads((Path(audit) / "escalation_requests.json").read_text(encoding="utf-8"))
+            if r["id"] == rec["id"])
+print(json.dumps({"id": rec["id"], "source_sha": witness_record_digest(disk)}))
+'''
+
+
+def _write_obligations(world: dict, *rows: dict) -> None:
+    (world["audit"] / "review_obligations.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+
+def _witness_world(tmp_path: Path) -> dict:
+    """真实仓库 + 真实 Lane 账本 + 另一真实进程写入的外进程来源卡 + 持久 PASS 义务行。"""
+    from llm_loop.introspection.lane import LaneStore
+    from llm_loop.tools.escalation import EscalationStore
+
+    uid = os.geteuid()
+    if uid == 0:
+        pytest.skip("operator UID must be non-root")
+    repo = (tmp_path / "repo").resolve()
+    repo.mkdir()
+    git = lambda *args: subprocess.check_output(  # noqa: E731
+        ["git", "-C", str(repo), *args], text=True).strip()
+    git("init", "-b", "main")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.invalid")
+    (repo / "a.py").write_text("VALUE = 1\n", encoding="utf-8")
+    git("add", "a.py")
+    git("commit", "-qm", "base")
+    base = git("rev-parse", "HEAD")
+    git("checkout", "-qb", _W_BRANCH)
+    (repo / "a.py").write_text("VALUE = 2\n", encoding="utf-8")
+    git("commit", "-qam", "candidate")
+    head = git("rev-parse", "HEAD")
+    audit = tmp_path / "data" / "audit"
+    lanes = LaneStore(audit)
+    lane = lanes.create(branch=_W_BRANCH, worktree=str(repo), base_main_sha=base,
+                        goal_id=_W_GOAL, owner_session_id=_W_OWNER, paths=["a.py"])
+    row = lanes.update(lane.lane_id, expected_version=1, status="active")
+    lanes.update(lane.lane_id, expected_version=row["version"], status="verifying", head_sha=head)
+    answer = json.dumps({"gate": "merge", "verdict": "PASS", "p0": 0, "p1": 0,
+                         "lane_id": lane.lane_id, "base_sha": base, "head_sha": head})
+    script = tmp_path / "originator.py"
+    script.write_text(_W_ORIGINATOR, encoding="utf-8")
+    source_root = Path(__file__).resolve().parents[2] / "src"
+    done = subprocess.run(
+        [sys.executable, str(script), str(audit), lane.lane_id, base, head, _W_CHILD,
+         hashlib.sha256(answer.encode()).hexdigest(), _W_OWNER, _W_GOAL],
+        env={**os.environ, "PYTHONPATH": str(source_root), "PYTHONDONTWRITEBYTECODE": "1"},
+        capture_output=True, text=True, timeout=120, check=True)
+    diff = subprocess.check_output(
+        ["git", "-C", str(repo), "diff", "--no-ext-diff", "--no-color", base, head]).decode().strip()
+    world = {"uid": uid, "repo": repo, "audit": audit, "base": base, "head": head,
+             "lane_id": lane.lane_id, "source": json.loads(done.stdout.strip().splitlines()[-1]),
+             "answer": answer}
+    world["obligation"] = {
+        "child_id": _W_CHILD, "lane_id": lane.lane_id, "base": base, "head": head,
+        "branch": _W_BRANCH, "worktree": str(repo), "parent": _W_OWNER, "model": _W_MODEL,
+        "diff_sha256": hashlib.sha256(diff.encode()).hexdigest(), "expires_at": "",
+        "reused_from": "", "state": "pass", "receipt_ref": "", "detail": "",
+        "recorded_at": "2026-12-07T15:22:30+08:00"}
+    _write_obligations(world, world["obligation"])
+    request = EscalationStore(audit / "escalation_requests.json").witness_resume_request(
+        world["source"]["id"])
+    world["request"] = request
+    world["request_bytes"] = json.dumps(request, ensure_ascii=False, sort_keys=True, indent=1).encode("utf-8")
+    # 见证用户：私钥目录（0700）、对外收据目录（0750）、信任根公钥、运营者核对过的审查回执（0600）。
+    home, private = tmp_path / "issuer", tmp_path / "issuer" / "private"
+    private.mkdir(parents=True, mode=0o700)
+    (home / "receipts").mkdir(mode=0o750)
+    keygen(private, expected_uid=uid)
+    (home / "trust").mkdir()
+    (home / "trust" / "host-ed25519.pub.pem").write_bytes((private / "host-ed25519.pub.pem").read_bytes())
+    review = private / "witness-review.json"
+    review.write_text(json.dumps({"child_id": _W_CHILD, "final_answer": answer}))
+    review.chmod(0o600)
+    world.update(home=home, private=private, receipts=home / "receipts", review_path=review)
+    return world
+
+
+@pytest.fixture
+def web_owned(monkeypatch):
+    """Production reads Web-owned ledgers; emulate that owner check only here."""
+    import premerge_host_snapshot_issuer as issuer
+
+    original, uid = issuer.public_bytes, os.geteuid()
+    monkeypatch.setattr(issuer, "public_bytes", lambda path, owner, **kw: original(path, uid, **kw))
+
+
+def _issue(world: dict, **changes) -> dict:
+    import premerge_host_snapshot_issuer as issuer
+
+    args = dict(request_bytes=world["request_bytes"],
+                request_sha256=hashlib.sha256(world["request_bytes"]).hexdigest(),
+                review_path=world["review_path"], audit_dir=world["audit"], private_dir=world["private"],
+                output_dir=world["receipts"], repo_root=str(world["repo"]), expected_uid=world["uid"],
+                web_uid=world["uid"] + 1, web_group_gid=world["receipts"].stat().st_gid,
+                confirm=lambda sha, facts: None)
+    args.update(changes)
+    return issuer.issue_verify_receipt_resume(**args)
+
+
+def test_witness_issuer_signs_short_lived_envelope_accepted_by_web_host(
+    tmp_path, crypto_for_unit_tests, web_owned, monkeypatch,
+):
+    import premerge_host_snapshot_issuer as issuer
+
+    from llm_loop.tools import escalation as module
+    from llm_loop.tools.escalation import WITNESS_KIND, EscalationStore
+
+    world = _witness_world(tmp_path)
+    seen = []
+    result = _issue(world, confirm=lambda sha, facts: seen.append((sha, facts)) or None)
+    assert result["decision"] == "SIGNED_VERIFY_RECEIPT_WITNESS"
+    assert not result["approval_authorized"] and not result["execution_authorized"]
+    assert not result["r9_skip_authorized"]
+    sha, facts = seen[0]  # 人工确认界面上展示的正是将签发的精确绑定
+    assert sha == hashlib.sha256(world["request_bytes"]).hexdigest()
+    assert facts["head_sha"] == world["head"] and facts["child_id"] == _W_CHILD
+    assert facts["obligations"] == {_W_CHILD: "pass"}
+    path = Path(result["receipt_path"])
+    assert path.name == world["request"]["envelope_name"]
+    assert path.stat().st_mode & 0o777 == 0o640
+    payload = json.loads(path.read_text(encoding="utf-8"))["payload"]
+    assert set(payload) == {"type", "repo", "target_process_nonce", "checked_at", "expires_at",
+                            *issuer._WITNESS_BINDINGS}
+    assert payload["type"] == "lfl-verify-receipt-resume-v1" and payload["repo"] == "deyi2026/llm-first-loop"
+    assert 0 < payload["expires_at"] - payload["checked_at"] <= 900
+    assert "verify_receipt_witness_publish_intent" in (world["private"] / "issuer-audit.jsonl").read_text()
+    assert not (world["private"] / "host-ed25519.pem").stat().st_mode & 0o077  # 私钥仍仅见证用户可读
+    # 同名信封不可覆盖（每份信封至多一次见证）：同一请求再签失败，收据目录没有第二份。
+    with pytest.raises(FileExistsError):
+        _issue(world)
+    assert [p.name for p in world["receipts"].iterdir()] == [path.name]
+    # 互操作：真实 Web 宿主（本进程；来源卡来自另一真实进程）接受该信封，且只发起一张待审卡。
+    monkeypatch.setattr(module, "WITNESS_TRUST_ROOT", world["home"])
+    monkeypatch.setattr(module, "WITNESS_RECEIPTS_UID", world["uid"])
+    monkeypatch.setattr(module, "WITNESS_TRUST_UID", world["uid"])
+    store = EscalationStore(world["audit"] / "escalation_requests.json")
+    summary = store.scan_witness_requests()
+    assert len(summary["originated"]) == 1 and summary["held"] == [] and summary["published"] == []
+    card = store.get(summary["originated"][0])
+    assert card["request_kind"] == WITNESS_KIND and card["status"] == "pending" and card["token"] == ""
+    assert store.get(world["source"]["id"])["_sig_unverified"] is True  # 旧卡原样被拒
+    assert not (world["audit"] / "verify_receipts.jsonl").exists()  # 签发端与发起端都不产生凭证
+
+
+def test_witness_issuer_holds_on_every_untrusted_input(tmp_path, crypto_for_unit_tests, web_owned):
+    from llm_loop.introspection.lane import LaneStore
+
+    world = _witness_world(tmp_path)
+
+    def hold(reason: str, **changes) -> None:
+        with pytest.raises(IssuerHoldError, match=reason):
+            _issue(world, **changes)
+        assert list(world["receipts"].iterdir()) == []  # 失败一律 HOLD 且零签名
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-C", str(world["repo"]), *args], check=True, capture_output=True)
+
+    def rewritten(**changes) -> dict:
+        raw = json.dumps({**world["request"], **changes}).encode()
+        return {"request_bytes": raw, "request_sha256": hashlib.sha256(raw).hexdigest()}
+
+    hold("request_digest_mismatch", request_sha256="f" * 64)
+    hold("issuer_uid_invalid", web_uid=world["uid"])  # 不得以 Web 用户身份签发
+    hold("issuer_uid_invalid", expected_uid=world["uid"] + 1)
+    hold("witness_ttl_invalid", ttl_seconds=901)
+    hold("witness_ttl_invalid", ttl_seconds=59)
+    hold("witness_lane_untrusted", **rewritten(head_sha="0" * 40))  # 改绑别的候选
+    hold("witness_lane_untrusted", **rewritten(owner_session_id="session-non-owner"))  # 非 owner 冒用
+    for bad in ({"scope": "merge"}, {"extra": "x"}, {"target_process_nonce": "0" * 32}, {"note": 1}):
+        hold("witness_request_invalid", **rewritten(**bad))
+    # 原审查结论按 merge review 同一逐字判据：REVISE/带 findings/身份回显不符/散文/重复键一律 HOLD；
+    # 字节与来源卡摘要不符（身份一致但格式不同）同样 HOLD。
+    review, base_answer = world["review_path"], json.loads(world["answer"])
+    for answer, reason in (
+        (json.dumps({**base_answer, "verdict": "REVISE", "p1": 1}), "review_identity_or_verdict_invalid"),
+        (json.dumps({**base_answer, "p1": 1}), "review_p0_p1_blocked"),
+        (json.dumps({**base_answer, "findings": [{"severity": "P1"}]}), "review_pass_with_findings"),
+        (json.dumps({**base_answer, "head_sha": "0" * 40}), "review_identity_or_verdict_invalid"),
+        (json.dumps(base_answer, indent=1), "witness_review_digest_mismatch"),
+        ("PASS", "review_not_structured"),
+        (world["answer"][:-1] + ', "verdict": "PASS"}', "review_duplicate_json_key"),
+    ):
+        review.write_text(json.dumps({"child_id": _W_CHILD, "final_answer": answer}))
+        review.chmod(0o600)
+        hold(reason)
+    review.write_text(json.dumps({"child_id": "subagent_other", "final_answer": world["answer"]}))
+    review.chmod(0o600)
+    hold("witness_review_receipt_invalid")
+    review.write_text(json.dumps({"child_id": _W_CHILD, "final_answer": world["answer"]}))
+    review.chmod(0o600)
+    # 审查义务：本人义务行缺失/未结清，或同精确候选存在旧 BLOCK → HOLD（后续 PASS 不覆盖旧义务）。
+    earlier = {**world["obligation"], "child_id": "subagent_earlier"}
+    _write_obligations(world)
+    hold("witness_review_obligation_missing")
+    _write_obligations(world, {**world["obligation"], "state": "in_flight"})
+    hold("witness_review_obligation_missing")
+    for state in ("revise_or_fail", "in_flight", "unknown_after_restart", "unavailable"):
+        _write_obligations(world, world["obligation"], {**earlier, "state": state})
+        hold("witness_review_obligation_blocked")
+    _write_obligations(world, world["obligation"])
+    # 实时候选漂移：工作树脏 / main 已前进 / Lane 离开 verifying。
+    (world["repo"] / "a.py").write_text("VALUE = 3\n", encoding="utf-8")
+    hold("witness_candidate_drift")
+    git("checkout", "--", "a.py")
+    git("checkout", "-q", "main")
+    (world["repo"] / "a.py").write_text("VALUE = 9\n", encoding="utf-8")
+    git("commit", "-qam", "main advanced")
+    git("checkout", "-q", _W_BRANCH)
+    hold("witness_candidate_drift")
+    git("branch", "-f", "main", world["base"])
+    lanes = LaneStore(world["audit"])
+    version = int(lanes.get(world["lane_id"])["version"])
+    row = lanes.update(world["lane_id"], expected_version=version, status="active")
+    hold("witness_lane_untrusted")
+    lanes.update(world["lane_id"], expected_version=row["version"], status="verifying")
+    # 候选必须属于同一仓库：--repo-root 不是仓库 → HOLD；指向另一个仓库 → HOLD。
+    hold("witness_git_unavailable", repo_root=str(tmp_path / "missing-root"))
+    subprocess.run(["git", "init", "-q", str(tmp_path / "other-repo")], check=True)
+    hold("witness_candidate_foreign_repo", repo_root=str((tmp_path / "other-repo").resolve()))
+    # 人工确认：不匹配 → HOLD；确认之后、签发之前账本变化 → HOLD（签发前重读）。
+    def refuse(sha, facts):
+        raise IssuerHoldError("operator_confirmation_mismatch")
+
+    def mutate_after_confirm(sha, facts):
+        _write_obligations(world, world["obligation"],
+                           {**world["obligation"], "child_id": "subagent_later_pass"})
+
+    hold("operator_confirmation_mismatch", confirm=refuse)
+    hold("witness_state_changed", confirm=mutate_after_confirm)
+    _write_obligations(world, world["obligation"])
+    # 审查回执必须位于见证用户私有目录内（运营者亲自核对过的文件）。
+    outside = tmp_path / "outside-review.json"
+    outside.write_text(json.dumps({"child_id": _W_CHILD, "final_answer": world["answer"]}))
+    outside.chmod(0o600)
+    hold("receipt_outside_operator_dir", review_path=outside)
+    assert not (world["private"] / "issuer-audit.jsonl").exists()  # HOLD 全程零签名意图
+    assert _issue(world)["decision"] == "SIGNED_VERIFY_RECEIPT_WITNESS"  # 全部恢复后可签
+
+
+def test_operator_confirm_reads_matching_approval_from_controlling_tty(
+    tmp_path, crypto_for_unit_tests, web_owned, monkeypatch,
+):
+    import builtins
+
+    import premerge_host_snapshot_issuer as issuer
+
+    class _Tty:
+        def __init__(self, reply: str) -> None:
+            self.reply, self.written = reply, []
+
+        def write(self, text: str) -> None:
+            self.written.append(text)
+
+        def flush(self) -> None:
+            return None
+
+        def readline(self) -> str:
+            return self.reply
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    world = _witness_world(tmp_path)
+    digest = hashlib.sha256(world["request_bytes"]).hexdigest()
+    shown: list[_Tty] = []
+
+    def fake_open(path, *args, **kwargs):
+        assert path == "/dev/tty"  # stdin 承载请求本体，确认只认控制终端
+        shown.append(_Tty(shown and f"APPROVE {digest[:12]}" or "APPROVE 000000000000"))
+        return shown[-1]
+
+    def no_tty(path, *args, **kwargs):
+        raise OSError("no controlling terminal")
+
+    monkeypatch.setattr(builtins, "open", fake_open)
+    with pytest.raises(IssuerHoldError, match="operator_confirmation_mismatch"):
+        issuer.operator_confirm(digest, {"head_sha": world["head"], "child_id": _W_CHILD})
+    prompt = "".join(shown[-1].written)
+    assert world["head"] in prompt and _W_CHILD in prompt and f"APPROVE {digest[:12]}" in prompt
+    issuer.operator_confirm(digest, {"head_sha": world["head"]})
+    monkeypatch.setattr(builtins, "open", no_tty)
+    with pytest.raises(IssuerHoldError, match="operator_confirmation_unavailable"):
+        issuer.operator_confirm(digest, {})
+    assert list(world["receipts"].iterdir()) == []
+
+
+def test_witness_issuer_cli_reads_request_from_stdin_and_holds_closed(
+    tmp_path, crypto_for_unit_tests, web_owned, monkeypatch, capsys,
+):
+    import premerge_host_snapshot_issuer as issuer
+
+    world = _witness_world(tmp_path)
+    original = issuer.issue_verify_receipt_resume
+    monkeypatch.setattr(issuer, "_BASE", world["home"])
+    monkeypatch.setattr(issuer, "operator_confirm", lambda sha, facts: None)
+    # main() 的生产缺省 UID 是固定常量（见证用户 462 / Web 用户 501）；测试进程以当前用户充当见证用户。
+    monkeypatch.setattr(issuer, "issue_verify_receipt_resume", lambda **kw: original(**{
+        **kw, "expected_uid": world["uid"], "web_uid": world["uid"] + 1,
+        "web_group_gid": world["receipts"].stat().st_gid}))
+    digest = hashlib.sha256(world["request_bytes"]).hexdigest()
+    argv = ["--mode", "issue-verify-receipt-resume", "--request-sha256", digest,
+            "--review-receipt", str(world["review_path"]), "--audit-dir", str(world["audit"]),
+            "--repo-root", str(world["repo"])]
+
+    def run(payload: bytes) -> int:
+        monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(payload)))
+        return issuer.main(argv)
+
+    assert run(b"{}") == 3  # 请求与 --request-sha256 不符 → HOLD
+    held = json.loads(capsys.readouterr().err)
+    assert held["decision"] == "HOLD" and held["signed"] is False and held["private_key_exposed"] is False
+    assert run(world["request_bytes"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["decision"] == "SIGNED_VERIFY_RECEIPT_WITNESS" and out["approval_authorized"] is False
+    assert run(world["request_bytes"]) == 3  # 同名信封已存在：不覆盖
+    assert len(list(world["receipts"].iterdir())) == 1
