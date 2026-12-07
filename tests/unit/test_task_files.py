@@ -378,3 +378,67 @@ def test_other_lane_relative_worktree_without_repo_root_fails_closed(
     with pytest.raises(TaskFileError, match="task_lane_repo_root_unavailable"):
         _edit(adapter, sink, target)
     assert target.read_text() == "original text\n"
+
+
+def test_other_lane_relative_worktree_non_directory_repo_root_fails_closed(
+    cross_project, monkeypatch, tmp_path,
+):
+    """H15 anchor sanity: a RELATIVE other-lane worktree must fail closed when
+    the LaneStore repo root is not a real directory — a malformed/dangling
+    root would resolve to a bogus base that could mask a genuine cross-lane
+    conflict, so authorization refuses before any write."""
+    a, b, _c, _audit, lanes, _authority, _ctx, adapter, sink, target = cross_project
+    lanes.create(
+        branch="rel-badroot",
+        worktree="..",
+        base_main_sha="f" * 40,
+        goal_id="GOAL-rel-badroot",
+        owner_session_id="another-owner",
+        paths=["x.txt"],
+    )
+    monkeypatch.setattr(lanes, "_repo_root", tmp_path / "dangling-root")
+    with pytest.raises(TaskFileError, match="task_lane_repo_root_unavailable"):
+        _edit(adapter, sink, target)
+    assert target.read_text() == "original text\n"
+
+
+def test_other_lane_worktree_unresolvable_commonpath_fails_closed(
+    cross_project, monkeypatch,
+):
+    """Platform-edge fail-closed: if os.path.commonpath cannot establish a
+    common ancestor (disjoint roots on some platforms), the cross-project
+    authorization is denied with a structured reason — unresolved is never
+    treated as "no conflict", and the original bytes are preserved.
+
+    The patch is scoped to the task_execution module namespace only, so the
+    FileService's own path logic keeps using the real implementation."""
+    a, b, _c, _audit, lanes, _authority, _ctx, adapter, sink, target = cross_project
+    lanes.create(
+        branch="rel-edge",
+        worktree="sub/dir",
+        base_main_sha="9" * 40,
+        goal_id="GOAL-rel-edge",
+        owner_session_id="another-owner",
+        paths=["x.txt"],
+    )
+
+    def _boom(paths):
+        raise ValueError("no common ancestor (simulated platform edge)")
+
+    class _Passthrough:
+        def __init__(self, inner):
+            object.__setattr__(self, "_inner", inner)
+
+        def __getattr__(self, name):
+            return getattr(object.__getattribute__(self, "_inner"), name)
+
+    path_proxy = _Passthrough(os.path)
+    path_proxy.commonpath = _boom
+    os_proxy = _Passthrough(os)
+    os_proxy.path = path_proxy
+    import llm_loop.tools.task_execution as task_execution_module
+
+    monkeypatch.setattr(task_execution_module, "os", os_proxy, raising=True)
+    with pytest.raises(TaskFileError, match="task_other_lane_worktree_unresolvable"):
+        _edit(adapter, sink, target)
+    assert target.read_text() == "original text\n"

@@ -313,12 +313,27 @@ class TrustedTaskExecution:
             other_raw = str(other["worktree"])
             if repo_root is None and not os.path.isabs(other_raw):
                 raise TaskExecutionError("task_lane_repo_root_unavailable")
-            other_root = os.path.realpath(
-                other_raw
-                if os.path.isabs(other_raw)
-                else os.path.join(str(repo_root), other_raw)
-            )
-            if os.path.commonpath((target, other_root)) == other_root:
+            if os.path.isabs(other_raw):
+                other_root = os.path.realpath(other_raw)
+            else:
+                # H15 anchor sanity: a RELATIVE ledger worktree resolves
+                # against the LaneStore repo root only while that root is a
+                # real directory. A malformed/dangling root must fail closed
+                # instead of resolving to a bogus base that could mask a real
+                # cross-lane conflict.
+                if not os.path.isdir(str(repo_root)):
+                    raise TaskExecutionError("task_lane_repo_root_unavailable")
+                other_root = os.path.realpath(
+                    os.path.join(str(repo_root), other_raw)
+                )
+            try:
+                shared = os.path.commonpath((target, other_root)) == other_root
+            except ValueError as exc:
+                # No common ancestor (platform edge): unresolved is never
+                # "no conflict" — deny the cross-project authorization with a
+                # structured reason instead of leaking a bare ValueError.
+                raise TaskExecutionError("task_other_lane_worktree_unresolvable") from exc
+            if shared:
                 raise TaskExecutionError("task_other_lane_worktree_conflict")
         parent_scope = current_write_scope.get()
         if verb != "read" and parent_scope is not None:

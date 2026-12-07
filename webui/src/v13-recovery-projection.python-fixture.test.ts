@@ -6,22 +6,18 @@
  * test_python_payload_matches_frozen_ts_contract_fixture); it is never
  * hand-written. The fail-closed TS parser must accept the exact payload
  * Python emits — any shape drift fails here first.
+ *
+ * The fixture is read through Vite's ``?raw`` loader (typed by the
+ * ``vite/client`` reference in vite-env.d.ts) instead of Node built-ins, so
+ * the browser build boundary stays intact: ``tsc --noEmit`` and the real
+ * ``npm run build`` must both stay green without Node types.
  */
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import fixtureRaw from "../../tests/fixtures/v13_recovery_projection_payload.json?raw";
 import { describe, expect, it } from "vitest";
 import { parseV13GoalRecoveryProjection } from "./core/v13RecoveryProjection";
 
-// vitest root is webui/; the frozen fixture lives in the repo tests/fixtures/.
-const fixturePath = resolve(
-  process.cwd(),
-  "../tests/fixtures/v13_recovery_projection_payload.json",
-);
-
 describe("python-generated recovery projection fixture", () => {
-  const parsed = parseV13GoalRecoveryProjection(
-    JSON.parse(readFileSync(fixturePath, "utf-8")),
-  );
+  const parsed = parseV13GoalRecoveryProjection(JSON.parse(fixtureRaw));
 
   it("parses the real python payload without shape drift", () => {
     expect(parsed).not.toBeNull();

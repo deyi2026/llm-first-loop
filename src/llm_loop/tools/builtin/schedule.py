@@ -436,7 +436,7 @@ class ScheduleTool:
         wake_lease_revision = 0
         if wake:
             try:
-                from llm_loop.tools.task_execution import current_task_execution
+                from llm_loop.core.run_context import current_task_execution
 
                 execution = current_task_execution.get()
             except Exception:  # noqa: BLE001 - binding is best-effort; legacy keeps ""
