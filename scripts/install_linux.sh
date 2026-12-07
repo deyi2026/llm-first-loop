@@ -997,27 +997,53 @@ print(chr(9).join(str(record.get(key, "")) for key in ("source_url", "ref", "com
 PY
 }
 
-dev_cleanup_created_source() {
-  python3 - "$DEV_SRC" "$DEV_ROOT" <<'PY'
-import os, shutil, sys
+# 失败时只撤销本次运行自己创建的路径（由 dev_note_created 记录）；已有安装的源码树、
+# 虚拟环境、开发数据与来源记录永不删除。
+DEV_CREATED_PATHS=()
 
-src, root = (os.path.abspath(p) for p in sys.argv[1:])
-if os.path.dirname(src) != root or os.path.basename(src) != "src":
-    raise SystemExit(0)
-if os.path.islink(src) or not os.path.isdir(src):
-    raise SystemExit(0)
-try:
-    if os.lstat(src).st_uid != os.getuid():
-        raise SystemExit(0)
-except OSError:
-    raise SystemExit(0)
-shutil.rmtree(src)
+dev_note_created() {
+  [[ -e "$1" || -L "$1" ]] || DEV_CREATED_PATHS+=("$1")
+}
+
+dev_cleanup_created_source() {
+  python3 - "$DEV_ROOT" "${DEV_CREATED_PATHS[@]}" <<'PY'
+import os, shutil, stat, sys
+
+root = os.path.abspath(sys.argv[1])
+failed = False
+for raw in sys.argv[2:]:
+    path = os.path.abspath(raw)
+    if path == root or os.path.commonpath((root, path)) != root:
+        continue
+    try:
+        st = os.lstat(path)
+    except OSError:
+        continue
+    # 只删除本人属主的真实目录/普通文件；符号链接与他人属主的路径一律不碰。
+    if stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid():
+        continue
+    try:
+        if stat.S_ISDIR(st.st_mode):
+            shutil.rmtree(path)
+        elif stat.S_ISREG(st.st_mode):
+            os.unlink(path)
+    except OSError:
+        failed = True
 try:
     if os.path.isdir(root) and not os.path.islink(root) and not os.listdir(root):
         os.rmdir(root)
 except OSError:
     pass
+raise SystemExit(1 if failed else 0)
 PY
+}
+
+dev_fail() {
+  if ((${#DEV_CREATED_PATHS[@]})); then
+    dev_cleanup_created_source \
+      || printf 'LFL installer: warning: could not fully revoke the development workspace created by this run\n' >&2
+  fi
+  die "$@"
 }
 
 dev_verify_source_project() {
@@ -1096,7 +1122,7 @@ PY
 
 setup_dev_workspace() {
   local version="$1" ref expected_version head_commit status_line existing_url
-  local record_line record_url record_ref record_commit uv_bin source_version created="0"
+  local record_line record_url record_ref record_commit uv_bin source_version
   dev_paths_init
   dev_ensure_private_dir "$DEV_ROOT" \
     || die "refusing to use an unsafe development root at $DEV_ROOT; the production install is unchanged"
@@ -1135,50 +1161,52 @@ setup_dev_workspace() {
       || die "the development source workspace at $DEV_SRC tracks a different remote; remove it or point LFL_DEV_SOURCE_URL at that remote"
   else
     dev_ensure_private_dir "$DEV_ROOT" || die "could not prepare the development root at $DEV_ROOT"
-    git init --quiet "$DEV_SRC" || die "could not create the development source workspace at $DEV_SRC"
+    dev_note_created "$DEV_SRC"
+    git init --quiet "$DEV_SRC" || dev_fail "could not create the development source workspace at $DEV_SRC"
     git -C "$DEV_SRC" remote add origin "$DEV_SOURCE_URL" \
-      || die "could not configure the development source remote"
-    created="1"
+      || dev_fail "could not configure the development source remote"
   fi
 
   if ! git -C "$DEV_SRC" fetch --depth 1 origin "$ref"; then
-    [[ "$created" == "0" ]] || dev_cleanup_created_source
-    die "could not fetch $ref from the development source remote; the production install is unchanged. Retry with --enable-dev once the source is reachable"
+    dev_fail "could not fetch $ref from the development source remote; the production install is unchanged. Retry with --enable-dev once the source is reachable"
   fi
   if ! git -C "$DEV_SRC" checkout --detach FETCH_HEAD; then
-    [[ "$created" == "0" ]] || dev_cleanup_created_source
-    die "could not check out $ref in the development source workspace; the production install is unchanged. Retry with --enable-dev"
+    dev_fail "could not check out $ref in the development source workspace; the production install is unchanged. Retry with --enable-dev"
   fi
   head_commit="$(git -C "$DEV_SRC" rev-parse HEAD 2>/dev/null || true)"
   status_line="$(git -C "$DEV_SRC" status --porcelain 2>/dev/null || true)"
   if [[ ! "$head_commit" =~ ^[0-9a-f]{40}$ || -n "$status_line" ]]; then
-    [[ "$created" == "0" ]] || dev_cleanup_created_source
-    die "the development source checkout is not a clean verifiable commit; the production install is unchanged"
+    dev_fail "the development source checkout is not a clean verifiable commit; the production install is unchanged"
   fi
   if ! source_version="$(dev_verify_source_project "$expected_version")"; then
-    [[ "$created" == "0" ]] || dev_cleanup_created_source
-    die "the development source checkout failed verification; the production install is unchanged. Retry with --enable-dev"
+    dev_fail "the development source checkout failed verification; the production install is unchanged. Retry with --enable-dev"
   fi
 
   export_uv_network_policy
-  uv_bin="$(bootstrap_uv)"
-  [[ -x "$uv_bin" ]] || die "uv executable not found after bootstrap; the production install is unchanged"
+  if ! uv_bin="$(bootstrap_uv)"; then
+    dev_fail "could not bootstrap uv for the development workspace; the production install is unchanged"
+  fi
+  [[ -x "$uv_bin" ]] || dev_fail "uv executable not found after bootstrap; the production install is unchanged"
   if [[ ! -x "$DEV_VENV/bin/python" ]]; then
+    dev_note_created "$DEV_VENV"
     "$uv_bin" venv --python 3.13 "$DEV_VENV" \
-      || die "could not create the development virtual environment; the production install is unchanged"
+      || dev_fail "could not create the development virtual environment; the production install is unchanged"
   fi
   if ! (cd "$DEV_SRC" && "$uv_bin" pip install --python "$DEV_VENV/bin/python" -e ".[dev]"); then
-    die "could not install the development dependencies; the production install is unchanged. Retry with --enable-dev"
+    dev_fail "could not install the development dependencies; the production install is unchanged. Retry with --enable-dev"
   fi
   "$uv_bin" pip check --python "$DEV_VENV/bin/python" \
-    || die "the development environment failed uv pip check; the production install is unchanged"
+    || dev_fail "the development environment failed uv pip check; the production install is unchanged"
 
-  dev_ensure_private_dir "$DEV_ROOT" || die "could not prepare the development root at $DEV_ROOT"
-  dev_ensure_private_dir "$DEV_HOME_DIR" || die "could not prepare the development data directory"
-  dev_ensure_private_dir "$DEV_ROOT/bin" || die "could not prepare the development bin directory"
-  dev_write_launcher || die "could not write the development launcher"
+  dev_ensure_private_dir "$DEV_ROOT" || dev_fail "could not prepare the development root at $DEV_ROOT"
+  dev_note_created "$DEV_HOME_DIR"
+  dev_ensure_private_dir "$DEV_HOME_DIR" || dev_fail "could not prepare the development data directory"
+  dev_note_created "$DEV_ROOT/bin"
+  dev_ensure_private_dir "$DEV_ROOT/bin" || dev_fail "could not prepare the development bin directory"
+  dev_note_created "$DEV_LAUNCHER"
+  dev_write_launcher || dev_fail "could not write the development launcher"
   dev_write_record "$ref" "$head_commit" "$source_version" \
-    || die "could not record the development source provenance"
+    || dev_fail "could not record the development source provenance"
 
   printf 'LFL development workspace is ready at %s\n' "$DEV_ROOT"
   printf '  source: %s @ %s (%s)\n' "$DEV_SOURCE_URL" "$ref" "$head_commit"

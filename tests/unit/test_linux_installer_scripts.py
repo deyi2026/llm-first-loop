@@ -130,6 +130,9 @@ def linux_shell(tmp_path: Path) -> dict[str, str]:
               target=''
               for arg in "$@"; do target="$arg"; done
               mkdir -p "$target/bin"
+              case "$target" in
+                */dev/venv) [ -z "${FAKE_UV_FAIL_DEV_VENV:-}" ] || exit 75 ;;
+              esac
               ln -s "$(command -v python3)" "$target/bin/python"
               exit 0
             fi
@@ -147,6 +150,7 @@ def linux_shell(tmp_path: Path) -> dict[str, str]:
                 shift
               done
               if [ -n "$editable" ]; then
+                [ -z "${FAKE_UV_FAIL_EDITABLE:-}" ] || exit 73
                 if [ -n "${FAKE_UV_DEV_LOG:-}" ]; then printf '%s\\n' "editable $editable" >> "$FAKE_UV_DEV_LOG"; fi
                 version="$("$python_bin" - <<'PY'
             import re
@@ -176,7 +180,12 @@ def linux_shell(tmp_path: Path) -> dict[str, str]:
               chmod 755 "$(dirname "$python_bin")/lfl"
               exit 0
             fi
-            if [ "${1:-}" = "pip" ] && [ "${2:-}" = "check" ]; then exit 0; fi
+            if [ "${1:-}" = "pip" ] && [ "${2:-}" = "check" ]; then
+              case "${4:-}" in
+                */dev/venv/bin/python) [ -z "${FAKE_UV_FAIL_DEV_PIP_CHECK:-}" ] || exit 74 ;;
+              esac
+              exit 0
+            fi
             echo "unexpected fake uv arguments: $*" >&2
             exit 2
             """
@@ -2127,3 +2136,91 @@ def test_dev_setup_refuses_source_version_mismatch(
     root = Path(env["LFL_HOME"])
     assert (root / ".LFL-active-version").read_text(encoding="ascii").strip() == "0.6.31"
     assert not (root / "dev").exists()
+
+
+# 校验之后的失败（bootstrap_uv / uv venv / editable 安装 / pip check / 入口与记录写入）
+# 与 fetch、checkout、校验失败一样，必须撤销本次新建的开发工作区，不留半成品
+# （docs/installation.md「失败不破坏生产」）。
+@pytest.mark.parametrize(
+    "failure",
+    ["bootstrap-uv", "venv", "editable-install", "pip-check", "launcher", "record"],
+)
+def test_fresh_dev_post_verification_failure_leaves_no_half_built_workspace(
+    linux_shell: dict[str, str], tmp_path: Path, failure: str,
+) -> None:
+    repo, _commits = _dev_origin_repo(tmp_path)
+    env = _dev_environment(linux_shell, tmp_path, repo)
+    wheel, digest = _candidate(tmp_path, "0.6.31")
+    if failure == "bootstrap-uv":
+        # 已有安装但本机没有 uv：--enable-dev 在 bootstrap_uv 处失败（源码工作区已新建）。
+        assert _install(env, wheel, digest).returncode == 0
+        bin_dir = Path(env["PATH"].split(":", 1)[0])
+        (bin_dir / "uv").unlink()
+        env = {**env, "PATH": f"{bin_dir}:/usr/bin:/bin"}
+        args = ["--enable-dev"]
+    else:
+        args = ["--candidate", str(wheel), "--expected-sha256", digest, "--dev"]
+        if failure == "venv":
+            env["FAKE_UV_FAIL_DEV_VENV"] = "1"
+        elif failure == "editable-install":
+            env["FAKE_UV_FAIL_EDITABLE"] = "1"
+        elif failure == "pip-check":
+            env["FAKE_UV_FAIL_DEV_PIP_CHECK"] = "1"
+        elif failure == "launcher":
+            (Path(env["LFL_HOME"]) / "dev" / "bin" / "lfl").mkdir(parents=True)
+        else:
+            (Path(env["LFL_HOME"]) / "dev" / ".lfl-dev-source.json").mkdir(parents=True)
+
+    result = _run(INSTALLER, args, env)
+
+    assert result.returncode != 0
+    root = Path(env["LFL_HOME"])
+    # 生产安装保持完整，活动版本与安装锁不受影响。
+    assert (root / ".LFL-active-version").read_text(encoding="ascii").strip() == "0.6.31"
+    assert (root / "releases/LFL-0.6.31/venv/bin/lfl").is_file()
+    assert not (root / ".linux-install.lock").exists()
+    # 本次新建的源码工作区、虚拟环境与开发数据目录全部撤销。
+    assert not (root / "dev" / "src").exists()
+    assert not (root / "dev" / "venv").exists()
+    assert not (root / "dev" / "home").exists()
+    if failure == "launcher":
+        # 测试预置的阻塞项在本次运行之前就存在，必须原样保留。
+        assert (root / "dev" / "bin" / "lfl").is_dir()
+    elif failure == "record":
+        assert (root / "dev" / ".lfl-dev-source.json").is_dir()
+    else:
+        assert not (root / "dev").exists()
+
+
+def test_dev_post_verification_failure_never_deletes_an_existing_workspace(
+    linux_shell: dict[str, str], tmp_path: Path,
+) -> None:
+    """失败只撤销本次运行新建的路径；已有安装的源码树、虚拟环境、数据与记录原样保留。"""
+    repo, commits = _dev_origin_repo(tmp_path)
+    env = _dev_environment(linux_shell, tmp_path, repo)
+    wheel, digest = _candidate(tmp_path, "0.6.31")
+    first = _run(INSTALLER, ["--candidate", str(wheel), "--expected-sha256", digest, "--dev"], env)
+    assert first.returncode == 0, first.stderr
+
+    root = Path(env["LFL_HOME"])
+    record_before = (root / "dev" / ".lfl-dev-source.json").read_text(encoding="utf-8")
+    launcher_before = (root / "dev" / "bin" / "lfl").read_text(encoding="utf-8")
+
+    # 切到新 ref（绕过幂等短路）并让开发依赖安装失败。
+    result = _run(
+        INSTALLER,
+        ["--enable-dev"],
+        {**env, "LFL_DEV_SOURCE_REF": "v0.6.32", "FAKE_UV_FAIL_EDITABLE": "1"},
+    )
+
+    assert result.returncode != 0
+    src = root / "dev" / "src"
+    assert src.is_dir()
+    assert _dev_git(src, "rev-parse", "HEAD") == commits["0.6.32"]
+    assert _dev_git(src, "status", "--porcelain") == ""
+    assert (root / "dev" / "venv" / "bin" / "python").exists()
+    assert (root / "dev" / "home").is_dir()
+    assert (root / "dev" / "bin" / "lfl").read_text(encoding="utf-8") == launcher_before
+    assert (root / "dev" / ".lfl-dev-source.json").read_text(encoding="utf-8") == record_before
+    assert (root / ".LFL-active-version").read_text(encoding="ascii").strip() == "0.6.31"
+    assert not (root / ".linux-install.lock").exists()
