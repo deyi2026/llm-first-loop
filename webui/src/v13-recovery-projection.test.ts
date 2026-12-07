@@ -80,7 +80,10 @@ describe("v13 recovery projection display contract", () => {
       recovery: { kind: "REWORK_FROM_VERIFYING", note: "" },
     });
     expect(rework === null ? "" : describeRecovery(rework)).toContain(
-      "lane_update(verifying→active)",
+      "formal_lane_update_verifying_to_active",
+    );
+    expect(rework === null ? "" : describeRecovery(rework)).toContain(
+      "narrow_rereview_of_revise_unit",
     );
     const resume = parseV13GoalRecoveryProjection({
       ...validPayload,

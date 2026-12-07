@@ -347,6 +347,13 @@ def plan_narrow_rereview(
             rereview.append(oid)
             reasons.append(f"{oid}:candidate_changed_not_base_advance")
             continue
+        if not current_changed_paths:
+            # An advanced base with EMPTY change evidence is undecidable:
+            # disjointness against nothing is vacuously true and would
+            # silently reuse every unit. Fail closed into re-review (P2).
+            rereview.append(oid)
+            reasons.append(f"{oid}:current_changed_paths_missing_fail_closed")
+            continue
         paths = (unit_paths_by_obligation or {}).get(oid)
         if not paths:
             rereview.append(oid)

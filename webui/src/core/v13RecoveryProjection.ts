@@ -115,10 +115,12 @@ export function describeRecovery(
     return `无恢复挂起（${projection.deadlock_class}）`;
   }
   if (recovery.kind === "REWORK_FROM_VERIFYING") {
+    // Keep this text aligned with the Python plan steps
+    // (v13_trusted_projection REWORK_STEP_*); display only.
     return (
       "REWORK 挂起：lane verifying + lease 失效，三步正规链可恢复" +
-      "（①lane_update(verifying→active) ②task→in_progress ③issuer lane-request 新签发）；" +
-      "须原属主会话执行"
+      "（①formal_lane_update_verifying_to_active ②owner_lane_request_new_rework_lease" +
+      " ③narrow_rereview_of_revise_unit）；须原属主会话执行"
     );
   }
   if (recovery.kind === "RESUME_AFTER_TASK_DONE") {
