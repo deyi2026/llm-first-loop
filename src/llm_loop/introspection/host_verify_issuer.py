@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 import threading
@@ -39,6 +40,7 @@ from llm_loop.security_guard import has_strong_secret, sensitive_path_reason
 from llm_loop.timekeeping import system_local_now
 from llm_loop.tools.escalation import EscalationStore, IssueVerifyError
 from llm_loop.tools.review_batch_plan import (
+    plan_full_test_dependency_edges,
     plan_full_test_pairs,
     plan_review_batches,
     review_coverage_complete,
@@ -836,6 +838,41 @@ def _shard_global_contracts(
     return tuple(shards), tuple(shard_contracts)
 
 
+def _load_dependency_edges(path: str, names: list[str]) -> tuple[tuple[str, str], ...]:
+    """Load the V13 opt-in dependency-edge file; any defect is a ValueError.
+
+    The file must be strict JSON ``{"edges": [[a, b], ...]}`` where every
+    endpoint is a frozen candidate path. Unknown paths, wrong shapes, bad
+    JSON or an unreadable file all raise: the caller falls back to the
+    existing all-pairs plan, which is strictly more conservative.
+    """
+    try:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"dependency_edges_file_unreadable:{exc}") from exc
+    if not isinstance(raw, dict):
+        raise ValueError("dependency_edges_schema_invalid")
+    edges = raw.get("edges")
+    if not isinstance(edges, list):
+        raise ValueError("dependency_edges_schema_invalid")
+    known = set(names)
+    loaded: list[tuple[str, str]] = []
+    for item in edges:
+        if not (
+            isinstance(item, list) and len(item) == 2
+            and all(isinstance(p, str) and p for p in item)
+        ):
+            raise ValueError("dependency_edges_schema_invalid")
+        a, b = item
+        if a not in known or b not in known:
+            raise ValueError(
+                f"dependency_edge_unknown_path:{a if a not in known else b}"
+            )
+        if a != b and (a, b) not in loaded and (b, a) not in loaded:
+            loaded.append((a, b))
+    return tuple(loaded)
+
+
 def _batch_plan(
     diff: str, names: list[str], binding: dict[str, Any], *,
     wire_budget: _ReviewerWireBudget | None = None,
@@ -887,15 +924,30 @@ def _batch_plan(
         batches = plan_review_batches(
             sizes, ceiling_chars=ceiling, max_batches=_BATCH_PLAN_MAX_BATCHES,
         )
+        edges_env = os.environ.get("LFL_V13_DEPENDENCY_EDGES_FILE")
         try:
-            pairs = plan_full_test_pairs(
-                sizes, ceiling_chars=ceiling, max_groups=_BATCH_PLAN_MAX_GROUPS,
-            )
+            if edges_env:
+                pairs = plan_full_test_dependency_edges(
+                    sizes,
+                    dependency_edges=_load_dependency_edges(edges_env, names),
+                    ceiling_chars=ceiling, max_groups=_BATCH_PLAN_MAX_GROUPS,
+                )
+            else:
+                pairs = plan_full_test_pairs(
+                    sizes, ceiling_chars=ceiling, max_groups=_BATCH_PLAN_MAX_GROUPS,
+                )
         except ValueError as exc:
             if str(exc) != "full_test_joint_not_required":
-                raise
-            # 组数 <3：成对不是必需机制，跨批依赖由必需的全局整合单元承担。
-            pairs = ()
+                if not edges_env:
+                    raise
+                # V13 显式 opt-in 的任何畸形输入：保守回退现行全组合。
+                # 回退只会产生更多单元，绝不比依赖计划更松。
+                pairs = plan_full_test_pairs(
+                    sizes, ceiling_chars=ceiling, max_groups=_BATCH_PLAN_MAX_GROUPS,
+                )
+            else:
+                # 组数 <3：成对不是必需机制，跨批依赖由必需的全局整合单元承担。
+                pairs = ()
     except HostVerifyError:
         raise
     except ValueError as exc:

@@ -23,6 +23,7 @@ import argparse
 import json
 import re
 import sys
+from pathlib import Path
 from typing import Any
 
 REQUIRED_JOBS = (
@@ -51,6 +52,10 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="read-only SHA1 Git blob binding of trusted gate paths")
     p.add_argument("--need", action="append", default=[],
                    help="repeatable: job=result[@run_id], e.g. test=success@424242")
+    p.add_argument("--v13-push-preflight-json", default=None,
+                   help="V13 opt-in: JSON file of real push preflight facts; "
+                        "any HOLD or malformed input rejects the gate "
+                        "(absent: byte-identical legacy behavior)")
     return p
 
 
@@ -94,6 +99,100 @@ def _parse_needs(args: argparse.Namespace,
         return needs
     reasons.append("missing_needs_input")
     return None
+
+
+def _load_v13_push_preflight_module():
+    """Import the candidate V13 push-preflight contract from repo src/.
+
+    scripts/ runs outside the package tree; inject the repo ``src/`` once.
+    Import failure is surfaced as OSError to the caller, which fails closed.
+    """
+    import os as _os
+    import sys as _sys
+
+    root = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+    src = _os.path.join(root, "src")
+    if src not in _sys.path:
+        _sys.path.insert(0, src)
+    from llm_loop.tools.v13_push_preflight import (  # noqa: E501 candidate module
+        bind_pending_set,
+        classify_update,
+        push_preflight_checklist,
+    )
+
+    return classify_update, bind_pending_set, push_preflight_checklist
+
+
+def _evaluate_v13_push_preflight(path: str) -> dict[str, Any]:
+    """Evaluate the opt-in V13 push preflight contract on real facts.
+
+    The file must carry the actual Git/push facts (targets, commit ids,
+    ancestry, scan verdicts). Shape defects, scan HOLDs and forbidden update
+    kinds all come back as ``allowed=false`` with a stable reason code; only
+    a fully clean checklist is allowed. This function never signs, never
+    pushes and never mutates state: it is an additional rejection input for
+    the existing gate, not a bypass.
+    """
+    import json as _json
+
+    try:
+        facts = _json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, _json.JSONDecodeError) as exc:
+        raise ValueError(f"push_preflight_file_unreadable:{exc}") from exc
+    if not isinstance(facts, dict):
+        raise ValueError("push_preflight_schema_invalid")
+
+    def _fact(key, kind):
+        value = facts.get(key)
+        if kind is bool and isinstance(value, bool):
+            return value
+        if kind is bool and value is None and key == "history_scan_passed":
+            return None
+        if kind is str and isinstance(value, str):
+            return value
+        if kind is list and isinstance(value, list):
+            return value
+        raise ValueError(f"push_preflight_schema_invalid:{key}")
+
+    classify_update, bind_pending_set, push_preflight_checklist = (
+        _load_v13_push_preflight_module()
+    )
+    classification = classify_update(
+        local_head=_fact("local_head", str),
+        remote_head=_fact("remote_head", str),
+        ancestry_is_fast_forward=_fact("ancestry_is_fast_forward", bool),
+        force=_fact("force", bool) if "force" in facts else False,
+        delete_ref=_fact("delete_ref", bool) if "delete_ref" in facts else False,
+    )
+    if not classification.allowed:
+        return {
+            "allowed": False,
+            "reason_code": classification.reason_code,
+            "required_actions": [],
+            "classification": classification.kind,
+            "binding_digest": None,
+            "commit_count": 0,
+        }
+    pending = bind_pending_set(
+        _fact("commit_ids", list), first_push=_fact("first_push", bool),
+    )
+    verdict = push_preflight_checklist(
+        target_identity=_fact("target_identity", str),
+        authorized_targets=_fact("authorized_targets", list),
+        pending_set=pending,
+        ancestry_is_fast_forward=_fact("ancestry_is_fast_forward", bool),
+        history_scan_passed=_fact("history_scan_passed", bool),
+        secrets_scan_passed=_fact("secrets_scan_passed", bool),
+        receipts_closed=_fact("receipts_closed", bool),
+    )
+    return {
+        "allowed": bool(verdict.allowed),
+        "reason_code": verdict.reason_code,
+        "required_actions": list(verdict.required_actions),
+        "classification": classification.kind,
+        "binding_digest": pending.binding_digest,
+        "commit_count": pending.commit_count,
+    }
 
 
 def run_gate(argv: list[str] | None = None) -> tuple[int, dict[str, Any]]:
@@ -181,6 +280,26 @@ def run_gate(argv: list[str] | None = None) -> tuple[int, dict[str, Any]]:
         verdict = "pass" if (all_success and same_run and not reasons) else "fail"
         exit_code = 0 if verdict == "pass" else 1
 
+    v13_preflight: dict[str, Any] | None = None
+    if args.v13_push_preflight_json:
+        try:
+            v13_preflight = _evaluate_v13_push_preflight(
+                args.v13_push_preflight_json
+            )
+        except (OSError, ValueError) as exc:
+            v13_preflight = {
+                "allowed": False,
+                "reason_code": f"v13_input_malformed:{exc}",
+                "required_actions": [], "classification": "unknown",
+                "binding_digest": None, "commit_count": 0,
+            }
+        receipt_reason = v13_preflight.get("reason_code")
+        if not v13_preflight.get("allowed"):
+            reasons.append(f"v13_push_preflight_hold:{receipt_reason}")
+            if verdict == "pass":
+                verdict = "fail"
+                exit_code = 1
+
     receipt = {
         "mode": "ci", "verdict": verdict, "event": event,
         "run_id": args.run_id, "required_jobs": list(REQUIRED_JOBS),
@@ -188,6 +307,8 @@ def run_gate(argv: list[str] | None = None) -> tuple[int, dict[str, Any]]:
         "read_only": True, "branch_protection": {"host_verified": False},
         "reasons": reasons, "exit_code": exit_code,
     }
+    if v13_preflight is not None:
+        receipt["v13_push_preflight"] = v13_preflight
     if args.bind_repo_blobs:
         try:
             from pathlib import Path
