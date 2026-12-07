@@ -202,12 +202,19 @@ def narrow_rereview_acceptable(
     tree_sha256: str,
     policy_version: str,
     rereview_units: tuple[str, ...],
+    ledger_error: str | None = None,
 ) -> tuple[bool, tuple[str, ...]]:
     """Decide whether the ledger proves this exact narrow re-review passed.
 
     Only the last row matching the full identity counts (append-only
-    last-write-wins); a corrupted ledger never proves acceptability.
+    last-write-wins); a corrupted ledger never proves acceptability. A
+    non-None ``ledger_error`` (from ``load_narrow_rereview_rows``) is a
+    poisoned read: it is returned verbatim as the sole reason and the row
+    content is never consulted, so a readable prefix can never prove
+    acceptability for a tail the parser could not verify.
     """
+    if ledger_error is not None:
+        return False, (str(ledger_error),)
     matching = [
         row
         for row in rows

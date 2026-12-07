@@ -230,7 +230,7 @@ def test_torn_line_fails_closed(tmp_path):
     with ledger.open("a", encoding="utf-8") as fh:
         fh.write('{"child_id": "torn-')  # simulated crash mid-write
     rows, error = load_narrow_rereview_rows(ledger)
-    assert error is not None and error.startswith("ledger_corrupt_line:")
+    assert error == "ledger_corrupt_line:2"
     ok, reasons = narrow_rereview_acceptable(
         rows,
         lane_id="lane-test",
@@ -238,10 +238,11 @@ def test_torn_line_fails_closed(tmp_path):
         tree_sha256=_TREE,
         policy_version="p1",
         rereview_units=("u-1", "u-2"),
+        ledger_error=error,
     )
-    # The one readable row still matches, but the ledger is poisoned; the
-    # readable prefix alone must not prove acceptance for the tail.
-    assert ok is True or reasons  # readable rows still inspectable
+    # The one readable row still matches, but the poisoned read is returned
+    # verbatim and never proves acceptance for the unverifiable tail.
+    assert (ok, reasons) == (False, ("ledger_corrupt_line:2",))
     full_rows, full_error = load_narrow_rereview_rows(ledger)
     assert full_error is not None
     assert narrow_rereview_acceptable(
@@ -252,6 +253,44 @@ def test_torn_line_fails_closed(tmp_path):
         policy_version="p1",
         rereview_units=("u-1", "u-2"),
     ) == (False, ("narrow_rereview_not_recorded",))
+
+
+def test_matching_rows_never_prove_a_poisoned_read():
+    # Even a fully matching readable prefix cannot prove acceptance while
+    # the loader reported any ledger error: the error is returned verbatim.
+    row = {
+        "child_id": "narrow:x:abc",
+        "lane_id": "lane-test",
+        "head": _HEAD,
+        "state": "pass",
+        "narrow_tree_sha256": _TREE,
+        "narrow_policy_version": "p1",
+        "narrow_rereview_units": ["u-1", "u-2"],
+    }
+    assert narrow_rereview_acceptable(
+        [row],
+        lane_id="lane-test",
+        head_sha=_HEAD,
+        tree_sha256=_TREE,
+        policy_version="p1",
+        rereview_units=("u-1", "u-2"),
+        ledger_error="ledger_unreadable:PermissionError",
+    ) == (False, ("ledger_unreadable:PermissionError",))
+
+
+def test_clean_ledger_proves_exact_acceptance(tmp_path):
+    ledger = tmp_path / "narrow-ledger.jsonl"
+    assert append_narrow_rereview_row(ledger, _row(tmp_path)) is True
+    rows, error = load_narrow_rereview_rows(ledger)
+    assert error is None
+    assert narrow_rereview_acceptable(
+        rows,
+        lane_id="lane-test",
+        head_sha=_HEAD,
+        tree_sha256=_TREE,
+        policy_version="p1",
+        rereview_units=("u-1", "u-2"),
+    ) == (True, ())
 
 
 def test_symlinked_ledger_is_rejected_without_follow(tmp_path):

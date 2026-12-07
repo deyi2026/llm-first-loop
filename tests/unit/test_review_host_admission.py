@@ -5429,3 +5429,52 @@ def test_candidate_gate_and_probe_pins_match_source():
     root = Path(rha.__file__).resolve().parents[3]
     assert hashlib.sha256((root / "scripts/ci_gate.sh").read_bytes()).hexdigest() == rha._OFFICIAL_R9_GATE_SHA256
     assert hashlib.sha256((root / "scripts/r9_webui_preflight.mjs").read_bytes()).hexdigest() == rha._R9_WEBUI_PREFLIGHT_SHA256
+
+
+def _format_probe_answer(fingerprint: str) -> str:
+    return (
+        "Body text with no other verdict lines.\n"
+        "VERDICT: PASS\n"
+        "P0=0 P1=0 P2=1\n"
+        f"FINGERPRINT: {fingerprint}\n"
+    )
+
+
+def test_fifteen_hex_fingerprint_is_provable_format_defect():
+    sha = "a" * 64
+    assert rha._provable_fingerprint_format_defect(_format_probe_answer("a" * 15), sha) is True
+
+
+def test_correct_16_hex_fingerprint_is_not_a_format_defect():
+    sha = "a" * 64
+    assert rha._provable_fingerprint_format_defect(_format_probe_answer(sha[:16]), sha) is False
+
+
+def test_mismatched_16_hex_fingerprint_is_substantive_not_format():
+    # A well-formed fingerprint that names another candidate is a substantive
+    # identity failure; it must keep the generic REVISE path, not the narrow
+    # format-defect reason.
+    sha = "a" * 64
+    assert rha._provable_fingerprint_format_defect(_format_probe_answer("b" * 16), sha) is False
+
+
+def test_substantive_revise_is_never_a_format_defect():
+    sha = "a" * 64
+    answer = "VERDICT: REVISE\nP0=0 P1=1 P2=0\n"
+    assert rha._provable_fingerprint_format_defect(answer, sha) is False
+
+
+def test_missing_fingerprint_evidence_is_a_format_defect():
+    sha = "a" * 64
+    answer = "VERDICT: PASS\nP0=0 P1=0 P2=0\n"
+    assert rha._provable_fingerprint_format_defect(answer, sha) is True
+
+
+def test_legacy_full_sha_line_is_not_a_format_defect():
+    sha = "a" * 64
+    answer = (
+        "VERDICT: PASS\n"
+        "P0=0 P1=0 P2=0\n"
+        f"SHA256: {sha}\n"
+    )
+    assert rha._provable_fingerprint_format_defect(answer, sha) is False

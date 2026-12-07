@@ -3988,6 +3988,57 @@ def _qualifying_pass_p2(answer: str, sha: str) -> int | None:
     return int(lines[0][2]) if qualifying else None
 
 
+def _provable_fingerprint_format_defect(answer: str, sha: str) -> bool:
+    """True only when a rejected reply provably failed ONLY fingerprint format.
+
+    R9#1 (poll 2026-12-08): a reviewer returned a well-formed PASS whose
+    FINGERPRINT line held 15 hex chars -- it settled as a generic REVISE with
+    a findings digest that had no actionable finding behind it. This
+    classifier narrows exactly that case so the Host can report the precise
+    reason without ever upgrading the verdict: qualifying-PASS semantics are
+    unchanged (consulted only after ``_qualifying_pass_p2`` returned None),
+    no finding is recorded, nothing is auto-repaired or auto-accepted, and
+    re-dispatch remains an explicit caller ``start``.
+
+    Provability contract (all must hold, else False keeps the generic
+    REVISE path):
+    - exactly one VERDICT line in the whole reply, and it is PASS;
+    - the conclusion block holds exactly one well-formed ``P0=0 P1=0 P2=<n>``
+      row with self-consistent P0/P1/P2 mentions;
+    - the fingerprint evidence is format-broken: a FINGERPRINT line exists
+      but is not exactly one 16-hex token, or fingerprint evidence is absent
+      entirely (no FINGERPRINT line and no legacy SHA256 line). A 16-hex
+      fingerprint that merely mismatches the candidate, or any legacy SHA
+      line, is a substantive identity failure -- not a format defect -- and
+      stays False.
+    """
+    verdicts = re.findall(r"(?m)^VERDICT:\s*(PASS|REVISE|BLOCK)\s*$", answer)
+    if len(verdicts) != 1 or verdicts[0] != "PASS":
+        return False
+    last = None
+    for match in re.finditer(r"(?m)^VERDICT:\s*(PASS|REVISE|BLOCK)\s*$", answer):
+        last = match
+    conclusion = answer[last.end():] if last is not None else ""
+    lines = re.findall(r"(?m)^P0=(\d+) P1=(\d+) P2=(\d+)\s*$", conclusion)
+    mentions = {
+        n: re.findall(r"\b" + n + r"\s*[:=]\s*(\d+)\b", conclusion)
+        for n in ("P0", "P1", "P2")
+    }
+    if not (
+        len(lines) == 1
+        and lines[0][:2] == ("0", "0")
+        and all(len(set(rows)) == 1 and len(rows) >= 1 for rows in mentions.values())
+    ):
+        return False
+    fingerprint_lines = re.findall(r"(?m)^FINGERPRINT:\s*([0-9a-f]+)\s*$", conclusion)
+    if fingerprint_lines:
+        return len(fingerprint_lines) == 1 and len(fingerprint_lines[0]) != 16
+    sha_lines = re.findall(r"(?m)^SHA256:\s*([0-9a-f]{64})\s*$", conclusion)
+    if sha_lines:
+        return False
+    return True
+
+
 def _classify_reviewer_failure(text: str) -> str:
     """Best-effort taxonomy of reviewer unavailability from free failure text."""
     blob = " ".join(str(text or "").split())
@@ -6402,6 +6453,17 @@ class HostReviewAdmission:
             # unactionable (the blocking finding was unrecoverable).
             # EVO-20261101-9a6be8b1 E3: the findings digest stays on the record so a
             # narrow re-review can ask for a per-finding disposition.
+            # R9#1 (2026-12-08): a provably fingerprint-format-defective PASS is
+            # still a terminal REVISE (qualifying-PASS semantics unchanged, no
+            # auto-repair), but it settles with the exact reason and records no
+            # findings obligation -- there is no actionable finding to re-review;
+            # re-dispatch stays an explicit caller ``start`` with the audit trail.
+            if _provable_fingerprint_format_defect(answer, frozen.sha):
+                self._settle_record(child_id, "REVISE", "review_fingerprint_format_defect")
+                return rejected_receipt(
+                    child_id, kind=frozen.kind, reason="review_fingerprint_format_defect",
+                    answer=answer, candidate_sha256=frozen.sha,
+                )
             self._remember_findings(child_id, answer)
             self._settle_record(child_id, "REVISE", _finding_digest(answer))
             return rejected_receipt(

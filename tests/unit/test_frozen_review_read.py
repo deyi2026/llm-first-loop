@@ -107,3 +107,21 @@ def test_registry_read_dispatch_uses_frozen_scope(frozen):
         result = registry.execute(ToolCall("read", "read_file", {"path": "src/code.py"}))
         assert result.status == ToolResultStatus.SUCCESS, result.content
         assert "def original" in result.content
+
+
+def test_root_enumeration_lists_safe_top_level_only(frozen):
+    # Root enumeration (path == "" or ".") lists exactly one tree level with
+    # the same sensitive/sealed filtering as file reads -- never a recursive
+    # full-tree dump, never symlink or sensitive entries.
+    with bound(frozen):
+        for path in ("", "."):
+            result = read(path=path)
+            assert result.status == ToolResultStatus.SUCCESS, result.content
+            assert "tree root" in result.content
+            assert "src/" in result.content  # directory marker, one level only
+            assert "code.py" not in result.content  # no recursion into src/
+            assert ".env" not in result.content  # sensitive name stays filtered
+            assert "outside" not in result.content  # symlink blob stays hidden
+        result = read(path="src/code.py")
+        assert result.status == ToolResultStatus.SUCCESS, result.content
+        assert "def original" in result.content
