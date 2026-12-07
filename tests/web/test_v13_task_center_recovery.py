@@ -23,6 +23,12 @@ from llm_loop.tools.v13_trusted_projection import (
 )
 from llm_loop.web.task_center_routes import router
 
+# Frozen deterministic fixture values. The tracked fixture is a read-only
+# sample for the TS parser; pytest normalizes these two dynamic fields and
+# must never rewrite the tracked file.
+FROZEN_FIXTURE_GOAL_ID = "GOAL-fixture-d2-rework-example"
+FROZEN_FIXTURE_GENERATED_AT = "2026-12-08T00:00:00+08:00"
+
 
 def _audit(tmp_path):
     audit = tmp_path / "audit"
@@ -148,11 +154,14 @@ def test_route_foreign_goal_returns_404(tmp_path, monkeypatch):
 
 
 def test_python_payload_matches_frozen_ts_contract_fixture(tmp_path, monkeypatch):
-    """P1-5 cross-boundary: freeze a real Python payload for the TS parser.
+    """P1-5 cross-boundary: assert the live projection against the frozen fixture.
 
-    The fixture is regenerated from the live projection on every pytest run,
-    so the TS side always validates against what Python actually emits —
-    never a hand-copied sample.
+    The tracked fixture is a read-only deterministic sample for the TS
+    parser (frozen goal id and timestamp). Pytest must never rewrite it:
+    the live payload is fully asserted here, its dynamic fields are
+    normalized to the frozen constants, everything else must be deep-equal
+    to the committed fixture, and the raw copy goes to tmp_path only.
+    Repeated runs therefore leave ``git status`` unchanged.
     """
     audit, goal_id = _audit(tmp_path)
     _case_d2_ledger(audit, goal_id)
@@ -162,19 +171,23 @@ def test_python_payload_matches_frozen_ts_contract_fixture(tmp_path, monkeypatch
         audit, goal_id, allowed_session_ids={"s1"}, lane_id="lane-x",
         lease_state=AUTHORITY_STATE_EXPIRED, revise_evidence_digest="rev-1")
     assert result is not None
-    assert isinstance(result["generated_at"], str) and result["generated_at"]
-    assert result["recovery"] is not None
-    assert isinstance(result["recovery"]["note"], str) and result["recovery"]["note"]
-    fixture_path = (
-        Path(__file__).resolve().parents[1]
-        / "fixtures" / "v13_recovery_projection_payload.json"
-    )
-    fixture_path.parent.mkdir(exist_ok=True)
-    fixture_path.write_text(
-        json.dumps(result, indent=1, sort_keys=True) + "\n", encoding="utf-8")
-    frozen = json.loads(fixture_path.read_text(encoding="utf-8"))
     for field in (
         "goal_id", "lane_id", "lane_status", "task_counts", "deadlock_class",
         "recovery", "lease_state_source", "authority", "generated_at",
     ):
-        assert field in frozen
+        assert field in result
+    assert result["goal_id"] == goal_id
+    assert isinstance(result["generated_at"], str) and result["generated_at"]
+    assert result["recovery"] is not None
+    assert isinstance(result["recovery"]["note"], str) and result["recovery"]["note"]
+    tmp_copy = tmp_path / "v13_recovery_projection_payload.json"
+    tmp_copy.write_text(
+        json.dumps(result, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    fixture_path = (
+        Path(__file__).resolve().parents[1]
+        / "fixtures" / "v13_recovery_projection_payload.json"
+    )
+    normalized = dict(result)
+    normalized["goal_id"] = FROZEN_FIXTURE_GOAL_ID
+    normalized["generated_at"] = FROZEN_FIXTURE_GENERATED_AT
+    assert normalized == json.loads(fixture_path.read_text(encoding="utf-8"))

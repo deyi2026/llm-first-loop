@@ -1,8 +1,8 @@
 {
  "authority": "display_only_not_signing_or_dispatch_authority",
  "deadlock_class": "DEADLOCK_VERIFYING_REWORK_HOLD",
- "generated_at": "2026-12-08T00:42:16.791180+08:00",
- "goal_id": "GOAL-20261208-88641d1a",
+ "generated_at": "2026-12-08T00:00:00+08:00",
+ "goal_id": "GOAL-fixture-d2-rework-example",
  "lane_id": "lane-x",
  "lane_status": "verifying",
  "lease_state_source": "caller_supplied_trusted_binding_not_request_payload",
