@@ -5440,6 +5440,88 @@ def _format_probe_answer(fingerprint: str) -> str:
     )
 
 
+def test_fingerprint_defect_redispatch_is_bounded_not_permanent(tmp_path: Path) -> None:
+    """R9#1 follow-up (2026-12-08): the 15-hex defect must not strand the record.
+
+    The defect lives in the reviewer answer, not in the candidate, so the SAME
+    unchanged artifact must stay re-dispatchable through a formal ``start``
+    (a fresh admitted child), while the settled defect REVISE keeps its exact
+    reason and records no findings obligation.
+    """
+    class SequencedRunner(FakeChildRunner):
+        """Unique child ids per spawn, like the real reviewer adapter."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self._spawned = 0
+
+        def start(self, task: str, **kwargs):
+            self._spawned += 1
+            result = super().start(task, **kwargs)
+            if result.get("accepted"):
+                result["child_id"] = f"child-review-{self._spawned}"
+            return result
+
+        def result_current(self, child_id: str, wait_seconds=0):
+            result = SimpleNamespace(final_answer=self.answer, outcome=self.state)
+            return True, "ok", {
+                "child_id": child_id,
+                "parent_id": self.parent,
+                "state": self.state,
+                "result_id": "result-verified" if self.state == "completed" else "",
+                "generation": "gen-1",
+                "result": result,
+                "local_active": self.state == "running",
+            }
+
+    repo = _repo(tmp_path)
+    runner = SequencedRunner()
+    host = HostReviewAdmission(reviewer_models_raw=TEST_REVIEWER_MODELS)
+    host.attach_runner(runner)
+    issued = host.start("author-1", "full_test", workdir=str(repo), command="pytest -q")
+    sha = issued["candidate_sha256"]
+    runner.state = "completed"
+    runner.answer = (
+        f"VERDICT: PASS\nP0=0 P1=0 P2=1\nFINGERPRINT: {'a' * 15}\n"
+    )
+    first = host.poll("author-1", issued["child_id"])
+    assert first["qualification"] == "REVISE"
+    assert first["reason"] == "review_fingerprint_format_defect"
+    assert first["artifact_reviewed"] is True
+    # No findings obligation: there is no actionable finding to re-review.
+    assert host._records[issued["child_id"]].findings == ""
+    # Formal explicit re-dispatch of the SAME unchanged artifact is accepted:
+    # the settled record no longer occupies capacity and no unchanged-REVISE
+    # hard gate blocks a reviewer-side format defect.
+    reissued = host.start("author-1", "full_test", workdir=str(repo), command="pytest -q")
+    assert reissued["accepted"] is True
+    assert runner.started == 2
+    # A corrected reviewer run on the re-dispatch settles a qualifying PASS.
+    runner.answer = (
+        f"VERDICT: PASS\nP0=0 P1=0 P2=1\nFINGERPRINT: {sha[:16]}\n"
+    )
+    assert host.poll("author-1", reissued["child_id"])["qualification"] == "PASS"
+
+
+def test_real_revise_keeps_findings_obligation_beside_defect_carve_out(tmp_path: Path) -> None:
+    # Negative control: a real REVISE (P1 finding) still records the findings
+    # obligation; the fingerprint-defect carve-out must not weaken it.
+    repo = _repo(tmp_path)
+    runner = FakeChildRunner()
+    host = HostReviewAdmission(reviewer_models_raw=TEST_REVIEWER_MODELS)
+    host.attach_runner(runner)
+    issued = host.start("author-1", "full_test", workdir=str(repo), command="pytest -q")
+    runner.state = "completed"
+    runner.answer = (
+        f"VERDICT: PASS\nP0=0 P1=1 P2=0\nSHA256: {issued['candidate_sha256']}\n"
+        "P1: a real finding that needs fixing\n"
+    )
+    receipt = host.poll("author-1", issued["child_id"])
+    assert receipt["qualification"] == "REVISE"
+    assert receipt["reason"] != "review_fingerprint_format_defect"
+    assert host._records[issued["child_id"]].findings != ""
+
+
 def test_fifteen_hex_fingerprint_is_provable_format_defect():
     sha = "a" * 64
     assert rha._provable_fingerprint_format_defect(_format_probe_answer("a" * 15), sha) is True
