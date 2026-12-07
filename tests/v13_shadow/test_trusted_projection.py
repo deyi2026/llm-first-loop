@@ -238,9 +238,20 @@ def test_case_d1_done_task_with_active_lease_yields_resume_draft():
     assert intent.recovery_kind == RECOVERY_KIND_RESUME_AFTER_TASK_DONE
     assert intent.prior_lease_state == AUTHORITY_STATE_ACTIVE
     assert intent.owner_session_id == "sess-a"
-    request = intent.to_request(requested_paths=("src/x.py",), ttl_seconds=3600)
+    # P1-3: the classify-produced draft carries NO successor yet; a RESUME
+    # request may only be formed after the operator binds the real
+    # in_progress successor task. Fail closed, then succeed when bound.
+    import dataclasses
+
+    import pytest
+
+    with pytest.raises(ValueError):
+        intent.to_request(requested_paths=("src/x.py",), ttl_seconds=3600)
+    bound = dataclasses.replace(intent, successor_task_id="TASK-next")
+    request = bound.to_request(requested_paths=("src/x.py",), ttl_seconds=3600)
     assert request["schema"] == RECOVERY_SCHEMA
     assert request["requested_paths"] == ["src/x.py"]
+    assert request["successor_task_id"] == "TASK-next"
 
 
 def test_case_d2_verifying_expired_with_revise_evidence_yields_rework_draft():
@@ -403,21 +414,27 @@ def test_cas_auto_continue_requires_same_identity_and_unchanged_head(tmp_path):
 
 
 # --- runtime wiring: observation-only probe -----------------------------------
+# P1-4: activation moved from the (untrusted) LFL_V13_PROJECTION env var to a
+# root-owned marker file inside the installed authority root. Tests point
+# ``_MAC_AUTHORITY`` at tmp_path and create/omit the marker there.
 
 
-def test_runtime_probe_is_noop_by_default(monkeypatch):
+def test_runtime_probe_is_noop_by_default(monkeypatch, tmp_path):
     from llm_loop.tools import task_runtime
 
-    monkeypatch.delenv("LFL_V13_PROJECTION", raising=False)
-    # Disabled probe is a pure no-op: even garbage input never raises and
-    # the projection module is never touched.
+    monkeypatch.setattr(task_runtime, "_MAC_AUTHORITY", tmp_path)
+    assert not (tmp_path / "v13_shadow_probe_enabled").exists()
+    # No activation marker: the probe is a pure no-op even for garbage input,
+    # the projection module is never touched, and env vars are irrelevant.
+    monkeypatch.setenv("LFL_V13_PROJECTION", "1")
     task_runtime._v13_shadow_probe(object())
 
 
-def test_runtime_probe_enabled_swallows_malformed_input(monkeypatch):
+def test_runtime_probe_enabled_swallows_malformed_input(monkeypatch, tmp_path):
     from llm_loop.tools import task_runtime
 
-    monkeypatch.setenv("LFL_V13_PROJECTION", "1")
+    monkeypatch.setattr(task_runtime, "_MAC_AUTHORITY", tmp_path)
+    (tmp_path / "v13_shadow_probe_enabled").write_text("")
     # Shadow observation is fail-silent by contract: malformed claims must
     # never break the real Host-signed activation path.
     task_runtime._v13_shadow_probe(object())
@@ -433,7 +450,60 @@ def test_runtime_probe_enabled_projects_verified_claims(monkeypatch, tmp_path):
         public, lease, state, _request(approval), now=NOW
     )
     assert claims.goal_id == "GOAL-test"
-    monkeypatch.setenv("LFL_V13_PROJECTION", "1")
+    monkeypatch.setattr(task_runtime, "_MAC_AUTHORITY", tmp_path)
+    (tmp_path / "v13_shadow_probe_enabled").write_text("")
     # Real issuer-signed claims run the full shrink-projection inside the
     # probe; the probe itself has no effect on the caller.
     task_runtime._v13_shadow_probe(claims)
+
+
+# --- P1-3: full intent successor binding ---------------------------------------
+
+
+def _resume_intent(**over):
+    from llm_loop.tools.v13_trusted_projection import RecoveryIntent
+
+    fields = dict(
+        recovery_kind="RESUME_AFTER_TASK_DONE",
+        lane_id="lane-1",
+        goal_id="GOAL-g",
+        task_id="TASK-done",
+        owner_session_id="s1",
+        prior_lease_state="expired",
+        evidence_digest="a" * 64,
+        note="draft",
+        successor_task_id="TASK-next",
+    )
+    fields.update(over)
+    return RecoveryIntent(**fields)
+
+
+def test_resume_intent_to_request_binds_real_successor():
+    request = _resume_intent().to_request(
+        requested_paths=("src/x.py",), ttl_seconds=3600
+    )
+    assert request["schema"] == RECOVERY_SCHEMA
+    assert request["successor_task_id"] == "TASK-next"
+    assert request["recovery_kind"] == "RESUME_AFTER_TASK_DONE"
+
+
+def test_resume_intent_without_successor_fails_closed():
+    import pytest
+
+    with pytest.raises(ValueError):
+        _resume_intent(successor_task_id=None).to_request(
+            requested_paths=("src/x.py",), ttl_seconds=3600
+        )
+    with pytest.raises(ValueError):
+        _resume_intent(successor_task_id="   ").to_request(
+            requested_paths=("src/x.py",), ttl_seconds=3600
+        )
+
+
+def test_rework_intent_rebinds_same_task_without_successor_field():
+    intent = _resume_intent(
+        recovery_kind="REWORK_FROM_VERIFYING", successor_task_id=None
+    )
+    request = intent.to_request(requested_paths=("src/x.py",), ttl_seconds=3600)
+    assert "successor_task_id" not in request
+    assert request["task_id"] == "TASK-done"

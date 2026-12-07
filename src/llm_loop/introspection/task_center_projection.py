@@ -239,7 +239,6 @@ def goal_recovery_projection(
     lane_id: str | None = None,
     lease_state: str = "unknown",
     revise_evidence_digest: str | None = None,
-    now: str | None = None,
 ) -> dict[str, Any] | None:
     """Read-only recovery projection for one visible Goal (display only).
 
@@ -311,5 +310,10 @@ def goal_recovery_projection(
         "recovery": recovery,
         "lease_state_source": "caller_supplied_trusted_binding_not_request_payload",
         "authority": "display_only_not_signing_or_dispatch_authority",
-        "generated_at": now or system_local_now().isoformat(),
+        # P1-5 (real generated_at contract): the displayed timestamp is ALWAYS
+        # the host-local clock authority (llm_loop.timekeeping). The previous
+        # caller-injectable ``now`` string let any route/test forge the
+        # displayed capture time; tests needing a frozen clock must patch
+        # ``system_local_now`` instead.
+        "generated_at": system_local_now().isoformat(),
     }

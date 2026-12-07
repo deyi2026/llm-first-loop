@@ -1184,8 +1184,13 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
+# NOTE(P1-1 real CLI entry): the ``__main__`` block used to sit here, in the
+# MIDDLE of the file, above the V13 candidate definitions. A real process run
+# (``python -I -S scripts/host_task_lease_issuer.py renew-v13|recovery-v13``)
+# executes module top-level statements in order: ``main()`` was invoked before
+# ``renew_lease_v13_candidate``/``issue_v13_recovery`` were defined, so every
+# real CLI recovery/renew invocation died with NameError. The block now lives
+# at the very end of the file, after ALL definitions.
 
 
 # --- V13 candidate (P0-1/2): shadow recovery plan (pure; unused by main) ------
@@ -1694,11 +1699,23 @@ def issue_v13_recovery(
         fresh = json.loads(
             _read_owned(_BASE / "states" / f"{prior['lease_id']}.json", mode_private=False)
         )["payload"]
-        if (
-            fresh.get("status") == "active"
-            and _utc(prior["expires_at"]) > clock
-            and fresh.get("lease_sha256") == hashlib.sha256(canonical(prior)).hexdigest()
-        ):
+        # P1-2 (exact CAS inside the publication lock): the fresh on-disk
+        # state must still describe the SAME status AND the SAME lease bytes
+        # the cryptographically verified prior_state pinned. A concurrent
+        # revoke (fresh "revoked" vs verified "active") or a rewritten /
+        # re-signed state document (sha drift) is a real double-liveness
+        # window: HOLD, never mint a successor over a moved baseline.
+        if fresh.get("status") != prior_state.get("status"):
+            return {
+                "decision": "HOLD",
+                "reason_code": "recovery_prior_lease_state_mismatch",
+            }
+        if fresh.get("lease_sha256") != hashlib.sha256(canonical(prior)).hexdigest():
+            return {
+                "decision": "HOLD",
+                "reason_code": "recovery_prior_lease_state_mismatch",
+            }
+        if fresh.get("status") == "active" and _utc(prior["expires_at"]) > clock:
             # Keep the CLI JSON contract: a HOLD is a returned dict, not an
             # escaping exception that would bypass the result printer.
             return {"decision": "HOLD", "reason_code": "recovery_prior_lease_still_active"}
@@ -1730,3 +1747,7 @@ def issue_v13_recovery(
             "idempotent": False,
             "plan": plan["plan"],
         }
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

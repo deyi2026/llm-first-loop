@@ -256,6 +256,13 @@ class RecoveryIntent:
     prior_lease_state: str
     evidence_digest: str
     note: str
+    #: P1-3 (full intent successor binding): a RESUME_AFTER_TASK_DONE draft
+    #: must carry the REAL in_progress successor task the operator created;
+    #: the issuer CLI rejects a recovery request whose successor id is
+    #: missing or not a full-match id (``v13_request_invalid``), so a draft
+    #: without it can never become a valid request. REWORK drafts keep None
+    #: (they rebind the SAME task, the plan gates it via revise evidence).
+    successor_task_id: str | None = None
 
     def to_request(
         self,
@@ -263,7 +270,7 @@ class RecoveryIntent:
         requested_paths: tuple[str, ...],
         ttl_seconds: int,
     ) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema": RECOVERY_SCHEMA,
             "recovery_kind": self.recovery_kind,
             "lane_id": self.lane_id,
@@ -275,6 +282,14 @@ class RecoveryIntent:
             "requested_paths": list(requested_paths),
             "ttl_seconds": int(ttl_seconds),
         }
+        if self.recovery_kind == "RESUME_AFTER_TASK_DONE":
+            successor = str(self.successor_task_id or "").strip()
+            if not successor:
+                # Fail closed: an incomplete draft must never silently become
+                # a request bound to the wrong (or no) successor task.
+                raise ValueError("recovery_intent_successor_task_missing")
+            payload["successor_task_id"] = successor
+        return payload
 
 
 @dataclass(frozen=True)

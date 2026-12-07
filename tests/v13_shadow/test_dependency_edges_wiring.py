@@ -1,7 +1,8 @@
 """V13 §6.3 dependency-edge full-test plan wiring (candidate, opt-in).
 
 Covers the new ``plan_full_test_dependency_edges`` contract and the
-``host_verify_issuer._batch_plan`` opt-in via ``LFL_V13_DEPENDENCY_EDGES_FILE``:
+``host_verify_issuer._batch_plan`` opt-in via the repo-controlled
+``_V13_DEPENDENCY_EDGES_FILE`` constant (never an environment variable):
 
 - explicit dependency edges yield only cross-group pair units along real
   dependency edges; in-group edges are covered by the group's own batch;
@@ -11,12 +12,13 @@ Covers the new ``plan_full_test_dependency_edges`` contract and the
   any binding mismatch is rejected, never trusted;
 - malformed or unbound opt-in input falls back to the legacy all-pairs
   plan, which is strictly more units, never fewer;
-- absent env var keeps the legacy plan identical.
+- absent opt-in file keeps the legacy plan identical.
 """
 from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 
 import pytest
 
@@ -29,6 +31,9 @@ from llm_loop.tools.review_batch_plan import (
     plan_full_test_dependency_edges,
     plan_full_test_pairs,
 )
+
+#: Re-point target that is guaranteed absent: the default-OFF baseline.
+_ABSENT_EDGES = Path("/nonexistent-v13-edges-absent")
 
 
 def _material_sha(diff: str) -> str:
@@ -232,7 +237,7 @@ def _load_dependency_edges_file(tmp_path, payload, names):
 def test_batch_plan_absent_env_matches_legacy(monkeypatch):
     diff, names = _synthetic_diff(117, 30)
     _fixed_ceiling(monkeypatch, 60_000)
-    monkeypatch.delenv("LFL_V13_DEPENDENCY_EDGES_FILE", raising=False)
+    monkeypatch.setattr(hvi, "_V13_DEPENDENCY_EDGES_FILE", _ABSENT_EDGES)
     legacy = _batch_plan(diff, names, _binding())
     again = _batch_plan(diff, names, _binding())
     assert legacy[0] == again[0]
@@ -243,7 +248,7 @@ def test_batch_plan_with_edges_file_uses_dependency_units(monkeypatch, tmp_path)
     # 60 行/路径 -> 约 6 组：旧全组合 C(6,2)=15 对，显式边严格更少。
     diff, names = _synthetic_diff(117, 60)
     _fixed_ceiling(monkeypatch, 60_000)
-    monkeypatch.delenv("LFL_V13_DEPENDENCY_EDGES_FILE", raising=False)
+    monkeypatch.setattr(hvi, "_V13_DEPENDENCY_EDGES_FILE", _ABSENT_EDGES)
     legacy = _batch_plan(diff, names, _binding())
     edge_file = tmp_path / "edges.json"
     edge_file.write_text(json.dumps(_edges_v2(diff, names, [
@@ -251,7 +256,7 @@ def test_batch_plan_with_edges_file_uses_dependency_units(monkeypatch, tmp_path)
         [names[40], names[80]],
         [names[1], names[81]],
     ])), encoding="utf-8")
-    monkeypatch.setenv("LFL_V13_DEPENDENCY_EDGES_FILE", str(edge_file))
+    monkeypatch.setattr(hvi, "_V13_DEPENDENCY_EDGES_FILE", edge_file)
     plan_id, mode, _ceiling, units, _brief = _batch_plan(diff, names, _binding())
     assert mode == legacy[1]
     # plan_id 绑定单元集合：pair 集合变化必须产生不同计划身份。
@@ -269,11 +274,11 @@ def test_batch_plan_malformed_edges_file_falls_back_to_all_pairs(
 ):
     diff, names = _synthetic_diff(117, 30)
     _fixed_ceiling(monkeypatch, 60_000)
-    monkeypatch.delenv("LFL_V13_DEPENDENCY_EDGES_FILE", raising=False)
+    monkeypatch.setattr(hvi, "_V13_DEPENDENCY_EDGES_FILE", _ABSENT_EDGES)
     legacy = _batch_plan(diff, names, _binding())
     edge_file = tmp_path / "broken.json"
     edge_file.write_text("{not json", encoding="utf-8")
-    monkeypatch.setenv("LFL_V13_DEPENDENCY_EDGES_FILE", str(edge_file))
+    monkeypatch.setattr(hvi, "_V13_DEPENDENCY_EDGES_FILE", edge_file)
     plan_id, mode, _ceiling, units, _brief = _batch_plan(diff, names, _binding())
     assert plan_id == legacy[0]
     assert _pair_units(units) == _pair_units(legacy[3])
@@ -284,14 +289,14 @@ def test_batch_plan_unknown_edge_path_falls_back_to_all_pairs(
 ):
     diff, names = _synthetic_diff(117, 30)
     _fixed_ceiling(monkeypatch, 60_000)
-    monkeypatch.delenv("LFL_V13_DEPENDENCY_EDGES_FILE", raising=False)
+    monkeypatch.setattr(hvi, "_V13_DEPENDENCY_EDGES_FILE", _ABSENT_EDGES)
     legacy = _batch_plan(diff, names, _binding())
     edge_file = tmp_path / "ghost.json"
     edge_file.write_text(
         json.dumps(_edges_v2(diff, names, [[names[0], "src/ghost.py"]])),
         encoding="utf-8",
     )
-    monkeypatch.setenv("LFL_V13_DEPENDENCY_EDGES_FILE", str(edge_file))
+    monkeypatch.setattr(hvi, "_V13_DEPENDENCY_EDGES_FILE", edge_file)
     _plan_id, _mode, _ceiling, units, _brief = _batch_plan(diff, names, _binding())
     assert _pair_units(units) == _pair_units(legacy[3])
 
@@ -302,7 +307,7 @@ def test_batch_plan_unbound_edge_files_fall_back_to_all_pairs(
     """任一绑定缺陷（旧格式/material 不符/路径集不符/无来源）都回退全组合。"""
     diff, names = _synthetic_diff(117, 30)
     _fixed_ceiling(monkeypatch, 60_000)
-    monkeypatch.delenv("LFL_V13_DEPENDENCY_EDGES_FILE", raising=False)
+    monkeypatch.setattr(hvi, "_V13_DEPENDENCY_EDGES_FILE", _ABSENT_EDGES)
     legacy = _batch_plan(diff, names, _binding())
     variants = {
         "legacy-v1.json": {"edges": [[names[0], names[1]]]},
@@ -316,7 +321,7 @@ def test_batch_plan_unbound_edge_files_fall_back_to_all_pairs(
     for filename, payload in variants.items():
         edge_file = tmp_path / filename
         edge_file.write_text(json.dumps(payload), encoding="utf-8")
-        monkeypatch.setenv("LFL_V13_DEPENDENCY_EDGES_FILE", str(edge_file))
+        monkeypatch.setattr(hvi, "_V13_DEPENDENCY_EDGES_FILE", edge_file)
         plan_id, _mode, _c, units, _brief = _batch_plan(diff, names, _binding())
         assert plan_id == legacy[0], filename
         assert _pair_units(units) == _pair_units(legacy[3]), filename

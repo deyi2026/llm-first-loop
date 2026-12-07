@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import subprocess
 import threading
@@ -57,6 +56,14 @@ from llm_loop.tools.review_risk import (
     LOCAL_EVIDENCE_PREFIX,
     LOCAL_VALIDATOR,
     local_validation_proof,
+)
+
+#: V13 dependency-edge plan opt-in: a repo-controlled file (gitignored
+#: ``.cache/``), never an environment variable — an env var is not a trust
+#: boundary and direct os.environ access is ratchet-blocked (one-way
+#: ratchet gate). Absent file = default-OFF legacy all-pairs plan.
+_V13_DEPENDENCY_EDGES_FILE = (
+    Path(__file__).resolve().parents[3] / ".cache" / "v13-dependency-edges.json"
 )
 
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
@@ -950,13 +957,17 @@ def _batch_plan(
         batches = plan_review_batches(
             sizes, ceiling_chars=ceiling, max_batches=_BATCH_PLAN_MAX_BATCHES,
         )
-        edges_env = os.environ.get("LFL_V13_DEPENDENCY_EDGES_FILE")
+        # V13 opt-in via a repo-controlled file, NOT an environment variable:
+        # an env var is not a trust boundary (any process/test can set it) and
+        # direct os.environ access is ratchet-blocked. See the module-level
+        # ``_V13_DEPENDENCY_EDGES_FILE`` constant (tests may re-point it).
+        edges_file = _V13_DEPENDENCY_EDGES_FILE
         try:
-            if edges_env:
+            if edges_file.is_file():
                 pairs = plan_full_test_dependency_edges(
                     sizes,
                     dependency_edges=_load_dependency_edges(
-                        edges_env, names,
+                        str(edges_file), names,
                         material_sha256=_sha256_text(diff),
                         changed_paths_sha256=_sha256_text(
                             json.dumps(sorted(names), ensure_ascii=False),
@@ -970,7 +981,7 @@ def _batch_plan(
                 )
         except ValueError as exc:
             if str(exc) != "full_test_joint_not_required":
-                if not edges_env:
+                if not edges_file.is_file():
                     raise
                 # V13 显式 opt-in 的任何畸形输入：保守回退现行全组合。
                 # 回退只会产生更多单元，绝不比依赖计划更松。

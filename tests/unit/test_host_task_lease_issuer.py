@@ -1573,3 +1573,69 @@ def test_v13_recovery_idempotent_rejects_cross_owner_successor(monkeypatch, tmp_
     assert result == {"decision": "HOLD", "reason_code": "recovery_idempotent_owner_mismatch"}
     digest = hashlib.sha256(b"owner-session").hexdigest()
     assert not (base / "bindings" / digest / f"{successor_id}.json").exists()
+
+
+def test_v13_recovery_lock_cas_holds_on_concurrent_revoke(monkeypatch, tmp_path):
+    """P1-2 (exact CAS): a revoke racing the plan gate flips the on-disk
+    state to a genuinely signed revoked document while the verified
+    prior_state still says active. The publication lock must HOLD on the
+    moved baseline instead of minting a successor over it."""
+    base = _v13_base(monkeypatch, tmp_path)
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    key = ECC.generate(curve="Ed25519")
+    expired = _v13_payload(worktree, expires_at=(NOW - timedelta(hours=1)).isoformat())
+    lease_doc, state_doc, l_id = _v13_store(base, expired, key)
+    # Simulate the concurrent revoke: a real signed revoked state replaces
+    # the on-disk state AFTER the facts (verified documents) were collected.
+    revoked_doc, _ = issuer.revoked_state(lease_doc, key, eddsa)
+    (base / "states" / f"{l_id}.json").write_bytes(revoked_doc)
+    result = issuer.issue_v13_recovery(
+        _v13_recovery_facts(worktree, lease_doc, state_doc),
+        _recovery_request(), key, eddsa, now=NOW,
+    )
+    assert result["decision"] == "HOLD"
+    assert result["reason_code"] == "recovery_prior_lease_state_mismatch"
+    # No successor may exist for the raced lease.
+    successor_id = issuer._v13_successor_id("recovery", l_id, expired["revision"])
+    assert not (base / "leases" / f"{successor_id}.json").exists()
+
+
+def test_v13_recovery_lock_cas_holds_on_state_sha_drift(monkeypatch, tmp_path):
+    """P1-2 (exact CAS): a rewritten on-disk state document that keeps the
+    same status but describes DIFFERENT lease bytes must HOLD (sha drift),
+    not silently proceed to sign a successor over unknown state."""
+    base = _v13_base(monkeypatch, tmp_path)
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    key = ECC.generate(curve="Ed25519")
+    expired = _v13_payload(worktree, expires_at=(NOW - timedelta(hours=1)).isoformat())
+    lease_doc, state_doc, l_id = _v13_store(base, expired, key)
+    # Same lease id, same active status, different lease content: the drift
+    # is visible only through the pinned lease_sha256.
+    drifted = dict(expired)
+    drifted["expires_at"] = (NOW + timedelta(hours=1)).isoformat()
+    _v13_store(base, drifted, key)
+    result = issuer.issue_v13_recovery(
+        _v13_recovery_facts(worktree, lease_doc, state_doc),
+        _recovery_request(), key, eddsa, now=NOW,
+    )
+    assert result["decision"] == "HOLD"
+    assert result["reason_code"] == "recovery_prior_lease_state_mismatch"
+
+
+def test_v13_cli_main_block_is_last_top_level_statement():
+    """P1-1: a real ``python -I -S`` process executes module top-level
+    statements in order, so the ``__main__`` guard must come after EVERY
+    definition. The previous mid-file guard invoked main() before the V13
+    renew/recovery helpers existed (NameError on every real invocation)."""
+    import ast
+
+    source = Path(issuer.__file__).read_text(encoding="utf-8")
+    tail = ast.parse(source).body[-1]
+    assert isinstance(tail, ast.If)
+    compare = tail.test
+    assert isinstance(compare, ast.Compare) and len(compare.ops) == 1
+    assert isinstance(compare.left, ast.Name) and compare.left.id == "__name__"
+    assert isinstance(compare.comparators[0], ast.Constant)
+    assert compare.comparators[0].value == "__main__"

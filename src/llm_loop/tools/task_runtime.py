@@ -77,20 +77,25 @@ def _installed_authority_root() -> Path | None:
 def _v13_shadow_probe(claims: TaskLeaseClaims) -> None:
     """Observation-only V13 projection over the REAL verified lease chain.
 
-    Shadow validation only: default OFF (``LFL_V13_PROJECTION=1`` to
-    enable). It never gates, grants or alters the activation verdict —
-    any failure is swallowed so the Host-signed decision always stands.
-    The purpose is to exercise the candidate V13 shrink-projection
-    against real issuer-signed claims before any formal V13 install.
+    Shadow validation only: default OFF. The ONLY activation signal is a
+    root-owned marker file (``v13_shadow_probe_enabled``) inside the real
+    installed authority root — the same trust boundary that already gates
+    lease discovery. An environment variable is NOT a trust boundary (any
+    test or model process can set it), so the previous ``LFL_V13_PROJECTION``
+    switch was removed (also required by the runtime env-access ratchet).
+    The probe never gates, grants or alters the activation verdict — any
+    failure is swallowed so the Host-signed decision always stands. Its
+    purpose is to exercise the candidate V13 shrink-projection against real
+    issuer-signed claims before any formal V13 install.
     """
-    if os.environ.get("LFL_V13_PROJECTION", "") != "1":
+    root = _installed_authority_root()
+    if root is None or not os.path.lexists(root / "v13_shadow_probe_enabled"):
         return
     try:
-        from datetime import UTC, datetime
-
+        from llm_loop.timekeeping import system_local_now
         from llm_loop.tools.v13_trusted_projection import project_signed_lease
 
-        project_signed_lease(claims, now=datetime.now(UTC))
+        project_signed_lease(claims, now=system_local_now())
     except Exception:  # noqa: BLE001 - shadow observation must never gate
         return
 
