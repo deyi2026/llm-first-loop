@@ -49,6 +49,7 @@ from llm_loop.tools.review_continuation import ReviewContinuationExecution
 from llm_loop.tools.review_gate import ARTICLE_REVIEW_OBLIGATION
 from llm_loop.tools.safety import CatastrophicGuard
 from llm_loop.tools.task_execution import TaskExecutionError
+from llm_loop.tools.v13_review_recovery import authorize_recovery_tool
 
 logger = logging.getLogger(__name__)
 
@@ -1104,7 +1105,24 @@ class ToolRegistry:
                 if not isinstance(review, FrozenReviewRead) or call.name not in ("read_file", "search_files"):
                     raise TaskExecutionError("frozen_review_read_only")
             elif isinstance(task, ReviewContinuationExecution):
-                task.authorize_review_tool(call.name, call.arguments if isinstance(call.arguments, dict) else {})
+                review_args = call.arguments if isinstance(call.arguments, dict) else {}
+                try:
+                    task.authorize_review_tool(call.name, review_args)
+                except TaskExecutionError as exc:
+                    # 只有"不在审查面内"才进入有界恢复面裁决；身份/租约/lane CAS
+                    # 等拒绝必须原样传播，不得被恢复面吞掉或放宽。
+                    if exc.reason_code != "task_review_only":
+                        raise
+                    authorize_recovery_tool(
+                        task,
+                        call.name,
+                        review_args,
+                        admission=self._review_admission,
+                        obligations=lambda: self.async_obligations(
+                            str(current_session_id.get() or ""),
+                            run_generation=str(current_run_generation.get() or ""),
+                        ),
+                    )
         except TaskExecutionError as exc:
             return self._preblock(
                 call, ToolResult(

@@ -21,6 +21,7 @@ from llm_loop.core.lane_main_write_guard import STALE_AFTER_S
 from llm_loop.core.message import ToolResult, ToolResultStatus
 from llm_loop.introspection.lane import (
     LaneConstraintError,
+    LaneFreezePrecheckError,
     LanePathConflict,
     LanePathConflictUnknown,
     LaneStore,
@@ -613,6 +614,94 @@ def run_lane_close(ctx: Any, host: Any, args: dict) -> ToolResult:
     )
 
 
+_OFFICIAL_R9_GATE_COMMAND = "bash scripts/ci_gate.sh"
+
+
+def _probe_branch(worktree: str) -> str:
+    """从工作树探测当前分支；失败返回空串（调用方 fail-closed）。"""
+    try:
+        proc = subprocess.run(
+            ["git", "--no-optional-locks", "-C", worktree, "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout.strip()
+
+
+def _r9_env_precheck(host: Any, worktree: str) -> str:
+    """官方 R9 环境准入预检（只读；不启动审查员）。空串=可用，否则 reason_code。
+
+    口径与 registry 的 R9 探针一致：Host 审查权威必须存在并暴露 pinned 探针
+    选择器；选择器抛异常=环境不可用（pinned 探针/node 不可解析），返回 None=
+    该候选不适用 pinned 探针。两者都无法证明"冻结后审查能启动"，一律按未通过
+    处理（fail-closed），避免再次出现冻结后才发现 R9 不可用的死锁。
+    """
+    authority = getattr(host, "review_admission", None)
+    if authority is None:
+        try:
+            from llm_loop.tools.review_host_admission import HostReviewAdmission
+
+            authority = HostReviewAdmission.current()
+        except Exception:  # noqa: BLE001 — 导入/装配不可用即环境不可用
+            authority = None
+    if authority is None:
+        return "r9_env_unavailable"
+    selector = getattr(authority, "preflight_args", None)
+    if not callable(selector):
+        return "r9_env_unavailable"
+    try:
+        pinned = selector(
+            {
+                "action": "start",
+                "kind": "full_test",
+                "workdir": worktree,
+                "command": _OFFICIAL_R9_GATE_COMMAND,
+            }
+        )
+    except Exception:  # noqa: BLE001 — 探针/node 不可解析即环境不可用
+        return "r9_env_unavailable"
+    if pinned is None:
+        return "r9_env_not_applicable"
+    if not isinstance(pinned, dict) or not (pinned.get("argv") or []):
+        return "r9_env_invalid"
+    return ""
+
+
+def _freeze_precheck(host: Any):
+    """构造 active→verifying 的冻结前门禁（纯读；未通过即零写入）。
+
+    依次核：精确候选身份（工作树可解析 / 分支 / HEAD / base 齐备且与账本一致）
+    → 工作树清洁（只认精确工作树根）→ 官方 R9 环境准入。任一项无法证明即拒绝。
+    """
+
+    def precheck(entry: dict) -> str:
+        repo_root = str(getattr(host, "lane_repo_root", "") or "")
+        worktree = _resolve_lane_worktree(str(entry.get("worktree") or ""), repo_root)
+        if not worktree:
+            return "candidate_worktree_unresolved"
+        branch = str(entry.get("branch") or "")
+        head = str(entry.get("head_sha") or "")
+        base = str(entry.get("base_main_sha") or "")
+        if not branch or not head or not base:
+            return "candidate_identity_incomplete"
+        if _probe_branch(worktree) != branch:
+            return "candidate_branch_mismatch"
+        if _probe_head(worktree) != head:
+            return "candidate_head_mismatch"
+        state = _probe_tree_state(worktree)
+        if state != "clean":
+            return f"worktree_{state}"
+        return _r9_env_precheck(host, worktree)
+
+    return precheck
+
+
 def run_lane_merge_request(ctx: Any, host: Any, args: dict) -> ToolResult:
     try:
         store = _store(host)
@@ -644,7 +733,17 @@ def run_lane_merge_request(ctx: Any, host: Any, args: dict) -> ToolResult:
             "verify_required",
         )
     try:
-        entry = store.request_merge(lane_id, expected_version=expected)
+        entry = store.request_merge(
+            lane_id, expected_version=expected, precheck=_freeze_precheck(host)
+        )
+    except LaneFreezePrecheckError as exc:
+        detail = f" — {exc.detail}" if exc.detail else ""
+        return _fail(
+            f"冻结前预检未通过，lane 保持 {current.get('status')}（零写入）: "
+            f"{exc.reason_code}{detail}",
+            "lane_merge_request",
+            exc.reason_code,
+        )
     except LaneVersionConflictError as exc:
         return ToolResult(
             ToolResultStatus.FAILURE,

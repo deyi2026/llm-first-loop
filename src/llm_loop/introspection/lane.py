@@ -134,6 +134,23 @@ class LanePathConflictUnknown(RuntimeError):  # noqa: N818 — 设计指定名�
         super().__init__(message)
 
 
+class LaneFreezePrecheckError(RuntimeError):  # noqa: N818 — 设计指定名（V13 P0 冻结前门禁）
+    """冻结前预检未通过：零写入（无状态推进、无 CAS 消耗、无 lane_events）。
+
+    V13 P0：原先 active→verifying 直接落账，冻结之后才发现脏树 / 官方 R9 环境
+    不可用 / 候选身份漂移，lane 卡在 verifying 既无法推进也难以回收。本异常把
+    「预检未过」与「CAS 冲突」分成两个可归因事实，并保证预检失败不产生任何账本
+    副作用（调用方不得据此重试写入）。
+    """
+
+    def __init__(self, reason_code: str, detail: str = "") -> None:
+        self.reason_code = str(reason_code)
+        self.detail = str(detail or "")
+        super().__init__(
+            f"{self.reason_code}: {self.detail}" if self.detail else self.reason_code
+        )
+
+
 def _normalize_paths(paths: list[str] | tuple[str, ...] | None) -> list[str]:
     """声明路径规范化：去空白、去重、排序；空项丢弃。声明面只做规范化，不做存在性校验。"""
     out: list[str] = []
@@ -503,8 +520,35 @@ class LaneStore:
             return {"closed": True, "entry": closed}
         return {"closed": False, "conflict": True}
 
-    def request_merge(self, lane_id: str, *, expected_version: int) -> dict:
-        """申请合入 main：只把状态推进到 verifying（入队由合并队列负责）。"""
+    def request_merge(
+        self,
+        lane_id: str,
+        *,
+        expected_version: int,
+        precheck: Callable[[dict], str | None] | None = None,
+    ) -> dict:
+        """申请合入 main：只把状态推进到 verifying（入队由合并队列负责）。
+
+        ``precheck`` 是**冻结前**门禁（V13 P0）：只读当前账本行，返回非空
+        reason_code 或抛异常即**零写入**拒绝——不推进状态、不消耗 CAS、不写
+        lane_events。真正的冻结仍由 ``update`` 的 CAS 在 flock 内完成，因此预检
+        通过后若并发写者推进了 version，冻结照样以 version_conflict 失败，不会
+        静默覆盖。``precheck=None`` 保持既有调用方（合并队列）行为不变。
+        """
+        if precheck is not None:
+            entry = self.get(lane_id)
+            if entry is None:
+                raise LaneConstraintError(f"lane 不存在: {lane_id}")
+            try:
+                reason = precheck(entry)
+            except LaneFreezePrecheckError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — 预检自身故障一律 fail-closed
+                raise LaneFreezePrecheckError(
+                    "freeze_precheck_error", f"{type(exc).__name__}: {exc}"
+                ) from exc
+            if reason:
+                raise LaneFreezePrecheckError(str(reason))
         return self.update(lane_id, expected_version=expected_version, status="verifying")
 
     # ---------------- 读取（零写副作用） ----------------

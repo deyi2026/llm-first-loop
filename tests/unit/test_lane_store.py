@@ -9,6 +9,7 @@ import pytest
 
 from llm_loop.introspection.lane import (
     LaneConstraintError,
+    LaneFreezePrecheckError,
     LaneStore,
     LaneStoreCorruptionError,
     LaneVersionConflictError,
@@ -163,3 +164,58 @@ def test_forward_jump_open_to_verifying_allowed(store: LaneStore) -> None:
     lane = _create(store)
     updated = store.update(lane.lane_id, expected_version=1, status="verifying")
     assert updated["status"] == "verifying"
+
+
+def test_request_merge_precheck_failure_writes_nothing(tmp_path: Path) -> None:
+    """冻结前预检未过 = 零写入：无状态推进、无 CAS 消耗、无 lane_events。"""
+    store = LaneStore(tmp_path)
+    lane = _create(store)
+    events = tmp_path / "lane_events.jsonl"
+    before = events.read_bytes() if events.exists() else b""
+
+    with pytest.raises(LaneFreezePrecheckError) as exc:
+        store.request_merge(
+            lane.lane_id, expected_version=1, precheck=lambda entry: "worktree_dirty"
+        )
+
+    assert exc.value.reason_code == "worktree_dirty"
+    row = store.get(lane.lane_id)
+    assert row["status"] == "open"
+    assert row["version"] == 1
+    assert (events.read_bytes() if events.exists() else b"") == before
+
+
+def test_request_merge_precheck_exception_is_fail_closed(tmp_path: Path) -> None:
+    store = LaneStore(tmp_path)
+    lane = _create(store)
+
+    def boom(entry: dict) -> str:
+        raise RuntimeError("probe exploded")
+
+    with pytest.raises(LaneFreezePrecheckError) as exc:
+        store.request_merge(lane.lane_id, expected_version=1, precheck=boom)
+
+    assert exc.value.reason_code == "freeze_precheck_error"
+    assert store.get(lane.lane_id)["status"] == "open"
+
+
+def test_request_merge_precheck_pass_freezes_and_cas_still_applies(tmp_path: Path) -> None:
+    store = LaneStore(tmp_path)
+    lane = _create(store)
+    seen: list[dict] = []
+
+    def ok(entry: dict) -> str:
+        seen.append(entry)
+        return ""
+
+    frozen = store.request_merge(lane.lane_id, expected_version=1, precheck=ok)
+    assert frozen["status"] == "verifying"
+    assert seen and seen[0]["lane_id"] == lane.lane_id
+    with pytest.raises(LaneVersionConflictError):
+        store.request_merge(lane.lane_id, expected_version=1, precheck=ok)
+
+
+def test_request_merge_without_precheck_keeps_queue_behaviour(tmp_path: Path) -> None:
+    store = LaneStore(tmp_path)
+    lane = _create(store)
+    assert store.request_merge(lane.lane_id, expected_version=1)["status"] == "verifying"
