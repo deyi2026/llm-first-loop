@@ -412,3 +412,116 @@ def test_narrow_rereview_disjoint_base_advance_reuses_only_provable_units():
 def test_narrow_rereview_default_constant_stays_off():
     from llm_loop.tools.review_continuation import V13_NARROW_REREVIEW_ENABLED
     assert V13_NARROW_REREVIEW_ENABLED is False
+
+
+# --- V13 narrow re-review runtime identity binding (candidate, default OFF) ---
+
+
+def _verifying_ctx(active_binding):
+    a, _, host, data, lanes, claims, row = active_binding
+    row = lanes.update(claims.lane_id, expected_version=row["version"], status="verifying")
+    ctx = resolve_task_execution_for_run(
+        session_id="owner-1", workspace_root=str(a), data_dir=str(data), authority_root=host,
+    )
+    assert isinstance(ctx, ReviewContinuationExecution)
+    return a, lanes, claims, row, ctx
+
+
+def test_narrow_rereview_identity_disabled_by_default(active_binding):
+    _, lanes, claims, _, ctx = _verifying_ctx(active_binding)
+    sid = current_session_id.set("owner-1")
+    token = current_task_execution.set(ctx)
+    try:
+        with pytest.raises(TaskExecutionError, match="task_narrow_rereview_disabled"):
+            ctx.narrow_rereview_identity(policy_version="p1")
+    finally:
+        current_task_execution.reset(token)
+        current_session_id.reset(sid)
+
+
+def test_narrow_rereview_identity_freezes_live_head_and_tree(active_binding, monkeypatch):
+    import llm_loop.tools.review_continuation as module
+
+    a, _, claims, _, ctx = _verifying_ctx(active_binding)
+    monkeypatch.setattr(module, "V13_NARROW_REREVIEW_ENABLED", True)
+    sid = current_session_id.set("owner-1")
+    token = current_task_execution.set(ctx)
+    try:
+        identity = ctx.narrow_rereview_identity(policy_version="p1")
+    finally:
+        current_task_execution.reset(token)
+        current_session_id.reset(sid)
+    assert identity["lane_id"] == claims.lane_id
+    assert identity["head_sha"] == _git(a, "rev-parse", "HEAD")
+    assert identity["tree_sha256"] == _git(a, "rev-parse", "HEAD^{tree}")
+    assert identity["paths"] == ["source.txt"]
+    assert identity["policy_version"] == "p1"
+
+
+def test_narrow_rereview_identity_rejects_lane_cas_drift(active_binding, monkeypatch):
+    import llm_loop.tools.review_continuation as module
+
+    _, lanes, claims, row, ctx = _verifying_ctx(active_binding)
+    lanes.update(claims.lane_id, expected_version=row["version"], head_sha="f" * 40)
+    monkeypatch.setattr(module, "V13_NARROW_REREVIEW_ENABLED", True)
+    sid = current_session_id.set("owner-1")
+    token = current_task_execution.set(ctx)
+    try:
+        with pytest.raises(TaskExecutionError, match="task_lane_cas_conflict"):
+            ctx.narrow_rereview_identity(policy_version="p1")
+    finally:
+        current_task_execution.reset(token)
+        current_session_id.reset(sid)
+
+
+def test_bind_narrow_rereview_round_trip():
+    from llm_loop.tools.review_continuation import (
+        NarrowRereviewerBinding,
+        NarrowRereviewPlan,
+        bind_narrow_rereview,
+    )
+
+    plan = NarrowRereviewPlan(reuse_units=("u0",), rereview_units=("u1",),
+                              reason_codes=(), allowed=True)
+    identity = {"lane_id": "lane-x", "head_sha": "h" * 40,
+                "tree_sha256": "t" * 40, "policy_version": "p1"}
+    binding = NarrowRereviewerBinding(
+        lane_id="lane-x", head_sha="h" * 40, tree_sha256="t" * 40,
+        rereview_units=("u1",), policy_version="p1")
+    assert bind_narrow_rereview(plan, identity, binding) == (True, ())
+
+
+def test_bind_narrow_rereview_mismatches_fail_closed():
+    from llm_loop.tools.review_continuation import (
+        NarrowRereviewerBinding,
+        NarrowRereviewPlan,
+        bind_narrow_rereview,
+    )
+
+    plan = NarrowRereviewPlan(reuse_units=(), rereview_units=("u1",),
+                              reason_codes=(), allowed=True)
+    identity = {"lane_id": "lane-x", "head_sha": "h" * 40,
+                "tree_sha256": "t" * 40, "policy_version": "p1"}
+    base = dict(lane_id="lane-x", head_sha="h" * 40, tree_sha256="t" * 40,
+                rereview_units=("u1",), policy_version="p1")
+    assert bind_narrow_rereview(
+        plan, identity, NarrowRereviewerBinding(**{**base, "lane_id": "other"}),
+    ) == (False, ("lane_id_mismatch",))
+    assert bind_narrow_rereview(
+        plan, identity, NarrowRereviewerBinding(**{**base, "head_sha": "0" * 40}),
+    ) == (False, ("head_sha_mismatch",))
+    assert bind_narrow_rereview(
+        plan, identity, NarrowRereviewerBinding(**{**base, "tree_sha256": "0" * 40}),
+    ) == (False, ("tree_sha256_mismatch",))
+    assert bind_narrow_rereview(
+        plan, identity, NarrowRereviewerBinding(**{**base, "rereview_units": ("u2",)}),
+    ) == (False, ("rereview_scope_mismatch",))
+    assert bind_narrow_rereview(
+        plan, identity, NarrowRereviewerBinding(**{**base, "policy_version": "p2"}),
+    ) == (False, ("policy_version_mismatch",))
+    not_allowed = NarrowRereviewPlan(reuse_units=(), rereview_units=("u1",),
+                                     reason_codes=("x",), allowed=False)
+    bound, reasons = bind_narrow_rereview(
+        not_allowed, identity, NarrowRereviewerBinding(**base))
+    assert bound is False
+    assert reasons == ("plan_not_allowed",)

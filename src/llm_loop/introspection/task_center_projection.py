@@ -6,6 +6,7 @@ neither claims tasks nor dispatches runs; existing Goal/Task stores own facts.
 """
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Collection
 from pathlib import Path
@@ -19,6 +20,7 @@ from llm_loop.introspection.plan_goal_gate import (
 )
 from llm_loop.introspection.task_store import TaskStore
 from llm_loop.timekeeping import system_local_now
+from llm_loop.tools.v13_trusted_projection import classify_deadlock
 from llm_loop.web.human_turn_queue import COORDINATION_FOLLOWUP_S, TASK_CENTER_FOLLOWUP_ORIGIN
 
 _GOAL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
@@ -222,3 +224,92 @@ def task_center_goal_detail(audit_dir: str | Path, goal_id: str, *,
                   open_count=frontier["open_count"], unreachable_count=len(unreachable),
                   degraded=list(frontier.get("cross_goal_degraded") or []))
     return result
+
+
+#: Default-OFF. Recovery projection is display-only; enabling it follows the
+#: ordinary trusted V13 delivery path (DESIGN-20261206-LFL-V13 §13.1(3)).
+V13_TASK_CENTER_RECOVERY_ENABLED = False
+
+
+def goal_recovery_projection(
+    audit_dir: str | Path,
+    goal_id: str,
+    *,
+    allowed_session_ids: Collection[str],
+    lane_id: str | None = None,
+    lease_state: str = "unknown",
+    revise_evidence_digest: str | None = None,
+    now: str | None = None,
+) -> dict[str, Any] | None:
+    """Read-only recovery projection for one visible Goal (display only).
+
+    Classifies the two real 2026-12-06 deadlock shapes for the task center
+    so an operator can see WHY a lane is held and which formal recovery
+    draft applies. ``lease_state`` is caller-supplied from a trusted Host
+    binding read, never from a request payload; this function carries no
+    signing, dispatch or completion authority and mutates nothing.
+    """
+    if not V13_TASK_CENTER_RECOVERY_ENABLED:
+        raise ValueError("recovery_projection_disabled")
+    if not _GOAL_ID.fullmatch(goal_id):
+        raise ValueError("invalid goal id")
+    audit = Path(audit_dir)
+    if not (audit / "goals.jsonl").is_file():
+        return None
+    row = GoalStore(audit).get(goal_id)
+    if not row or not _visible(row, allowed_session_ids, None):
+        return None
+    lane = None
+    lanes_path = audit / "lanes.jsonl"
+    if lanes_path.is_file():
+        try:
+            for line in lanes_path.read_text(encoding="utf-8").splitlines():
+                try:
+                    entry = json.loads(line)
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    continue
+                if (
+                    isinstance(entry, dict)
+                    and entry.get("goal_id") == goal_id
+                    and entry.get("status") not in ("merged", "closed", "abandoned")
+                    and (lane_id is None or entry.get("lane_id") == lane_id)
+                ):
+                    lane = entry  # last-write-wins
+        except OSError:
+            lane = None
+    task_counts: dict[str, int] = {}
+    task_status = "other"
+    if (audit / "tasks").is_dir():
+        try:
+            tasks = TaskStore(audit).list_for_goal(goal_id)
+        except (OSError, ValueError, TypeError, RuntimeError):
+            tasks = []
+        for task in tasks:
+            task_counts[task.status] = task_counts.get(task.status, 0) + 1
+        if any(task.status == "in_progress" for task in tasks):
+            task_status = "in_progress"
+        elif tasks and all(task.status == "done" for task in tasks):
+            task_status = "done"
+    signal = classify_deadlock(
+        task_status=task_status,
+        lane_status=str((lane or {}).get("status") or ""),
+        lease_state=str(lease_state or "unknown"),
+        revise_evidence_digest=revise_evidence_digest,
+        owner_session_id=str((lane or {}).get("owner_session_id") or ""),
+    )
+    intent = signal.recovery_intent
+    recovery = (
+        {"kind": intent.recovery_kind, "note": str(getattr(intent, "note", "") or "")}
+        if intent is not None else None
+    )
+    return {
+        "goal_id": goal_id,
+        "lane_id": str((lane or {}).get("lane_id") or "") or None,
+        "lane_status": str((lane or {}).get("status") or ""),
+        "task_counts": task_counts,
+        "deadlock_class": signal.kind,
+        "recovery": recovery,
+        "lease_state_source": "caller_supplied_trusted_binding_not_request_payload",
+        "authority": "display_only_not_signing_or_dispatch_authority",
+        "generated_at": now or system_local_now().isoformat(),
+    }

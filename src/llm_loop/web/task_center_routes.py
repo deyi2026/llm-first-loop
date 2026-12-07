@@ -7,6 +7,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from llm_loop.introspection.task_center_projection import (
+    goal_recovery_projection,
     list_task_center_goals,
     task_center_goal_detail,
 )
@@ -62,6 +63,25 @@ def goal_detail(goal_id: str, request: Request):
         raise HTTPException(400, "invalid_goal_id") from exc
     except (OSError, RuntimeError) as exc:
         raise HTTPException(503, "goal_detail_unavailable") from exc
+    _check_scope(engine, store, root, workspace)
+    if result is None:
+        raise HTTPException(404, "goal_not_found")
+    return result
+
+
+@router.get("/goals/{goal_id}/recovery-projection")
+def goal_recovery(goal_id: str, request: Request):
+    """V13 candidate display endpoint (default OFF at the projection layer)."""
+    engine, store, root, workspace, audit = _scope(request)
+    try:
+        result = goal_recovery_projection(audit, goal_id, allowed_session_ids=_allowed(store))
+    except ValueError as exc:
+        reason = str(exc.args[0] if exc.args else exc)
+        if reason == "invalid goal id":
+            raise HTTPException(400, "invalid_goal_id") from exc
+        raise HTTPException(503, "recovery_projection_disabled") from exc
+    except (OSError, RuntimeError) as exc:
+        raise HTTPException(503, "recovery_projection_unavailable") from exc
     _check_scope(engine, store, root, workspace)
     if result is None:
         raise HTTPException(404, "goal_not_found")

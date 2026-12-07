@@ -176,6 +176,69 @@ class ReviewContinuationExecution(TrustedTaskExecution):
             raise TaskExecutionError("task_delivery_paths_mismatch")
         return store
 
+    def narrow_rereview_identity(self, *, policy_version: str) -> dict:
+        """V13 candidate (default OFF): freeze the exact narrow re-review identity.
+
+        Reads the real signed lease and the live Lane/HEAD/tree exactly the
+        way authorize_review_tool does, then returns the identity an
+        independent Reviewer must echo back verbatim (bind_narrow_rereview
+        checks that echo). Grants no admission and mutates nothing; the
+        reuse/rereview split itself stays plan_narrow_rereview's output.
+        """
+        if not V13_NARROW_REREVIEW_ENABLED:
+            raise TaskExecutionError("task_narrow_rereview_disabled")
+        if (
+            current_task_execution.get() is not self
+            or current_session_id.get() != self.owner_session_id
+        ):
+            raise TaskExecutionError("task_review_identity_invalid")
+        self.task_state_validator()
+        try:
+            claims = self.authority.discover_for_session(self.owner_session_id)
+        except TaskAuthorityError as exc:
+            raise TaskExecutionError(exc.reason_code) from exc
+        if (
+            claims is None
+            or claims.lease_id != self.lease_id
+            or claims.revision != self.revision
+            or claims.owner_session_id != self.owner_session_id
+            or claims.agent_id != self.agent_id
+            or claims.parent_lease_id is not None
+            or claims.lane_id != self.lane_id
+            or claims.goal_id != self.goal_id
+            or claims.task_id != self.task_id
+        ):
+            raise TaskExecutionError("task_review_lease_changed")
+        lane = self.lanes.get(self.lane_id)
+        if (
+            not lane or lane.get("status") not in ("verifying", "merging")
+            or lane.get("owner_session_id") != self.owner_session_id
+            or lane.get("goal_id") != self.goal_id
+            or (lane.get("version"), lane.get("head_sha")) != self.git_cas
+        ):
+            raise TaskExecutionError("task_lane_cas_conflict")
+        worktree = str(lane.get("worktree") or "")
+        base = str(lane.get("base_main_sha") or "")
+        head = str(lane.get("head_sha") or "")
+        paths = _normalize_paths(lane.get("paths"))
+        if (
+            not os.path.isabs(worktree) or os.path.realpath(worktree) != worktree
+            or not _SHA.fullmatch(base) or not _SHA.fullmatch(head) or not paths
+        ):
+            raise TaskExecutionError("task_narrow_rereview_identity_invalid")
+        observed_head = _observe_git(worktree, "rev-parse", "--verify", "HEAD")
+        observed_tree = _observe_git(worktree, "rev-parse", "--verify", "HEAD^{tree}")
+        if observed_head != head or not _SHA.fullmatch(observed_tree):
+            raise TaskExecutionError("task_narrow_rereview_git_cas_conflict")
+        return {
+            "lane_id": self.lane_id,
+            "base_main_sha": base,
+            "head_sha": head,
+            "tree_sha256": observed_tree,
+            "paths": paths,
+            "policy_version": str(policy_version),
+        }
+
 
 # --- V13 P0-3: narrow re-review reuse contract (candidate, default OFF) ---
 
@@ -295,3 +358,43 @@ def plan_narrow_rereview(
             rereview.append(oid)
             reasons.append(f"{oid}:affected_by_base_advance")
     return _plan(reuse, rereview, reasons)
+
+
+@dataclass(frozen=True)
+class NarrowRereviewerBinding:
+    """What the independent Reviewer echoed back for this narrow re-review.
+
+    The three identity keys must be byte-identical to the runtime identity
+    returned by ``narrow_rereview_identity``; the unit scope must match the
+    plan exactly. This object carries no admission by itself.
+    """
+
+    lane_id: str
+    head_sha: str
+    tree_sha256: str
+    rereview_units: tuple[str, ...]
+    policy_version: str
+
+
+def bind_narrow_rereview(
+    plan: NarrowRereviewPlan, identity: dict, binding: NarrowRereviewerBinding,
+) -> tuple[bool, tuple[str, ...]]:
+    """Fail-closed echo check across plan, runtime identity and Reviewer.
+
+    Any identity, scope or policy mismatch yields specific reason codes and
+    binds nothing. Pure check: no ledger write, no gate, no admission.
+    """
+    reasons: list[str] = []
+    if not plan.allowed:
+        reasons.append("plan_not_allowed")
+    if not isinstance(identity, dict):
+        reasons.append("identity_malformed")
+        return False, tuple(reasons)
+    for key in ("lane_id", "head_sha", "tree_sha256"):
+        if str(identity.get(key) or "") != str(getattr(binding, key, "") or ""):
+            reasons.append(f"{key}_mismatch")
+    if set(binding.rereview_units) != set(plan.rereview_units):
+        reasons.append("rereview_scope_mismatch")
+    if str(binding.policy_version or "") != str(identity.get("policy_version") or ""):
+        reasons.append("policy_version_mismatch")
+    return (not reasons), tuple(reasons)
