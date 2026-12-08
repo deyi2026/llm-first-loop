@@ -980,17 +980,26 @@ def _batch_plan(
                     sizes, ceiling_chars=ceiling, max_groups=_BATCH_PLAN_MAX_GROUPS,
                 )
         except ValueError as exc:
-            if str(exc) != "full_test_joint_not_required":
-                if not edges_file.is_file():
-                    raise
-                # V13 显式 opt-in 的任何畸形输入：保守回退现行全组合。
-                # 回退只会产生更多单元，绝不比依赖计划更松。
-                pairs = plan_full_test_pairs(
-                    sizes, ceiling_chars=ceiling, max_groups=_BATCH_PLAN_MAX_GROUPS,
-                )
-            else:
+            if str(exc) == "full_test_joint_not_required":
                 # 组数 <3：成对不是必需机制，跨批依赖由必需的全局整合单元承担。
                 pairs = ()
+            elif not edges_file.is_file():
+                raise
+            else:
+                # V13 显式 opt-in 的任何畸形输入：保守回退现行全组合。
+                # 回退只会产生更多单元，绝不比依赖计划更松。
+                # 回退自身只吸收明确的 full_test_joint_not_required（与无
+                # 文件路径的小材料行为一致）；其余 ValueError 原样冒泡——
+                # 回退不是过滤器，不得吞掉真实缺陷信号。
+                try:
+                    pairs = plan_full_test_pairs(
+                        sizes, ceiling_chars=ceiling,
+                        max_groups=_BATCH_PLAN_MAX_GROUPS,
+                    )
+                except ValueError as fallback_exc:
+                    if str(fallback_exc) != "full_test_joint_not_required":
+                        raise
+                    pairs = ()
     except HostVerifyError:
         raise
     except ValueError as exc:

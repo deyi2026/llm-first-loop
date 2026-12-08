@@ -325,3 +325,52 @@ def test_batch_plan_unbound_edge_files_fall_back_to_all_pairs(
         plan_id, _mode, _c, units, _brief = _batch_plan(diff, names, _binding())
         assert plan_id == legacy[0], filename
         assert _pair_units(units) == _pair_units(legacy[3]), filename
+
+
+def test_batch_plan_fallback_absorbs_joint_not_required_like_no_file_path(
+    monkeypatch, tmp_path,
+):
+    """绑定缺陷触发回退且材料组<3 时，回退必须像无文件路径一样吸收
+    ``full_test_joint_not_required``（pairs=()），而不是冒泡成硬错误。
+
+    无文件路径：legacy 计划组<3 → 该信号被吸收为空 pair 集。有文件但
+    绑定缺陷（参数求值期抛出，组数无关）时回退跑同一 legacy 计划，其
+    组<3 信号不得因「处于回退分支」就升级为 HostVerifyError——两个
+    路径对同一材料必须产生同一计划。
+    """
+    diff, names = _synthetic_diff(117, 5)
+    _fixed_ceiling(monkeypatch, 60_000)
+    monkeypatch.setattr(hvi, "_V13_DEPENDENCY_EDGES_FILE", _ABSENT_EDGES)
+    legacy = _batch_plan(diff, names, _binding())
+    assert _pair_units(legacy[3]) == []
+    edge_file = tmp_path / "mismatch-small.json"
+    edge_file.write_text(
+        json.dumps(_edges_v2("other-diff", names, [[names[0], names[1]]])),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(hvi, "_V13_DEPENDENCY_EDGES_FILE", edge_file)
+    plan_id, _mode, _c, units, _brief = _batch_plan(diff, names, _binding())
+    assert plan_id == legacy[0]
+    assert _pair_units(units) == []
+
+
+def test_batch_plan_fallback_reraises_unrelated_value_errors(
+    monkeypatch, tmp_path,
+):
+    """回退只吸收明确的 ``full_test_joint_not_required``；其余 ValueError
+    必须严格拒绝（原样冒泡为 HostVerifyError），不得被回退路径吞掉。"""
+    diff, names = _synthetic_diff(117, 60)
+    _fixed_ceiling(monkeypatch, 60_000)
+    edge_file = tmp_path / "mismatch-big.json"
+    edge_file.write_text(
+        json.dumps(_edges_v2("other-diff", names, [[names[0], names[1]]])),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(hvi, "_V13_DEPENDENCY_EDGES_FILE", edge_file)
+
+    def _boom(*_args, **_kwargs):
+        raise ValueError("review_batch_synthetic_guard")
+
+    monkeypatch.setattr(hvi, "plan_full_test_pairs", _boom)
+    with pytest.raises(hvi.HostVerifyError, match="review_batch_synthetic_guard"):
+        _batch_plan(diff, names, _binding())

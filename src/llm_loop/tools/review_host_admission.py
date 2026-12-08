@@ -4034,9 +4034,7 @@ def _provable_fingerprint_format_defect(answer: str, sha: str) -> bool:
     if fingerprint_lines:
         return len(fingerprint_lines) == 1 and len(fingerprint_lines[0]) != 16
     sha_lines = re.findall(r"(?m)^SHA256:\s*([0-9a-f]{64})\s*$", conclusion)
-    if sha_lines:
-        return False
-    return True
+    return not sha_lines
 
 
 def _classify_reviewer_failure(text: str) -> str:
