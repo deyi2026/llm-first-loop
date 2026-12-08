@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import stat
 import subprocess
 from datetime import UTC, datetime, timedelta
@@ -785,6 +786,49 @@ def _v13_base(monkeypatch, tmp_path):
     return base
 
 
+def _v13_private_trust_base(monkeypatch, tmp_path, label):
+    """Issuer store anchored under a genuinely trusted private chain.
+
+    pytest ``tmp_path`` can sit under a world-writable ancestor such as
+    ``/private/tmp`` (1777, the canonical R9 sandbox TMPDIR). The run-side
+    traversal check legitimately rejects that chain, so this fixture
+    anchors the store inside the run checkout itself (the ``tests`` tree's
+    repository root), whose ancestor chain is the workspace and is never
+    other-writable. Every ancestor is re-verified with a real ``lstat``
+    (real directory, no ``0o002``) before the strict layout is created.
+    Traversal logic and the ``0o002`` rejection stay untouched: the fix is
+    the storage location, never the check. Caller removes the store root
+    in ``finally`` (``base.parent``).
+    """
+    checkout_root = Path(__file__).resolve().parents[2]
+    root = (
+        checkout_root / ".tmp-v13-authority-test" / f"{label}-{os.getpid()}"
+    )
+    if root.exists():
+        shutil.rmtree(root)
+    root.mkdir(parents=True)
+    root.chmod(0o700)
+    resolved = Path(os.path.realpath(str(root)))
+    probe = resolved
+    while True:
+        info = os.lstat(probe)
+        if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o002:
+            raise AssertionError(f"private trust anchor chain polluted: {probe}")
+        if probe == probe.parent:
+            break
+        probe = probe.parent
+    base = resolved / "task-authority"
+    for rel in ("leases", "states", "bindings", "private"):
+        (base / rel).mkdir(parents=True)
+    base.chmod(0o700)
+    monkeypatch.setattr(issuer, "_BASE", base)
+    monkeypatch.setattr(issuer, "_ISSUER_UID", os.getuid())
+    marker = base / "v13-real-issuance-enabled"
+    marker.write_bytes(b"enabled\n")
+    marker.chmod(0o644)
+    return base
+
+
 def _v13_payload(worktree, **over):
     base = {
         "schema": "lfl.task-capability-lease/v1",
@@ -1335,10 +1379,24 @@ def test_v13_renew_then_discover_run_continuation_end_to_end(
     active binding appears. Only the OS privilege premises (root-owned
     trust files, distinct issuer uid, /Library ancestor) are relaxed to the
     test uid; signing, schemas, state binding and traversal run for real.
+    The store is anchored under the run checkout root (never /private/tmp)
+    so the genuine 0o002 ancestor traversal passes on its own merits.
     """
+    base = _v13_private_trust_base(
+        monkeypatch, tmp_path, "renew-then-discover-e2e")
+    try:
+        _v13_renew_then_discover_run_continuation_body(
+            monkeypatch, tmp_path, base)
+    finally:
+        shutil.rmtree(base.parent, ignore_errors=True)
+
+
+def _v13_renew_then_discover_run_continuation_body(
+    monkeypatch, tmp_path, base,
+):
+    """Body of the E2E chain; ``base`` is the private trust anchor."""
     import llm_loop.tools.task_authority as task_authority
 
-    base = _v13_cli_env(monkeypatch, tmp_path)
     worktree = tmp_path / "wt"
     worktree.mkdir()
     key = ECC.generate(curve="Ed25519")
@@ -1437,6 +1495,78 @@ def test_v13_renew_then_discover_run_continuation_end_to_end(
     with pytest.raises(task_authority.TaskAuthorityError) as exc:
         authority.discover_for_session(session)
     assert exc.value.reason_code == "authority_bindings_ambiguous"
+
+
+def test_v13_run_side_rejects_world_writable_store_ancestor(tmp_path, monkeypatch):
+    """Negative: a world-writable store root must stay rejected.
+
+    The relaxed-uid E2E patches above only drop the root-UID premise; the
+    real ``0o002`` ancestor and file-mode checks stay active. This case
+    proves it: a 0o777 store root is refused by the genuine traversal with
+    ``authority_store_untrusted``, so the storage-location fix cannot be
+    mistaken for a disabled check.
+    """
+    import llm_loop.tools.task_authority as task_authority
+
+    real_uid = os.getuid()
+    base = tmp_path / "task-authority"
+    for rel in ("leases", "states", "bindings", "private"):
+        (base / rel).mkdir(parents=True)
+    key = ECC.generate(curve="Ed25519")
+    public = key.public_key().export_key(format="PEM").encode()
+    (base / "public_key.pem").write_bytes(public)
+    os.chmod(base / "public_key.pem", 0o644)
+    trust = {
+        "schema": "lfl.task-authority-trust/v1",
+        "issuer_uid": real_uid,
+        "public_key_sha256": hashlib.sha256(public).hexdigest(),
+    }
+    (base / "trust.json").write_text(json.dumps(trust, sort_keys=True))
+    os.chmod(base / "trust.json", 0o644)
+    base.chmod(0o777)
+
+    monkeypatch.setattr(task_authority.os, "getuid", lambda: 4294967294)
+
+    def _relaxed_ancestor(path, info):
+        return stat.S_ISDIR(info.st_mode) and not info.st_mode & 0o002
+
+    monkeypatch.setattr(
+        task_authority, "_trusted_root_ancestor", _relaxed_ancestor)
+
+    def _relaxed_read_root(path):
+        path = Path(path)
+        parent = path.parent
+        while True:
+            info = os.lstat(parent)
+            if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o002:
+                raise task_authority.TaskAuthorityError(
+                    "authority_store_untrusted")
+            if parent == parent.parent:
+                break
+            parent = parent.parent
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid not in (0, real_uid)
+                or info.st_mode & 0o022
+                or info.st_nlink != 1
+            ):
+                raise task_authority.TaskAuthorityError(
+                    "authority_store_untrusted")
+            return path.read_bytes()
+        finally:
+            os.close(fd)
+
+    monkeypatch.setattr(
+        task_authority, "_read_root_owned", _relaxed_read_root)
+
+    authority = task_authority.RootOwnedTaskAuthority(base)
+    _v13_store(base, _v13_payload(tmp_path / "wt"), key)
+    with pytest.raises(task_authority.TaskAuthorityError) as exc:
+        authority.discover_for_session("owner-session")
+    assert exc.value.reason_code == "authority_store_untrusted"
 
 
 # --- P1 remediation (independent review pair0 subagent_044553fee610) ---------
