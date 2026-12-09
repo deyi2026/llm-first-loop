@@ -1773,6 +1773,9 @@ class HostVerifyAuthority:
         kind, answer = self._reviewer_terminal_answer(counter_child, parent)
         if kind != "isolated":
             return None
+        raw_index = row.get("batch_index")
+        if type(raw_index) is not int:
+            return None  # 账本行 batch_index 非法：同 _row_frozen_identity_wellformed 判据，fail-closed
         try:
             _parse_counter_verdict(
                 answer,
@@ -1781,7 +1784,7 @@ class HostVerifyAuthority:
                 head=str(row.get("head") or ""),
                 plan_id=str(row.get("plan_id") or ""),
                 unit_kind=str(row.get("batch_kind") or ""),
-                unit_index=int(row.get("batch_index")),
+                unit_index=raw_index,
                 paths_sha256=str(row.get("batch_paths_sha256") or ""),
                 material_sha256=str(row.get("batch_diff_sha256") or ""),
                 full_diff_sha256=str(row.get("full_diff_sha256") or ""),
@@ -1992,6 +1995,9 @@ class HostVerifyAuthority:
                 raise HostVerifyError("counter_review_ledger_unwritable")
 
         try:
+            raw_index = prior.get("unit_index")
+            if type(raw_index) is not int:
+                raise HostVerifyError("counter_review_identity_invalid")
             dispositions = _parse_counter_verdict(
                 answer,
                 lane_id=str(prior.get("lane_id") or ""),
@@ -1999,7 +2005,7 @@ class HostVerifyAuthority:
                 head=str(original_row.get("head") or ""),
                 plan_id=str(prior.get("plan_id") or ""),
                 unit_kind=str(prior.get("unit_kind") or ""),
-                unit_index=int(prior.get("unit_index")),
+                unit_index=raw_index,
                 paths_sha256=str(original_row.get("batch_paths_sha256") or ""),
                 material_sha256=str(original_row.get("batch_diff_sha256") or ""),
                 full_diff_sha256=str(original_row.get("full_diff_sha256") or ""),
