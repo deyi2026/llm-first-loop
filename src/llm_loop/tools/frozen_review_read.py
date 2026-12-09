@@ -148,6 +148,25 @@ class FrozenReviewRead:
             )
         return value
 
+    def _arg_count(self, args: dict, key: str, default: int, low: int, high: int) -> int:
+        """Optional paging argument: absent → default, non-integer → stable denial."""
+        if key not in args:
+            return default
+        value = args[key]
+        if isinstance(value, bool) or not isinstance(value, (int, str)):
+            raise FrozenReadError(
+                f"invalid_frozen_paging_argument: {key} must be a non-negative integer "
+                f"({low}..{high}); omit the key to use the default {default}"
+            )
+        if isinstance(value, str):
+            if not value.isdigit():
+                raise FrozenReadError(
+                    f"invalid_frozen_paging_argument: {key} must be a non-negative integer "
+                    f"({low}..{high}); omit the key to use the default {default}"
+                )
+            value = int(value)
+        return max(low, min(high, value))
+
     def _top_entries(self) -> list[tuple[str, str]]:
         """Non-recursive top-level listing for path == "" or ".".
 
@@ -182,25 +201,6 @@ class FrozenReviewRead:
                 break
             out.append(row)
         return "\n".join(out)
-
-    def _arg_count(self, args: dict, key: str, default: int, low: int, high: int) -> int:
-        """Optional paging argument: absent → default, non-integer → stable denial."""
-        if key not in args:
-            return default
-        value = args[key]
-        if isinstance(value, bool) or not isinstance(value, (int, str)):
-            raise FrozenReadError(
-                f"invalid_frozen_paging_argument: {key} must be a non-negative integer "
-                f"({low}..{high}); omit the key to use the default {default}"
-            )
-        if isinstance(value, str):
-            if not value.isdigit():
-                raise FrozenReadError(
-                    f"invalid_frozen_paging_argument: {key} must be a non-negative integer "
-                    f"({low}..{high}); omit the key to use the default {default}"
-                )
-            value = int(value)
-        return max(low, min(high, value))
 
     def _read(self, args: dict) -> str:
         if args.get("snapshot"):
@@ -244,8 +244,7 @@ class FrozenReviewRead:
         if not pattern and not content:
             raise FrozenReadError(
                 "search_pattern_required: pass pattern (glob) or content (substring); "
-                "to enumerate the frozen root use root='.' with pattern='*', "
-                "or read_file path='.' for the single-level listing"
+                "to enumerate the frozen root use root='.' with pattern='*'"
             )
         limit = self._arg_count(args, "max_results", 20, 1, 200)
         entries = self._entries(root)

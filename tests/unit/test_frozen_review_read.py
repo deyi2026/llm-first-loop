@@ -109,24 +109,6 @@ def test_registry_read_dispatch_uses_frozen_scope(frozen):
         assert "def original" in result.content
 
 
-def test_root_enumeration_lists_safe_top_level_only(frozen):
-    # Root enumeration (path == "" or ".") lists exactly one tree level with
-    # the same sensitive/sealed filtering as file reads -- never a recursive
-    # full-tree dump, never symlink or sensitive entries.
-    with bound(frozen):
-        for path in ("", "."):
-            result = read(path=path)
-            assert result.status == ToolResultStatus.SUCCESS, result.content
-            assert "tree root" in result.content
-            assert "src/" in result.content  # directory marker, one level only
-            assert "code.py" not in result.content  # no recursion into src/
-            assert ".env" not in result.content  # sensitive name stays filtered
-            assert "outside" not in result.content  # symlink blob stays hidden
-        result = read(path="src/code.py")
-        assert result.status == ToolResultStatus.SUCCESS, result.content
-        assert "def original" in result.content
-
-
 def test_frozen_search_root_path_is_normalized(frozen):
     with bound(frozen):
         for path in (".", "./"):
@@ -198,3 +180,22 @@ def test_frozen_security_denials_are_unchanged(frozen):
         assert read(path="src/code.py", snapshot=True).status == ToolResultStatus.UNAUTHORIZED
     with bound(frozen, "parent"):
         assert read(path="src/code.py").status == ToolResultStatus.UNAUTHORIZED
+
+
+def test_root_enumeration_lists_safe_top_level_only(frozen):
+    # Root enumeration (path == "" or ".") lists exactly one tree level with
+    # the same sensitive/sealed filtering as file reads -- never a recursive
+    # full-tree dump, never symlink or sensitive entries.
+    # V13 root listing supersedes the legacy read(path=".") denial on purpose.
+    with bound(frozen):
+        for path in ("", "."):
+            result = read(path=path)
+            assert result.status == ToolResultStatus.SUCCESS, result.content
+            assert "tree root" in result.content
+            assert "src/" in result.content  # directory marker, one level only
+            assert "code.py" not in result.content  # no recursion into src/
+            assert ".env" not in result.content  # sensitive name stays filtered
+            assert "outside" not in result.content  # symlink blob stays hidden
+        result = read(path="src/code.py")
+        assert result.status == ToolResultStatus.SUCCESS, result.content
+        assert "def original" in result.content
