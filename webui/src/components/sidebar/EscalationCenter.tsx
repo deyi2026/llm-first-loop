@@ -30,7 +30,7 @@ export interface EscalationRequest {
   command_sha256?: string;
   command_len?: number;
   command_truncated?: boolean;
-  request_kind?: "command" | "host_grant" | "verify_receipt";
+  request_kind?: "command" | "host_grant" | "verify_receipt" | "obligation_settle";
   /** FR-03: 跨进程签名失效标记（存储层投影保留）——失效 pending 不入待审队列，
    * 历史视图显示"已失效"。 */
   _sig_unverified?: boolean;

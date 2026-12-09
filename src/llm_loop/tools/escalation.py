@@ -145,8 +145,9 @@ def _effective_status(rec: dict) -> str:
     """
     if rec.get("status") != "approved":
         return str(rec.get("status") or "")
-    if rec.get("request_kind") in ("host_grant", "verify_receipt"):
+    if rec.get("request_kind") in ("host_grant", "verify_receipt", "obligation_settle"):
         # DESIGN-20261114（Deepin P0）: host-grant 类不铸一次性令牌，生命周期由
+        # 持久 grant/义务账本（obligation_settle 结清行）承担，不依赖一次性令牌；
         # 持久 grant 文件的 expires_at 承担（执行消费侧全维度校验）；
         # approved+无 host_grant_id 的签发中断态由 escalation_wait 显式提示重新申请。
         return "approved"
@@ -373,7 +374,7 @@ class EscalationStore:
         与执行侧实际基准不一致，令牌在 consume/consume_for_execution 时必然校验
         失败（fail-closed，放行永远不会发生，只是浪费一轮人工审批）。
         """
-        if kind not in ("command", "host_grant", "verify_receipt"):
+        if kind not in ("command", "host_grant", "verify_receipt", "obligation_settle"):
             raise ValueError(f"unknown escalation kind: {kind}")
         sha = hashlib.sha256(command.encode("utf-8")).hexdigest()
         origin_fields = self._origin_fields(session_id)
@@ -615,7 +616,9 @@ class EscalationStore:
                 # a visible reason; any other exception leaves it pending. Neither
                 # path grants generic audit writes.
                 verify_receipt_id = ""
-                if decision == "approved" and r.get("request_kind") == "verify_receipt":
+                if decision == "approved" and r.get("request_kind") in (
+                    "verify_receipt", "obligation_settle",
+                ):
                     if channel != "web_session" or not decided_by.startswith("web:session:"):
                         reason = "human_auth_required"
                         return records
@@ -641,7 +644,10 @@ class EscalationStore:
                     if verify_receipt_id:
                         r["token"] = ""
                         r["token_expires_at"] = ""
-                        r["verify_receipt_id"] = verify_receipt_id
+                        if r.get("request_kind") == "obligation_settle":
+                            r["obligation_settle_id"] = verify_receipt_id
+                        else:
+                            r["verify_receipt_id"] = verify_receipt_id
                     elif host_grant_id:
                         # host_grant 类：批准即由调用方关联持久 HostCapabilityGrant，
                         # 本记录不铸一次性灾难令牌（token 恒空）。
