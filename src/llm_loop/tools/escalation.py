@@ -145,8 +145,9 @@ def _effective_status(rec: dict) -> str:
     """
     if rec.get("status") != "approved":
         return str(rec.get("status") or "")
-    if rec.get("request_kind") in ("host_grant", "verify_receipt"):
+    if rec.get("request_kind") in ("host_grant", "verify_receipt", "obligation_settle"):
         # DESIGN-20261114（Deepin P0）: host-grant 类不铸一次性令牌，生命周期由
+        # 持久 grant/义务账本（obligation_settle 结清行）承担，不依赖一次性令牌；
         # 持久 grant 文件的 expires_at 承担（执行消费侧全维度校验）；
         # approved+无 host_grant_id 的签发中断态由 escalation_wait 显式提示重新申请。
         return "approved"

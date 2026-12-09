@@ -1947,6 +1947,13 @@ class HostVerifyAuthority:
             raise HostVerifyError("human_browser_approval_required")
         if rec.get("request_kind") != "obligation_settle" or rec.get("status") != "pending":
             raise HostVerifyError("owner_settle_request_not_pending")
+        approval_created = str((rec.get("host_request") or {}).get(
+            "host_approval_created_at") or "")
+        approval_elapsed = _elapsed_seconds(approval_created)
+        if approval_elapsed is None or approval_elapsed > _APPROVAL_TTL_S:
+            # 审批卡承诺的 TTL 是真实安全属性：过期卡即使被误批准也必须签发失败
+            # （与 verify_receipt issue() 同式；fail-closed，申请终态由 store 处理）。
+            raise HostVerifyError("owner_settle_approval_expired")
         frozen_request = rec.get("host_request")
         if not isinstance(frozen_request, dict):
             raise HostVerifyError("owner_settle_missing_binding")

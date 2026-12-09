@@ -193,7 +193,9 @@ def test_settle_issue_flips_ledger_and_redispatches_on_start(settle_host):
     assert last["detail"] == "owner_session_unavailable_human_settled"
     assert last["settle_approver"] == "web:session:0123456789abcdef"
     assert last["owner_probe"] == "authority_no_active_lease"
-    assert last["plan_id"] == rows[0].get("plan_id") or last["plan_id"]
+    revise_rows = [r for r in rows if r.get("state") == "revise_or_fail"]
+    assert revise_rows and all(
+        r.get("plan_id") == last["plan_id"] for r in revise_rows)
     # 结清短路：_observe_obligation 不再返回 revise_or_fail
     assert authority._observe_obligation(
         victim, authority._reviews[victim], "backup-session",
@@ -252,6 +254,35 @@ def test_input_validation_and_binding_guard(settle_host):
                  status="verifying", head_sha=new_head)
     with pytest.raises(HostVerifyError, match="owner_settle_binding_changed|lane_base_or_head_stale"):
         authority.settle_issue(dict(rec), approver="web:session:0123456789abcdef")
+
+
+def test_expired_approval_card_fails_closed(settle_host):
+    authority, runner, lane_id, repo, audit, worktree, fake, escalation = settle_host
+    victim = _revise_first_unit(authority, runner, lane_id)
+    rec = _request_settle(authority, lane_id, victim)
+    stale = dict(rec)
+    stale["host_request"] = dict(rec["host_request"])
+    stale["host_request"]["host_approval_created_at"] = "2026-12-01T00:00:00+08:00"
+    with pytest.raises(HostVerifyError, match="owner_settle_approval_expired"):
+        authority.settle_issue(stale, approver="web:session:0123456789abcdef")
+    states = [row.get("state") for row in _ledger_rows(audit)]
+    assert "owner_unavailable_settled" not in states
+
+
+def test_production_decide_chain_end_to_end(settle_host):
+    """生产链路：EscalationStore.decide(web 决策锁) → settle_issue → 账本回写。"""
+    authority, runner, lane_id, repo, audit, worktree, fake, escalation = settle_host
+    victim = _revise_first_unit(authority, runner, lane_id)
+    rec = _request_settle(authority, lane_id, victim)
+    approver = "web:session:0123456789abcdef"
+    decided, reason = escalation.decide(
+        rec["id"], "approved", decided_by=approver, channel="web_session",
+        issue_verify=lambda row: authority.settle_issue(row, approver=approver),
+    )
+    assert decided is not None and decided.get("status") == "approved"
+    assert decided.get("obligation_settle_id") == f"owner_settled:{victim}"
+    rows = _ledger_rows(audit)
+    assert rows[-1]["state"] == "owner_unavailable_settled"
 
 
 def test_repeated_settle_rejected(settle_host):
