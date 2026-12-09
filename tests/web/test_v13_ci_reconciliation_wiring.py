@@ -90,7 +90,24 @@ def test_default_off_message_has_no_reconciliation_key():
     assert "reconciliation" not in queue.resumed
 
 
-def test_enabled_terminal_success_confirms_with_receipt_run_ids(monkeypatch):
+def test_enabled_terminal_success_confirms_with_writer_receipt_run_ids(monkeypatch):
+    """scripts/ci_terminal_wait.py 真实写入格式：run id 在 value["run_id"]，key 是 workflow id。"""
+    import llm_loop.tools.v13_ci_reconciliation as recon
+
+    monkeypatch.setattr(recon, "V13_CI_RECONCILIATION_ENABLED", True)
+    queue = _Queue()
+    registry = _Registry(_snap(["noise", _receipt_line(workflows={
+        "102": {"run_id": 9002, "conclusion": "success"},
+        "101": {"run_id": 9001, "conclusion": "success"},
+    })]))
+    result = coordinator_ci.settle_ci_wait(queue, _item(_wait()), registry, "/ws")
+    assert result["state"] == "queued"
+    reconciliation = queue.resumed["reconciliation"]
+    assert reconciliation["decision"] == "confirmed"
+    assert reconciliation["run_ids"] == [9001, 9002]
+
+
+def test_enabled_terminal_legacy_string_format_stays_compatible(monkeypatch):
     import llm_loop.tools.v13_ci_reconciliation as recon
 
     monkeypatch.setattr(recon, "V13_CI_RECONCILIATION_ENABLED", True)
@@ -108,11 +125,28 @@ def test_enabled_terminal_failure_maps_to_failed_keep_evidence(monkeypatch):
 
     monkeypatch.setattr(recon, "V13_CI_RECONCILIATION_ENABLED", True)
     queue = _Queue()
-    registry = _Registry(_snap([_receipt_line(workflows={101: "failure"})]))
+    registry = _Registry(_snap([_receipt_line(workflows={
+        "101": {"run_id": 9001, "conclusion": "failure"},
+    })]))
     coordinator_ci.settle_ci_wait(queue, _item(_wait()), registry, "/ws")
     reconciliation = queue.resumed["reconciliation"]
     assert reconciliation["decision"] == "failed_keep_evidence"
     assert reconciliation["reason_code"] == "ci_failed"
+
+
+def test_enabled_terminal_writer_entry_missing_conclusion_fails_closed(monkeypatch):
+    import llm_loop.tools.v13_ci_reconciliation as recon
+
+    monkeypatch.setattr(recon, "V13_CI_RECONCILIATION_ENABLED", True)
+    queue = _Queue()
+    registry = _Registry(_snap([_receipt_line(workflows={
+        "101": {"run_id": 9001},
+    })]))
+    coordinator_ci.settle_ci_wait(queue, _item(_wait()), registry, "/ws")
+    reconciliation = queue.resumed["reconciliation"]
+    assert reconciliation["decision"] == "fail_closed"
+    assert reconciliation["reason_code"] == "ci_receipt_incomplete"
+    assert reconciliation["run_ids"] == []
 
 
 def test_enabled_timeout_maps_to_reconcile_before_retry(monkeypatch):

@@ -232,11 +232,23 @@ def reconcile_terminal_observation(
 
     state = str(receipt.get("state") or "")
     raw_workflows = receipt.get("workflows")
-    # Narrow the receipt's workflow map into verified (run_id, state) pairs
-    # in one pass: any malformed key or value fails the whole map closed.
+    # Narrow the receipt's workflow map into verified (run_id, conclusion)
+    # pairs in one pass: any malformed entry fails the whole map closed.
+    # scripts/ci_terminal_wait.py writes each entry as
+    # {str(workflow_id): {"run_id": int, "conclusion": str}} — the run id
+    # lives in the value, the map key is the workflow id. A legacy plain
+    # string value (observer in-memory map, key=run id) stays compatible.
     workflow_pairs: list[tuple[int, str]] = []
     if isinstance(raw_workflows, dict) and raw_workflows:
         for key, value in raw_workflows.items():
+            if isinstance(value, dict):
+                entry_run_id = value.get("run_id")
+                conclusion = value.get("conclusion")
+                if type(entry_run_id) is int and isinstance(conclusion, str) and conclusion:
+                    workflow_pairs.append((entry_run_id, conclusion))
+                    continue
+                workflow_pairs = []
+                break
             run_key = _run_id(key)
             if run_key is None or not isinstance(value, str) or not value:
                 workflow_pairs = []
