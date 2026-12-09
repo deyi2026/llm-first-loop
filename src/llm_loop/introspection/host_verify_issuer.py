@@ -1844,7 +1844,8 @@ class HostVerifyAuthority:
             return ""
         try:
             from llm_loop.tools.task_authority import (
-                RootOwnedTaskAuthority, TaskAuthorityError,
+                RootOwnedTaskAuthority,
+                TaskAuthorityError,
             )
             from llm_loop.tools.task_runtime import _installed_authority_root
         except ImportError:
@@ -1854,7 +1855,7 @@ class HostVerifyAuthority:
             return ""
         try:
             authority = RootOwnedTaskAuthority(root)
-            claims = authority.discover_for_session(owner_session_id)
+            authority.discover_for_session(owner_session_id)
         except TaskAuthorityError as exc:
             if exc.reason_code == "authority_no_active_lease":
                 return "authority_no_active_lease"
