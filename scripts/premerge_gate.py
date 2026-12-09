@@ -114,11 +114,17 @@ def _load_v13_push_preflight_module():
     src = _os.path.join(root, "src")
     if src not in _sys.path:
         _sys.path.insert(0, src)
-    from llm_loop.tools.v13_push_preflight import (  # noqa: E501 candidate module
-        bind_pending_set,
-        classify_update,
-        push_preflight_checklist,
-    )
+    try:
+        from llm_loop.tools.v13_push_preflight import (  # noqa: E501 candidate module
+            bind_pending_set,
+            classify_update,
+            push_preflight_checklist,
+        )
+    except ImportError as exc:
+        # Docstring contract: import defects surface as OSError so run_gate's
+        # except (OSError, ValueError) yields a structured HOLD receipt
+        # instead of an uncaught traceback.
+        raise OSError(f"v13_push_preflight_module_unavailable:{exc}") from exc
 
     return classify_update, bind_pending_set, push_preflight_checklist
 

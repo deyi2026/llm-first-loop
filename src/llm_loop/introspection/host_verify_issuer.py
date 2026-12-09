@@ -39,7 +39,6 @@ from llm_loop.security_guard import has_strong_secret, sensitive_path_reason
 from llm_loop.timekeeping import system_local_now
 from llm_loop.tools.escalation import EscalationStore, IssueVerifyError
 from llm_loop.tools.review_batch_plan import (
-    plan_full_test_dependency_edges,
     plan_full_test_pairs,
     plan_review_batches,
     review_coverage_complete,
@@ -56,14 +55,6 @@ from llm_loop.tools.review_risk import (
     LOCAL_EVIDENCE_PREFIX,
     LOCAL_VALIDATOR,
     local_validation_proof,
-)
-
-#: V13 dependency-edge plan opt-in: a repo-controlled file (gitignored
-#: ``.cache/``), never an environment variable — an env var is not a trust
-#: boundary and direct os.environ access is ratchet-blocked (one-way
-#: ratchet gate). Absent file = default-OFF legacy all-pairs plan.
-_V13_DEPENDENCY_EDGES_FILE = (
-    Path(__file__).resolve().parents[3] / ".cache" / "v13-dependency-edges.json"
 )
 
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
@@ -845,67 +836,6 @@ def _shard_global_contracts(
     return tuple(shards), tuple(shard_contracts)
 
 
-def _load_dependency_edges(
-    path: str,
-    names: list[str],
-    *,
-    material_sha256: str,
-    changed_paths_sha256: str,
-) -> tuple[tuple[str, str], ...]:
-    """Load the V13 opt-in dependency-edge file; any defect is a ValueError.
-
-    V2 binds the file to the actual frozen candidate before any edge is
-    trusted: it must carry schema ``lfl.v13-dependency-edges/v2``, the exact
-    ``material_sha256`` of the frozen full diff, the ``changed_paths_sha256``
-    of the exact normalized changed-path set and a non-empty ``edge_source``
-    declaration. A file that was not generated for *this* candidate (or a
-    legacy unbound v1 file) is rejected, and the caller falls back to the
-    existing all-pairs plan, which is strictly more conservative. Edges
-    alone never shrink coverage: the batch units still cover every changed
-    path and the global integration unit stays mandatory.
-
-    Normalization contract: ``changed_paths_sha256`` is
-    ``sha256(json.dumps(sorted(names), ensure_ascii=False).encode("utf-8"))``
-    — the same normalization as the per-unit ``paths_sha256``.
-    """
-    if not material_sha256 or not changed_paths_sha256:
-        raise ValueError("dependency_edges_binding_missing")
-    try:
-        raw = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ValueError(f"dependency_edges_file_unreadable:{exc}") from exc
-    if not isinstance(raw, dict):
-        raise ValueError("dependency_edges_schema_invalid")
-    if raw.get("schema") != "lfl.v13-dependency-edges/v2":
-        raise ValueError("dependency_edges_schema_invalid")
-    if raw.get("material_sha256") != material_sha256:
-        raise ValueError("dependency_edges_material_mismatch")
-    if raw.get("changed_paths_sha256") != changed_paths_sha256:
-        raise ValueError("dependency_edges_paths_mismatch")
-    source = raw.get("edge_source")
-    if not (isinstance(source, str) and source.strip()):
-        raise ValueError("dependency_edges_source_missing")
-    edges = raw.get("edges")
-    if not isinstance(edges, list):
-        raise ValueError("dependency_edges_schema_invalid")
-    known = set(names)
-    loaded: list[tuple[str, str]] = []
-    for item in edges:
-        if not (
-            isinstance(item, list) and len(item) == 2
-            and all(isinstance(p, str) and p for p in item)
-        ):
-            raise ValueError("dependency_edges_schema_invalid")
-        a, b = item
-        if a not in known or b not in known:
-            raise ValueError(
-                f"dependency_edge_unknown_path:{a if a not in known else b}"
-            )
-        if a != b and (a, b) not in loaded and (b, a) not in loaded:
-            loaded.append((a, b))
-    return tuple(loaded)
-
-
 def _batch_plan(
     diff: str, names: list[str], binding: dict[str, Any], *,
     wire_budget: _ReviewerWireBudget | None = None,
@@ -957,49 +887,19 @@ def _batch_plan(
         batches = plan_review_batches(
             sizes, ceiling_chars=ceiling, max_batches=_BATCH_PLAN_MAX_BATCHES,
         )
-        # V13 opt-in via a repo-controlled file, NOT an environment variable:
-        # an env var is not a trust boundary (any process/test can set it) and
-        # direct os.environ access is ratchet-blocked. See the module-level
-        # ``_V13_DEPENDENCY_EDGES_FILE`` constant (tests may re-point it).
-        edges_file = _V13_DEPENDENCY_EDGES_FILE
+        # 全组合 pair 覆盖是强制下界：候选作者自报的依赖图不能作为信任输入——
+        # 无 Host 锚定的 opt-in 文件可被同一作者伪造，把强制全组合跨组审查
+        # 静默降级为自报子集（pair1 P1，2026-12-09 修复）。若未来重新引入
+        # 依赖边计划，必须经 Host 签发的 receipt 通道锚定。
         try:
-            if edges_file.is_file():
-                pairs = plan_full_test_dependency_edges(
-                    sizes,
-                    dependency_edges=_load_dependency_edges(
-                        str(edges_file), names,
-                        material_sha256=_sha256_text(diff),
-                        changed_paths_sha256=_sha256_text(
-                            json.dumps(sorted(names), ensure_ascii=False),
-                        ),
-                    ),
-                    ceiling_chars=ceiling, max_groups=_BATCH_PLAN_MAX_GROUPS,
-                )
-            else:
-                pairs = plan_full_test_pairs(
-                    sizes, ceiling_chars=ceiling, max_groups=_BATCH_PLAN_MAX_GROUPS,
-                )
+            pairs = plan_full_test_pairs(
+                sizes, ceiling_chars=ceiling, max_groups=_BATCH_PLAN_MAX_GROUPS,
+            )
         except ValueError as exc:
-            if str(exc) == "full_test_joint_not_required":
-                # 组数 <3：成对不是必需机制，跨批依赖由必需的全局整合单元承担。
-                pairs = ()
-            elif not edges_file.is_file():
+            if str(exc) != "full_test_joint_not_required":
                 raise
-            else:
-                # V13 显式 opt-in 的任何畸形输入：保守回退现行全组合。
-                # 回退只会产生更多单元，绝不比依赖计划更松。
-                # 回退自身只吸收明确的 full_test_joint_not_required（与无
-                # 文件路径的小材料行为一致）；其余 ValueError 原样冒泡——
-                # 回退不是过滤器，不得吞掉真实缺陷信号。
-                try:
-                    pairs = plan_full_test_pairs(
-                        sizes, ceiling_chars=ceiling,
-                        max_groups=_BATCH_PLAN_MAX_GROUPS,
-                    )
-                except ValueError as fallback_exc:
-                    if str(fallback_exc) != "full_test_joint_not_required":
-                        raise
-                    pairs = ()
+            # 组数 <3：成对不是必需机制，跨批依赖由必需的全局整合单元承担。
+            pairs = ()
     except HostVerifyError:
         raise
     except ValueError as exc:
