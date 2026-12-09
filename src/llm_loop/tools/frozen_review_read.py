@@ -167,41 +167,6 @@ class FrozenReviewRead:
             value = int(value)
         return max(low, min(high, value))
 
-    def _top_entries(self) -> list[tuple[str, str]]:
-        """Non-recursive top-level listing for path == "" or ".".
-
-        Streams exactly one tree level, so root enumeration never depends on
-        the recursive full-tree budget; names pass the same sensitive/sealed
-        rules as file reads.
-        """
-        rows: list[tuple[str, str]] = []
-        for raw in self._git(
-            "--literal-pathspecs", "ls-tree", "-z", self.head, limit=_MAX_TREE
-        ).split(b"\0"):
-            if not raw:
-                continue
-            try:
-                meta, name = raw.split(b"\t", 1)
-                mode, kind, _oid = meta.decode("ascii").split()
-                path = name.decode("utf-8")
-            except (ValueError, UnicodeError) as exc:
-                raise FrozenReadError("invalid_frozen_tree") from exc
-            regular = mode in ("100644", "100755") and kind == "blob"
-            if (regular or kind == "tree") and self._safe(path):
-                rows.append((path, kind))
-        return rows
-
-    def _root_listing(self) -> str:
-        rows = self._top_entries()
-        out = [f"Frozen commit {self.head}, tree root, {len(rows)} entries"]
-        for path, kind in rows:
-            row = path + ("/" if kind == "tree" else "")
-            if sum(len(s) + 1 for s in out) + len(row) > _MAX_OUTPUT:
-                out.append("[bounded output; narrow with search_files root/pattern]")
-                break
-            out.append(row)
-        return "\n".join(out)
-
     def _read(self, args: dict) -> str:
         if args.get("snapshot"):
             raise FrozenReadError("review_cannot_create_write_baseline")
@@ -280,6 +245,41 @@ class FrozenReviewRead:
         return f"Frozen commit {self.head}: {len(matches)} matches" + (
             " (bounded/partial; narrow root or pattern)" if partial else ""
         ) + "\n" + "\n".join(matches)
+
+    def _top_entries(self) -> list[tuple[str, str]]:
+        """Non-recursive top-level listing for path == "" or ".".
+
+        Streams exactly one tree level, so root enumeration never depends on
+        the recursive full-tree budget; names pass the same sensitive/sealed
+        rules as file reads.
+        """
+        rows: list[tuple[str, str]] = []
+        for raw in self._git(
+            "--literal-pathspecs", "ls-tree", "-z", self.head, limit=_MAX_TREE
+        ).split(b"\0"):
+            if not raw:
+                continue
+            try:
+                meta, name = raw.split(b"\t", 1)
+                mode, kind, _oid = meta.decode("ascii").split()
+                path = name.decode("utf-8")
+            except (ValueError, UnicodeError) as exc:
+                raise FrozenReadError("invalid_frozen_tree") from exc
+            regular = mode in ("100644", "100755") and kind == "blob"
+            if (regular or kind == "tree") and self._safe(path):
+                rows.append((path, kind))
+        return rows
+
+    def _root_listing(self) -> str:
+        rows = self._top_entries()
+        out = [f"Frozen commit {self.head}, tree root, {len(rows)} entries"]
+        for path, kind in rows:
+            row = path + ("/" if kind == "tree" else "")
+            if sum(len(s) + 1 for s in out) + len(row) > _MAX_OUTPUT:
+                out.append("[bounded output; narrow with search_files root/pattern]")
+                break
+            out.append(row)
+        return "\n".join(out)
 
     def execute(self, name: str, args: dict) -> ToolResult:
         try:
