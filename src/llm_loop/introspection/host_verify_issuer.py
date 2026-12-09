@@ -92,11 +92,18 @@ _OBLIGATION_UNKNOWN_AFTER_RESTART = "unknown_after_restart"
 # 凭证、不产出 PASS；计划推进仍走既有单元/全局审查与人工签发边界。
 _OBLIGATION_COUNTER_UPHELD = "counter_upheld"
 _COUNTER_UPHELD_DETAIL = "counter_evidence_upheld_by_rereview"
+# EVO-20261210-0138dec6：owner 会话失效（激活必失败）单元义务的人工结清态。
+# 语义与 counter_upheld 同级：阻断解除、原 REVISE 行原样保留；单元不记 PASS——
+# start 推进时按代数重派全新独立 Reviewer 真实审查。结清只发生在人工 web 审批
+# 决策锁内（settle_issue）；owner 失效以激活同源判据当场机械复核（仅
+# authority_no_active_lease 通过），owner 在场或可激活一律拒绝。
+_OBLIGATION_OWNER_SETTLED = "owner_unavailable_settled"
+_OWNER_SETTLED_DETAIL = "owner_session_unavailable_human_settled"
 _UNIT_COUNTER_REVIEW_MAX = 2
 _COUNTER_EVIDENCE_MAX_CHARS = 8_000
 _OBLIGATION_TERMINAL_STATES = (
     _OBLIGATION_PASS, _OBLIGATION_REVISE_OR_FAIL, _OBLIGATION_UNAVAILABLE,
-    _OBLIGATION_COUNTER_UPHELD,
+    _OBLIGATION_COUNTER_UPHELD, _OBLIGATION_OWNER_SETTLED,
 )
 # 结构化执行失败：runner 终态证明「该单元未取得任何审查结论」。与 Reviewer 真实
 # 结论（verdict / 身份矛盾）严格区分——后者永久阻断，前者可按代数重派恢复。
@@ -116,7 +123,8 @@ _UNIT_FORMAT_ERROR_REDISPATCH_MAX = 2
 _OBLIGATION_PRECEDENCE = (
     _OBLIGATION_REVISE_OR_FAIL, _OBLIGATION_IN_FLIGHT,
     _OBLIGATION_UNKNOWN_AFTER_RESTART, _OBLIGATION_UNAVAILABLE,
-    _OBLIGATION_COUNTER_UPHELD, _OBLIGATION_PASS, _OBLIGATION_EXPIRED,
+    _OBLIGATION_COUNTER_UPHELD, _OBLIGATION_OWNER_SETTLED,
+    _OBLIGATION_PASS, _OBLIGATION_EXPIRED,
 )
 _OBLIGATION_DENIAL = {
     _OBLIGATION_REVISE_OR_FAIL: "independent_review_verdict_requires_rereview",
@@ -125,6 +133,7 @@ _OBLIGATION_DENIAL = {
     _OBLIGATION_UNAVAILABLE: "independent_review_unavailable_rereview_required",
     _OBLIGATION_PASS: "independent_review_pass_use_trusted_reuse",
     _OBLIGATION_COUNTER_UPHELD: "counter_evidence_upheld_use_independent_review",
+    _OBLIGATION_OWNER_SETTLED: "owner_unavailable_settled_use_independent_review",
     _OBLIGATION_EXPIRED: "independent_review_expired_rereview_required",
 }
 _OBLIGATION_RECOVERY = {
@@ -135,6 +144,7 @@ _OBLIGATION_RECOVERY = {
     _OBLIGATION_PASS: "同一精确候选已有有效独立审查 PASS：走既有可信复用与签发入口（merge_review_start action=start → verify_receipt_request），不要用本地验证替代。",
     _OBLIGATION_EXPIRED: "未完成单元已过执行窗口：该单元可按代数重派恢复（merge_review_start action=start），已结清单元的 PASS 证据不受影响。",
     _OBLIGATION_COUNTER_UPHELD: "反证已成立：原 findings 被独立复审全部驳回，该单元义务已结清（原 REVISE 行保留为证据）；用 merge_review_start action=start 推进计划，不得用本地验证替代。",
+    _OBLIGATION_OWNER_SETTLED: "单元义务已由人工审批结清（登记 owner 激活必失败、无活跃 lease；append-only 留痕，原 REVISE 行保留为证据）；用 merge_review_start action=start 推进计划，该单元将重派全新独立 Reviewer 真实审查，不得用本地验证替代。",
 }
 
 
@@ -1789,6 +1799,207 @@ class HostVerifyAuthority:
             return None
         return {"child_id": counter_child, "answer_sha256": _sha256_text(answer)}
 
+    # ------------------------------------------------------------------
+    # EVO-20261210-0138dec6：owner 失效单元义务的人工结清入口
+    # ------------------------------------------------------------------
+
+    def _owner_settled_matches(self, row: dict, frozen: _FrozenReview) -> bool:
+        return (
+            str(row.get("plan_id") or "") == frozen.plan_id
+            and str(row.get("batch_kind") or "") == frozen.batch_kind
+            and row.get("batch_index") == frozen.batch_index
+            and str(row.get("diff_sha256") or "") == frozen.diff_sha256
+        )
+
+    def _owner_settled_row(self, child: str) -> dict | None:
+        """该 child 的账本人工结清行（末行）；缺失或 provenance 不完整一律 None。"""
+        with self._lock:
+            row = self._obligation_rows.get(child)
+        if not isinstance(row, dict):
+            return None
+        if str(row.get("state") or "") != _OBLIGATION_OWNER_SETTLED:
+            return None
+        if str(row.get("detail") or "") != _OWNER_SETTLED_DETAIL:
+            return None
+        if not str(row.get("settle_approver") or ""):
+            return None
+        return row
+
+    def _probe_owner_activation_blocked(self, owner_session_id: str) -> str:
+        """owner 激活必失败的机械判据（与 TaskRuntime 激活同源，fail-closed）。
+
+        仅当 trusted authority root 存在且 discover_for_session 抛出
+        authority_no_active_lease 时返回该 reason_code——owner 存在绑定历史但当前
+        无任何活跃 lease，激活必然失败。其余一切结果（有活跃 lease、从未绑定、
+        root 缺失、绑定损坏、探测异常）返回 ""（证据不足，不放行）。
+        """
+        if not owner_session_id:
+            return ""
+        try:
+            from llm_loop.tools.task_authority import (
+                RootOwnedTaskAuthority, TaskAuthorityError,
+            )
+            from llm_loop.tools.task_runtime import _installed_authority_root
+        except ImportError:
+            return ""
+        root = _installed_authority_root()
+        if root is None or not root.exists():
+            return ""
+        try:
+            authority = RootOwnedTaskAuthority(root)
+            claims = authority.discover_for_session(owner_session_id)
+        except TaskAuthorityError as exc:
+            if exc.reason_code == "authority_no_active_lease":
+                return "authority_no_active_lease"
+            return ""
+        except (OSError, RuntimeError, ValueError):
+            return ""
+        return ""  # claims 非 None=有活跃 lease；None=从未绑定：均不构成失效证据
+
+    def request_owner_unavailable_settle(
+        self, lane_id: str, child: str, justification: str,
+    ) -> dict:
+        """owner 失效单元义务的人工结清审批卡创建（不结清、不改账本）。
+
+        fail-closed：只接受「身份精确、绑定完好、结论确为 REVISE 的分批单元义务行」；
+        owner 失效当场机械复核；owner==发起者（owner 在场，可自行 counter_review）
+        或已结清或有在途同卡时拒绝。结清仅发生在人工 web 审批决策锁内。
+        """
+        parent = str(current_session_id.get() or "")
+        if not parent:
+            raise HostVerifyError("parent_session_required")
+        child = str(child or "")
+        if not child:
+            raise HostVerifyError("counter_review_child_required")
+        justification = str(justification or "").strip()
+        if not justification or len(justification) > 2000:
+            raise HostVerifyError("owner_settle_justification_invalid")
+        lane, _changed, diff = self._lane(lane_id, diff_limit=_BATCHED_FROZEN_DIFF_LIMIT)
+        owner = str(lane.get("owner_session_id") or "")
+        if not owner:
+            raise HostVerifyError("owner_settle_lane_owner_missing")
+        if owner == parent:
+            raise HostVerifyError("owner_settle_owner_active_session")
+        probe = self._probe_owner_activation_blocked(owner)
+        if not probe:
+            raise HostVerifyError("owner_settle_owner_not_proven_unavailable")
+        with self._lock:
+            row = self._obligation_rows.get(child)
+        if not isinstance(row, dict):
+            raise HostVerifyError("counter_review_child_unknown")
+        if row.get("counter_kind"):
+            raise HostVerifyError("counter_review_child_not_unit")
+        if not str(row.get("plan_id") or ""):
+            raise HostVerifyError("counter_review_requires_batched_unit")
+        if str(row.get("state") or "") != _OBLIGATION_REVISE_OR_FAIL:
+            raise HostVerifyError("counter_review_requires_revise_obligation")
+        if (str(row.get("lane_id") or "") != lane_id
+                or str(row.get("base") or "") != str(lane["base_main_sha"])
+                or str(row.get("head") or "") != str(lane["head_sha"])
+                or str(row.get("worktree") or "") != str(lane["worktree"])):
+            raise HostVerifyError("counter_review_lane_identity_mismatch")
+        if _sha256_text(diff) != str(row.get("full_diff_sha256") or ""):
+            raise HostVerifyError("counter_review_candidate_changed")
+        settled = self._owner_settled_row(child)
+        if settled is not None:
+            raise HostVerifyError("owner_settle_already_settled")
+        now = system_local_now()
+        expires = (now + timedelta(seconds=_APPROVAL_TTL_S)).isoformat(timespec="seconds")
+        command = (
+            f"[obligation-owner-settle] lane={lane_id} child={child} "
+            f"plan={str(row.get('plan_id') or '')} "
+            f"unit={row.get('batch_kind')}#{row.get('batch_index')} "
+            f"owner={owner} probe={probe} head={lane['head_sha']}"
+        )
+        return self.escalation_store.create(
+            tool_name="obligation_owner_settle",
+            command=command,
+            justification=(
+                f"登记 owner（{owner}）激活必失败已机械核验（{probe}）。该单元独立审查义务"
+                "revise_or_fail 无法经作者反证复审结清（原审查终态已随运行代重启不可当场重证，"
+                "counter_review 仅限登记 owner 发起）。请求人工批准按 append-only 结清该单元义务"
+                "（原 REVISE 行保留为证据）；结清后计划推进时该单元将重派全新独立 Reviewer 真实审查，"
+                "不是免审。结清行与审批人留痕、可审计。"
+                f"本审批请求有效期至 {expires}；过期后批准会失败，但只需重新申请，无需重做审查。"
+            ),
+            session_id=parent,
+            kind="obligation_settle",
+            extra={
+                "host_lane_id": lane_id,
+                "host_child_id": child,
+                "host_owner_session_id": owner,
+                "host_probe_reason": probe,
+                "host_plan_id": str(row.get("plan_id") or ""),
+                "host_batch_kind": str(row.get("batch_kind") or ""),
+                "host_batch_index": row.get("batch_index"),
+                "host_base_sha": str(lane["base_main_sha"]),
+                "host_head_sha": str(lane["head_sha"]),
+                "host_worktree": str(lane["worktree"]),
+                "host_justification": justification,
+                "host_approval_created_at": now.isoformat(timespec="seconds"),
+                "host_approval_expires_at": expires,
+            },
+        )
+
+    def settle_issue(self, rec: dict, *, approver: str) -> str:
+        """人工批准后在决策锁内落 append-only 结清行（绝不产出 PASS/凭证）。"""
+        if not approver.startswith("web:session:") or len(approver) < 20:
+            raise HostVerifyError("human_browser_approval_required")
+        if rec.get("request_kind") != "obligation_settle" or rec.get("status") != "pending":
+            raise HostVerifyError("owner_settle_request_not_pending")
+        frozen_request = rec.get("host_request")
+        if not isinstance(frozen_request, dict):
+            raise HostVerifyError("owner_settle_missing_binding")
+        lane_id = str(frozen_request.get("host_lane_id") or "")
+        child = str(frozen_request.get("host_child_id") or "")
+        owner = str(frozen_request.get("host_owner_session_id") or "")
+        lane, _changed, diff = self._lane(lane_id, diff_limit=_BATCHED_FROZEN_DIFF_LIMIT)
+        if (str(lane.get("owner_session_id") or "") != owner
+                or str(lane.get("head_sha") or "") != str(frozen_request.get("host_head_sha") or "")
+                or str(lane.get("base_main_sha") or "") != str(frozen_request.get("host_base_sha") or "")):
+            raise HostVerifyError("owner_settle_binding_changed")
+        probe = self._probe_owner_activation_blocked(owner)
+        if not probe:
+            raise HostVerifyError("owner_settle_owner_not_proven_unavailable")
+        with self._lock:
+            row = self._obligation_rows.get(child)
+        if not isinstance(row, dict) or str(row.get("state") or "") != _OBLIGATION_REVISE_OR_FAIL:
+            raise HostVerifyError("counter_review_requires_revise_obligation")
+        if (str(row.get("lane_id") or "") != lane_id
+                or str(row.get("base") or "") != str(lane["base_main_sha"])
+                or str(row.get("head") or "") != str(lane["head_sha"])):
+            raise HostVerifyError("counter_review_lane_identity_mismatch")
+        if _sha256_text(diff) != str(row.get("full_diff_sha256") or ""):
+            raise HostVerifyError("counter_review_candidate_changed")
+        if self._owner_settled_row(child) is not None:
+            raise HostVerifyError("owner_settle_already_settled")
+        settled_row = {
+            "child_id": child,
+            "state": _OBLIGATION_OWNER_SETTLED,
+            "detail": _OWNER_SETTLED_DETAIL,
+            "plan_id": str(row.get("plan_id") or ""),
+            "batch_kind": str(row.get("batch_kind") or ""),
+            "batch_index": row.get("batch_index"),
+            "original_child": child,
+            "lane_id": lane_id,
+            "base": str(lane["base_main_sha"]),
+            "head": str(lane["head_sha"]),
+            "worktree": str(lane["worktree"]),
+            "model": str(row.get("model") or ""),
+            "diff_sha256": str(row.get("full_diff_sha256") or ""),
+            "owner_session_id": owner,
+            "owner_probe": probe,
+            "settle_approver": approver,
+            "settle_request_id": str(rec.get("id") or ""),
+            "settle_justification": str(frozen_request.get("host_justification") or "")[:2000],
+            "recorded_at": system_local_now().isoformat(timespec="seconds"),
+        }
+        if not self._append_obligation(settled_row):
+            raise HostVerifyError("counter_review_ledger_unwritable")
+        with self._lock:
+            self._obligation_states[child] = _OBLIGATION_OWNER_SETTLED
+        return f"owner_settled:{child}"
+
     def counter_review(
         self, lane_id: str, original_child: str, counter_evidence: str,
     ) -> dict:
@@ -2160,6 +2371,13 @@ class HostVerifyAuthority:
         return _OBLIGATION_UNKNOWN
 
     def _observe_obligation(self, child: str, frozen: _FrozenReview, parent: str) -> str:
+        # EVO-20261210-0138dec6：人工结清的单元同样不得被重探测复活成 revise_or_fail
+        # （owner 失效结清后原 child 终态仍是 REVISE；绑定一致才短路，候选变更即失效）。
+        settled = self._owner_settled_row(child)
+        if settled is not None and self._owner_settled_matches(settled, frozen):
+            with self._lock:
+                self._obligation_states[child] = _OBLIGATION_OWNER_SETTLED
+            return _OBLIGATION_OWNER_SETTLED
         # EVO-20261209-ecc6225c：反证成立的单元不得被重探测复活成 revise_or_fail
         # （原 child 终态永远是 REVISE，重启后缓存为空时靠这里挡住重记）。
         upheld = self._counter_upheld_row(child)
@@ -3450,11 +3668,17 @@ class MergeReviewStartTool:
         "（counter_child_id=原单元 child；counter_evidence≤8000 字符）：独立只读复审逐条裁决原 findings，"
         "全部驳回（UPHELD）才追加 counter_upheld 结清该单元（原 REVISE 行保留为证据），任一确认（CONFIRMED）"
         "维持义务；不签发凭证、不产出 PASS。"
+        "action=request_owner_settle（EVO-20261210-0138dec6）：登记 owner 激活必失败"
+        "（与激活同源机械判据 authority_no_active_lease）且 counter_review 不可达时，"
+        "创建人工 web 审批卡申请 append-only 结清单元义务（原 REVISE 行保留为证据；"
+        "结清后该单元在 start 时重派全新独立 Reviewer，不是免审）；owner 在场、可激活、"
+        "候选已变更或已结清一律拒绝。"
     )
     parameters = {
         "type": "object", "properties": {"lane_id": {"type": "string"},
             "action": {"type": "string",
-                       "enum": ["plan", "start", "validate", "counter_review"],
+                       "enum": ["plan", "start", "validate", "counter_review",
+                                "request_owner_settle"],
                        "default": "start"},
             "counter_child_id": {"type": "string"},
             "counter_evidence": {"type": "string"}},
@@ -3485,6 +3709,23 @@ class MergeReviewStartTool:
                     "failed": "[反证复审未获可信结论：义务保持]",
                 }.get(str(out.get("outcome") or ""), "[反证复审]")
                 return _result(self.name, label + " " + json.dumps(out, ensure_ascii=False), True)
+            if action == "request_owner_settle":
+                out = self.authority.request_owner_unavailable_settle(
+                    lane_id,
+                    str(kwargs.get("counter_child_id") or ""),
+                    str(kwargs.get("counter_evidence") or ""),
+                )
+                expires = str((out.get("host_request") or {}).get(
+                    "host_approval_expires_at") or "")
+                return _result(
+                    self.name,
+                    "[owner 失效结清审批卡已创建] request_id=" + str(out.get("id") or "")
+                    + "；请在 LFL Web 审批中心人工批准（批准后义务结清行落账本、"
+                    "原 REVISE 行保留为证据；结清后用 action=start 推进计划，"
+                    "该单元将重派全新独立 Reviewer 真实审查，不是免审）。"
+                    + (f"审批有效期至 {expires}。" if expires else ""),
+                    True,
+                )
             if action == "validate":
                 out = self.authority.start_local_validation(lane_id)
             elif action == "start":

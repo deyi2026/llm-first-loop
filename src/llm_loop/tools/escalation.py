@@ -373,7 +373,7 @@ class EscalationStore:
         与执行侧实际基准不一致，令牌在 consume/consume_for_execution 时必然校验
         失败（fail-closed，放行永远不会发生，只是浪费一轮人工审批）。
         """
-        if kind not in ("command", "host_grant", "verify_receipt"):
+        if kind not in ("command", "host_grant", "verify_receipt", "obligation_settle"):
             raise ValueError(f"unknown escalation kind: {kind}")
         sha = hashlib.sha256(command.encode("utf-8")).hexdigest()
         origin_fields = self._origin_fields(session_id)
@@ -615,7 +615,9 @@ class EscalationStore:
                 # a visible reason; any other exception leaves it pending. Neither
                 # path grants generic audit writes.
                 verify_receipt_id = ""
-                if decision == "approved" and r.get("request_kind") == "verify_receipt":
+                if decision == "approved" and r.get("request_kind") in (
+                    "verify_receipt", "obligation_settle",
+                ):
                     if channel != "web_session" or not decided_by.startswith("web:session:"):
                         reason = "human_auth_required"
                         return records
@@ -641,7 +643,10 @@ class EscalationStore:
                     if verify_receipt_id:
                         r["token"] = ""
                         r["token_expires_at"] = ""
-                        r["verify_receipt_id"] = verify_receipt_id
+                        if r.get("request_kind") == "obligation_settle":
+                            r["obligation_settle_id"] = verify_receipt_id
+                        else:
+                            r["verify_receipt_id"] = verify_receipt_id
                     elif host_grant_id:
                         # host_grant 类：批准即由调用方关联持久 HostCapabilityGrant，
                         # 本记录不铸一次性灾难令牌（token 恒空）。
