@@ -1098,6 +1098,10 @@ def _batch_plan(
         batches = plan_review_batches(
             sizes, ceiling_chars=ceiling, max_batches=_BATCH_PLAN_MAX_BATCHES,
         )
+        # 全组合 pair 覆盖是强制下界：候选作者自报的依赖图不能作为信任输入——
+        # 无 Host 锚定的 opt-in 文件可被同一作者伪造，把强制全组合跨组审查
+        # 静默降级为自报子集（pair1 P1，2026-12-09 修复）。若未来重新引入
+        # 依赖边计划，必须经 Host 签发的 receipt 通道锚定。
         try:
             pairs = plan_full_test_pairs(
                 sizes, ceiling_chars=ceiling, max_groups=_BATCH_PLAN_MAX_GROUPS,
@@ -1779,6 +1783,9 @@ class HostVerifyAuthority:
         kind, answer = self._reviewer_terminal_answer(counter_child, parent)
         if kind != "isolated":
             return None
+        raw_index = row.get("batch_index")
+        if type(raw_index) is not int:
+            return None  # 账本行 batch_index 非法：同 _row_frozen_identity_wellformed 判据，fail-closed
         try:
             _parse_counter_verdict(
                 answer,
@@ -1787,7 +1794,7 @@ class HostVerifyAuthority:
                 head=str(row.get("head") or ""),
                 plan_id=str(row.get("plan_id") or ""),
                 unit_kind=str(row.get("batch_kind") or ""),
-                unit_index=int(row.get("batch_index")),
+                unit_index=raw_index,
                 paths_sha256=str(row.get("batch_paths_sha256") or ""),
                 material_sha256=str(row.get("batch_diff_sha256") or ""),
                 full_diff_sha256=str(row.get("full_diff_sha256") or ""),
@@ -1837,7 +1844,8 @@ class HostVerifyAuthority:
             return ""
         try:
             from llm_loop.tools.task_authority import (
-                RootOwnedTaskAuthority, TaskAuthorityError,
+                RootOwnedTaskAuthority,
+                TaskAuthorityError,
             )
             from llm_loop.tools.task_runtime import _installed_authority_root
         except ImportError:
@@ -1847,7 +1855,7 @@ class HostVerifyAuthority:
             return ""
         try:
             authority = RootOwnedTaskAuthority(root)
-            claims = authority.discover_for_session(owner_session_id)
+            authority.discover_for_session(owner_session_id)
         except TaskAuthorityError as exc:
             if exc.reason_code == "authority_no_active_lease":
                 return "authority_no_active_lease"
@@ -2206,6 +2214,9 @@ class HostVerifyAuthority:
                 raise HostVerifyError("counter_review_ledger_unwritable")
 
         try:
+            raw_index = prior.get("unit_index")
+            if type(raw_index) is not int:
+                raise HostVerifyError("counter_review_identity_invalid")
             dispositions = _parse_counter_verdict(
                 answer,
                 lane_id=str(prior.get("lane_id") or ""),
@@ -2213,7 +2224,7 @@ class HostVerifyAuthority:
                 head=str(original_row.get("head") or ""),
                 plan_id=str(prior.get("plan_id") or ""),
                 unit_kind=str(prior.get("unit_kind") or ""),
-                unit_index=int(prior.get("unit_index")),
+                unit_index=raw_index,
                 paths_sha256=str(original_row.get("batch_paths_sha256") or ""),
                 material_sha256=str(original_row.get("batch_diff_sha256") or ""),
                 full_diff_sha256=str(original_row.get("full_diff_sha256") or ""),

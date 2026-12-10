@@ -109,6 +109,8 @@ class ScheduleEntry:
         wake_workdir: str = "",  # 授权时钉死的工作目录（R7）
         wake_pool: str = "",  # Goal 级授权池（v1.1，显式加入才写入）
         wake_child_session_id: str = "",  # 最近一次分叉出的会话
+        wake_task_id: str = "",  # V13 P0-5：创建路径登记的持久任务绑定（空=legacy 行为）
+        wake_lease_revision: int = 0,  # V13：创建时登记的 lease revision（0=legacy，gate fail closed）
         created_at: float | None = None,
         count: int = 0,
         wake: bool = False,
@@ -145,6 +147,8 @@ class ScheduleEntry:
         self.wake_workdir = str(wake_workdir or "")
         self.wake_pool = str(wake_pool or "")
         self.wake_child_session_id = str(wake_child_session_id or "")
+        self.wake_task_id = str(wake_task_id or "")
+        self.wake_lease_revision = int(wake_lease_revision or 0)
         self.created_at = created_at or time.time()
         self.count = count
         self.wake = bool(wake)
@@ -221,6 +225,11 @@ class ScheduleEntry:
                 d["wake_pool"] = self.wake_pool
             if self.wake_child_session_id:
                 d["wake_child_session_id"] = self.wake_child_session_id
+        # V13 P0-5：持久任务绑定只在创建路径登记时写入；无绑定条目形态逐字不变
+        if self.wake_task_id:
+            d["wake_task_id"] = self.wake_task_id
+        if self.wake_lease_revision:
+            d["wake_lease_revision"] = self.wake_lease_revision
         return d
 
     @classmethod
@@ -240,6 +249,8 @@ class ScheduleEntry:
             wake_workdir=str(d.get("wake_workdir", "") or ""),
             wake_pool=str(d.get("wake_pool", "") or ""),
             wake_child_session_id=str(d.get("wake_child_session_id", "") or ""),
+            wake_task_id=str(d.get("wake_task_id", "") or ""),
+            wake_lease_revision=int(d.get("wake_lease_revision", 0) or 0),
             created_at=float(d.get("created_at", 0) or 0),
             count=int(d.get("count", 0) or 0),
             wake=bool(d.get("wake", False)),
@@ -683,6 +694,8 @@ class ScheduleStore:
         wake_external: bool = False,
         wake_workdir: str = "",
         wake_pool: str = "",
+        wake_task_id: str = "",
+        wake_lease_revision: int = 0,
     ) -> str:
         """新增提醒；返回 sid.
 
@@ -754,6 +767,8 @@ class ScheduleStore:
             wake_external=(bool(wake_external) if standing else False),
             wake_workdir=(str(wake_workdir or "") if standing else ""),
             wake_pool=(str(wake_pool or "") if standing else ""),
+            wake_task_id=(str(wake_task_id or "") if wake else ""),
+            wake_lease_revision=(int(wake_lease_revision or 0) if wake else 0),
         )
         # Capability must exist before the persisted entry becomes claimable. This removes
         # the after=0 window where a scheduler could see wake=True but no grant yet.

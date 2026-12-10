@@ -170,10 +170,31 @@ def test_frozen_read_rejects_non_integer_paging(frozen, args):
         assert "invalid_frozen_paging_argument" in result.content
 
 
+def test_root_enumeration_lists_safe_top_level_only(frozen):
+    # Root enumeration (path == "" or ".") lists exactly one tree level with
+    # the same sensitive/sealed filtering as file reads -- never a recursive
+    # full-tree dump, never symlink or sensitive entries.
+    # V13 root listing supersedes the legacy read(path=".") denial on purpose.
+    with bound(frozen):
+        for path in ("", "."):
+            result = read(path=path)
+            assert result.status == ToolResultStatus.SUCCESS, result.content
+            assert "tree root" in result.content
+            assert "src/" in result.content  # directory marker, one level only
+            assert "code.py" not in result.content  # no recursion into src/
+            assert ".env" not in result.content  # sensitive name stays filtered
+            assert "outside" not in result.content  # symlink blob stays hidden
+        result = read(path="src/code.py")
+        assert result.status == ToolResultStatus.SUCCESS, result.content
+        assert "def original" in result.content
+
+
 def test_frozen_security_denials_are_unchanged(frozen):
+    # "." is now the legitimate single-level root listing (V13 semantics);
+    # every other non-candidate/sensitive/escape path stays denied.
     with bound(frozen):
         for path in (".env", "outside", "untracked.txt", "../external.txt",
-                     "/etc/passwd", ".git/config", "."):
+                     "/etc/passwd", ".git/config"):
             assert read(path=path).status == ToolResultStatus.UNAUTHORIZED, path
         assert read(path="src/code.py", snapshot=True).status == ToolResultStatus.UNAUTHORIZED
     with bound(frozen, "parent"):

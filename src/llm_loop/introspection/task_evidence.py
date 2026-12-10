@@ -34,12 +34,17 @@ class TaskEvidenceVerificationReport:
     refs_digest: str
     checked_count: int
     failing_ref: str = ""
+    # EVO-20261125-20eace3f：模型可见的原因码，仅 unresolved_or_not_authorized 时非空。
+    # ref_unresolved=引用未知或属于他人（二者合并，不暴露他人证据是否存在）；
+    # record_missing=本会话的索引在、记录缺失。
+    reason: str = ""
 
 
 class TaskEvidenceVerificationError(ValueError):
-    def __init__(self, status: str, *, failing_ref: str = "") -> None:
+    def __init__(self, status: str, *, failing_ref: str = "", reason: str = "") -> None:
         self.status = status
         self.failing_ref = failing_ref
+        self.reason = reason
         suffix = f" ref={failing_ref}" if failing_ref else ""
         super().__init__(f"evidence verification failed: status={status}{suffix}")
 
@@ -92,13 +97,22 @@ class TaskEvidenceVerifier:
                 for index, evidence_ref in enumerate(parsed):
                     try:
                         record = self._ledger.require_authorized(owner, evidence_ref)
-                    except (EvidenceAuthDeniedError, EvidenceRefUnknownError):
+                    except (EvidenceAuthDeniedError, EvidenceRefUnknownError) as exc:
+                        # EVO-20261125-20eace3f：原因码对模型可见。「引用未知」与「属于
+                        # 他人」合并为 ref_unresolved——二者若可区分，回执就成了「某 ref
+                        # 是否存在于他人账本」的探测口（既有口径见
+                        # test_verifier_hides_unknown_vs_other_owner）。
+                        own_record_missing = (
+                            isinstance(exc, EvidenceRefUnknownError)
+                            and getattr(exc, "reason", "") == "record_missing"
+                        )
                         return TaskEvidenceVerificationReport(
                             status="unresolved_or_not_authorized",
                             checked_at=checked_at,
                             refs_digest=digest,
                             checked_count=index,
                             failing_ref=evidence_ref.ref,
+                            reason="record_missing" if own_record_missing else "ref_unresolved",
                         )
                     try:
                         self._blobs.read_text(record.blob_ref)

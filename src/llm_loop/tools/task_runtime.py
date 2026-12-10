@@ -74,6 +74,64 @@ def _installed_authority_root() -> Path | None:
     return None
 
 
+def _v13_probe_marker_state(path, *, trusted_uid: int = 0) -> str:
+    """Classify the shadow-probe observation marker, fail-closed.
+
+    Ownership/shape are actually verified (P1-4): a regular, non-symlink,
+    root-owned file with no group/other write bits. A bare ``lexists`` would
+    accept ANY file a test or model process managed to drop there.
+    ``trusted_uid`` lets tests exercise the accepted state without root;
+    production callers keep the default 0.
+    """
+    import stat
+
+    try:
+        info = path.lstat()
+    except OSError:
+        return "missing"
+    if stat.S_ISLNK(info.st_mode):
+        return "symlink"
+    if not stat.S_ISREG(info.st_mode):
+        return "not_regular"
+    if info.st_uid != trusted_uid:
+        return "not_root_owned"
+    if info.st_mode & 0o022:
+        return "group_other_writable"
+    return "enabled"
+
+
+def _v13_shadow_probe(claims: TaskLeaseClaims) -> None:
+    """Observation-only V13 projection over the REAL verified lease chain.
+
+    Shadow validation only: default OFF. The ONLY activation signal is a
+    root-owned marker file (``v13_shadow_probe_enabled``) inside the real
+    installed authority root — the same trust boundary that already gates
+    lease discovery. An environment variable is NOT a trust boundary (any
+    test or model process can set it), so the previous ``LFL_V13_PROJECTION``
+    switch was removed (also required by the runtime env-access ratchet).
+    This observation marker is SEPARATE from and never equal to the real
+    V13 issuance gate (``v13-real-issuance-enabled`` on the issuer side):
+    observing never signs. The probe never gates, grants or alters the
+    activation verdict — any failure is swallowed so the Host-signed
+    decision always stands. Its purpose is to exercise the candidate V13
+    shrink-projection against real issuer-signed claims before any formal
+    V13 install.
+    """
+    root = _installed_authority_root()
+    if (
+        root is None
+        or _v13_probe_marker_state(root / "v13_shadow_probe_enabled") != "enabled"
+    ):
+        return
+    try:
+        from llm_loop.timekeeping import system_local_now
+        from llm_loop.tools.v13_trusted_projection import project_signed_lease
+
+        project_signed_lease(claims, now=system_local_now())
+    except Exception:  # noqa: BLE001 - shadow observation must never gate
+        return
+
+
 def resolve_signed_run_workspace(
     *,
     session_id: str,
@@ -188,6 +246,7 @@ def resolve_task_execution_for_run(
         return None
     if claims.parent_lease_id is not None:
         raise TaskRuntimeActivationError("task_parent_lease_chain_unverified")
+    _v13_shadow_probe(claims)
     if (
         not workspace_root
         or not os.path.isabs(workspace_root)

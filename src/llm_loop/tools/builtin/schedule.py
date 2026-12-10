@@ -428,6 +428,26 @@ class ScheduleTool:
                 wake_expires_at_ts = float(pool_facts.get("expires_at") or 0.0)
                 wake_external = bool(pool_facts.get("external"))
 
+        # V13 P0-5：委派条目创建时登记持久任务绑定。绑定只取自运行时真实签名
+        # task context（RootOwnedTaskAuthority 派生的 TrustedTaskExecution），
+        # 绝不接受模型参数自报；context 缺失或 Goal 不一致时保持空=legacy 行为
+        # （wake gate 对缺绑定条目 fail closed，不放宽任何现行路径）。
+        wake_task_id = ""
+        wake_lease_revision = 0
+        if wake:
+            try:
+                from llm_loop.core.run_context import current_task_execution
+
+                execution = current_task_execution.get()
+            except Exception:  # noqa: BLE001 - binding is best-effort; legacy keeps ""
+                execution = None
+            if execution is not None:
+                exec_goal = str(getattr(execution, "goal_id", "") or "")
+                exec_task = str(getattr(execution, "task_id", "") or "")
+                if exec_goal and exec_task and exec_goal == wake_goal_id:
+                    wake_task_id = exec_task
+                    wake_lease_revision = int(getattr(execution, "revision", 0) or 0)
+
         try:
             sid = self._get_store().add(
                 message, after=after, at=at_ts, repeat_interval=repeat_interval,
@@ -444,6 +464,8 @@ class ScheduleTool:
                 wake_external=wake_external,
                 wake_workdir=str(current_workspace_root.get() or os.getcwd()),
                 wake_pool=pool_id,
+                wake_task_id=wake_task_id,
+                wake_lease_revision=wake_lease_revision,
             )
         except ValueError as exc:  # M4：闭集/授权约束在落盘前拒绝
             return ToolResult(

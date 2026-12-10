@@ -583,3 +583,471 @@ def test_notify_only_schedule_receipt_has_no_fork_hint(tmp_path):
     assert r.status.value == "success"
     assert "分叉会话" not in r.content
     assert store.list()[0]["wake"] is False
+
+
+# ── V13 P0-5 wake eligibility gate（默认 OFF 的候选接线，DESIGN §13.1）──────
+# 契约：OFF=现行准入逐字节不变；ON=fail-closed，签名字段只来自注入 resolver
+# （装配层 RootOwnedTaskAuthority.discover_for_session），绝不取自 entry
+# payload/env/模型参数；resolver 缺失/异常/None 一律 defer；R7 检查原样保留。
+
+
+def _v13_claims(tmp_path, *, goal_id="GOAL-v13", session_id="sess-v13",
+                expires_hours=1.0, resources=None):
+    from datetime import UTC, datetime, timedelta
+
+    from llm_loop.core.task_capabilities import CapabilityResource, TaskLeaseClaims
+
+    worktree = tmp_path / "wt"
+    worktree.mkdir(parents=True, exist_ok=True)
+    if resources is None:
+        resources = (CapabilityResource(
+            kind="project",
+            identity=os.path.realpath(worktree),
+            verbs=frozenset({"read", "write", "create", "rename", "build", "git_commit"}),
+        ),)
+    claims = TaskLeaseClaims(
+        lease_id="lease-v13",
+        goal_id=goal_id,
+        task_id="TASK-v13",
+        owner_session_id=session_id,
+        agent_id="agent-v13",
+        lane_id="lane-v13",
+        revision=1,
+        expires_at=datetime.now(UTC) + timedelta(hours=expires_hours),
+        resources=resources,
+    )
+    return claims, worktree
+
+
+def _v13_delivery(tmp_path, *, resolver=None):
+    from types import SimpleNamespace
+
+    from llm_loop.core.schedule_delivery import ScheduleWakeDelivery
+
+    store = ScheduleStore(tmp_path / "schedule.json")
+    runner = SimpleNamespace(
+        enabled=True, is_running=lambda s: False, is_sync_active=lambda s: False,
+    )
+    captured: list[tuple] = []
+    delivery = ScheduleWakeDelivery(
+        store, runner, data_dir=str(tmp_path),
+        record_action=lambda event, outcome, detail="": captured.append(
+            (event, outcome, detail)
+        ),
+        goal_binding_resolver=lambda s: ("GOAL-v13", "gen-1"),
+        workspace_root=str(tmp_path / "wt"),
+        wake_eligibility_facts=resolver,
+    )
+    return store, delivery, captured
+
+
+def _v13_entry(store):
+    """Register a real task_once wake entry so defer paths hit the store."""
+    store.add(
+        message="continue", after=10, wake=True, session_id="sess-v13",
+        goal_id="GOAL-v13", goal_generation="gen-1", task_mode="task_once",
+    )
+    return ScheduleEntry.from_dict(store.list()[0])
+
+
+def test_v13_gate_off_keeps_default_admission(tmp_path):
+    """默认 OFF：无注入 resolver 也必须与现行准入一致（放行且零 defer）。"""
+    import llm_loop.tools.v13_wake_eligibility as v13_we
+
+    assert v13_we.V13_WAKE_ELIGIBILITY_ENABLED is False
+    store, delivery, captured = _v13_delivery(tmp_path, resolver=None)
+    entry = _v13_entry(store)
+    store._set_wake_grant(entry.sid, object())
+    result, grant, standing = delivery._admission_preflight(entry)
+    assert result is None
+    assert grant is not None and standing is False
+    assert captured == []
+
+
+def test_v13_gate_enabled_without_resolver_defers_fail_closed(tmp_path, monkeypatch):
+    import llm_loop.tools.v13_wake_eligibility as v13_we
+
+    monkeypatch.setattr(v13_we, "V13_WAKE_ELIGIBILITY_ENABLED", True)
+    store, delivery, captured = _v13_delivery(tmp_path, resolver=None)
+    entry = _v13_entry(store)
+    store._set_wake_grant(entry.sid, object())
+    result, grant, standing = delivery._admission_preflight(entry)
+    assert result is WAKE_DEFERRED and grant is None and standing is False
+    assert any("v13_facts_resolver_missing" in detail for _, _, detail in captured)
+
+
+def test_v13_gate_enabled_resolver_error_defers_fail_closed(tmp_path, monkeypatch):
+    import llm_loop.tools.v13_wake_eligibility as v13_we
+
+    def _boom(session_id):
+        raise RuntimeError("authority unavailable")
+
+    monkeypatch.setattr(v13_we, "V13_WAKE_ELIGIBILITY_ENABLED", True)
+    store, delivery, captured = _v13_delivery(tmp_path, resolver=_boom)
+    entry = _v13_entry(store)
+    store._set_wake_grant(entry.sid, object())
+    result, _, _ = delivery._admission_preflight(entry)
+    assert result is WAKE_DEFERRED
+    assert any("v13_facts_resolver_error" in detail for _, _, detail in captured)
+
+
+def test_v13_gate_enabled_passes_with_matching_signed_lease(tmp_path, monkeypatch):
+    """合同修正后：entry 必须带持久 task 绑定（模拟已登记的创建路径产物）。"""
+    import llm_loop.tools.v13_wake_eligibility as v13_we
+
+    claims, _ = _v13_claims(tmp_path)
+    monkeypatch.setattr(v13_we, "V13_WAKE_ELIGIBILITY_ENABLED", True)
+    store, delivery, captured = _v13_delivery(tmp_path, resolver=lambda s: claims)
+    entry = _v13_entry(store)
+    entry.wake_task_id = "TASK-v13"  # persisted binding from the registered creation path
+    entry.wake_lease_revision = 1  # pinned at creation (matches claims.revision)
+    store._set_wake_grant(entry.sid, object())
+    result, grant, standing = delivery._admission_preflight(entry)
+    assert result is None and grant is not None and standing is False
+    assert captured == []
+
+
+def test_v13_gate_defers_on_goal_mismatch(tmp_path, monkeypatch):
+    import llm_loop.tools.v13_wake_eligibility as v13_we
+
+    claims, _ = _v13_claims(tmp_path, goal_id="GOAL-other")
+    monkeypatch.setattr(v13_we, "V13_WAKE_ELIGIBILITY_ENABLED", True)
+    store, delivery, captured = _v13_delivery(tmp_path, resolver=lambda s: claims)
+    entry = _v13_entry(store)
+    store._set_wake_grant(entry.sid, object())
+    result, _, _ = delivery._admission_preflight(entry)
+    assert result is WAKE_DEFERRED
+    assert any(
+        "v13_wake_rejected:wake_goal_mismatch" in detail for _, _, detail in captured
+    )
+
+
+def test_v13_gate_defers_on_expired_lease(tmp_path, monkeypatch):
+    import llm_loop.tools.v13_wake_eligibility as v13_we
+
+    claims, _ = _v13_claims(tmp_path, expires_hours=-1.0)
+    monkeypatch.setattr(v13_we, "V13_WAKE_ELIGIBILITY_ENABLED", True)
+    store, delivery, captured = _v13_delivery(tmp_path, resolver=lambda s: claims)
+    entry = _v13_entry(store)
+    entry.wake_task_id = "TASK-v13"  # 持久绑定一致，隔离过期语义本身
+    entry.wake_lease_revision = 1  # pinned at creation (matches claims.revision)
+    store._set_wake_grant(entry.sid, object())
+    result, _, _ = delivery._admission_preflight(entry)
+    assert result is WAKE_DEFERRED
+    assert any(
+        "v13_wake_rejected:wake_lease_expired" in detail for _, _, detail in captured
+    )
+
+
+def test_v13_gate_defers_when_revoked_lease_is_filtered_by_discover(
+    tmp_path, monkeypatch,
+):
+    """撤销租约在真实 discover_for_session 中返回 None——门必须 fail-closed defer。"""
+    import llm_loop.tools.v13_wake_eligibility as v13_we
+
+    monkeypatch.setattr(v13_we, "V13_WAKE_ELIGIBILITY_ENABLED", True)
+    store, delivery, captured = _v13_delivery(tmp_path, resolver=lambda s: None)
+    entry = _v13_entry(store)
+    store._set_wake_grant(entry.sid, object())
+    result, _, _ = delivery._admission_preflight(entry)
+    assert result is WAKE_DEFERRED
+    assert any("v13_signature_lease_missing" in detail for _, _, detail in captured)
+
+
+def test_v13_gate_defers_on_service_workspace(tmp_path, monkeypatch):
+    import llm_loop.tools.v13_wake_eligibility as v13_we
+    from llm_loop.core.task_capabilities import CapabilityResource
+
+    claims, _ = _v13_claims(
+        tmp_path,
+        resources=(CapabilityResource(
+            kind="service", identity="web", verbs=frozenset({"status", "restart"}),
+        ),),
+    )
+    monkeypatch.setattr(v13_we, "V13_WAKE_ELIGIBILITY_ENABLED", True)
+    store, delivery, captured = _v13_delivery(tmp_path, resolver=lambda s: claims)
+    entry = _v13_entry(store)
+    store._set_wake_grant(entry.sid, object())
+    result, _, _ = delivery._admission_preflight(entry)
+    assert result is WAKE_DEFERRED
+    assert any(
+        "v13_wake_rejected:wake_workspace_not_task_isolated" in detail
+        for _, _, detail in captured
+    )
+
+
+def test_v13_gate_defers_on_unsigned_workdir(tmp_path, monkeypatch):
+    """陌生/未签名 wake_workdir：非签名 project 集 → fail-closed 陌生工作区拒绝。
+
+    语义：无法证明 claimed 是签名 task-isolated 工作区（服务工作区、任意
+    未授权路径同此），先于 worktree 比对被 workspace_kind 门拒绝。
+    """
+    import llm_loop.tools.v13_wake_eligibility as v13_we
+
+    claims, _ = _v13_claims(tmp_path)
+    monkeypatch.setattr(v13_we, "V13_WAKE_ELIGIBILITY_ENABLED", True)
+    store, delivery, captured = _v13_delivery(tmp_path, resolver=lambda s: claims)
+    entry = _v13_entry(store)
+    entry.wake_workdir = str(tmp_path / "elsewhere")
+    store._set_wake_grant(entry.sid, object())
+    result, _, _ = delivery._admission_preflight(entry)
+    assert result is WAKE_DEFERRED
+    assert any(
+        "v13_wake_rejected:wake_workspace_not_task_isolated" in detail
+        for _, _, detail in captured
+    )
+
+
+def test_v13_gate_fails_closed_without_persisted_task_binding(tmp_path, monkeypatch):
+    """缺口2：缺持久 task 绑定的 entry fail closed，绝不用签名 lease 字段自证。"""
+    import llm_loop.tools.v13_wake_eligibility as v13_we
+
+    claims, _ = _v13_claims(tmp_path)
+    monkeypatch.setattr(v13_we, "V13_WAKE_ELIGIBILITY_ENABLED", True)
+    store, delivery, captured = _v13_delivery(tmp_path, resolver=lambda s: claims)
+    entry = _v13_entry(store)  # ScheduleEntry 今日无持久 task 列 → 无绑定
+    store._set_wake_grant(entry.sid, object())
+    result, _, _ = delivery._admission_preflight(entry)
+    assert result is WAKE_DEFERRED
+    assert any(
+        "v13_wake_rejected:wake_task_binding_missing" in detail
+        for _, _, detail in captured
+    )
+
+
+def test_v13_gate_rejects_same_goal_different_task(tmp_path, monkeypatch):
+    """缺口2：同 Goal 下新 Task 不能复用陈旧排程——持久 task 绑定必须一致。"""
+    import llm_loop.tools.v13_wake_eligibility as v13_we
+
+    claims, _ = _v13_claims(tmp_path)
+    monkeypatch.setattr(v13_we, "V13_WAKE_ELIGIBILITY_ENABLED", True)
+    store, delivery, captured = _v13_delivery(tmp_path, resolver=lambda s: claims)
+    entry = _v13_entry(store)
+    entry.wake_task_id = "TASK-new"  # 同 Goal 新 Task 的持久绑定 ≠ 签名 TASK-v13
+    store._set_wake_grant(entry.sid, object())
+    result, _, _ = delivery._admission_preflight(entry)
+    assert result is WAKE_DEFERRED
+    assert any(
+        "v13_wake_rejected:wake_task_binding_mismatch" in detail
+        for _, _, detail in captured
+    )
+
+
+def test_v13_gate_allows_reissued_lease_for_same_task(tmp_path, monkeypatch):
+    """同 (session, goal, task) 换发新 lease 不构成漂移——绑定不针对 lease_id。"""
+    import dataclasses
+
+    import llm_loop.tools.v13_wake_eligibility as v13_we
+
+    claims, _ = _v13_claims(tmp_path)
+    reissued = dataclasses.replace(claims, lease_id="lease-v13-reissued")
+    monkeypatch.setattr(v13_we, "V13_WAKE_ELIGIBILITY_ENABLED", True)
+    store, delivery, captured = _v13_delivery(tmp_path, resolver=lambda s: reissued)
+    entry = _v13_entry(store)
+    entry.wake_task_id = claims.task_id
+    entry.wake_lease_revision = 1
+    store._set_wake_grant(entry.sid, object())
+    result, _, _ = delivery._admission_preflight(entry)
+    assert result is None
+    assert not any("v13_wake_rejected" in detail for _, _, detail in captured)
+
+
+def test_v13_gate_defers_on_revision_binding_mismatch(tmp_path, monkeypatch):
+    """同 task 但 revision 漂移的重签 lease 不得服务旧条目（fail closed）。"""
+    import dataclasses
+
+    import llm_loop.tools.v13_wake_eligibility as v13_we
+
+    claims, _ = _v13_claims(tmp_path)
+    bumped = dataclasses.replace(claims, lease_id="lease-v13-newgen", revision=2)
+    monkeypatch.setattr(v13_we, "V13_WAKE_ELIGIBILITY_ENABLED", True)
+    store, delivery, captured = _v13_delivery(tmp_path, resolver=lambda s: bumped)
+    entry = _v13_entry(store)
+    entry.wake_task_id = claims.task_id
+    entry.wake_lease_revision = 1  # entry pinned at revision 1
+    store._set_wake_grant(entry.sid, object())
+    result, _, _ = delivery._admission_preflight(entry)
+    assert result is WAKE_DEFERRED
+    assert any(
+        "v13_wake_rejected:wake_revision_binding_mismatch" in detail
+        for _, _, detail in captured
+    )
+
+
+def test_v13_reverify_rejects_lease_revoked_while_queueing(tmp_path, monkeypatch):
+    """排队期间撤销：admission 边界复验 fail closed，不消费旧授权。"""
+    import llm_loop.tools.v13_wake_eligibility as v13_we
+
+    monkeypatch.setattr(v13_we, "V13_WAKE_ELIGIBILITY_ENABLED", True)
+    store, delivery, captured = _v13_delivery(tmp_path, resolver=lambda s: None)
+    entry = _v13_entry(store)
+    reason = delivery._v13_reverify_before_admission(entry, standing=False)
+    assert reason == "v13_signature_invalidated"
+    assert any("v13_signature_lease_missing" in d for _, _, d in captured)
+
+
+def test_v13_reverify_rejects_lease_expired_while_queueing(tmp_path, monkeypatch):
+    """排队期间过期：同一边界 fail closed。"""
+    import llm_loop.tools.v13_wake_eligibility as v13_we
+
+    expired, _ = _v13_claims(tmp_path, expires_hours=-1.0)
+    monkeypatch.setattr(v13_we, "V13_WAKE_ELIGIBILITY_ENABLED", True)
+    store, delivery, captured = _v13_delivery(tmp_path, resolver=lambda s: expired)
+    entry = _v13_entry(store)
+    reason = delivery._v13_reverify_before_admission(entry, standing=False)
+    assert reason == "v13_signature_invalidated"
+
+
+def test_v13_reverify_is_neutral_when_gate_disabled(tmp_path):
+    """OFF：复验恒 None，现行准入路径零变化。"""
+    store, delivery, _ = _v13_delivery(tmp_path, resolver=lambda s: None)
+    entry = _v13_entry(store)
+    assert delivery._v13_reverify_before_admission(entry, standing=False) is None
+
+
+def test_v13_gate_on_leaves_plain_reminders_untouched(tmp_path, monkeypatch):
+    """ON 只约束开发唤醒：普通非开发提醒（wake=False）不进 gate、照常通知。"""
+    import llm_loop.tools.v13_wake_eligibility as v13_we
+
+    monkeypatch.setattr(v13_we, "V13_WAKE_ELIGIBILITY_ENABLED", True)
+    e = ScheduleEntry(sid="sched-plain", message="m", trigger_at=0)
+    assert e.wake is False
+    SchedulerThread._notify_via_interop(e, data_dir=tmp_path)
+    (msg,) = _inbox_files(tmp_path)
+    assert msg["topic"] == "notify"
+
+
+# ---------------------------------------------------------------------------
+# V13 P0-5 集成三例（Owner 语义修正版）：创建路径持久任务绑定 → 签名 record
+# 固化 → 篡改/换绑 fail closed。绑定只来自运行时真实签名 task context（注册
+# 创建路径），绝不接受模型参数自报；无绑定条目形态与现行行为逐字不变；
+# 默认 OFF 下不改变任何现行准入，以下测试全部在现行（未启用）策略下运行。
+
+
+def _v13_session_contexts(session_id="sess-v13"):
+    ingress = issue_test_ingress()
+    return (
+        current_session_id.set(session_id),
+        current_ingress_token.set(ingress),
+        current_ingress_session_id.set(session_id),
+    )
+
+
+def _reset_session_contexts(tokens):
+    current_ingress_session_id.reset(tokens[2])
+    current_ingress_token.reset(tokens[1])
+    current_session_id.reset(tokens[0])
+
+
+def test_v13_creation_binding_signed_and_tamper_fails_closed(tmp_path, monkeypatch):
+    """创建绑定固化进签名 record；篡改绑定 fail closed；legacy 条目不变。
+
+    测试凭据不在宿主白名单（现行设计：opaque test grants 保持 process-local、
+    不落持久账本），patch ``is_whitelisted`` 仅用于让真实创建路径的委派能写入
+    持久签名 record 以便核验固化语义；绑定校验本身不在白名单路径上。
+    """
+    from types import SimpleNamespace
+
+    from llm_loop.core.run_context import current_task_execution
+    from llm_loop.core.trace_leak import wake_authority as wa_mod
+
+    monkeypatch.setattr(wa_mod, "is_whitelisted", lambda token: True)
+    store = ScheduleStore(tmp_path / "schedule.json")
+    tool = ScheduleTool(store=store, goal_binding_resolver=lambda s: ("GOAL-v13", "gen-1"))
+    fake = SimpleNamespace(goal_id="GOAL-v13", task_id="TASK-v13")
+    tokens = _v13_session_contexts()
+    exec_tok = current_task_execution.set(fake)
+    try:
+        assert tool.execute(
+            message="继续任务", after=30, wake=True, task_mode="task_once",
+        ).status.value == "success"
+        current_task_execution.reset(exec_tok)
+        # 同一注册创建路径，但运行时无签名 task context：保持 legacy（无绑定字段）
+        assert tool.execute(
+            message="legacy委派", after=30, wake=True, task_mode="task_once",
+        ).status.value == "success"
+    finally:
+        _reset_session_contexts(tokens)
+
+    rows = {row["message"]: row for row in store.list()}
+    bound, legacy = rows["继续任务"], rows["legacy委派"]
+    assert bound["wake_task_id"] == "TASK-v13"
+    assert "wake_task_id" not in legacy  # 无绑定条目持久形态逐字不变
+    authority = wa_mod.WakeAuthorizationStore(tmp_path / "schedule.json")
+    entry = ScheduleEntry.from_dict(bound)
+    assert store.authority_state(entry.sid) == "pending"  # 创建路径已固化签名 record
+    tampered = ScheduleEntry.from_dict({**bound, "wake_task_id": "TASK-evil"})
+    assert authority.state(tampered.to_dict()) == "invalid"  # scope+固化 record 双通道
+    assert authority.recover(tampered.to_dict()) is None  # 恢复投递拒绝篡改绑定
+    assert authority.state(ScheduleEntry.from_dict(legacy).to_dict()) == "pending"
+
+
+def test_v13_binding_scope_roundtrip_stable_and_legacy_byte_identical(tmp_path):
+    """绑定 scope 持久往返逐字节稳定；无绑定条目 scope 与历史算法逐字节一致。"""
+    import hashlib
+    import json
+
+    from llm_loop.core.trace_leak import wake_authority as wa
+
+    row = {
+        "sid": "sched-a", "message": "m", "trigger_at": 1.0, "created_at": 1.0,
+        "count": 0, "repeat_interval": 0.0, "max_count": 1, "session_id": "sess-v13",
+        "goal_id": "GOAL-v13", "goal_generation": "gen-1",
+        "task_mode": "task_once", "wake_task_id": "TASK-v13",
+        "scheduled_trigger_at": 1.0, "wake": True,
+    }
+    direct = wa._scope(row)
+    assert direct == wa._scope(ScheduleEntry.from_dict(row).to_dict())
+
+    def _digest(fields):
+        return hashlib.sha256(
+            json.dumps(fields, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+
+    legacy = {k: v for k, v in row.items() if k != "wake_task_id"}
+    fields = {k: legacy.get(k) for k in (
+        "sid", "session_id", "message", "created_at", "repeat_interval",
+        "max_count", "goal_id", "goal_generation",
+    )}
+    fields["subject_refs"] = legacy.get("subject_refs") or []
+    for name in ("created_at", "repeat_interval"):
+        fields[name] = float(fields.get(name) or 0.0)
+    # 既有算法（本次改动前）：非 standing 条目本就绑定 scheduled_trigger_at
+    fields["scheduled_trigger_at"] = float(legacy.get("scheduled_trigger_at") or 0.0)
+    fields["max_count"] = int(fields.get("max_count") or 1)
+    assert wa._scope(legacy) == _digest(fields)  # legacy scope 逐字节不变
+    fields["wake_task_id"] = "TASK-v13"
+    assert direct == _digest(fields)  # 绑定真实进入签名 scope
+
+
+def test_v13_standing_rearm_same_task_and_task_swap_fails_closed(tmp_path, monkeypatch):
+    """常驻条目：同任务授权保持 pending；换绑另一任务 fail closed。"""
+    from types import SimpleNamespace
+
+    from llm_loop.core.run_context import current_task_execution
+    from llm_loop.core.trace_leak import wake_authority as wa_mod
+
+    monkeypatch.setattr(wa_mod, "is_whitelisted", lambda token: True)
+
+    store = ScheduleStore(tmp_path / "schedule.json")
+    tool = ScheduleTool(store=store, goal_binding_resolver=lambda s: ("GOAL-v13", "gen-1"))
+    fake = SimpleNamespace(goal_id="GOAL-v13", task_id="TASK-v13")
+    tokens = _v13_session_contexts()
+    exec_tok = current_task_execution.set(fake)
+    try:
+        result = tool.execute(
+            message="常驻任务", repeat_interval=60, wake=True,
+            task_mode="task_recurring", wake_fires=3, wake_expires_in_days=1,
+        )
+        assert result.status.value == "success"
+    finally:
+        current_task_execution.reset(exec_tok)
+        _reset_session_contexts(tokens)
+
+    row = store.list()[0]
+    assert row["wake_task_id"] == "TASK-v13"
+    authority = wa_mod.WakeAuthorizationStore(tmp_path / "schedule.json")
+    assert authority.state(dict(row)) == "pending"  # 常驻授权未消费、未过期
+    assert store.authority_state(row["sid"]) == "pending"  # 绑定一致 → 恢复投递前提成立
+    assert authority.state(dict(row, wake_task_id="TASK-other")) == "invalid"  # 换绑拒绝
+    assert authority.recover(dict(row, wake_task_id="TASK-other")) is None  # 恢复拒绝换绑

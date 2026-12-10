@@ -44,7 +44,16 @@ class EvidenceAuthDeniedError(EvidenceError):
 
 
 class EvidenceRefUnknownError(EvidenceError):
-    """The EvidenceRef is unknown to the ledger."""
+    """The EvidenceRef is unknown to the ledger.
+
+    ``reason``（EVO-20261125-20eace3f）：``ref_unknown``=账本里没有该引用的任何痕迹；
+    ``record_missing``=索引在、属主与调用方一致，但记录缺失。两种都只在调用方自己的
+    视角内成立——他人属主的引用走 EvidenceAuthDeniedError，不在这里区分。
+    """
+
+    def __init__(self, *args: object, reason: str = "ref_unknown") -> None:
+        super().__init__(*args)
+        self.reason = reason
 
 
 class EvidenceBlobLostError(EvidenceError):
@@ -585,6 +594,8 @@ class EvidenceLedgerStore:
             data = _read_json(index)
             if str(data.get("owner_key", "")) != owner.storage_key:
                 raise EvidenceAuthDeniedError(ref.ref)
+            # 索引属主与调用方一致而记录缺失：只关乎调用方自己的账本视角。
+            raise EvidenceRefUnknownError(ref.ref, reason="record_missing")
         raise EvidenceRefUnknownError(ref.ref)
 
     def update_state(self, owner: OwnerScope, state: EvidenceState) -> None:
