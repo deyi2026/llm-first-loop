@@ -220,6 +220,12 @@ else
   PYRIGHT_STATUS=complete
 fi
 
+# ═══ Gen498（GOAL-20261210-e45cd68b Fix1b）：测试面诚实性扫描（恒真断言）═══
+# 独审材料投影测试面后，本扫描提供机械层兜底（全仓测试文件）；R9 全量真实运行
+# 是运行层兜底；full_test test-surface 诚实性审查是语义层兜底。三层任一失守都 fail。
+echo "═══ [3.5/5] 测试面诚实性扫描（恒真断言检测）═══"
+"$PY" scripts/check_test_honesty.py
+
 echo "═══ [4/5] 测试运行前置：隔离 HOME + 从候选源码构建 WebUI ═══"
 # The MCP sandbox HOME is under /var/...; CatastrophicGuard intentionally
 # blocks rm -rf /var/... even when the test calls that path "$HOME/data".
