@@ -1801,6 +1801,9 @@ _TEST_SURFACE_BASENAMES = {
 _TEST_SURFACE_PREFIXES = ("tests/", "test/", "scripts/", ".github/workflows/")
 _TEST_SURFACE_EXPLICIT = ("eval/rules/known_reds_current.json",)
 _TEST_SURFACE_SUFFIXES = (".py", ".sh", ".toml", ".cfg", ".ini", ".yml", ".yaml")
+# Gen499-F3：joint 计划的「文档面」客观判定前缀。文档面 + 物理超 half-ceiling
+# 的段投影（digest 绑定+披露）；代码/测试面超尺寸段一律保持 fail-closed。
+_DOC_SURFACE_PREFIXES = ("docs/",)
 _COMMITTED_BACKLOG_MAX_ENTRIES = 400
 # The test surface is kept verbatim only up to this byte budget (smallest-first,
 # so one huge regenerated fixture cannot crowd out the rest). The remainder is
@@ -2135,14 +2138,41 @@ def _full_test_joint_snapshot(
     full_sha, full_text, sections, _, _ = _source_snapshot_sections(workdir, **kwargs)
     if len(full_text) <= _STREAM_REVIEW_TASK_CHARS:
         raise ValueError("full_test_joint_not_required: use scope=tree")
+    # Gen499-F3（Owner 授权的 joint 规划最小修复）：物理超过 half-ceiling 的
+    # 「文档面」段投影（双客观条件：docs/ 前缀 + 段字节 > _STREAM_REVIEW_BODY_CHARS//2）。
+    # 语义：R9 审测试诚实性与运行面，治理文档本不在其审查语义内；被投影段的
+    # per-path diff blob sha256 经 _committed_backlog 绑定（字节变化→full_sha 变→
+    # 凭证失效），计划回执披露清单与摘要。剩余段的 pair 覆盖语义保持不变；
+    # 非 docs 的 oversized 段仍 fail-closed（review_batch_path_oversized 不变），
+    # 绝不把「拒绝」变成「通过」。
+    half_ceiling = _STREAM_REVIEW_BODY_CHARS // 2
+    projected_docs = [
+        _section_path(label) for label, size in sections
+        if size > half_ceiling and _section_path(label).startswith(_DOC_SURFACE_PREFIXES)
+    ]
+    doc_backlog_sha256 = ""
+    if projected_docs:
+        repo = Path(workdir)
+        head_now = _head_commit_of(workdir)
+        doc_digest, _doc_manifest = _committed_backlog(
+            repo, projected_docs, base, head_now)
+        doc_backlog_sha256 = doc_digest
+        projected_set = set(projected_docs)
+        sections = [s for s in sections
+                    if _section_path(s[0]) not in projected_set]
+        if not sections:
+            raise ValueError("full_test_joint_all_docs_projected")
     pairs = plan_full_test_pairs([(_section_path(label), size) for label, size in sections],
                                  ceiling_chars=_STREAM_REVIEW_BODY_CHARS)
     plan = [{"batch": i, "paths": list(pair.paths), "est_chars": pair.material_chars}
             for i, pair in enumerate(pairs, 1)]
-    plan_id = _digest(_canonical({"full_sha": full_sha, "plan": plan}))
+    plan_id = _digest(_canonical({"full_sha": full_sha, "plan": plan,
+                                  "doc_backlog_sha256": doc_backlog_sha256}))
     if not paths:
         return full_sha, full_text, sections, {"full_test_joint_plan": plan,
-                                                "full_test_joint_id": plan_id}
+                                                "full_test_joint_id": plan_id,
+                                                "full_test_joint_doc_projected": projected_docs,
+                                                "full_test_joint_doc_backlog_sha256": doc_backlog_sha256}
     index = next((i for i, pair in enumerate(pairs) if tuple(sorted(paths)) == pair.paths), -1)
     if index < 0:
         raise ValueError("full_test_joint_pair_not_in_plan")

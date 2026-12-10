@@ -3409,3 +3409,56 @@ def test_verify_coverage_baseline_is_run_surface():
     assert batch_paths == ["src/app.py"]
     assert not review_coverage_complete(names, [tuple(batch_paths)])
     assert review_coverage_complete(run_names, [tuple(batch_paths)])
+
+
+def test_full_test_joint_doc_surface_oversized_projected(monkeypatch, tmp_path):
+    """Gen499-F3：joint 计划的文档面投影（双客观条件：docs/ 前缀+段>half-ceiling）。
+    超大治理文档段投影进 digest 绑定+披露，剩余代码段正常 pair 装箱；
+    非 docs 超尺寸段保持 fail-closed（review_batch_path_oversized 不变）。"""
+    from llm_loop.tools import review_host_admission as rha
+
+    def _make_repo(root: Path, docs_big: bool) -> str:
+        root.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        subprocess.run(["git", "-C", str(root), "config", "user.email", "t@t"], check=True)
+        subprocess.run(["git", "-C", str(root), "config", "user.name", "t"], check=True)
+        for name in ("a", "b", "c", "d", "e", "f"):
+            p = root / "src" / f"{name}.py"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("v = 1\n")
+        subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(root), "commit", "-qm", "base"], check=True)
+        for name in ("a", "b", "c", "d", "e", "f"):
+            (root / "src" / f"{name}.py").write_text("v = 2\n" * 3)
+        if docs_big:
+            big = root / "docs" / "governance" / "submissions"
+            big.mkdir(parents=True, exist_ok=True)
+            (big / "stage_isolation.py").write_text("# 治理文档\n" + "x = 1\n" * 4000)
+        subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(root), "commit", "-qm", "delta"], check=True)
+        return subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD~1"],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    monkeypatch.setattr(rha, "_STREAM_REVIEW_TASK_CHARS", 1024)
+    monkeypatch.setattr(rha, "_STREAM_REVIEW_BODY_CHARS", 500)
+    # 正例：docs 大段（~41KB）投影；6 个小代码段（各 ~230B ≤ half 250B）装箱成
+    # 3 组（2 段/组）→ 组数 ≥3 → pairs 生成 + 披露摘要
+    repo = tmp_path / "repo_docs"
+    base = _make_repo(repo, docs_big=True)
+    meta = rha._full_test_joint_snapshot(str(repo), base, "HEAD", (), None)
+    plan_meta = meta[3]
+    assert plan_meta["full_test_joint_doc_projected"] == [
+        "docs/governance/submissions/stage_isolation.py"]
+    assert plan_meta["full_test_joint_doc_backlog_sha256"]
+    flat = [p for item in plan_meta["full_test_joint_plan"] for p in item["paths"]]
+    assert flat and all(p.startswith("src/") for p in flat)
+    # 反例：同尺寸段在 src/（非 docs）→ 仍 oversized fail-closed
+    repo2 = tmp_path / "repo_src_big"
+    base2 = _make_repo(repo2, docs_big=False)
+    (repo2 / "src" / "big.py").write_text("v = 3\n" * 4000)
+    subprocess.run(["git", "-C", str(repo2), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo2), "commit", "-qm", "delta2"], check=True)
+    with pytest.raises(ValueError, match="review_batch_path_oversized"):
+        rha._full_test_joint_snapshot(str(repo2), base2, "HEAD", (), None)
