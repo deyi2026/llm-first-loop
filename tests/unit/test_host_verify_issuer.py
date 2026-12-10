@@ -3459,17 +3459,17 @@ def test_full_test_joint_doc_surface_oversized_projected(monkeypatch, tmp_path):
     assert all(item["est_chars"] <= 500 for item in plan)
     # 反例 1（Owner 禁令）：docs/ 下的 .py 大文件 → 不投影 → oversized fail-closed
     repo2 = tmp_path / "repo_docs_py"
-    _make_repo(repo2, "stage_isolation.py")
+    base2 = _make_repo(repo2, "stage_isolation.py")
     with pytest.raises(ValueError, match="review_batch_path_oversized"):
-        rha._full_test_joint_snapshot(str(repo2), base, "HEAD", (), None)
+        rha._full_test_joint_snapshot(str(repo2), base2, "HEAD", (), None)
     # 反例 2：同尺寸段在 src/（非 docs）→ 仍 oversized fail-closed
     repo3 = tmp_path / "repo_src_big"
-    _make_repo(repo3, None)
+    base3 = _make_repo(repo3, None)
     (repo3 / "src" / "big.py").write_text("v = 3\n" * 4000)
     subprocess.run(["git", "-C", str(repo3), "add", "."], check=True)
     subprocess.run(["git", "-C", str(repo3), "commit", "-qm", "delta2"], check=True)
     with pytest.raises(ValueError, match="review_batch_path_oversized"):
-        rha._full_test_joint_snapshot(str(repo3), base, "HEAD", (), None)
+        rha._full_test_joint_snapshot(str(repo3), base3, "HEAD", (), None)
 
 
 def test_planning_cap_is_explicit_not_unbounded(monkeypatch, tmp_path):
