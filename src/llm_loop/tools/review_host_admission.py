@@ -1883,7 +1883,13 @@ def _section_path(label: object) -> str:
 # 有效上下文；3600s×100cps=360K 流式边界约束的是**总吞吐**而非单轮正文，
 # 144K 正文在单轮内可诚实审完。半预算 = 72K，超大治理文档（31KB 级）不再
 # oversized；单文件 >144K 仍 fail-closed（合法完整分片属后续 hunk 级支持）。
-_STREAM_REVIEW_TASK_CHARS = 42_000
+# Gen502-F5（V12 C20 实测对齐）：TASK（单流任务总预算）42K → 150K = BODY(144K)
+# + 6K 头/封装预留——F3b 只扩了规划侧 BODY，分片「下发验证」（joint 片 start 的
+# task_chars 检查）仍用旧 42K，导致 117K 片材料被 full_test_joint_batch_over_budget
+# 拒绝（规划与下发预算脱节）。150K 依据与 BODY 相同：144K 正文 + 6K 头 ≈ 37.5K
+# tokens，远小于 glm-5.3-flash / deepseek-v4-flash 的 128K-token 有效上下文，
+# 且 <360K 流式边界；不改模型物理窗口。不变量：TASK ≥ BODY + 6K（测试锚定）。
+_STREAM_REVIEW_TASK_CHARS = 150_000
 _STREAM_REVIEW_BODY_CHARS = 144_000  # reserve 6K for actual task/header overhead
 # Gen501-F4（Owner 授权 18:49「超大文件采用合法完整分片或单独组」）：单文件段
 # 独立成片（solo batch）的上限 = 当前 360K 流式边界（3600s × 100 chars/s）。
