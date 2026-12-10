@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 
+from llm_loop.tools import review_host_admission as _rha
 from llm_loop.tools import review_host_admission as rha
 from llm_loop.tools.review_host_admission import (
     HostReviewAdmission,
@@ -5291,16 +5292,23 @@ def test_stream_sized_push_plan_210k_joint_consumption(tmp_path: Path) -> None:
     assert not host.check_shell("author-1", command, str(repo)).allowed
 
 
-def test_full_test_joint_pairs_require_all_cross_group_reviews(tmp_path: Path) -> None:
+def test_full_test_joint_pairs_require_all_cross_group_reviews(tmp_path: Path, monkeypatch) -> None:
+
     repo = _repo(tmp_path)
     baseline = _git_out(repo, "rev-parse", "HEAD")
     # Gen499-F3b 后 _STREAM_REVIEW_BODY_CHARS=144K：6×8KB=48K 已可 tree 全审
     # （不再触发 joint），fixture 放大到 6×30KB=180K>144K 保持 joint 语义。
+    # Owner 00:05 裁决的根因修复：joint-*.py 放进 tests/（_TEST_SURFACE_PREFIXES
+    # 实际命中）成为被保留的 test surface；并放宽 test-surface 保留预算使 6×65KB
+    # 全部 verbatim 保留——raw 390K>330K 触发 auto projection、投影后 material
+    # 仍 >360K → automatic（tree）正确给出 joint 计划，与 scope=joint 显式计划一致。
+    (repo / "tests").mkdir()
     for i in range(6):
-        (repo / f"joint-{i}.py").write_text(f"# {i}\n# " + "x" * 65000 + "\n")
+        (repo / "tests" / f"joint-{i}.py").write_text(f"# {i}\n" + ("x" * 100 + "\n") * 650)
     _git_out(repo, "add", "-A")
     _git_out(repo, "commit", "-qm", "joint delta")
     _bare_remote(repo, tmp_path, baseline)
+    monkeypatch.setattr(_rha, "_TEST_SURFACE_BODY_MAX_BYTES", 400_000)
     host = HostReviewAdmission(reviewer_models_raw=TEST_REVIEWER_MODELS)
     runner = _SeqChildRunner()
     host.attach_runner(runner)
@@ -5312,7 +5320,7 @@ def test_full_test_joint_pairs_require_all_cross_group_reviews(tmp_path: Path) -
     assert plan_receipt["reason"] == "full_test_joint_plan_required", plan_receipt
     plan = plan_receipt["split_plan"]
     assert len(plan) >= 3 and not runner.tasks
-    forged = host.start("author-1", "full_test", paths=["joint-0.py"], **args)
+    forged = host.start("author-1", "full_test", paths=["tests/joint-0.py"], **args)
     assert not forged["accepted"] and "pair_not_in_plan" in forged["reason"]
     for index, pair in enumerate(plan):
         issued = host.start("author-1", "full_test", paths=pair["paths"], **args)
@@ -5328,7 +5336,7 @@ def test_full_test_joint_pairs_require_all_cross_group_reviews(tmp_path: Path) -
             assert not host.check_shell("author-1", "pytest -q", str(repo)).allowed
     assert not host.check_shell("other", "pytest -q", str(repo)).allowed
     assert not host.check_shell("author-1", "pytest -q --disable-warnings", str(repo)).allowed
-    path = repo / "joint-0.py"
+    path = repo / "tests" / "joint-0.py"
     old = path.read_bytes()
     path.write_bytes(old + b"# drift\n")
     assert not host.check_shell("author-1", "pytest -q", str(repo)).allowed
