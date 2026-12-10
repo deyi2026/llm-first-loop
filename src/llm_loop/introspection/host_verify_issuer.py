@@ -50,6 +50,7 @@ from llm_loop.tools.review_host_admission import (
     _REVIEWER_STATIC_MATERIAL_CAP_CHARS,
     _SPLIT_PLAN_MAX_BATCHES,
     _configured_reviewer_models,
+    _is_test_surface,
 )
 from llm_loop.tools.review_risk import (
     LOCAL_EVIDENCE_PREFIX,
@@ -1060,10 +1061,28 @@ def _batch_plan(
     """
     if not names:
         raise HostVerifyError("lane_diff_empty")
-    sections = _split_frozen_sections(diff, names)
+    sections_all = _split_frozen_sections(diff, names)
+    # Gen498（GOAL-20261210-e45cd68b Fix1）：测试面投影——独审聚焦运行代码逻辑。
+    # 测试面由 R9 全量真实运行 + ci_gate 恒真断言扫描 + full_test test-surface
+    # 诚实性审查兜底（三层，任一失守都 fail）。被投影测试面的每路径 diff blob
+    # sha256 绑定进 plan 身份（test_surface.backlog_sha256）——任何字节变化都会
+    # 改变 plan_id/凭证绑定（fail-closed，与 review_host_admission 的
+    # _committed_backlog 同款语义）。全切强校验（review_batch_section_not_exact）
+    # 保持不变，本函数绝不丢弃 diff 字节。
+    run_names = [n for n in names if not _is_test_surface(n)]
+    test_names = [n for n in names if _is_test_surface(n)]
+    if not run_names:
+        raise HostVerifyError("review_material_run_surface_empty")
+    sections = {n: t for n, t in sections_all.items() if not _is_test_surface(n)}
+    test_backlog_sha256 = hashlib.sha256(
+        "\n".join(
+            f"{n}\0{hashlib.sha256(sections_all[n].encode('utf-8', 'replace')).hexdigest()}"
+            for n in sorted(test_names)
+        ).encode("utf-8")
+    ).hexdigest()
     wrapper = len(_batch_task_text(
         lane_id="lane-00000000", base="0" * 40, head="0" * 40, worktree="/",
-        plan_id="0" * 64, kind="batch", index=0, paths=tuple(names),
+        plan_id="0" * 64, kind="batch", index=0, paths=tuple(run_names),
         paths_sha256="0" * 64, material_sha256="0" * 64, full_diff_sha256="0" * 64,
         material="", total_units=0,
     ))
@@ -1129,21 +1148,21 @@ def _batch_plan(
                 ),
             ))
     if not review_coverage_complete(
-        names, [u.paths for u in units if u.kind == "batch"],
+        run_names, [u.paths for u in units if u.kind == "batch"],
     ):
         raise HostVerifyError("review_batch_coverage_incomplete")
-    contracts_by_path = _contract_rows_by_path(sections, names)
-    contracts = _extract_interface_contracts(sections, names)
+    contracts_by_path = _contract_rows_by_path(sections, run_names)
+    contracts = _extract_interface_contracts(sections, run_names)
     shards, shard_contracts = _shard_global_contracts(
-        contracts_by_path, names, binding, len(units),
+        contracts_by_path, run_names, binding, len(units),
     )
     # 精确性硬校验：分片契约拼接必须逐字等于全量契约，且分片路径无重叠地覆盖全部路径。
     if ("\n".join(shard_contracts) != contracts
-            or not review_coverage_complete(names, list(shards))):
+            or not review_coverage_complete(run_names, list(shards))):
         raise HostVerifyError("review_global_contracts_not_exact")
     brief = _GlobalBrief(
-        paths=tuple(names),
-        paths_sha256=_sha256_text(json.dumps(list(names), ensure_ascii=False)),
+        paths=tuple(run_names),
+        paths_sha256=_sha256_text(json.dumps(list(run_names), ensure_ascii=False)),
         contracts=contracts,
         contracts_sha256=_sha256_text(contracts),
         unit_rounds=rounds,
@@ -1168,6 +1187,10 @@ def _batch_plan(
             ],
         },
         "unit_rounds": rounds,
+        "test_surface": {
+            "projected_files": len(test_names),
+            "backlog_sha256": test_backlog_sha256,
+        },
         "wire": None if wire_budget is None else {
             "live": wire_budget.live_budget_chars,
             "schema": wire_budget.tool_schema_chars,
