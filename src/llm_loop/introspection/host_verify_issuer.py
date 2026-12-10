@@ -3357,8 +3357,13 @@ class HostVerifyAuthority:
             plan_frozen.base, plan_frozen.head, plan_frozen.branch, plan_frozen.worktree,
         ):
             raise HostVerifyError("lane_changed_after_review")
+        # Gen498-F2（GOAL-20261210-e45cd68b）：coverage 基准与 _batch_plan 的测试面
+        # 投影对齐——batch 单元只含运行面（_batch_plan Fix1），全量 names（含测试面）
+        # 作基准必然 coverage_incomplete。测试面由 R9 全量真实运行兜底（R9 材料含
+        # 全量 diff 并绑定整树），本检查语义=独审覆盖运行面。
+        run_names = [n for n in names if not _is_test_surface(n)]
         if not review_coverage_complete(
-            names, [u.paths for u in units if u.kind == "batch"],
+            run_names, [u.paths for u in units if u.kind == "batch"],
         ):
             raise HostVerifyError("review_batch_coverage_incomplete")
         digests: list[str] = []
