@@ -415,8 +415,11 @@ def stage(args: argparse.Namespace) -> dict:
         "started_service": False,
         "ran_precheck": False,
     }
+    # V12-C55 P1 修复：落盘收据不含明文口令——0600 的 evidence/isolation_login.txt 是唯一明文载体；
+    # receipt 内存副本保留口令仅供 _print_plan 输出给操作者（与修复前打印行为一致）。
+    receipt_for_disk = {k: v for k, v in receipt.items() if k != "login_password"}
     (iso / "evidence" / "stage_receipt.json").write_text(
-        json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        json.dumps(receipt_for_disk, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
     return receipt
 
