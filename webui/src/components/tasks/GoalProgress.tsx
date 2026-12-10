@@ -38,7 +38,7 @@ export function GoalProgress({openSession, knownSessionIds, canAssist, onAssist,
   // V12-D2-30①：跳转聚焦后的对齐会话——首次无条件滚动；其后只在上方内容异步增长（DOM 变更）
   // 且用户尚未滚动时重新对齐，受时间窗与次数上界约束；不轮询、不无限 setTimeout、不抢用户滚动焦点。
   const focusAlign = useRef<{pending:boolean;startedAt:number;realigns:number;userScrolled:boolean;stop:(()=>void)|null}>({pending:false,startedAt:0,realigns:0,userScrolled:false,stop:null});
-  useGoalFocus((goalId)=>{
+  useGoalFocus("goal-progress", (goalId)=>{
     setDetail(null);setSelected(goalId);
     focusAlign.current.stop?.();
     focusAlign.current={pending:true,startedAt:Date.now(),realigns:0,userScrolled:false,stop:null};

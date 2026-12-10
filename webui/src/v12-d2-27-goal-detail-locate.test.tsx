@@ -168,3 +168,65 @@ describe("V12-D2-30①：上方异步内容增长后的重新对齐（有界、�
     expect(scrollCalls.length).toBeLessThanOrEqual(6);
   });
 });
+
+// V12-C55 P1 修复回归：消费者身份持久消费 seq（每个请求对每个消费方只消费一次）。
+// P1 场景：跳转请求消费后视图切走（组件卸载、store 不复位），用户手动切回任务中心时
+// remount 组件重放旧请求 → 强制切子视图/滚动对齐（重复消费）。
+// 修复不引入时间窗：身份消费记录跨 remount 存活，快速/慢速 remount 行为一致。
+describe("V12-C55 P1：身份持久消费——remount 不重放、慢挂载不丢请求、连续 jump 不吞请求", () => {
+  const props = {
+    openSession: () => {},
+    knownSessionIds: new Set(["s1"]),
+    canAssist: () => false,
+    onAssist: () => {},
+  };
+  const fetchGoals = () =>
+    installFetch((url) => {
+      if (url.includes("/api/v1/task-center/goals?")) {
+        return jsonResponse(goalPage([{ goal_id: "GOAL-IN", objective: "页内目标", status: "active", owner_session_id: "s1" }]));
+      }
+      if (url.endsWith("/api/v1/task-center/goals/GOAL-FAR")) return jsonResponse(goalDetail("GOAL-FAR"));
+      return jsonResponse({}, 404);
+    });
+
+  it("消费→卸载→立即 remount（快速，无时间前跳）：已消费请求不重放", async () => {
+    fetchGoals();
+    const first = render(<GoalProgress {...props} />);
+    await screen.findByTestId("goal-row");
+    act(() => goalFocusStore.request("GOAL-FAR"));
+    await screen.findByTestId("goal-detail-by-id"); // 首次消费 ✓（滚动已计入基线）
+    const scrollBefore = scrollCalls.length;
+    expect(scrollBefore).toBeGreaterThanOrEqual(1);
+    first.unmount(); // 卸载且不 reset：store 残留 goalId=GOAL-FAR, seq=N
+    render(<GoalProgress {...props} />); // 立即 remount：身份已记录 seq=N → 不重放
+    await screen.findByTestId("goal-row");
+    expect(screen.queryByTestId("goal-detail-by-id")).toBeNull();
+    expect(scrollCalls.length).toBe(scrollBefore); // 不再触发新的滚动对齐
+  });
+
+  it("请求先于挂载到达（延迟首次挂载/卸载期间新请求）：挂载后照常补消费，不丢真实请求", async () => {
+    fetchGoals();
+    act(() => goalFocusStore.request("GOAL-FAR")); // 无组件挂载时请求到达
+    render(<GoalProgress {...props} />);
+    await screen.findByTestId("goal-detail-by-id"); // 补消费 ✓
+    const rows = screen.getAllByTestId("goal-row");
+    expect(rows[rows.length - 1]).toHaveTextContent("GOAL-FAR");
+  });
+
+  it("连续同 goal 显式 jump：第二次请求被消费（消费记录推进），remount 不重放任何旧请求", async () => {
+    fetchGoals();
+    const first = render(<GoalProgress {...props} />);
+    await screen.findByTestId("goal-row");
+    act(() => goalFocusStore.request("GOAL-FAR"));
+    await screen.findByTestId("goal-detail-by-id");
+    const scrollAfterFirst = scrollCalls.length;
+    act(() => goalFocusStore.request("GOAL-FAR")); // 同 goal 显式再跳：消费记录推进到 seq2
+    await waitFor(() => expect(scrollCalls.length).toBeGreaterThan(scrollAfterFirst)); // 第二次消费触发新的滚动对齐（直接证据）
+    const scrollAfterSecond = scrollCalls.length;
+    first.unmount();
+    render(<GoalProgress {...props} />);
+    await screen.findByTestId("goal-row");
+    expect(screen.queryByTestId("goal-detail-by-id")).toBeNull();
+    expect(scrollCalls.length).toBe(scrollAfterSecond); // remount 不重放任何旧请求
+  });
+});
