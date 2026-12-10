@@ -40,6 +40,7 @@ def review_material_budget(
 
 def plan_review_batches(
     sections: Sequence[tuple[str, int]], *, ceiling_chars: int, max_batches: int,
+    solo_max_chars: int = 0,
 ) -> tuple[ReviewBatch, ...]:
     """Pack all frozen sections by path, preserving each path as one unit.
 
@@ -48,10 +49,16 @@ def plan_review_batches(
     before packing, so no path is accidentally assigned to two reviewers.
     The Host supplies validated repo-relative paths from its snapshot parser.
     Sorted paths keep neighboring modules together and the plan deterministic.
-    Oversized paths need a real, separately validated hunk-level protocol;
-    they are never truncated or silently omitted here.
+    Oversized paths (size > ceiling_chars) become a solo batch when
+    ``solo_max_chars`` is set and the section fits within it (Gen501-F4,
+    Owner-approved "单独组": one full file diff per Reviewer, never truncated);
+    larger sections still need a real, separately validated hunk-level protocol
+    and are never truncated or silently omitted here. Default ``solo_max_chars=0``
+    keeps the legacy raise for callers that have not opted in.
     """
     if ceiling_chars <= 0 or max_batches <= 0:
+        raise ValueError("invalid_review_batch_limits")
+    if solo_max_chars < 0:
         raise ValueError("invalid_review_batch_limits")
     sizes: dict[str, int] = {}
     for path, size in sections:
@@ -65,7 +72,15 @@ def plan_review_batches(
     used = 0
     for path, size in sorted(sizes.items()):
         if size > ceiling_chars:
-            raise ValueError(f"review_batch_path_oversized:{path}")
+            # Gen501-F4（Owner 授权 18:49「超大文件采用合法完整分片或单独组」）：
+            # 单文件段 ≤ solo_max_chars（360K 流式边界）→ 独立成片，材料完整
+            # 不截断、单独下发给一个 Reviewer（194KB 级 host_verify_issuer.py
+            # 累计 diff 即此场景）；> solo_max_chars 仍 fail-closed（hunk 级
+            # 完整分片属后续支持），绝不静默截断。
+            if not (solo_max_chars and size <= solo_max_chars):
+                raise ValueError(f"review_batch_path_oversized:{path}")
+            batches.append(ReviewBatch((path,), size))
+            continue
         if paths and used + size > ceiling_chars:
             batches.append(ReviewBatch(tuple(paths), used))
             paths, used = [], 0

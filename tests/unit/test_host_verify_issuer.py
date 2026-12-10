@@ -3457,21 +3457,32 @@ def test_full_test_joint_doc_surface_oversized_projected(monkeypatch, tmp_path):
     flat = [p for item in plan for p in item["paths"]]
     assert flat and all(p.startswith("src/") for p in flat)
     assert all(item["est_chars"] <= 500 for item in plan)
-    # 反例 1（Owner 禁令）：docs/ 下的 .py 大文件 → 不投影 → oversized fail-closed
+    # Gen501-F4 语义：≤360K 流式边界的单文件段（无论 docs/ 还是 src/）→ solo
+    # batch 进入审查面（被一个 Reviewer 完整审查，绝不因目录/尺寸跳过）；
+    # doc_projected 清单只含纯 .md 文档。
+    # 反例 1（Owner 禁令）：docs/ 下的 .py 大文件 → 不投影（白名单排除）→
+    # solo 成片被完整审查（在 plan 中可见，不是跳过）
     repo2 = tmp_path / "repo_docs_py"
     base2 = _make_repo(repo2, "stage_isolation.py")
-    with pytest.raises(ValueError, match="review_batch_path_oversized"):
-        rha._full_test_joint_snapshot(str(repo2), base2, "HEAD", (), None)
-    # 反例 1b（P1 修复 subagent_5d25fb79f737）：黑名单外的可执行/结构化后缀
-    # （.ipynb）同样不投影——白名单 fails closed，未知后缀永远留在审查面
+    meta2 = rha._full_test_joint_snapshot(str(repo2), base2, "HEAD", (), None)
+    assert meta2[3]["full_test_joint_doc_projected"] == []
+    flat2 = [p for item in meta2[3]["full_test_joint_plan"] for p in item["paths"]]
+    assert "docs/governance/submissions/stage_isolation.py" in flat2
+    # 反例 1b（P1 修复 subagent_5d25fb79f737）：.ipynb 同样不投影 → solo 成片被审
     repo2b = tmp_path / "repo_docs_ipynb"
     base2b = _make_repo(repo2b, "notebook.ipynb")
-    with pytest.raises(ValueError, match="review_batch_path_oversized"):
-        rha._full_test_joint_snapshot(str(repo2b), base2b, "HEAD", (), None)
-    # 反例 2：同尺寸段在 src/（非 docs）→ 仍 oversized fail-closed
+    meta2b = rha._full_test_joint_snapshot(str(repo2b), base2b, "HEAD", (), None)
+    assert meta2b[3]["full_test_joint_doc_projected"] == []
+    flat2b = [p for item in meta2b[3]["full_test_joint_plan"] for p in item["paths"]]
+    assert "docs/governance/submissions/notebook.ipynb" in flat2b
+    # 反例 2（solo 上界）：单文件段 >360K 流式边界 → oversized fail-closed。
+    # 单次 delta 只含 huge.py（62000 行 ×6B = 372K chars：>360K solo 上界）。
+    # 放宽 per-path 获取帽到 500K，隔离「solo 上界判定」与「git 获取帽」两个
+    # 独立约束（真实 400K 帽在 material 获取层独立生效，属另一层 fail-closed）。
     repo3 = tmp_path / "repo_src_big"
     base3 = _make_repo(repo3, None)
-    (repo3 / "src" / "big.py").write_text("v = 3\n" * 4000)
+    (repo3 / "src" / "huge.py").write_text("w = 1\n" * 62000)
+    monkeypatch.setattr(rha, "_GIT_OUTPUT_MAX_BYTES", 500_000)
     subprocess.run(["git", "-C", str(repo3), "add", "."], check=True)
     subprocess.run(["git", "-C", str(repo3), "commit", "-qm", "delta2"], check=True)
     with pytest.raises(ValueError, match="review_batch_path_oversized"):
@@ -3507,3 +3518,27 @@ def test_planning_cap_is_explicit_not_unbounded(monkeypatch, tmp_path):
             require_material=rha._FULL_TEST_NO_DELTA,
             committed_projection="full", allow_over_cap_for_planning=True,
         )
+
+
+def test_plan_review_batches_solo_batch_and_stream_boundary():
+    """Gen501-F4：单文件段 >ceiling 但 ≤solo_max_chars（360K 流式边界）→
+    solo batch（材料完整不截断、覆盖完整）；>solo_max_chars 仍 oversized
+    fail-closed；默认 solo_max_chars=0 保持既有 raise（未选入的调用方零变化）。"""
+    from llm_loop.tools.review_batch_plan import plan_review_batches
+
+    sections = [("src/big.py", 200_000), ("src/a.py", 100), ("src/b.py", 100)]
+    batches = plan_review_batches(
+        sections, ceiling_chars=144_000, max_batches=128, solo_max_chars=360_000)
+    solo = [b for b in batches if b.paths == ("src/big.py",)]
+    assert len(solo) == 1 and solo[0].material_chars == 200_000
+    covered = [p for b in batches for p in b.paths]
+    assert sorted(covered) == ["src/a.py", "src/b.py", "src/big.py"]
+    # 边界反例：> solo_max_chars → 仍 fail-closed
+    with pytest.raises(ValueError, match="review_batch_path_oversized"):
+        plan_review_batches(
+            [("src/huge.py", 400_000)], ceiling_chars=144_000,
+            max_batches=128, solo_max_chars=360_000)
+    # 默认 0：未选入的调用方保持既有 raise（行为零变化）
+    with pytest.raises(ValueError, match="review_batch_path_oversized"):
+        plan_review_batches(
+            [("src/big.py", 200_000)], ceiling_chars=144_000, max_batches=128)
