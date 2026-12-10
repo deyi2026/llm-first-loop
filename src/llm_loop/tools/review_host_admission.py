@@ -1804,6 +1804,25 @@ _TEST_SURFACE_SUFFIXES = (".py", ".sh", ".toml", ".cfg", ".ini", ".yml", ".yaml"
 # Gen499-F3：joint 计划的「文档面」客观判定前缀。文档面 + 物理超 half-ceiling
 # 的段投影（digest 绑定+披露）；代码/测试面超尺寸段一律保持 fail-closed。
 _DOC_SURFACE_PREFIXES = ("docs/",)
+# Gen499-F3b（Owner 裁决 18:06）：可执行/结构化文件即使位于 docs/ 也绝不投影
+# ——必须进入审查面（禁止把可执行 .py 因目录位置视作纯文档跳过安全审查）。
+_DOC_SURFACE_EXECUTABLE_SUFFIXES = (
+    ".py", ".sh", ".js", ".ts", ".tsx", ".jsx", ".mjs", ".cjs",
+    ".toml", ".cfg", ".ini", ".yml", ".yaml", ".json", ".sql",
+)
+
+
+def _is_doc_surface(name: str) -> bool:
+    """Gen499-F3b：纯文档面判定 = docs/ 前缀 且 非可执行/结构化后缀。
+
+    只有纯文档（.md/.rst/.txt）在物理超 half-ceiling 时才进入投影；任何
+    可执行或结构化文件（含 docs/ 目录下的 .py）永远留在审查面内。
+    """
+    return name.startswith(_DOC_SURFACE_PREFIXES) and not name.endswith(
+        _DOC_SURFACE_EXECUTABLE_SUFFIXES
+    )
+
+
 _COMMITTED_BACKLOG_MAX_ENTRIES = 400
 # The test surface is kept verbatim only up to this byte budget (smallest-first,
 # so one huge regenerated fixture cannot crowd out the rest). The remainder is
@@ -1823,7 +1842,12 @@ _FULL_TEST_AUTO_PROJECT_CHARS = 330_000
 # "narrow it with scope=patch paths=[...]"，操作者只能手工拆 5 批（约 1.5 小时）。
 # 计划按冻结段落的实际字符数做有序装箱，只让回执可执行：仍然拒绝，不新增放行面。
 _SPLIT_PLAN_TARGET_CHARS = 320_000  # 3600s 硬上限 @100 chars/s 之下的安全水位
-_SPLIT_PLAN_MAX_BATCHES = 12
+# Gen499-F3b（Owner 裁决 2026-12-10 18:06「正式扩大容量边界」）：12 → 128。
+# 分组数由总材料与容量动态规划（装箱自然产生 N 组），128 只是防失控上界；
+# 有限并发（_BATCH_MAX_CONCURRENCY=4）与完整覆盖不变，失败自动接续不变。
+# 依据：16MiB 计划帽 ÷ 72K half-ceiling ≈ 234 组的物理上界，128 保留余量且
+# 使单候选审查单元规模可控；超 128 组的候选仍 fail-closed（不静默截断）。
+_SPLIT_PLAN_MAX_BATCHES = 128
 _SPLIT_PLAN_PATHS_PER_BATCH = 8
 # EVO-20261115-34ae7c99(A)：分批资格判定的 wrapper 安全余量。start() 用
 # 「窄任务实测 wrapper」推算全量任务长度；批/全量回执的 scope 块文字略有
@@ -1851,8 +1875,14 @@ def _section_path(label: object) -> str:
 
 # Initial conservative single-stream budget, not the outer review deadline.
 # The client default is 120s * 5; measured model-specific tuning is separate.
+# Gen499-F3b（Owner 裁决 2026-12-10 18:06）：单批正文预算 36K → 144K（72K-144K
+# 起步档的上限）。依据（可证）：144K chars ≈ 36-48K tokens，加上任务头/schema/
+# 累计回执/输出保留后仍远小于 glm-5.3-flash / deepseek-v4-flash 的 128K-token
+# 有效上下文；3600s×100cps=360K 流式边界约束的是**总吞吐**而非单轮正文，
+# 144K 正文在单轮内可诚实审完。半预算 = 72K，超大治理文档（31KB 级）不再
+# oversized；单文件 >144K 仍 fail-closed（合法完整分片属后续 hunk 级支持）。
 _STREAM_REVIEW_TASK_CHARS = 42_000
-_STREAM_REVIEW_BODY_CHARS = 36_000  # reserve 6K for actual task/header overhead
+_STREAM_REVIEW_BODY_CHARS = 144_000  # reserve 6K for actual task/header overhead
 
 
 def _stream_push_plan(sections: Sequence[tuple[str, int]]) -> list[dict[str, Any]]:
@@ -2128,7 +2158,7 @@ def _full_test_joint_snapshot(
     workdir: str, base: str, ref: str, paths: Sequence[str],
     tier_counts: tuple[int, int] | None,
 ) -> tuple[str, str, list[tuple[str, int]], dict[str, Any]]:
-    from llm_loop.tools.review_batch_plan import plan_full_test_pairs
+    from llm_loop.tools.review_batch_plan import plan_review_batches
 
     kwargs = {"push_base": base or None, "first_push_ref": ref,
               "require_material": _FULL_TEST_NO_DELTA, "committed_projection": "full",
@@ -2139,16 +2169,18 @@ def _full_test_joint_snapshot(
     if len(full_text) <= _STREAM_REVIEW_TASK_CHARS:
         raise ValueError("full_test_joint_not_required: use scope=tree")
     # Gen499-F3（Owner 授权的 joint 规划最小修复）：物理超过 half-ceiling 的
-    # 「文档面」段投影（双客观条件：docs/ 前缀 + 段字节 > _STREAM_REVIEW_BODY_CHARS//2）。
-    # 语义：R9 审测试诚实性与运行面，治理文档本不在其审查语义内；被投影段的
-    # per-path diff blob sha256 经 _committed_backlog 绑定（字节变化→full_sha 变→
-    # 凭证失效），计划回执披露清单与摘要。剩余段的 pair 覆盖语义保持不变；
-    # 非 docs 的 oversized 段仍 fail-closed（review_batch_path_oversized 不变），
-    # 绝不把「拒绝」变成「通过」。
+    # 「纯文档面」段投影（三重客观条件：docs/ 前缀 + 非 F3b 可执行后缀 +
+    # 段字节 > _STREAM_REVIEW_BODY_CHARS//2）。
+    # 语义：R9 审测试诚实性与运行面，纯治理文档（.md/.rst/.txt）本不在其审查
+    # 语义内；被投影段的 per-path diff blob sha256 经 _committed_backlog 绑定
+    # （字节变化→full_sha 变→凭证失效），计划回执披露清单与摘要。
+    # Gen499-F3b（Owner 裁决 18:06）：**可执行文件（.py/.sh/.js/.ts/.json 等）
+    # 即使位于 docs/ 也绝不投影**——必须进入审查面；非 docs 超尺寸段仍
+    # fail-closed（review_batch_path_oversized 不变），绝不把「拒绝」变成「通过」。
     half_ceiling = _STREAM_REVIEW_BODY_CHARS // 2
     projected_docs = [
         _section_path(label) for label, size in sections
-        if size > half_ceiling and _section_path(label).startswith(_DOC_SURFACE_PREFIXES)
+        if size > half_ceiling and _is_doc_surface(_section_path(label))
     ]
     doc_backlog_sha256 = ""
     if projected_docs:
@@ -2162,10 +2194,20 @@ def _full_test_joint_snapshot(
                     if _section_path(s[0]) not in projected_set]
         if not sections:
             raise ValueError("full_test_joint_all_docs_projected")
-    pairs = plan_full_test_pairs([(_section_path(label), size) for label, size in sections],
-                                 ceiling_chars=_STREAM_REVIEW_BODY_CHARS)
-    plan = [{"batch": i, "paths": list(pair.paths), "est_chars": pair.material_chars}
-            for i, pair in enumerate(pairs, 1)]
+    # Gen499-F3b（Owner 裁决 18:06）：joint 分片器从 pair 全组合改为 **batch 级**
+    # 有序装箱。根因：全组合 pairs=C(组数,2) 随组数平方爆炸（3.08MB ÷ 72K half
+    # = 43 组 → 903 片），物理不可执行且不解决覆盖。R9 joint 的语义是「每片
+    # 材料的诚实性审查 + 全部 diff 完整覆盖」——batch 级分片每片 ≤
+    # _STREAM_REVIEW_BODY_CHARS、覆盖=全部 diff 且不丢字节，跨文件测试依赖由
+    # R9 的全量真实运行暴露（这正是 R9 与独审 pair 语义的分工）。仍保持：
+    # 有限并发、完整覆盖、失败自动接续、单元身份逐字绑定。
+    shards = plan_review_batches(
+        [(_section_path(label), size) for label, size in sections],
+        ceiling_chars=_STREAM_REVIEW_BODY_CHARS,
+        max_batches=_SPLIT_PLAN_MAX_BATCHES,
+    )
+    plan = [{"batch": i, "paths": list(shard.paths), "est_chars": shard.material_chars}
+            for i, shard in enumerate(shards, 1)]
     plan_id = _digest(_canonical({"full_sha": full_sha, "plan": plan,
                                   "doc_backlog_sha256": doc_backlog_sha256}))
     if not paths:
@@ -2173,11 +2215,11 @@ def _full_test_joint_snapshot(
                                                 "full_test_joint_id": plan_id,
                                                 "full_test_joint_doc_projected": projected_docs,
                                                 "full_test_joint_doc_backlog_sha256": doc_backlog_sha256}
-    index = next((i for i, pair in enumerate(pairs) if tuple(sorted(paths)) == pair.paths), -1)
+    index = next((i for i, shard in enumerate(shards) if tuple(sorted(paths)) == shard.paths), -1)
     if index < 0:
         raise ValueError("full_test_joint_pair_not_in_plan")
     header = (("full_test_joint", "1"), ("full_test_joint_id", plan_id),
-              ("full_test_joint_pair", f"{index + 1}/{len(pairs)}"),
+              ("full_test_joint_pair", f"{index + 1}/{len(shards)}"),
               ("full_test_joint_full_sha", full_sha))
     # Gen498-F1 修订（Owner 现场核实）：下发切片【不带】allow_over_cap_for_planning——
     # 片材料 = 片内 committed delta + working/untracked（full_test 语义绑定树状态），
@@ -2190,7 +2232,7 @@ def _full_test_joint_snapshot(
         require_material=_FULL_TEST_NO_DELTA, committed_projection="full",
     )
     return sha, text, sliced, {"full_test_batch": {"plan_id": plan_id, "index": index,
-                    "total": len(pairs), "paths": tuple(sorted(paths))}}
+                    "total": len(shards), "paths": tuple(sorted(paths))}}
 
 
 def _source_snapshot(
@@ -2523,13 +2565,20 @@ def _source_snapshot_sections(
     # Gen498（GOAL-20261210-e45cd68b）：allow_over_cap_for_planning=True 仅限联合
     # 分批「计划」阶段——只计算 identity/sizes/分片，材料不下发 Reviewer；每个
     # 分片下发时仍 ≤ceiling 且受本帽保护。投影绝不把「拒绝」变成「通过」。
-    if total > _REVIEWER_STATIC_MATERIAL_CAP_BYTES and not allow_over_cap_for_planning:
+    # Gen499-F3b（Owner 裁决 18:06）：计划阶段帽从「无限制」收敛为显式 16MiB
+    # （_PLANNING_MATERIAL_CAP）——可规划 ≠ 无界；下发阶段维持 2.5M 帽不变。
+    effective_cap = (
+        _PLANNING_MATERIAL_CAP_BYTES
+        if allow_over_cap_for_planning
+        else _REVIEWER_STATIC_MATERIAL_CAP_BYTES
+    )
+    if total > effective_cap:
         # EVO-20261021-ea18d5ce: refuse WITH attribution so the caller can
         # act (split/stash/commit) without a manual numstat/ls -la hunt.
         top = sorted(sections, key=lambda kv: kv[1], reverse=True)[:3]
         raise ValueError(
             "review_artifact_exceeds_cap"
-            f": material={total}B cap={_REVIEWER_STATIC_MATERIAL_CAP_BYTES}B"
+            f": material={total}B cap={effective_cap}B"
             " largest=[" + "; ".join(f"{label}={size}B" for label, size in top) + "]"
             + (f" excluded_untracked={excluded_untracked}" if excluded_untracked else "")
         )
@@ -3057,6 +3106,16 @@ def _page_visible_text(raw: dict[str, Any]) -> str:
 _REVIEWER_STATIC_MATERIAL_CAP_CHARS = 2_500_000  # keep in sync with review_artifact_exceeds_cap
 # Backwards-compatible alias: the value is a CHAR ceiling, not a byte ceiling.
 _REVIEWER_STATIC_MATERIAL_CAP_BYTES = _REVIEWER_STATIC_MATERIAL_CAP_CHARS
+# Gen499-F3b（Owner 裁决 2026-12-10 18:06「正式扩大容量边界」）：计划/冻结阶段
+# 材料帽与「单次下发 Reviewer」帽分离。计划阶段只计算 identity/sizes/分片、
+# 不下发任何正文给 Reviewer，因此允许规划 16MiB 级候选（Owner 指定；当前
+# V12 C20 实际 3.08MB，6/12MB 合成候选须可规划）。单次下发预算仍由
+# _REVIEWER_STATIC_MATERIAL_CAP（2.5M）与分片正文预算（_STREAM_REVIEW_BODY_CHARS）
+# 双重约束——**模型物理窗口不放宽**（allowed_input_tokens 800K 不变）。
+# 16MiB = 16 * 1024 * 1024；内存实测依据：identity/sizes/装箱均为单遍线性扫描，
+# 16MiB 文本在 Python 进程峰值 <200MB，安全。超 16MiB 的候选仍 fail-closed。
+_PLANNING_MATERIAL_CAP_CHARS = 16 * 1024 * 1024
+_PLANNING_MATERIAL_CAP_BYTES = _PLANNING_MATERIAL_CAP_CHARS
 # EVO-20261023-fc5c34b9: the headroom reserves room for the task-contract
 # framing and the JSON wire envelope, NOT a safety margin on the model
 # window — the model window itself is enforced by allowed_input_tokens

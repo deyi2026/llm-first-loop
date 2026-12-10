@@ -3412,12 +3412,13 @@ def test_verify_coverage_baseline_is_run_surface():
 
 
 def test_full_test_joint_doc_surface_oversized_projected(monkeypatch, tmp_path):
-    """Gen499-F3：joint 计划的文档面投影（双客观条件：docs/ 前缀+段>half-ceiling）。
-    超大治理文档段投影进 digest 绑定+披露，剩余代码段正常 pair 装箱；
-    非 docs 超尺寸段保持 fail-closed（review_batch_path_oversized 不变）。"""
+    """Gen499-F3/F3b：joint 计划的纯文档面投影（三重客观条件：docs/ 前缀+
+    非可执行后缀+段>half-ceiling）。超大 .md 治理文档投影进 digest 绑定+披露，
+    剩余代码段按 batch 级分片（每片 ≤BODY）；docs/ 下的 .py 大文件按 Owner
+    禁令绝不投影（oversized fail-closed）；src/ 同尺寸段同样 fail-closed。"""
     from llm_loop.tools import review_host_admission as rha
 
-    def _make_repo(root: Path, docs_big: bool) -> str:
+    def _make_repo(root: Path, docs_name: str | None) -> str:
         root.mkdir(parents=True, exist_ok=True)
         subprocess.run(["git", "init", "-q", str(root)], check=True)
         subprocess.run(["git", "-C", str(root), "config", "user.email", "t@t"], check=True)
@@ -3430,10 +3431,10 @@ def test_full_test_joint_doc_surface_oversized_projected(monkeypatch, tmp_path):
         subprocess.run(["git", "-C", str(root), "commit", "-qm", "base"], check=True)
         for name in ("a", "b", "c", "d", "e", "f"):
             (root / "src" / f"{name}.py").write_text("v = 2\n" * 3)
-        if docs_big:
+        if docs_name:
             big = root / "docs" / "governance" / "submissions"
             big.mkdir(parents=True, exist_ok=True)
-            (big / "stage_isolation.py").write_text("# 治理文档\n" + "x = 1\n" * 4000)
+            (big / docs_name).write_text("# 治理文档\n" + "x = 1\n" * 4000)
         subprocess.run(["git", "-C", str(root), "add", "."], check=True)
         subprocess.run(["git", "-C", str(root), "commit", "-qm", "delta"], check=True)
         return subprocess.run(
@@ -3443,22 +3444,60 @@ def test_full_test_joint_doc_surface_oversized_projected(monkeypatch, tmp_path):
 
     monkeypatch.setattr(rha, "_STREAM_REVIEW_TASK_CHARS", 1024)
     monkeypatch.setattr(rha, "_STREAM_REVIEW_BODY_CHARS", 500)
-    # 正例：docs 大段（~41KB）投影；6 个小代码段（各 ~230B ≤ half 250B）装箱成
-    # 3 组（2 段/组）→ 组数 ≥3 → pairs 生成 + 披露摘要
+    # 正例：纯文档 .md 大段（~41KB）投影；6 个小代码段（各 ~230B ≤ half 250B）
+    # batch 级装箱（每片 ≤BODY=500）→ 完整覆盖 + 披露摘要
     repo = tmp_path / "repo_docs"
-    base = _make_repo(repo, docs_big=True)
+    base = _make_repo(repo, "stage_isolation.md")
     meta = rha._full_test_joint_snapshot(str(repo), base, "HEAD", (), None)
     plan_meta = meta[3]
     assert plan_meta["full_test_joint_doc_projected"] == [
-        "docs/governance/submissions/stage_isolation.py"]
+        "docs/governance/submissions/stage_isolation.md"]
     assert plan_meta["full_test_joint_doc_backlog_sha256"]
-    flat = [p for item in plan_meta["full_test_joint_plan"] for p in item["paths"]]
+    plan = plan_meta["full_test_joint_plan"]
+    flat = [p for item in plan for p in item["paths"]]
     assert flat and all(p.startswith("src/") for p in flat)
-    # 反例：同尺寸段在 src/（非 docs）→ 仍 oversized fail-closed
-    repo2 = tmp_path / "repo_src_big"
-    base2 = _make_repo(repo2, docs_big=False)
-    (repo2 / "src" / "big.py").write_text("v = 3\n" * 4000)
-    subprocess.run(["git", "-C", str(repo2), "add", "."], check=True)
-    subprocess.run(["git", "-C", str(repo2), "commit", "-qm", "delta2"], check=True)
+    assert all(item["est_chars"] <= 500 for item in plan)
+    # 反例 1（Owner 禁令）：docs/ 下的 .py 大文件 → 不投影 → oversized fail-closed
+    repo2 = tmp_path / "repo_docs_py"
+    _make_repo(repo2, "stage_isolation.py")
     with pytest.raises(ValueError, match="review_batch_path_oversized"):
-        rha._full_test_joint_snapshot(str(repo2), base2, "HEAD", (), None)
+        rha._full_test_joint_snapshot(str(repo2), base, "HEAD", (), None)
+    # 反例 2：同尺寸段在 src/（非 docs）→ 仍 oversized fail-closed
+    repo3 = tmp_path / "repo_src_big"
+    _make_repo(repo3, None)
+    (repo3 / "src" / "big.py").write_text("v = 3\n" * 4000)
+    subprocess.run(["git", "-C", str(repo3), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo3), "commit", "-qm", "delta2"], check=True)
+    with pytest.raises(ValueError, match="review_batch_path_oversized"):
+        rha._full_test_joint_snapshot(str(repo3), base, "HEAD", (), None)
+
+
+def test_planning_cap_is_explicit_not_unbounded(monkeypatch, tmp_path):
+    """Gen499-F3b：计划阶段帽收敛为显式 _PLANNING_MATERIAL_CAP（16MiB），
+    可规划 ≠ 无界——超 planning 帽的候选仍 fail-closed；下发帽（2.5M）独立。"""
+    from llm_loop.tools import review_host_admission as rha
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@t"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "t"], check=True)
+    big = repo / "src"
+    big.mkdir()
+    (big / "big.py").write_text("x = 1\n" * 2000)
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "base"], check=True)
+    (big / "big.py").write_text("x = 2\n" * 2000)
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "delta"], check=True)
+    base = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD~1"],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    monkeypatch.setattr(rha, "_PLANNING_MATERIAL_CAP_BYTES", 512)
+    with pytest.raises(ValueError, match="review_artifact_exceeds_cap"):
+        rha._source_snapshot_sections(
+            str(repo), push_base=base, push_head="HEAD",
+            require_material=rha._FULL_TEST_NO_DELTA,
+            committed_projection="full", allow_over_cap_for_planning=True,
+        )
