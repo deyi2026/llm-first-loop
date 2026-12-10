@@ -1885,6 +1885,10 @@ def _section_path(label: object) -> str:
 # oversized；单文件 >144K 仍 fail-closed（合法完整分片属后续 hunk 级支持）。
 _STREAM_REVIEW_TASK_CHARS = 42_000
 _STREAM_REVIEW_BODY_CHARS = 144_000  # reserve 6K for actual task/header overhead
+# Gen501-F4（Owner 授权 18:49「超大文件采用合法完整分片或单独组」）：单文件段
+# 独立成片（solo batch）的上限 = 当前 360K 流式边界（3600s × 100 chars/s）。
+# 超过它的单文件仍 fail-closed（hunk 级完整分片属后续支持，绝不静默截断）。
+_REVIEW_SOLO_BATCH_MAX_CHARS = 360_000
 
 
 def _stream_push_plan(sections: Sequence[tuple[str, int]]) -> list[dict[str, Any]]:
@@ -2203,10 +2207,13 @@ def _full_test_joint_snapshot(
     # _STREAM_REVIEW_BODY_CHARS、覆盖=全部 diff 且不丢字节，跨文件测试依赖由
     # R9 的全量真实运行暴露（这正是 R9 与独审 pair 语义的分工）。仍保持：
     # 有限并发、完整覆盖、失败自动接续、单元身份逐字绑定。
+    # Gen501-F4（Owner 授权 18:49）：单文件段 >144K 但 ≤360K 流式边界 → solo
+    # batch（完整文件 diff 单独成片，不截断）；>360K 仍 fail-closed。
     shards = plan_review_batches(
         [(_section_path(label), size) for label, size in sections],
         ceiling_chars=_STREAM_REVIEW_BODY_CHARS,
         max_batches=_SPLIT_PLAN_MAX_BATCHES,
+        solo_max_chars=_REVIEW_SOLO_BATCH_MAX_CHARS,
     )
     plan = [{"batch": i, "paths": list(shard.paths), "est_chars": shard.material_chars}
             for i, shard in enumerate(shards, 1)]
