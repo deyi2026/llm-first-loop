@@ -3362,6 +3362,11 @@ class HostVerifyAuthority:
         # 作基准必然 coverage_incomplete。测试面由 R9 全量真实运行兜底（R9 材料含
         # 全量 diff 并绑定整树），本检查语义=独审覆盖运行面。
         run_names = [n for n in names if not _is_test_surface(n)]
+        # 不变量运行时强制（独审 P0 回应）：batch 单元携带测试面路径即 fail-closed
+        # ——「batch 只含运行面」由 _batch_plan 构造保证并由回归测试机械证明，
+        # 此处运行时再次强制，杜绝任何未来构造路径静默弱化覆盖门。
+        if any(_is_test_surface(p) for u in units if u.kind == "batch" for p in u.paths):
+            raise HostVerifyError("review_batch_unit_contains_test_surface")
         if not review_coverage_complete(
             run_names, [u.paths for u in units if u.kind == "batch"],
         ):
