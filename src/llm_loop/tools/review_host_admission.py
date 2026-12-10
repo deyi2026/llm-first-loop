@@ -2149,8 +2149,15 @@ def _full_test_joint_snapshot(
     header = (("full_test_joint", "1"), ("full_test_joint_id", plan_id),
               ("full_test_joint_pair", f"{index + 1}/{len(pairs)}"),
               ("full_test_joint_full_sha", full_sha))
+    # Gen498-F1 修订（Owner 现场核实）：下发切片【不带】allow_over_cap_for_planning——
+    # 片材料 = 片内 committed delta + working/untracked（full_test 语义绑定树状态），
+    # plan 只按 committed 装箱，working 大文件可使片材料超 ceiling 直至静态帽；
+    # 该情形必须 fail-closed（原版语义：要求提交或清理），绝不随计划豁免放行。
     sha, text, sliced, _, _ = _source_snapshot_sections(
-        workdir, scope_paths=paths, tier_counts=tier_counts, extra_scope_header=header, **kwargs,
+        workdir, scope_paths=paths, tier_counts=tier_counts,
+        extra_scope_header=header,
+        push_base=base or None, first_push_ref=ref,
+        require_material=_FULL_TEST_NO_DELTA, committed_projection="full",
     )
     return sha, text, sliced, {"full_test_batch": {"plan_id": plan_id, "index": index,
                     "total": len(pairs), "paths": tuple(sorted(paths))}}

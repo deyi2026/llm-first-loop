@@ -3353,3 +3353,42 @@ def test_source_snapshot_planning_allows_over_cap_default_refuses(
         allow_over_cap_for_planning=True,
     )
     assert sha and material and sections
+
+
+def test_full_test_joint_slice_over_cap_refused(monkeypatch, tmp_path):
+    """Gen498-F1 修订反例（Owner 现场核实）：联合分片的「下发切片」不受计划
+    豁免保护（豁免不得经 kwargs 连带泄露到切片）。joint 路径未传 push_head，
+    片材料=片内 committed delta（≤ceiling）；用小帽（512B）+ 大于帽的片 delta
+    构造超帽场景：修复后切片 fail-closed 拒绝；修复前豁免连带放行（缺陷已修）。"""
+    from llm_loop.tools import review_host_admission as rha
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@t"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "t"], check=True)
+    src = repo / "src"
+    src.mkdir()
+    for name in ("a.py", "b.py", "c.py"):
+        (src / name).write_text("v = 1\n" * 40)
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "base"], check=True)
+    for name in ("a.py", "b.py", "c.py"):
+        (src / name).write_text("v = 2\n" * 40)
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "delta"], check=True)
+    base = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD~1"],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    # 计划阶段：full_text=committed delta（~4KB）> 1024 → 不判 not_required；
+    # 每文件段 ~1.3KB ≤ 2000 → 有序装箱每段一组 = 3 组 ≥3 → pairs 可生成。
+    monkeypatch.setattr(rha, "_REVIEWER_STATIC_MATERIAL_CAP_BYTES", 512)
+    monkeypatch.setattr(rha, "_STREAM_REVIEW_TASK_CHARS", 1024)
+    monkeypatch.setattr(rha, "_STREAM_REVIEW_BODY_CHARS", 2000)
+    meta_plan = rha._full_test_joint_snapshot(str(repo), base, "HEAD", (), None)
+    chunk_paths = tuple(meta_plan[3]["full_test_joint_plan"][0]["paths"])
+    assert chunk_paths, "joint plan must produce at least one slice"
+    # 下发切片：片 delta ~630B > 帽 512B → 无豁免 → 必须 fail-closed 拒绝
+    with pytest.raises(ValueError, match="review_artifact_exceeds_cap"):
+        rha._full_test_joint_snapshot(str(repo), base, "HEAD", chunk_paths, None)
