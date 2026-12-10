@@ -790,7 +790,7 @@ def test_r51_mixed_subtree_change_keeps_unchanged_baseline_symlink(tmp_path):
     修复后：豁免细化到逐条目 blob OID 对照，历史 symlink 不被误拒。
     """
     root = _r51_repo(tmp_path)
-    base = _r51_commit(root, "base")
+    _r51_commit(root, "base")
     gate = root / "scripts" / "ci_gate.sh"
     gate.unlink()
     gate.symlink_to("/bin/sh")
@@ -805,7 +805,7 @@ def test_r51_mixed_subtree_change_keeps_unchanged_baseline_symlink(tmp_path):
 def test_r51_changed_baseline_symlink_is_still_denied(tmp_path):
     """V12-C58 P1 回归：基线既有 symlink 被变更（指向另一目标）→ 仍拒绝。"""
     root = _r51_repo(tmp_path)
-    base = _r51_commit(root, "base")
+    _r51_commit(root, "base")
     gate = root / "scripts" / "ci_gate.sh"
     gate.unlink()
     gate.symlink_to("/bin/sh")
