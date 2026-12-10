@@ -124,13 +124,27 @@ def settle_ci_wait(queue: Any, item: dict[str, Any], registry: Any, scope: str) 
     if (state in {"completed", "failed"} and snap.get("state_durable")
             and type(code) is int and code in (0, 1)):
         outcome = "terminal_observation"  # even exit0 is NOT CI qualification
-    message = json.dumps({
+    fields = {
         "kind": "ci_terminal_continuation", "authority": "ci_wake_hint_only",
         "merge_authorized": False, "observation": outcome,
         "job_id": job_id, "job_state": state, "exit_code": code,
         "repo": wait["repo"], "pr": wait["pr"], "base": wait["base"], "head": wait["head"],
         "message": "核对当前候选、Goal及真实CI回执后继续；失败/HOLD只处理异常，不授权合并。",
-    }, ensure_ascii=False, sort_keys=True)
+    }
+    if outcome == "terminal_observation":
+        # V13 candidate wiring (default OFF): appends a reconciliation dict
+        # only when the trusted delivery path enabled it. The wake itself
+        # stays a hint; merge_authorization stays False either way.
+        try:
+            reconciliation = reconcile_terminal_observation(
+                wait, snap, operation_id=str(item["origin_operation_id"]), job_id=job_id)
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+            reconciliation = {"decision": "fail_closed",
+                              "reason_code": "ci_receipt_incomplete",
+                              "resume_handle": None, "run_ids": []}
+        if reconciliation is not None:
+            fields["reconciliation"] = reconciliation
+    message = json.dumps(fields, ensure_ascii=False, sort_keys=True)
     result = queue.mark_resumed_once(item["queue_id"], job_id, expected_generation=generation,
                                     continuation_message=message, require_ci_registration=True)
     return {"state": "queued" if result.get("marked") else "hold", **result}
@@ -160,3 +174,109 @@ def settle_pending_ci(queue: Any, registry: Any, scope: str, *, limit: int = 16,
         if result.get("marked"):
             owners.append(str(item["session_id"]))
     return owners, str(batch[-1].get("queue_id") or "")
+
+
+def _parse_ci_receipt(snap_output: Any) -> dict[str, Any] | None:
+    """Parse the observer process's own wake-hint receipt from tail output.
+
+    The receipt lines are written only by scripts/ci_terminal_wait.py itself
+    (its authority field is set there, never from request payloads). A
+    malformed or absent tail yields None and the caller fails closed.
+    """
+    if not isinstance(snap_output, list):
+        return None
+    for raw in reversed(snap_output[-8:]):
+        line = str(raw).strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            receipt = json.loads(line)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            continue
+        if isinstance(receipt, dict) and receipt.get("authority") == "ci_wake_hint_only":
+            return receipt
+    return None
+
+
+def reconcile_terminal_observation(
+    wait: dict[str, Any], snap: Any, *, operation_id: str, job_id: str,
+) -> dict[str, Any] | None:
+    """V13 candidate wiring (default OFF): one observer receipt -> one reconciliation.
+
+    Enabled only through the trusted V13 delivery path; until then this
+    returns None and the wake message stays byte-identical to current
+    behavior. The reconciliation is diagnostic context for the resumed
+    owner: polling handles only, never a CI re-dispatch or a merge grant.
+    """
+    # In-function import so tests can monkeypatch the module constant.
+    from llm_loop.tools.v13_ci_reconciliation import (
+        V13_CI_RECONCILIATION_ENABLED,
+        CiObservation,
+        reconcile_ci_observation,
+    )
+
+    if not V13_CI_RECONCILIATION_ENABLED:
+        return None
+    receipt = _parse_ci_receipt(snap.get("output") if isinstance(snap, dict) else None)
+    if receipt is None:
+        return {"decision": "fail_closed", "reason_code": "ci_receipt_unavailable",
+                "resume_handle": None, "run_ids": []}
+    def _run_id(value: Any) -> int | None:
+        # JSON object keys serialize to strings; the observer's in-memory
+        # dict uses int run ids. Accept both, fail closed on anything else.
+        if type(value) is int:
+            return value
+        if isinstance(value, str) and value.isdigit():
+            return int(value)
+        return None
+
+    state = str(receipt.get("state") or "")
+    raw_workflows = receipt.get("workflows")
+    # Narrow the receipt's workflow map into verified (run_id, conclusion)
+    # pairs in one pass: any malformed entry fails the whole map closed.
+    # scripts/ci_terminal_wait.py writes each entry as
+    # {str(workflow_id): {"run_id": int, "conclusion": str}} — the run id
+    # lives in the value, the map key is the workflow id. A legacy plain
+    # string value (observer in-memory map, key=run id) stays compatible.
+    workflow_pairs: list[tuple[int, str]] = []
+    if isinstance(raw_workflows, dict) and raw_workflows:
+        for key, value in raw_workflows.items():
+            if isinstance(value, dict):
+                entry_run_id = value.get("run_id")
+                conclusion = value.get("conclusion")
+                if type(entry_run_id) is int and isinstance(conclusion, str) and conclusion:
+                    workflow_pairs.append((entry_run_id, conclusion))
+                    continue
+                workflow_pairs = []
+                break
+            run_key = _run_id(key)
+            if run_key is None or not isinstance(value, str) or not value:
+                workflow_pairs = []
+                break
+            workflow_pairs.append((run_key, value))
+    if state == "terminal" and workflow_pairs:
+        observation_state = (
+            "success" if all(v == "success" for _, v in workflow_pairs) else "failure"
+        )
+        run_ids = sorted(run_key for run_key, _ in workflow_pairs)
+        run_id = ",".join(str(k) for k in run_ids)
+    elif state == "pending":
+        observation_state, run_id, run_ids = "pending", "", []
+    elif state in {"timeout", "superseded", "hold"}:
+        observation_state, run_id, run_ids = "unknown", "", []
+    else:
+        return {"decision": "fail_closed", "reason_code": "ci_receipt_incomplete",
+                "resume_handle": None, "run_ids": []}
+    observation = CiObservation(
+        run_id=run_id or str(job_id), job_id=str(job_id),
+        observed_ref=str(receipt.get("pr") or ""),
+        observed_commit=(str(receipt.get("head")) if receipt.get("head") else None),
+        state=observation_state, operation_id=str(operation_id),
+    )
+    reconciliation = reconcile_ci_observation(
+        observation,
+        expected_ref=str(wait.get("pr")), expected_commit=str(wait.get("head")),
+    )
+    return {"decision": reconciliation.decision,
+            "reason_code": reconciliation.reason_code,
+            "resume_handle": reconciliation.resume_handle, "run_ids": run_ids}

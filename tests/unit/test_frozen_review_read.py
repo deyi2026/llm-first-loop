@@ -107,3 +107,95 @@ def test_registry_read_dispatch_uses_frozen_scope(frozen):
         result = registry.execute(ToolCall("read", "read_file", {"path": "src/code.py"}))
         assert result.status == ToolResultStatus.SUCCESS, result.content
         assert "def original" in result.content
+
+
+def test_frozen_search_root_path_is_normalized(frozen):
+    with bound(frozen):
+        for path in (".", "./"):
+            result = search(path=path)
+            assert result.status == ToolResultStatus.SUCCESS, result.content
+            assert result.content == f"Frozen commit {frozen.head}: .: directory"
+
+
+def test_frozen_search_root_enumeration_via_pattern_still_works(frozen):
+    with bound(frozen):
+        result = search(root=".", pattern="*")
+        assert result.status == ToolResultStatus.SUCCESS, result.content
+        assert "src/code.py" in result.content
+        assert ".env" not in result.content and "outside" not in result.content
+
+
+@pytest.mark.parametrize("args", [
+    {"path": 0},
+    {"path": None},
+    {"path": []},
+    {"root": 0},
+    {"root": None},
+    {"root": []},
+    {"pattern": 1},
+    {"content": 1},
+])
+def test_frozen_search_rejects_non_string_arguments_without_widening_scope(frozen, args):
+    with bound(frozen):
+        result = search(**args)
+        assert result.status == ToolResultStatus.UNAUTHORIZED, args
+        assert "invalid_frozen_path_argument" in result.content
+        assert "src/code.py" not in result.content
+
+
+@pytest.mark.parametrize("args", [
+    {"pattern": "*.py", "max_results": "abc"},
+    {"pattern": "*.py", "max_results": 1.5},
+    {"pattern": "*.py", "max_results": True},
+    {"pattern": "*.py", "max_results": None},
+])
+def test_frozen_search_rejects_non_integer_paging(frozen, args):
+    with bound(frozen):
+        result = search(**args)
+        assert result.status == ToolResultStatus.UNAUTHORIZED, args
+        assert "invalid_frozen_paging_argument" in result.content
+
+
+@pytest.mark.parametrize("args", [
+    {"path": "src/code.py", "offset": "abc"},
+    {"path": "src/code.py", "offset": None},
+    {"path": "src/code.py", "limit": 1.5},
+    {"path": "src/code.py", "limit": True},
+    {"path": "src/code.py", "limit": None},
+])
+def test_frozen_read_rejects_non_integer_paging(frozen, args):
+    with bound(frozen):
+        result = read(**args)
+        assert result.status == ToolResultStatus.UNAUTHORIZED, args
+        assert "invalid_frozen_paging_argument" in result.content
+
+
+def test_root_enumeration_lists_safe_top_level_only(frozen):
+    # Root enumeration (path == "" or ".") lists exactly one tree level with
+    # the same sensitive/sealed filtering as file reads -- never a recursive
+    # full-tree dump, never symlink or sensitive entries.
+    # V13 root listing supersedes the legacy read(path=".") denial on purpose.
+    with bound(frozen):
+        for path in ("", "."):
+            result = read(path=path)
+            assert result.status == ToolResultStatus.SUCCESS, result.content
+            assert "tree root" in result.content
+            assert "src/" in result.content  # directory marker, one level only
+            assert "code.py" not in result.content  # no recursion into src/
+            assert ".env" not in result.content  # sensitive name stays filtered
+            assert "outside" not in result.content  # symlink blob stays hidden
+        result = read(path="src/code.py")
+        assert result.status == ToolResultStatus.SUCCESS, result.content
+        assert "def original" in result.content
+
+
+def test_frozen_security_denials_are_unchanged(frozen):
+    # "." is now the legitimate single-level root listing (V13 semantics);
+    # every other non-candidate/sensitive/escape path stays denied.
+    with bound(frozen):
+        for path in (".env", "outside", "untracked.txt", "../external.txt",
+                     "/etc/passwd", ".git/config"):
+            assert read(path=path).status == ToolResultStatus.UNAUTHORIZED, path
+        assert read(path="src/code.py", snapshot=True).status == ToolResultStatus.UNAUTHORIZED
+    with bound(frozen, "parent"):
+        assert read(path="src/code.py").status == ToolResultStatus.UNAUTHORIZED

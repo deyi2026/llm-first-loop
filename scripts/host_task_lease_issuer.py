@@ -24,7 +24,7 @@ import sys
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 _ISSUER_UID = 462
 _BASE = Path("/Library/LFL-TaskHostIssuer/task-authority")
@@ -363,14 +363,20 @@ def _lane_snapshot(
                 and not any(ord(c) < 32 for c in path) for path in paths),
         "lane_request_scope_invalid",
     )
+    workspace_real = os.path.realpath(workspace)
+    root_real = os.path.realpath(str(root))
     for other in lanes:
         if other is lane or other.get("status") not in ("open", "active", "verifying", "merging"):
             continue
-        other_root = other.get("worktree")
+        other_raw = other.get("worktree")
+        if not isinstance(other_raw, str) or not other_raw:
+            continue
+        other_root = os.path.realpath(
+            other_raw if os.path.isabs(other_raw) else os.path.join(root_real, other_raw)
+        )
         require(
-            not isinstance(other_root, str) or not other_root
-            or os.path.commonpath((workspace, os.path.realpath(other_root))) not in
-            (workspace, os.path.realpath(other_root)),
+            os.path.commonpath((workspace_real, other_root)) not in
+            (workspace_real, other_root),
             "lane_request_other_lane_overlap",
         )
     common = _lane_git(worktree, "rev-parse", "--git-common-dir")
@@ -918,9 +924,84 @@ def _issue_lane_request(raw: bytes, digest: str, key: Any, eddsa: Any) -> dict[s
         return _issue_approved(approval, key, eddsa)
 
 
+def _v13_installed_lease_documents(lease_id: str) -> tuple[bytes, bytes, dict[str, Any]]:
+    """Read the exact prior lease/state documents from the installed trust root."""
+    require(bool(_ID.fullmatch(lease_id)), "lease_id_invalid")
+    lease_doc = _read_owned(_BASE / "leases" / f"{lease_id}.json", mode_private=False)
+    state_doc = _read_owned(_BASE / "states" / f"{lease_id}.json", mode_private=False)
+    payload = json.loads(lease_doc)["payload"]
+    require(
+        isinstance(payload, dict) and payload.get("lease_id") == lease_id,
+        "v13_prior_lease_invalid",
+    )
+    return lease_doc, state_doc, payload
+
+
+def _v13_repo_audit_dir(workspace: str) -> Path:
+    """Derive the repo data/audit ledger root from a real linked worktree."""
+    require(bool(workspace), "v13_workspace_required")
+    common = Path(
+        _lane_git(Path(workspace), "rev-parse", "--path-format=absolute", "--git-common-dir")
+    )
+    require(common.name == ".git" and common.is_dir(), "v13_repo_root_untrusted")
+    audit = common.parent / "data" / "audit"
+    require(audit.is_dir(), "v13_audit_dir_unavailable")
+    return audit
+
+
+def _v13_ledger_rows(path: Path) -> list[dict[str, Any]]:
+    require(path.is_file(), "v13_ledger_missing")
+    return _lane_rows(path, path.stat().st_uid)
+
+
+def _v13_lane_row(audit: Path, lane_id: str) -> dict[str, Any]:
+    require(bool(_ID.fullmatch(lane_id or "")), "v13_request_invalid")
+    rows = [
+        row for row in _v13_ledger_rows(audit / "lanes.jsonl")
+        if row.get("lane_id") == lane_id
+    ]
+    require(bool(rows), "v13_lane_row_missing")
+    return rows[-1]
+
+
+def _v13_task_row(audit: Path, goal_id: str, task_id: str) -> dict[str, Any]:
+    require(
+        bool(_ID.fullmatch(goal_id or "")) and bool(_ID.fullmatch(task_id or "")),
+        "v13_request_invalid",
+    )
+    rows = [
+        row for row in _v13_ledger_rows(audit / "tasks" / f"{goal_id}.jsonl")
+        if row.get("task_id") == task_id
+    ]
+    require(bool(rows), "v13_task_row_missing")
+    return rows[-1]
+
+
+def _v13_latest_revise_digest(audit: Path, lane_id: str) -> str:
+    """Host-collected REVISE evidence digest from the review obligation ledger.
+
+    Returns "" when the ledger carries no revise_or_fail record for the
+    lane; the recovery plan then holds with ``recovery_evidence_missing``
+    (fail closed) instead of trusting a caller-supplied digest.
+    """
+    path = audit / "review_obligations.jsonl"
+    if not path.is_file():
+        return ""
+    digest = ""
+    recorded = ""
+    for row in _v13_ledger_rows(path):
+        if row.get("lane_id") != lane_id or row.get("state") != "revise_or_fail":
+            continue
+        value = row.get("batch_diff_sha256")
+        stamp = str(row.get("recorded_at") or "")
+        if isinstance(value, str) and _HEX64.fullmatch(value) and stamp >= recorded:
+            digest, recorded = value, stamp
+    return digest
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=("keygen", "issue", "revoke", "lane-request", "issue-lane", "init-lane-gitconfig"), required=True)
+    parser.add_argument("--mode", choices=("keygen", "issue", "revoke", "lane-request", "issue-lane", "init-lane-gitconfig", "renew-v13", "recovery-v13"), required=True)
     parser.add_argument("--approval-id", default="")
     parser.add_argument("--lease-id", default="")
     parser.add_argument("--repo", default="")
@@ -955,6 +1036,97 @@ def main(argv: list[str] | None = None) -> int:
             result = {"decision": _initialize_lane_gitconfig(_BASE, account.pw_gid)}
             print(json.dumps(result, sort_keys=True))
             return 0
+        if args.mode in ("renew-v13", "recovery-v13"):
+            # V13 candidate CLI entries: explicit opt-in, installed trust
+            # root only, zero change to the six legacy modes. The issuing
+            # logic lives in renew_lease_v13_candidate / issue_v13_recovery;
+            # this layer only loads the trusted key, reads the real prior
+            # documents and assembles Host-collected facts from the
+            # protected ledgers. It never widens scope or self-approves.
+            require(bool(_ID.fullmatch(args.lease_id)), "lease_id_invalid")
+            require(
+                not args.approval_id and not args.repo and not args.task_id
+                and not args.session_id and not args.lane_id,
+                "v13_arguments_invalid",
+            )
+            if args.mode == "renew-v13":
+                require(
+                    not args.workspace and not args.request_sha256,
+                    "v13_arguments_invalid",
+                )
+            else:
+                require(
+                    bool(args.workspace) and bool(args.request_sha256)
+                    and args.ttl_seconds == _LANE_DEFAULT_TTL,
+                    "v13_arguments_invalid",
+                )
+            _check_installed()
+            # P1-4 trust boundary: real V13 issuance (renew/recovery with the
+            # installed root key) is OFF by default and can only be enabled
+            # by the trusted Host installation — an issuer-uid-owned, strict
+            # regular marker file. This gate is independent from the runtime
+            # shadow-probe observation marker, which never grants signing.
+            require(_v13_real_issuance_enabled(), "v13_real_issuance_not_enabled")
+            ecc_module, eddsa = _crypto()
+            key_path = _BASE / "private" / "task-ed25519.pem"
+            key = ecc_module.import_key(_read_owned(key_path, mode_private=True))
+            _verify_public_trust(key, ecc_module)
+            lease_doc, state_doc, prior = _v13_installed_lease_documents(args.lease_id)
+            if args.mode == "renew-v13":
+                result = renew_lease_v13_candidate(
+                    lease_doc, state_doc, key, eddsa,
+                    now=datetime.now(UTC), ttl_seconds=args.ttl_seconds,
+                )
+            else:
+                raw = sys.stdin.buffer.read(65537)
+                require(
+                    hashlib.sha256(raw).hexdigest() == args.request_sha256,
+                    "v13_request_digest_mismatch",
+                )
+                request_payload = json.loads(raw)
+                require(
+                    isinstance(request_payload, dict)
+                    and request_payload.get("schema") == _RECOVERY_SCHEMA,
+                    "v13_request_invalid",
+                )
+                require(
+                    request_payload.get("goal_id") == prior.get("goal_id"),
+                    "v13_prior_goal_mismatch",
+                )
+                audit = _v13_repo_audit_dir(args.workspace)
+                request_lane_id = str(request_payload.get("lane_id") or "")
+                facts: dict[str, Any] = {
+                    "prior_lease_document": lease_doc,
+                    "prior_state_document": state_doc,
+                    "prior_lease_state": (
+                        "revoked"
+                        if json.loads(state_doc)["payload"].get("status") == "revoked"
+                        else "expired"
+                    ),
+                    "lane": _v13_lane_row(audit, request_lane_id),
+                    "task": _v13_task_row(
+                        audit,
+                        str(request_payload.get("goal_id") or ""),
+                        str(request_payload.get("task_id") or ""),
+                    ),
+                    "revise_evidence_digest": _v13_latest_revise_digest(
+                        audit, request_lane_id
+                    ),
+                }
+                successor_id = str(request_payload.get("successor_task_id") or "")
+                if request_payload.get("recovery_kind") == "RESUME_AFTER_TASK_DONE":
+                    require(bool(_ID.fullmatch(successor_id)), "v13_request_invalid")
+                    facts["successor_task"] = _v13_task_row(
+                        audit,
+                        str(request_payload.get("goal_id") or ""),
+                        successor_id,
+                    )
+                result = issue_v13_recovery(
+                    facts, request_payload, key, eddsa, now=datetime.now(UTC),
+                )
+            print(json.dumps(result, sort_keys=True))
+            # A HOLD verdict is a refusal: report it and exit non-zero.
+            return 0 if result.get("decision") == "SIGNED" else 1
         _check_installed()
         ecc_module, eddsa = _crypto()
         key_path = _BASE / "private" / "task-ed25519.pem"
@@ -1016,6 +1188,860 @@ def main(argv: list[str] | None = None) -> int:
         code = str(exc) if isinstance(exc, IssuerHoldError) else type(exc).__name__
         print(json.dumps({"decision": "HOLD", "reason": code}, sort_keys=True))
         return 1
+
+
+# NOTE(P1-1 real CLI entry): the ``__main__`` block used to sit here, in the
+# MIDDLE of the file, above the V13 candidate definitions. A real process run
+# (``python -I -S scripts/host_task_lease_issuer.py renew-v13|recovery-v13``)
+# executes module top-level statements in order: ``main()`` was invoked before
+# ``renew_lease_v13_candidate``/``issue_v13_recovery`` were defined, so every
+# real CLI recovery/renew invocation died with NameError. The block now lives
+# at the very end of the file, after ALL definitions.
+
+
+# --- V13 candidate (P0-1/2): shadow recovery plan (pure; unused by main) ------
+#
+# Unified deadlock recovery drafts (Owner-directed 2026-12-06):
+#
+# Case-D1 RESUME_AFTER_TASK_DONE: the task reached "done" while its Host
+# lease is still binding, so the ordinary lane_request snapshot gate
+# (task must be in_progress) plus _require_no_active_binding deadlock the
+# original owner. The plan requires the prior lease to be already expired
+# or revoked (an ACTIVE prior lease must first go through the real
+# revoked_state path) and a real in_progress successor task on the same
+# goal; the done task is never revived.
+#
+# Case-D2 REWORK_FROM_VERIFYING: the lane is parked in "verifying"
+# (independent review returned REVISE) while the lease already expired;
+# _lane_snapshot only accepts "active", so no rework lease can be
+# requested either. The plan binds the Host-collected REVISE evidence
+# digest and stays strictly inside the lane's registered paths.
+#
+# This function is a pure specification with executable counterexamples:
+# facts must come from a trusted Host reading the protected ledgers; it
+# never reads, signs, mutates or widens anything, and the ordinary
+# issuance path (main) never calls it until the V13 candidate is
+# formally installed and enabled by the trusted Host.
+
+_RECOVERY_SCHEMA = "lfl.lease-recovery-request/v1"
+_RECOVERY_KINDS = ("REWORK_FROM_VERIFYING", "RESUME_AFTER_TASK_DONE")
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+
+
+def _recovery_hold(reason_code):
+    return {"decision": "HOLD", "reason_code": reason_code, "plan": None}
+
+
+def _v13_valid_request_paths(paths: object) -> TypeGuard[list[str]]:
+    return (
+        isinstance(paths, list)
+        and bool(paths)
+        and all(
+            isinstance(p, str)
+            and 0 < len(p) <= 512
+            and not Path(p).is_absolute()
+            and p != "."
+            and not {"..", ".git"}.intersection(Path(p).parts)
+            and not any(ord(c) < 32 for c in p)
+            for p in paths
+        )
+    )
+
+
+def v13_shadow_recovery_plan(facts, request, *, now):
+    """Validate one lfl.lease-recovery-request/v1 draft against
+    Host-collected facts and return the plan the issuer WOULD follow.
+
+    Returns {"decision": "PLAN_OK"|"HOLD", "reason_code": ..., "plan"}.
+    Fail-closed: any malformed field, identity mismatch, scope expansion,
+    still-active prior lease or missing evidence holds with a stable
+    reason code. Pure: no ledger access, no signing, no mutation.
+    """
+    del now  # facts are Host-collected snapshots; the plan itself is not time-gated
+    if not isinstance(facts, dict) or not isinstance(request, dict):
+        return _recovery_hold("recovery_request_invalid")
+    if (
+        request.get("schema") != _RECOVERY_SCHEMA
+        or request.get("recovery_kind") not in _RECOVERY_KINDS
+    ):
+        return _recovery_hold("recovery_request_invalid")
+    kind = request["recovery_kind"]
+    for field in ("lane_id", "goal_id", "task_id", "owner_session_id"):
+        value = request.get(field)
+        if not isinstance(value, str) or not _ID.fullmatch(value):
+            return _recovery_hold("recovery_request_invalid")
+    ttl = request.get("ttl_seconds")
+    if not isinstance(ttl, int) or isinstance(ttl, bool) or not 1 <= ttl <= _LANE_MAX_TTL:
+        return _recovery_hold("recovery_ttl_invalid")
+    paths = request.get("requested_paths")
+    if not _v13_valid_request_paths(paths):
+        return _recovery_hold("recovery_scope_invalid")
+
+    lane = facts.get("lane") or {}
+    task = facts.get("task") or {}
+    lane_paths = lane.get("paths")
+    if not isinstance(lane_paths, list) or not lane.get("lane_id"):
+        return _recovery_hold("recovery_lane_state_invalid")
+    if any(p not in lane_paths for p in paths):
+        return _recovery_hold("recovery_scope_expansion_denied")
+    if (
+        lane.get("lane_id") != request["lane_id"]
+        or lane.get("goal_id") != request["goal_id"]
+        or lane.get("owner_session_id") != request["owner_session_id"]
+        or task.get("task_id") != request["task_id"]
+        or task.get("goal_id") != request["goal_id"]
+    ):
+        return _recovery_hold("recovery_identity_mismatch")
+    if task.get("status") not in ("in_progress", "done"):
+        return _recovery_hold("recovery_task_inactive")
+
+    if kind == "REWORK_FROM_VERIFYING":
+        if lane.get("status") != "verifying":
+            return _recovery_hold("recovery_lane_state_invalid")
+        if task.get("status") != "in_progress":
+            return _recovery_hold("recovery_task_inactive")
+        host_digest = facts.get("revise_evidence_digest")
+        if not isinstance(host_digest, str) or not _HEX64.fullmatch(host_digest):
+            return _recovery_hold("recovery_evidence_missing")
+        if request.get("evidence_digest") != host_digest:
+            return _recovery_hold("recovery_evidence_mismatch")
+        bound_task = request["task_id"]
+    else:  # RESUME_AFTER_TASK_DONE
+        if lane.get("status") != "active":
+            return _recovery_hold("recovery_lane_state_invalid")
+        if task.get("status") != "done":
+            return _recovery_hold("recovery_task_inactive")
+        successor = facts.get("successor_task") or {}
+        if (
+            not successor.get("task_id")
+            or successor.get("task_id") == request["task_id"]
+            or successor.get("goal_id") != request["goal_id"]
+            or successor.get("status") != "in_progress"
+        ):
+            return _recovery_hold("recovery_successor_task_missing")
+        bound_task = successor["task_id"]
+
+    prior = facts.get("prior_lease_state")
+    if prior == "active":
+        # an unexpired binding must first be revoked through the real
+        # revoked_state path; never silently rebind over a live lease
+        return _recovery_hold("recovery_prior_lease_still_active")
+    if prior not in ("expired", "revoked"):
+        return _recovery_hold("recovery_prior_lease_state_unknown")
+
+    return {
+        "decision": "PLAN_OK",
+        "reason_code": "recovery_plan_validated",
+        "plan": {
+            "recovery_kind": kind,
+            "lane_id": request["lane_id"],
+            "goal_id": request["goal_id"],
+            "task_id": bound_task,
+            "scope": sorted(paths),
+            "ttl_seconds": ttl,
+            "lane_version": lane.get("version"),
+            "next_step": (
+                "host_lane_request"
+                if kind == "REWORK_FROM_VERIFYING"
+                else "host_lane_request_after_successor_binding"
+            ),
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# V13 candidate real issuance: renewal and recovery (REWORK/RESUME).
+#
+# Function-level API only. The installed production CLI (main) never routes
+# here: enabling these paths is a trusted-Host installation decision
+# (DESIGN-20261206-LFL-V13 §13.1). Signing keys are injected parameters —
+# a production caller passes the root-owned issuer key, tests pass ephemeral
+# keys — so this file alone never mints a production credential.
+#
+# Scope is always inherited verbatim from a cryptographically verified prior
+# lease: goal, task identity comes from the validated plan, session/agent/
+# lane/resources/authority-epoch are pinned, revision advances, and the
+# parent chain stays None because the runtime refuses unverified chains.
+#
+# Crash-safety ordering (every intermediate state is fail-closed):
+#   renewal: verify prior → persist successor (not yet discoverable) →
+#     revoke the prior state durably → publish the successor binding. A
+#     crash before the last step leaves either the still-prior lease or
+#     zero discoverable authority; a re-run converges idempotently via the
+#     deterministic successor id. Double authority is unreachable.
+#   recovery: pure plan gate → verify prior documents → pin scope →
+#     persist successor → publish binding. No live prior lease can be
+#     shadowed: the plan holds on prior == "active" and the fresh state is
+#     re-checked under the publication lock.
+# ---------------------------------------------------------------------------
+
+
+def _v13_sign_lease_pair(lease: dict[str, Any], key: Any, eddsa: Any) -> tuple[bytes, bytes, str]:
+    """Sign one lease payload into the fixed lease/state document pair."""
+    require(bool(_ID.fullmatch(lease.get("lease_id") or "")), "lease_id_invalid")
+    state = {
+        "schema": "lfl.task-lease-state/v1",
+        "lease_id": lease["lease_id"],
+        "lease_revision": lease["revision"],
+        "lease_sha256": hashlib.sha256(canonical(lease)).hexdigest(),
+        "authority_epoch": lease["authority_epoch"],
+        "status": "active",
+    }
+    return (
+        _envelope(key, lease, b"lfl.task-lease.v1", eddsa),
+        _envelope(key, state, b"lfl.task-lease-state.v1", eddsa),
+        lease["lease_id"],
+    )
+
+
+def _v13_verify_lease_document(document: bytes | str, key: Any, eddsa: Any) -> dict[str, Any]:
+    """Parse and cryptographically verify one lease envelope against key."""
+    try:
+        doc = json.loads(document)
+        payload = doc["payload"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise IssuerHoldError("v13_lease_document_invalid") from exc
+    require(
+        isinstance(payload, dict)
+        and payload.get("schema") == "lfl.task-capability-lease/v1"
+        and isinstance(payload.get("lease_id"), str)
+        and bool(_ID.fullmatch(payload["lease_id"])),
+        "v13_lease_document_invalid",
+    )
+    expected = json.loads(_envelope(key, payload, b"lfl.task-lease.v1", eddsa))
+    require(expected["signature"] == doc.get("signature"), "v13_lease_signature_invalid")
+    return payload
+
+
+def _v13_verify_state_document(document: bytes | str, key: Any, eddsa: Any) -> dict[str, Any]:
+    """Parse and cryptographically verify one lease-state envelope."""
+    try:
+        doc = json.loads(document)
+        payload = doc["payload"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise IssuerHoldError("v13_state_document_invalid") from exc
+    require(
+        isinstance(payload, dict)
+        and payload.get("schema") == "lfl.task-lease-state/v1"
+        and isinstance(payload.get("lease_id"), str)
+        and bool(_ID.fullmatch(payload["lease_id"])),
+        "v13_state_document_invalid",
+    )
+    expected = json.loads(_envelope(key, payload, b"lfl.task-lease-state.v1", eddsa))
+    require(expected["signature"] == doc.get("signature"), "v13_state_signature_invalid")
+    return payload
+
+
+def _v13_successor_id(
+    prior_lease_id: str, prior_revision: int, intent_digest: str
+) -> str:
+    """Deterministic successor id bound to the FULL intent digest.
+
+    The id alone never mints a second successor: uniqueness is enforced by
+    the signed one-slot ledger (one record per prior lease). Two different
+    intents yield different digests and therefore different ids — and the
+    ledger turns the later one into a HOLD instead of a parallel successor.
+    """
+    material = canonical(
+        {
+            "prior_lease_id": prior_lease_id,
+            "prior_revision": prior_revision,
+            "intent_digest": intent_digest,
+        }
+    )
+    return "lease-" + hashlib.sha256(material).hexdigest()[:32]
+
+# --- V13 successor uniqueness ledger + issuance gate (P1-3/P1-4/P2-1) --------
+
+_V13_SUCCESSOR_SCHEMA = "lfl.v13-successor-binding/v1"
+_V13_REAL_ISSUANCE_MARKER = "v13-real-issuance-enabled"
+
+_SUCCESSOR_IDENTITY_FIELDS = (
+    "schema",
+    "lease_id",
+    "goal_id",
+    "task_id",
+    "owner_session_id",
+    "agent_id",
+    "lane_id",
+    "revision",
+    "authority_epoch",
+    "parent_lease_id",
+    "resources",
+)
+
+
+def _v13_successor_identity_view(payload: dict[str, Any]) -> dict[str, Any]:
+    """Time-free identity projection of one successor lease payload."""
+    return {field: payload.get(field) for field in _SUCCESSOR_IDENTITY_FIELDS}
+
+
+def _v13_intent_digest(kind: str, successor_identity: dict[str, Any]) -> str:
+    """Digest of the FULL successor intent identity.
+
+    Binds kind (renewal / REWORK / RESUME), goal, target task, owner, agent,
+    lane, revision, authority epoch and the exact resources — so two
+    different intents over the same prior lease can never share one
+    successor slot, and a replayed different intent is a HOLD instead of a
+    second live successor (double authority).
+    """
+    material = canonical(
+        {
+            "kind": kind,
+            "goal_id": successor_identity["goal_id"],
+            "task_id": successor_identity["task_id"],
+            "owner_session_id": successor_identity["owner_session_id"],
+            "agent_id": successor_identity["agent_id"],
+            "lane_id": successor_identity["lane_id"],
+            "revision": successor_identity["revision"],
+            "authority_epoch": successor_identity["authority_epoch"],
+            "resources": successor_identity["resources"],
+        }
+    )
+    return hashlib.sha256(material).hexdigest()
+
+
+def _v13_successor_ledger_path(prior_lease_id: str) -> Path:
+    return _BASE / "v13-successors" / f"{prior_lease_id}.json"
+
+
+def _v13_read_successor_ledger(
+    prior_lease_id: str, key: Any, eddsa: Any
+) -> dict[str, Any] | None:
+    """Read and re-verify one signed successor-uniqueness record.
+
+    Returns None when the record is absent; any parse/shape/signature
+    failure raises ``v13_successor_ledger_corrupt`` so callers fail closed
+    instead of trusting a tampered slot.
+    """
+    try:
+        raw = _read_owned(
+            _v13_successor_ledger_path(prior_lease_id), mode_private=False
+        )
+    except (OSError, IssuerHoldError):
+        return None
+    try:
+        doc = json.loads(raw)
+        payload = doc["payload"]
+        ok = (
+            isinstance(payload, dict)
+            and payload.get("schema") == _V13_SUCCESSOR_SCHEMA
+            and payload.get("prior_lease_id") == prior_lease_id
+            and isinstance(payload.get("intent_digest"), str)
+            and bool(_HEX64.fullmatch(payload["intent_digest"]))
+            and isinstance(payload.get("successor_id"), str)
+            and bool(_ID.fullmatch(payload["successor_id"]))
+        )
+        require(ok, "v13_successor_ledger_corrupt")
+        expected = json.loads(
+            _envelope(key, payload, b"lfl.v13-successor-binding.v1", eddsa)
+        )
+        require(
+            expected["signature"] == doc.get("signature"),
+            "v13_successor_ledger_corrupt",
+        )
+        return payload
+    except (ValueError, KeyError, TypeError) as exc:
+        raise IssuerHoldError("v13_successor_ledger_corrupt") from exc
+
+
+def _v13_claim_successor_ledger(
+    prior_lease_id: str,
+    prior_revision: int,
+    intent_digest: str,
+    successor_id: str,
+    key: Any,
+    eddsa: Any,
+) -> dict[str, Any] | None:
+    """Atomically claim the ONE successor slot of a prior lease.
+
+    Writes our signed record with O_EXCL semantics; returns the incumbent
+    record when the slot was already claimed (the caller converges with it
+    or holds), else None. The first legal intent wins; a different later
+    intent is never minted as a second successor.
+    """
+    payload = {
+        "schema": _V13_SUCCESSOR_SCHEMA,
+        "prior_lease_id": prior_lease_id,
+        "prior_revision": int(prior_revision),
+        "intent_digest": intent_digest,
+        "successor_id": successor_id,
+    }
+    doc = _envelope(key, payload, b"lfl.v13-successor-binding.v1", eddsa)
+    ledger = _v13_successor_ledger_path(prior_lease_id)
+    directory = ledger.parent
+    with contextlib.suppress(FileExistsError):
+        directory.mkdir(mode=0o755)
+    _sync_parent_directory(directory)
+    try:
+        _create(ledger, doc, 0o644)
+    except FileExistsError:
+        return _v13_read_successor_ledger(prior_lease_id, key, eddsa)
+    _audit("v13_successor_slot_claimed", successor_id, prior_lease_id)
+    return None
+
+
+def _v13_repair_state_document(successor_id: str, state_doc: bytes) -> None:
+    """Durably publish a re-signed state document (crash-window repair)."""
+    state_path = _BASE / "states" / f"{successor_id}.json"
+    temporary = state_path.with_name(state_path.name + ".v13-repair-tmp")
+    fd = os.open(
+        temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644
+    )
+    try:
+        with os.fdopen(fd, "wb", closefd=False) as stream:
+            written = stream.write(state_doc)
+            require(written == len(state_doc), "issuer_write_incomplete")
+            stream.flush()
+            os.fsync(stream.fileno())
+    finally:
+        os.close(fd)
+    try:
+        _replace_state_durable(temporary, state_path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        raise
+
+
+def _v13_verify_successor_pair(
+    successor_id: str, key: Any, eddsa: Any
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Re-verify the FULL successor pair (lease + state) from disk.
+
+    Returns ``(lease_payload, state_payload)``. A None lease payload means
+    the crash happened before the lease document existed; the caller
+    re-signs the whole pair (deterministic Ed25519 keeps the bytes
+    identical). A present-but-unverifiable lease is FOREIGN OR CORRUPT and
+    raises — never overwritten. A missing/unverifiable state document
+    (crash between the two _create calls, P2-1) is repaired here by
+    re-signing the verified lease payload.
+    """
+    try:
+        lease_raw = _read_owned(
+            _BASE / "leases" / f"{successor_id}.json", mode_private=False
+        )
+    except (OSError, IssuerHoldError):
+        return None, None
+    lease_payload = _v13_verify_lease_document(lease_raw, key, eddsa)
+    require(
+        lease_payload.get("lease_id") == successor_id,
+        "v13_successor_pair_mismatch",
+    )
+    try:
+        state_raw = _read_owned(
+            _BASE / "states" / f"{successor_id}.json", mode_private=False
+        )
+        state_payload = _v13_verify_state_document(state_raw, key, eddsa)
+    except (OSError, IssuerHoldError):
+        _lease_doc, state_doc, _ident = _v13_sign_lease_pair(lease_payload, key, eddsa)
+        _v13_repair_state_document(successor_id, state_doc)
+        state_raw = _read_owned(
+            _BASE / "states" / f"{successor_id}.json", mode_private=False
+        )
+        state_payload = _v13_verify_state_document(state_raw, key, eddsa)
+    require(
+        state_payload.get("lease_id") == successor_id
+        and state_payload.get("lease_sha256")
+        == hashlib.sha256(canonical(lease_payload)).hexdigest(),
+        "v13_successor_pair_mismatch",
+    )
+    return lease_payload, state_payload
+
+
+def _v13_fresh_state_payload(
+    lease_id: str, key: Any, eddsa: Any
+) -> dict[str, Any]:
+    """Re-read and RE-VERIFY the durable prior state inside the lock.
+
+    A bare ``json.loads`` of the on-disk file is not a CAS: the fresh bytes
+    must pass the issuer signature check before they may be compared with
+    the cryptographically verified prior_state document.
+    """
+    raw = _read_owned(_BASE / "states" / f"{lease_id}.json", mode_private=False)
+    return _v13_verify_state_document(raw, key, eddsa)
+
+
+def _v13_issuance_gate_state(path: Path) -> str:
+    """Classify one real-issuance enablement marker, fail-closed.
+
+    The ONLY accepted state is a regular, non-symlink, issuer-uid-owned
+    file with no group/other write bits, created by the trusted Host
+    install. Anything else (missing, wrong type, foreign owner, writable
+    by group/other) is a rejection. Production keeps the default OFF.
+    """
+    try:
+        info = path.lstat()
+    except OSError:
+        return "missing"
+    if stat.S_ISLNK(info.st_mode):
+        return "symlink"
+    if not stat.S_ISREG(info.st_mode):
+        return "not_regular"
+    if info.st_uid != _ISSUER_UID:
+        return "not_issuer_owned"
+    if info.st_mode & 0o022:
+        return "group_other_writable"
+    return "enabled"
+
+
+def _v13_real_issuance_enabled() -> bool:
+    """Real V13 issuance (renew-v13 / recovery-v13) is OFF by default.
+
+    Distinct from the runtime shadow-probe observation marker: this gate
+    guards actual signing with the installed root key and can only be
+    enabled by the trusted Host installation, never by this repo or a
+    model-controlled process.
+    """
+    return (
+        _v13_issuance_gate_state(_BASE / _V13_REAL_ISSUANCE_MARKER) == "enabled"
+    )
+
+
+def _v13_publish_binding(owner_session_id: str, lease_id: str) -> None:
+    """Publish the session binding that makes one lease discoverable.
+
+    The binding payload is fully determined by (session, lease id), so an
+    existing identical file from an interrupted prior call is equivalent
+    to a fresh write: re-publication is idempotent by construction.
+    """
+    digest = hashlib.sha256(owner_session_id.encode("utf-8")).hexdigest()
+    binding_dir = _BASE / "bindings" / digest
+    with contextlib.suppress(FileExistsError):
+        binding_dir.mkdir(mode=0o755)
+    _publish_binding_directory(binding_dir)
+    with contextlib.suppress(FileExistsError):
+        _create(
+            binding_dir / f"{lease_id}.json",
+            canonical(
+                {
+                    "schema": "lfl.task-session-binding/v1",
+                    "owner_session_id": owner_session_id,
+                    "lease_id": lease_id,
+                }
+            ),
+            0o644,
+        )
+
+
+def _v13_revoke_prior(prior: dict[str, Any], document: bytes, key: Any, eddsa: Any) -> None:
+    """Durably swap the prior lease state to revoked (irreversible)."""
+    revoked_doc, _revoked_id = revoked_state(document, key, eddsa)
+    state_path = _BASE / "states" / f"{prior['lease_id']}.json"
+    temporary = state_path.with_name(state_path.name + ".v13-renew-tmp")
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    try:
+        with os.fdopen(fd, "wb", closefd=False) as stream:
+            written = stream.write(revoked_doc)
+            require(written == len(revoked_doc), "issuer_write_incomplete")
+            stream.flush()
+            os.fsync(stream.fileno())
+    finally:
+        os.close(fd)
+    try:
+        _replace_state_durable(temporary, state_path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        raise
+
+
+def _v13_existing_successor_owner(lease_id: str, key: Any, eddsa: Any) -> str | None:
+    """Cryptographically verify an existing successor lease; return its owner.
+
+    Idempotent convergence must never trust a bare filename: the on-disk
+    successor document is re-verified against the issuer key, and only a
+    validly-signed, well-formed owner_session_id may be converged with. Any
+    read, parse, signature or shape failure returns None so callers fail
+    closed instead of publishing a cross-owner binding.
+    """
+    try:
+        document = _read_owned(_BASE / "leases" / f"{lease_id}.json", mode_private=False)
+    except (OSError, IssuerHoldError):
+        return None
+    try:
+        payload = _v13_verify_lease_document(document, key, eddsa)
+    except IssuerHoldError:
+        return None
+    owner = payload.get("owner_session_id")
+    if not isinstance(owner, str) or not _ID.fullmatch(owner):
+        return None
+    return owner
+
+
+def renew_lease_v13_candidate(
+    prior_lease_document: bytes,
+    prior_state_document: bytes,
+    key: Any,
+    eddsa: Any,
+    *,
+    now: datetime,
+    ttl_seconds: int,
+) -> dict[str, Any]:
+    """Renew one exact active lease: revoke-then-replace, identity pinned.
+
+    Candidate real issuance for the approved V13 §4.3 short-lease renewal.
+    Every identity and scope field of the verified prior lease is carried
+    over verbatim; only the revision advances and the window moves. An
+    expired prior lease never renews here (owner recovery path instead)
+    and a revoked one stays revoked (irreversible).
+    """
+    clock = now
+    require(clock.tzinfo is not None and clock.utcoffset() is not None, "approval_time_invalid")
+    clock = clock.astimezone(UTC)
+    if (
+        not isinstance(ttl_seconds, int)
+        or isinstance(ttl_seconds, bool)
+        or not 1 <= ttl_seconds <= _LANE_MAX_TTL
+    ):
+        return {"decision": "HOLD", "reason_code": "renewal_ttl_invalid"}
+    try:
+        prior = _v13_verify_lease_document(prior_lease_document, key, eddsa)
+        prior_state = _v13_verify_state_document(prior_state_document, key, eddsa)
+    except IssuerHoldError as exc:
+        return {"decision": "HOLD", "reason_code": str(exc)}
+    if prior_state.get("lease_id") != prior["lease_id"]:
+        return {"decision": "HOLD", "reason_code": "renewal_state_document_invalid"}
+    if prior_state.get("lease_sha256") != hashlib.sha256(canonical(prior)).hexdigest():
+        return {"decision": "HOLD", "reason_code": "renewal_state_document_invalid"}
+    # Build the deterministic successor identity OUTSIDE the lock. The
+    # intent digest pins the FULL carried-over identity with the renewal
+    # kind — not just the prior lease id — so two different intents can
+    # never share one successor slot.
+    tentative = dict(prior)
+    tentative["revision"] = int(prior["revision"]) + 1
+    intent_digest = _v13_intent_digest("renewal", tentative)
+    successor_id = _v13_successor_id(
+        prior["lease_id"], prior["revision"], intent_digest
+    )
+    tentative["lease_id"] = successor_id
+    with _session_issue_lock(prior["owner_session_id"]):
+        incumbent = _v13_read_successor_ledger(prior["lease_id"], key, eddsa)
+        if incumbent is not None:
+            # One successor slot per prior lease: a different legal intent
+            # (e.g. a recovery draft over the same prior) is a HOLD, never
+            # a parallel live successor.
+            if incumbent["intent_digest"] != intent_digest:
+                return {"decision": "HOLD", "reason_code": "renewal_intent_conflict"}
+            if incumbent["successor_id"] != successor_id:
+                return {"decision": "HOLD", "reason_code": "renewal_ledger_mismatch"}
+        else:
+            if prior_state.get("status") == "revoked":
+                return {"decision": "HOLD", "reason_code": "renewal_lease_revoked"}
+            if prior_state.get("status") != "active":
+                return {"decision": "HOLD", "reason_code": "renewal_state_invalid"}
+            if _utc(prior["expires_at"]) <= clock:
+                return {"decision": "HOLD", "reason_code": "renewal_lease_expired"}
+            # Exact CAS inside the lock (P1-2): the fresh on-disk state is
+            # re-read AND re-verified against the issuer signature, then
+            # compared as a whole with the verified prior_state document.
+            fresh = _v13_fresh_state_payload(prior["lease_id"], key, eddsa)
+            if fresh != prior_state:
+                raise IssuerHoldError("renewal_state_changed_under_lock")
+            _v13_claim_successor_ledger(
+                prior["lease_id"], prior["revision"], intent_digest, successor_id,
+                key, eddsa,
+            )
+        # One deterministic convergence path: make the successor pair
+        # complete (mint, or P2-1 crash-window repair), revoke the prior
+        # while still verifiably active, publish the binding last — a crash
+        # before publication leaves a convergent replay, never a double
+        # discoverable authority.
+        verified_lease, _verified_state = _v13_verify_successor_pair(
+            successor_id, key, eddsa
+        )
+        if verified_lease is None:
+            successor = dict(tentative)
+            successor["lease_id"] = successor_id
+            successor["issued_at"] = clock.isoformat()
+            successor["expires_at"] = (
+                clock + timedelta(seconds=ttl_seconds)
+            ).isoformat()
+            lease_doc, state_doc, ident = _v13_sign_lease_pair(successor, key, eddsa)
+            require(ident == successor_id, "v13_successor_identity_invalid")
+            _create(_BASE / "leases" / f"{ident}.json", lease_doc, 0o644)
+            _create(_BASE / "states" / f"{ident}.json", state_doc, 0o644)
+            _audit("v13_renew_intent", ident, prior["lease_id"])
+        elif _v13_successor_identity_view(verified_lease) != _v13_successor_identity_view(
+            tentative
+        ):
+            return {"decision": "HOLD", "reason_code": "renewal_successor_mismatch"}
+        fresh = _v13_fresh_state_payload(prior["lease_id"], key, eddsa)
+        if fresh.get("status") == "active":
+            if fresh != prior_state:
+                return {"decision": "HOLD", "reason_code": "renewal_state_invalid"}
+            _v13_revoke_prior(prior, prior_lease_document, key, eddsa)
+        elif fresh.get("status") != "revoked":
+            return {"decision": "HOLD", "reason_code": "renewal_state_invalid"}
+        _v13_publish_binding(prior["owner_session_id"], successor_id)
+        _audit("v13_renew_published", successor_id, prior["lease_id"])
+        return {
+            "decision": "SIGNED",
+            "lease_id": successor_id,
+            "renewed_from": prior["lease_id"],
+            # Idempotent means nothing was freshly minted this call: the
+            # successor pair already existed under the pinned intent.
+            "idempotent": incumbent is not None or verified_lease is not None,
+        }
+
+
+def issue_v13_recovery(
+    facts: dict[str, Any],
+    request: dict[str, Any],
+    key: Any,
+    eddsa: Any,
+    *,
+    now: datetime,
+) -> dict[str, Any]:
+    """Issue a real recovery (REWORK/RESUME) lease for a validated plan.
+
+    The pure plan ``v13_shadow_recovery_plan`` stays the single decision
+    point. This function adds what the plan deliberately does not inspect:
+    the exact prior lease/state documents are verified cryptographically,
+    the declared prior state must match reality, workspace owner
+    eligibility is re-checked against the registered lane worktree, scope
+    is pinned to the verified prior resources, and publication is atomic
+    under the per-session issuer lock.
+    """
+    plan = v13_shadow_recovery_plan(facts, request, now=now)
+    if plan.get("decision") != "PLAN_OK":
+        return plan
+    clock = now.astimezone(UTC)
+    prior_lease_bytes = facts.get("prior_lease_document")
+    prior_state_bytes = facts.get("prior_state_document")
+    if not isinstance(prior_lease_bytes, (bytes, str)):
+        return {"decision": "HOLD", "reason_code": "v13_lease_document_invalid"}
+    if not isinstance(prior_state_bytes, (bytes, str)):
+        return {"decision": "HOLD", "reason_code": "v13_state_document_invalid"}
+    try:
+        prior = _v13_verify_lease_document(prior_lease_bytes, key, eddsa)
+        prior_state = _v13_verify_state_document(prior_state_bytes, key, eddsa)
+    except IssuerHoldError as exc:
+        return {"decision": "HOLD", "reason_code": str(exc)}
+    if prior_state.get("lease_id") != prior["lease_id"]:
+        return {"decision": "HOLD", "reason_code": "recovery_prior_lease_mismatch"}
+    # P1-1: the recovery request must be bound to the SIGNED prior identity.
+    # A stale request (or one aimed at a different lane) may never mint a
+    # successor lease under a different owner or lane than the verified
+    # prior documents pin.
+    if prior.get("owner_session_id") != request.get("owner_session_id"):
+        return {"decision": "HOLD", "reason_code": "recovery_prior_owner_mismatch"}
+    if prior.get("lane_id") != request.get("lane_id"):
+        return {"decision": "HOLD", "reason_code": "recovery_prior_lane_mismatch"}
+    declared = facts.get("prior_lease_state")
+    if declared == "revoked":
+        actual_active = False
+        actual_matches = prior_state.get("status") == "revoked"
+    else:  # declared == "expired" (the plan only accepts these two)
+        actual_active = prior_state.get("status") == "active" and _utc(
+            prior["expires_at"]
+        ) > clock
+        actual_matches = _utc(prior["expires_at"]) <= clock
+    if not actual_matches:
+        return {"decision": "HOLD", "reason_code": "recovery_prior_lease_state_mismatch"}
+    if actual_active:
+        return {"decision": "HOLD", "reason_code": "recovery_prior_lease_still_active"}
+    lane = facts.get("lane") or {}
+    worktree = lane.get("worktree")
+    dev_verbs = {"read", "write", "create", "rename", "build", "git_commit"}
+    projects = [
+        resource
+        for resource in prior.get("resources") or ()
+        if isinstance(resource, dict) and resource.get("kind") == "project"
+    ]
+    if (
+        not isinstance(worktree, str)
+        or not worktree
+        or os.path.realpath(worktree) != worktree
+        or not any(
+            resource.get("identity") == worktree
+            and dev_verbs.issubset(set(resource.get("verbs") or ()))
+            for resource in projects
+        )
+    ):
+        return {"decision": "HOLD", "reason_code": "recovery_workspace_owner_ineligible"}
+    # Successor identity is pinned OUTSIDE the lock to the FULL intent
+    # (recovery kind + target task + owner/agent/lane/epoch/resources).
+    tentative = {
+        "schema": "lfl.task-capability-lease/v1",
+        "goal_id": plan["plan"]["goal_id"],
+        "task_id": plan["plan"]["task_id"],
+        "owner_session_id": request["owner_session_id"],
+        "agent_id": prior["agent_id"],
+        "lane_id": request["lane_id"],
+        "revision": int(prior["revision"]) + 1,
+        "authority_epoch": prior["authority_epoch"],
+        "parent_lease_id": None,
+        "resources": prior["resources"],
+    }
+    intent_digest = _v13_intent_digest(str(request["recovery_kind"]), tentative)
+    successor_id = _v13_successor_id(
+        prior["lease_id"], prior["revision"], intent_digest
+    )
+    tentative["lease_id"] = successor_id
+    with _session_issue_lock(request["owner_session_id"]):
+        incumbent = _v13_read_successor_ledger(prior["lease_id"], key, eddsa)
+        if incumbent is not None:
+            # One successor slot per prior lease: a different legal intent
+            # is a HOLD, never a second live successor (double authority).
+            if incumbent["intent_digest"] != intent_digest:
+                return {"decision": "HOLD", "reason_code": "recovery_intent_conflict"}
+            if incumbent["successor_id"] != successor_id:
+                return {"decision": "HOLD", "reason_code": "recovery_ledger_mismatch"}
+        else:
+            # P1-2 exact CAS inside the publication lock: the fresh on-disk
+            # state is re-read AND re-verified against the issuer signature,
+            # then compared as a WHOLE with the verified prior_state. A
+            # concurrent revoke, a rewritten/re-signed state document, or
+            # any other drift is a HOLD, never a successor over a moved
+            # baseline.
+            fresh = _v13_fresh_state_payload(prior["lease_id"], key, eddsa)
+            if fresh != prior_state:
+                return {
+                    "decision": "HOLD",
+                    "reason_code": "recovery_prior_lease_state_mismatch",
+                }
+            if fresh.get("status") == "active" and _utc(prior["expires_at"]) > clock:
+                # Keep the CLI JSON contract: a HOLD is a returned dict, not
+                # an escaping exception that would bypass the result printer.
+                return {"decision": "HOLD", "reason_code": "recovery_prior_lease_still_active"}
+            _v13_claim_successor_ledger(
+                prior["lease_id"], prior["revision"], intent_digest, successor_id,
+                key, eddsa,
+            )
+        # One deterministic convergence path: complete the successor pair
+        # (mint, or P2-1 crash-window repair), then publish the binding.
+        # The expired/revoked prior state document is deliberately NOT
+        # touched here (P2-2: historical bindings stay for audit; the
+        # runtime ignores dead bindings and the V13 install gate owns that
+        # confirmation).
+        verified_lease, _verified_state = _v13_verify_successor_pair(
+            successor_id, key, eddsa
+        )
+        if verified_lease is None:
+            successor = dict(tentative)
+            successor["lease_id"] = successor_id
+            successor["issued_at"] = clock.isoformat()
+            successor["expires_at"] = (
+                clock + timedelta(seconds=int(request["ttl_seconds"]))
+            ).isoformat()
+            lease_doc, state_doc, ident = _v13_sign_lease_pair(successor, key, eddsa)
+            require(ident == successor_id, "v13_successor_identity_invalid")
+            _create(_BASE / "leases" / f"{ident}.json", lease_doc, 0o644)
+            _create(_BASE / "states" / f"{ident}.json", state_doc, 0o644)
+            _audit("v13_recovery_intent", ident)
+        elif _v13_successor_identity_view(verified_lease) != _v13_successor_identity_view(
+            tentative
+        ):
+            return {"decision": "HOLD", "reason_code": "recovery_successor_mismatch"}
+        _v13_publish_binding(request["owner_session_id"], successor_id)
+        _audit("v13_recovery_published", successor_id)
+        return {
+            "decision": "SIGNED",
+            "lease_id": successor_id,
+            "idempotent": incumbent is not None or verified_lease is not None,
+            "plan": plan["plan"],
+        }
 
 
 if __name__ == "__main__":

@@ -88,8 +88,11 @@ class FrozenReviewRead:
             and not (seal_enabled() and sealed_path_reason(self.root / rel))
         )
 
-    def _entries(self, rel: str = "") -> dict[str, str]:
-        args = ["--literal-pathspecs", "ls-tree", "-r", "-z", self.head]
+    def _entries(self, rel: str = "", *, recursive: bool = True) -> dict[str, str]:
+        args = ["--literal-pathspecs", "ls-tree"]
+        if recursive:
+            args.append("-r")
+        args += ["-z", self.head]
         if rel:
             args += ["--", rel]
         entries = {}
@@ -127,16 +130,57 @@ class FrozenReviewRead:
             raise FrozenReadError("sensitive_frozen_blob")
         return redact_sensitive_content(text)[0]
 
+    def _arg_text(self, args: dict, key: str) -> str:
+        """Optional string argument: absent → "", present non-string → strict denial.
+
+        Fail-closed contract fix: a present non-string (null/0/[]/bool) used to be
+        coerced by ``or ""``, which silently widened ``root`` to the whole frozen
+        tree and dropped ``path`` into the pattern branch. Omitting the key stays
+        valid; passing a non-string is now an explicit, actionable denial.
+        """
+        if key not in args:
+            return ""
+        value = args[key]
+        if not isinstance(value, str):
+            raise FrozenReadError(
+                f"invalid_frozen_path_argument: {key} must be a string; "
+                "omit the key instead of passing null/number/bool/list"
+            )
+        return value
+
+    def _arg_count(self, args: dict, key: str, default: int, low: int, high: int) -> int:
+        """Optional paging argument: absent → default, non-integer → stable denial."""
+        if key not in args:
+            return default
+        value = args[key]
+        if isinstance(value, bool) or not isinstance(value, (int, str)):
+            raise FrozenReadError(
+                f"invalid_frozen_paging_argument: {key} must be a non-negative integer "
+                f"({low}..{high}); omit the key to use the default {default}"
+            )
+        if isinstance(value, str):
+            if not value.isdigit():
+                raise FrozenReadError(
+                    f"invalid_frozen_paging_argument: {key} must be a non-negative integer "
+                    f"({low}..{high}); omit the key to use the default {default}"
+                )
+            value = int(value)
+        return max(low, min(high, value))
+
     def _read(self, args: dict) -> str:
         if args.get("snapshot"):
             raise FrozenReadError("review_cannot_create_write_baseline")
-        rel = self._relative(args.get("path", ""))
-        oid = self._entries(rel).get(rel)
+        rel = self._relative(self._arg_text(args, "path"), allow_root=True)
+        if rel == "":
+            return self._root_listing()
+        # Exact single-path lookup: non-recursive literal-pathspec ls-tree, so
+        # reading one file never depends on streaming the whole tree.
+        oid = self._entries(rel, recursive=False).get(rel)
         if oid is None:
             raise FrozenReadError("not_a_frozen_regular_file")
         lines = self._text(oid).splitlines()
-        offset = max(0, int(args.get("offset", 0)))
-        limit = max(1, min(500, int(args.get("limit") or 500)))
+        offset = self._arg_count(args, "offset", 0, 0, _MAX_BLOB)
+        limit = self._arg_count(args, "limit", 500, 1, 500)
         out = [f"Frozen commit {self.head}, {rel}, {len(lines)} lines"]
         for i, line in enumerate(lines[offset:offset + limit], offset + 1):
             row = f"{i}: {line}"
@@ -147,20 +191,27 @@ class FrozenReviewRead:
         return "\n".join(out)
 
     def _search(self, args: dict) -> str:
-        exact = args.get("path") or ""
-        root = self._relative(args.get("root") or "", allow_root=True)
+        exact = self._arg_text(args, "path")
+        root = self._relative(self._arg_text(args, "root"), allow_root=True)
         if exact:
-            rel = self._relative(exact)
+            rel = self._relative(exact, allow_root=True)
+            if not rel:
+                if not _SHA.fullmatch(self.head):
+                    raise FrozenReadError("invalid_frozen_head")
+                return f"Frozen commit {self.head}: .: directory"
             entries = self._entries(rel)
             return f"Frozen commit {self.head}: {rel}: " + (
                 "regular file" if rel in entries else
                 "directory" if entries else "not found"
             )
-        pattern = str(args.get("pattern") or "")
-        content = str(args.get("content") or "")
+        pattern = self._arg_text(args, "pattern")
+        content = self._arg_text(args, "content")
         if not pattern and not content:
-            raise FrozenReadError("search_pattern_required")
-        limit = max(1, min(200, int(args.get("max_results") or 20)))
+            raise FrozenReadError(
+                "search_pattern_required: pass pattern (glob) or content (substring); "
+                "to enumerate the frozen root use root='.' with pattern='*'"
+            )
+        limit = self._arg_count(args, "max_results", 20, 1, 200)
         entries = self._entries(root)
         matches = []
         scanned = 0
@@ -194,6 +245,41 @@ class FrozenReviewRead:
         return f"Frozen commit {self.head}: {len(matches)} matches" + (
             " (bounded/partial; narrow root or pattern)" if partial else ""
         ) + "\n" + "\n".join(matches)
+
+    def _top_entries(self) -> list[tuple[str, str]]:
+        """Non-recursive top-level listing for path == "" or ".".
+
+        Streams exactly one tree level, so root enumeration never depends on
+        the recursive full-tree budget; names pass the same sensitive/sealed
+        rules as file reads.
+        """
+        rows: list[tuple[str, str]] = []
+        for raw in self._git(
+            "--literal-pathspecs", "ls-tree", "-z", self.head, limit=_MAX_TREE
+        ).split(b"\0"):
+            if not raw:
+                continue
+            try:
+                meta, name = raw.split(b"\t", 1)
+                mode, kind, _oid = meta.decode("ascii").split()
+                path = name.decode("utf-8")
+            except (ValueError, UnicodeError) as exc:
+                raise FrozenReadError("invalid_frozen_tree") from exc
+            regular = mode in ("100644", "100755") and kind == "blob"
+            if (regular or kind == "tree") and self._safe(path):
+                rows.append((path, kind))
+        return rows
+
+    def _root_listing(self) -> str:
+        rows = self._top_entries()
+        out = [f"Frozen commit {self.head}, tree root, {len(rows)} entries"]
+        for path, kind in rows:
+            row = path + ("/" if kind == "tree" else "")
+            if sum(len(s) + 1 for s in out) + len(row) > _MAX_OUTPUT:
+                out.append("[bounded output; narrow with search_files root/pattern]")
+                break
+            out.append(row)
+        return "\n".join(out)
 
     def execute(self, name: str, args: dict) -> ToolResult:
         try:

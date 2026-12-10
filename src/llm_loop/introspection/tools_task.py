@@ -258,6 +258,38 @@ def run_task_create(ctx: Any, host: Any, args: dict) -> ToolResult:
     )
 
 
+# EVO-20261125-20eace3f：证据校验失败原因码的处置指引（纯提示，不改变拒绝语义）。
+_EVIDENCE_REASON_HINTS = {
+    "ref_unresolved": (
+        "该引用在当前会话的证据账本中无法解析：常见原因是抄录时错了字符、该证据从未采集，"
+        "或不属于当前会话。请逐字复制工具回执里的 evidence:// 引用，"
+        "或用 list_evidence 核对后再提交。"
+    ),
+    "record_missing": "该证据由当前会话采集，但账本记录已缺失；请重新采集后再提交。",
+}
+
+
+def _evidence_failure_receipt(exc: TaskEvidenceVerificationError) -> str:
+    """证据校验失败的回执：带上出问题的 ref 与原因码.
+
+    verification_unavailable 不带 ref：此时并没有对任何 ref 做过校验，点名 ref 会把
+    「没校验」说成「该 ref 有问题」。ref 只回显调用方自己传入的字符串；原因码沿用
+    verifier 的口径，「引用未知」与「属于他人」合并为 ref_unresolved。
+    """
+    status = str(getattr(exc, "status", ""))
+    if status == "verification_unavailable":
+        return f"[证据真实性校验失败] status={status}"
+    parts = [f"[证据真实性校验失败] status={status}"]
+    ref = str(getattr(exc, "failing_ref", ""))
+    reason = str(getattr(exc, "reason", ""))
+    if ref:
+        parts.append(f"failing_ref={ref}")
+    if reason:
+        parts.append(f"reason={reason}")
+    hint = _EVIDENCE_REASON_HINTS.get(reason, "")
+    return " ".join(parts) + (f"｜{hint}" if hint else "")
+
+
 def run_task_update(ctx: Any, host: Any, args: dict) -> ToolResult:
     name = "task_update"
     goal_id = str(args.get("goal_id", "") or "").strip()
@@ -293,7 +325,7 @@ def run_task_update(ctx: Any, host: Any, args: dict) -> ToolResult:
     except TaskEvidenceVerificationError as exc:
         return ToolResult(
             ToolResultStatus.FAILURE,
-            f"[证据真实性校验失败] status={exc.status}",
+            _evidence_failure_receipt(exc),
             "",
             name,
         )
