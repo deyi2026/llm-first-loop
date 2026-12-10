@@ -159,7 +159,7 @@ def _engine(
     session_messages=None,
     session_error=None,
 ):
-    return _StubEngine(
+    eng = _StubEngine(
         store=store,
         bucket=bucket if bucket is not None else _bucket(),
         obligations=obligations,
@@ -169,6 +169,9 @@ def _engine(
         session_messages=session_messages,
         session_error=session_error,
     )
+    # C61：类级赋值（LoopEngine.__setattr__ 守卫拦实例级）；与 handoff model_label="m" 同源。
+    _StubEngine._default_model_label = lambda self: "m"
+    return eng
 
 
 def _handoff(seq=5, **over):

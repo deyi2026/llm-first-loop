@@ -96,6 +96,9 @@ def _engine(
 ) -> _StubEngine:
     eng = _StubEngine()
     eng._event_store = store
+    # C61：类级赋值（LoopEngine.__setattr__ 守卫拦实例级）；默认标签与
+    # _handoff 的 model_policy.model_label="m" 同源——默认模型 run 的合法接续不受影响。
+    _StubEngine._default_model_label = lambda self: "m"
     stable = bucket if bucket is not None else _bucket()
     eng._run_state = lambda: stable
     eng._event_append = lambda session_id, event_type, payload: store.append(
@@ -348,3 +351,29 @@ def test_record_refuses_when_generation_superseded():
         current_run_generation.reset(token)
     assert receipt["persisted"] is False
     assert receipt["refused"] == "superseded_writer"
+
+
+# ── V12-C61（独审 batch0 P1）：模型策略闸不再对默认模型 fail-open ──────────────
+
+
+def test_model_policy_default_model_change_is_rejected(monkeypatch):
+    """默认模型在交接后漂移 → 不得静默接续（model_label 必须被比较）。"""
+    eng = _engine(store=_Store([_handoff()]))
+    monkeypatch.setattr(_StubEngine, "_default_model_label", lambda self: "changed-model")
+    out = _attach(eng, claim=_issue(eng))
+    assert out["attached"] is False and out["reason"] == "continuation_model_changed", out
+
+
+def test_model_policy_default_model_same_label_attaches():
+    """默认模型未变（getter 与 model_label 同源）→ 合法接续不受影响（不回归）。"""
+    eng = _engine(store=_Store([_handoff()]))
+    out = _attach(eng, claim=_issue(eng))
+    assert out["attached"] is True, out
+
+
+def test_model_policy_unresolvable_effective_model_is_fail_closed(monkeypatch):
+    """连生效模型标签都解析不出 → 拒（不冒充同模型）。"""
+    eng = _engine(store=_Store([_handoff()]))
+    monkeypatch.setattr(_StubEngine, "_default_model_label", lambda self: "")
+    out = _attach(eng, claim=_issue(eng))
+    assert out["attached"] is False and out["reason"] == "continuation_model_unknown", out

@@ -260,18 +260,41 @@ def revoke_continuation_claim(
     return {"revoked": True, "reason": "", "seq": int(getattr(event, "seq", 0) or 0)}
 
 
-def _model_policy_problem(payload: dict[str, Any], dispatch_model: Any) -> str:
-    """接续不得静默换模型：原模型策略未知或本 run 派发模型不在原允许集内即拒."""
+def _model_policy_problem(
+    payload: dict[str, Any], dispatch_model: Any, *, engine: Any = None
+) -> str:
+    """接续不得静默换模型：原模型策略未知或本 run 派发模型不在原允许集内即拒.
+
+    V12-C61（独审 batch0 P1 修复：默认模型 fail-open）：旧实现以 ``{""}`` 为种子集，
+    ``dispatch_model=None``（默认模型 run 的常态）恒通过——交接的 ``model_label`` 从不
+    被比较，静默换模型不可检出。修复：派发模型为空时解析本 run 生效模型标签（与
+    attach 期 ``_default_model_label`` 同源），两者都不可得即 fail-closed 拒绝。
+    """
 
     policy = payload.get("model_policy")
     if not isinstance(policy, dict) or str(policy.get("status") or "") != "known":
         return "model_policy_unknown"
-    allowed = {""}
+    allowed = set()
     for key in ("model_label", "session_model_override"):
         value = policy.get(key)
         if isinstance(value, str) and value and value != UNKNOWN:
             allowed.add(value)
-    if str(dispatch_model or "") not in allowed:
+    effective = str(dispatch_model or "")
+    if not effective and engine is not None:
+        for getter in ("_default_model_label", "_planned_model_label"):
+            fn = getattr(engine, getter, None)
+            if not callable(fn):
+                continue
+            try:
+                candidate = fn() if getter == "_default_model_label" else fn(None, None)
+            except Exception:  # noqa: BLE001 — 标签不可读即未知（不伪造）
+                continue
+            if isinstance(candidate, str) and candidate:
+                effective = candidate
+                break
+    if not effective:
+        return "continuation_model_unknown"
+    if effective not in allowed:
         return "continuation_model_changed"
     return ""
 
@@ -1219,7 +1242,7 @@ def attach_pending_yield(
         }
 
     # 模型策略：接续不得静默换模型（原策略未知即 fail-closed）。
-    policy_problem = _model_policy_problem(payload, dispatch_model)
+    policy_problem = _model_policy_problem(payload, dispatch_model, engine=engine)
     if policy_problem:
         return {"attached": False, "reason": policy_problem, "handoff_seq": handoff_seq}
 

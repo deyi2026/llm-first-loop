@@ -97,6 +97,8 @@ def _engine(
 ) -> _StubEngine:
     eng = _StubEngine()
     eng._event_store = store
+    # C61：类级赋值（LoopEngine.__setattr__ 守卫拦实例级）；与 model_policy.model_label="m" 同源。
+    _StubEngine._default_model_label = lambda self: "m"
     stable = bucket if bucket is not None else _bucket()
     eng._run_state = lambda: stable
     eng._event_append = lambda session_id, event_type, payload: store.append(
