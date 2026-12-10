@@ -31,6 +31,7 @@ from llm_loop.introspection.host_verify_issuer import (
     _git,
     _global_brief_text,
     _global_payload,
+    _is_test_surface,
     _parse_review,
     _reviewer_wire_budget,
     _split_frozen_sections,
@@ -3392,3 +3393,19 @@ def test_full_test_joint_slice_over_cap_refused(monkeypatch, tmp_path):
     # 下发切片：片 delta ~630B > 帽 512B → 无豁免 → 必须 fail-closed 拒绝
     with pytest.raises(ValueError, match="review_artifact_exceeds_cap"):
         rha._full_test_joint_snapshot(str(repo), base, "HEAD", chunk_paths, None)
+
+
+def test_verify_coverage_baseline_is_run_surface():
+    """Gen498-F2：verify_receipt 的 coverage 基准与 _batch_plan 测试面投影对齐。
+    batch 单元只含运行面时：全量 names（含测试面）作基准必然
+    coverage_incomplete（F1 遗漏 bug 签名）；run_names 作基准必然通过（修复语义）。
+    测试面由 R9 全量真实运行兜底（R9 材料含全量 diff 并绑定整树）。"""
+    from llm_loop.tools.review_batch_plan import review_coverage_complete
+
+    names, diff = _mixed_surface_diff()
+    _pid, _mode, _ceiling, units, _brief = _batch_plan(diff, names, _plain_binding())
+    batch_paths = [p for u in units if u.kind == "batch" for p in u.paths]
+    run_names = [n for n in names if not _is_test_surface(n)]
+    assert batch_paths == ["src/app.py"]
+    assert not review_coverage_complete(names, [tuple(batch_paths)])
+    assert review_coverage_complete(run_names, [tuple(batch_paths)])
