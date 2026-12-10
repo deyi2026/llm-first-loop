@@ -1915,6 +1915,12 @@ class HostVerifyAuthority:
         if not probe:
             raise HostVerifyError("owner_settle_owner_not_proven_unavailable")
         with self._lock:
+            # Gen499-F3c（2026-12-11 实测）：单元终态落账（append-only 追加行）
+            # 之后，内存 _obligation_rows 的行若未随 append 更新，结清入口按旧
+            # in_flight 行拒绝（counter_review_requires_revise_obligation），
+            # 与 plan 权威视图（账本最新行 revise_or_fail）矛盾。结清前按账本
+            # 最新行刷新内存视图——append-only 账本为唯一权威，fail-closed 不变。
+            self._load_obligations()
             row = self._obligation_rows.get(child)
         if not isinstance(row, dict):
             raise HostVerifyError("counter_review_child_unknown")
