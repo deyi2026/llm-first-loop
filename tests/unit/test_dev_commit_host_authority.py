@@ -779,3 +779,40 @@ def test_r51_regular_change_and_baseline_symlink_are_not_rejected(tmp_path):
     baseline_tree = _r51_tree(root, baseline)
     _r51_check(root, base=baseline, candidate=baseline_tree, recovery_paths=[])
     _r51_check(root, base=baseline, candidate=baseline_tree, recovery_paths=None)
+
+
+def test_r51_mixed_subtree_change_keeps_unchanged_baseline_symlink(tmp_path):
+    """V12-C58 P1 回归：子树内改另一文件 + 保留基线既有 symlink → 不误拒。
+
+    修复前：verify_subtree 的 allow_symlink 只在整棵子树 OID 相同时豁免，
+    子树内其他文件（helper.sh）变更会连带把基线既有 symlink（ci_gate.sh 未变）
+    误拒为 host_git_protected_symlink_denied——与 R5.1 注释承诺的语义矛盾。
+    修复后：豁免细化到逐条目 blob OID 对照，历史 symlink 不被误拒。
+    """
+    root = _r51_repo(tmp_path)
+    base = _r51_commit(root, "base")
+    gate = root / "scripts" / "ci_gate.sh"
+    gate.unlink()
+    gate.symlink_to("/bin/sh")
+    baseline = _r51_commit(root, "baseline-symlink")
+    helper = root / "scripts" / "helper.sh"
+    helper.write_text("#!/bin/sh\ntrue\n")
+    mixed = _r51_tree(root, _r51_commit(root, "candidate-mixed"))
+    _r51_check(root, base=baseline, candidate=mixed,
+               recovery_paths=["scripts/helper.sh"])
+
+
+def test_r51_changed_baseline_symlink_is_still_denied(tmp_path):
+    """V12-C58 P1 回归：基线既有 symlink 被变更（指向另一目标）→ 仍拒绝。"""
+    root = _r51_repo(tmp_path)
+    base = _r51_commit(root, "base")
+    gate = root / "scripts" / "ci_gate.sh"
+    gate.unlink()
+    gate.symlink_to("/bin/sh")
+    baseline = _r51_commit(root, "baseline-symlink")
+    gate.unlink()
+    gate.symlink_to("/bin/ls")
+    changed_link = _r51_tree(root, _r51_commit(root, "candidate-changed-link"))
+    with pytest.raises(host.HostHoldError, match="host_git_protected_symlink_denied"):
+        _r51_check(root, base=baseline, candidate=changed_link,
+                   recovery_paths=["scripts/ci_gate.sh"])

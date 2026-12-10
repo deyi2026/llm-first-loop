@@ -199,13 +199,22 @@ def _verified_protected_tree_unchanged(
         return result
 
     def verify_subtree(entry: tuple[str, str, str] | None, *,
-                       allow_symlink: bool = False) -> None:
+                       allow_symlink: bool = False,
+                       baseline: tuple[str, str, str] | None = None) -> None:
         if entry is None:
             return
         _, mode, oid = entry
         if mode in ("40000", "040000"):
+            base_children: dict[str, tuple[str, str]] = {}
+            if baseline is not None and baseline[1] in ("40000", "040000"):
+                base_children = {name: (child_mode, child_oid)
+                                 for name, child_mode, child_oid in entries(baseline[2])}
             for name, child_mode, child_oid in entries(oid):
-                verify_subtree((name, child_mode, child_oid), allow_symlink=allow_symlink)
+                base_entry = base_children.get(name)
+                child_baseline = ((name, base_entry[0], base_entry[1])
+                                  if base_entry is not None else None)
+                verify_subtree((name, child_mode, child_oid), allow_symlink=allow_symlink,
+                               baseline=child_baseline)
         else:
             require(mode in ("100644", "100755", "120000"),
                     "host_git_protected_mode_invalid")
@@ -213,8 +222,12 @@ def _verified_protected_tree_unchanged(
                 # R5.1（2026-12-04 设计 v1.2 §3.5）：符号链接的 blob 内容就是目标
                 # 路径、无任何目标限制 → 把受保护门禁脚本换成 symlink 即可通过受保护
                 # 树校验。候选侧新增/变更的 symlink 一律拒绝（独立错误码）；基线侧
-                # 既有条目（与 base 完全相同）不因本改动被误拒。
-                require(allow_symlink, "host_git_protected_symlink_denied")
+                # 既有且本次未变更的条目不因本改动被误拒（V12-C58 P1 修复：豁免从
+                # 整树 OID 相同细化到逐条目 blob OID 对照——子树内其他文件的变更
+                # 不再连带误拒历史 symlink；blob 内容完整性由 read_object 的
+                # SHA1 校验保证，同 OID 即同内容）。
+                require(allow_symlink or (baseline is not None and baseline[2] == oid),
+                        "host_git_protected_symlink_denied")
             read_object("blob", oid)
 
     def entry_at(tree_oid: str, path: str) -> tuple[str, str, str] | None:
@@ -274,9 +287,11 @@ def _verified_protected_tree_unchanged(
         if recovery_paths is None:
             require(old_entry == new_entry, "protected_change_requires_full_r9")
         else:
-            # R5.1：候选侧受保护路径不得引入/变更符号链接；与 base 完全相同的既有
-            # 条目（含历史 symlink）不因本改动被误拒。
-            verify_subtree(new_entry, allow_symlink=(old_entry == new_entry))
+            # R5.1：候选侧受保护路径不得引入/变更符号链接；基线侧既有且本次未变更的
+            # 条目（含历史 symlink）不因本改动被误拒（V12-C58：豁免细化到逐条目
+            # blob OID 对照，同子树内其他文件的变更不再连带误拒历史 symlink）。
+            verify_subtree(new_entry, allow_symlink=(old_entry == new_entry),
+                           baseline=old_entry)
         # Identical tree OIDs are not enough: an owner can replace a loose
         # subtree or blob under its old filename. Verify the full protected
         # object closure, not only the root/ancestor trees.
