@@ -1458,6 +1458,7 @@ def attach_pending_yield(
                     "reason": "continuation_truncation_facts_invalid",
                     "handoff_seq": handoff_seq,
                 }
+            declared_tool_names_raw: Any = live_truncation.get("declared_tool_names")
             blocked_count, blocked_reason = _blocked_receipt_count(
                 engine,
                 str(session_id),
@@ -1465,8 +1466,8 @@ def attach_pending_yield(
                 declared_tool_names=tuple(
                     str(x)
                     for x in (
-                        live_truncation.get("declared_tool_names")
-                        if isinstance(live_truncation.get("declared_tool_names"), list)
+                        declared_tool_names_raw
+                        if isinstance(declared_tool_names_raw, list)
                         else []
                     )
                 ),
