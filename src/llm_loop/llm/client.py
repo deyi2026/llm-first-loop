@@ -3231,7 +3231,7 @@ class LLMClient:
                             body=err_body,
                             provider=self.provider,
                             partial_chars=partial,
-                            **_stream_error_partial_facts(acc),
+                            **_stream_error_partial_facts(acc, agg),
                         )
                     if evt_type == "message_start":
                         usage = (evt.get("message") or {}).get("usage") or {}
@@ -3518,7 +3518,7 @@ class LLMClient:
                             body=err_body,
                             provider=self.provider,
                             partial_chars=partial,
-                            **_stream_error_partial_facts(acc),
+                            **_stream_error_partial_facts(acc, agg),
                         )
                     usage = chunk.get("usageMetadata") or {}
                     if usage:
