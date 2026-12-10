@@ -3462,6 +3462,12 @@ def test_full_test_joint_doc_surface_oversized_projected(monkeypatch, tmp_path):
     base2 = _make_repo(repo2, "stage_isolation.py")
     with pytest.raises(ValueError, match="review_batch_path_oversized"):
         rha._full_test_joint_snapshot(str(repo2), base2, "HEAD", (), None)
+    # 反例 1b（P1 修复 subagent_5d25fb79f737）：黑名单外的可执行/结构化后缀
+    # （.ipynb）同样不投影——白名单 fails closed，未知后缀永远留在审查面
+    repo2b = tmp_path / "repo_docs_ipynb"
+    base2b = _make_repo(repo2b, "notebook.ipynb")
+    with pytest.raises(ValueError, match="review_batch_path_oversized"):
+        rha._full_test_joint_snapshot(str(repo2b), base2b, "HEAD", (), None)
     # 反例 2：同尺寸段在 src/（非 docs）→ 仍 oversized fail-closed
     repo3 = tmp_path / "repo_src_big"
     base3 = _make_repo(repo3, None)

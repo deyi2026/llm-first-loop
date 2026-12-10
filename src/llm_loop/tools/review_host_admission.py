@@ -1806,20 +1806,22 @@ _TEST_SURFACE_SUFFIXES = (".py", ".sh", ".toml", ".cfg", ".ini", ".yml", ".yaml"
 _DOC_SURFACE_PREFIXES = ("docs/",)
 # Gen499-F3b（Owner 裁决 18:06）：可执行/结构化文件即使位于 docs/ 也绝不投影
 # ——必须进入审查面（禁止把可执行 .py 因目录位置视作纯文档跳过安全审查）。
-_DOC_SURFACE_EXECUTABLE_SUFFIXES = (
-    ".py", ".sh", ".js", ".ts", ".tsx", ".jsx", ".mjs", ".cjs",
-    ".toml", ".cfg", ".ini", ".yml", ".yaml", ".json", ".sql",
-)
+# Gen499-F3b P1 修复（独审 subagent_5d25fb79f737）：投影判定从黑名单改为
+# **白名单**——黑名单对未知后缀（.ipynb/.html/.xml/无后缀脚本）fails open，
+# 违反下方不变量；白名单 fails closed：只有明确列出的纯文本文档后缀可投影，
+# 任何未知后缀（含无后缀可执行）一律留在审查面内。
+_DOC_SURFACE_PROJECTABLE_SUFFIXES = (".md", ".rst", ".txt")
 
 
 def _is_doc_surface(name: str) -> bool:
-    """Gen499-F3b：纯文档面判定 = docs/ 前缀 且 非可执行/结构化后缀。
+    """Gen499-F3b：纯文档面判定 = docs/ 前缀 且 后缀 ∈ 白名单（fails closed）。
 
-    只有纯文档（.md/.rst/.txt）在物理超 half-ceiling 时才进入投影；任何
-    可执行或结构化文件（含 docs/ 目录下的 .py）永远留在审查面内。
+    只有明确列出的纯文本文档（.md/.rst/.txt）在物理超 half-ceiling 时才进入
+    投影；任何可执行或结构化文件（含 docs/ 目录下的 .py/.ipynb/.html、无后缀
+    脚本）与一切未知后缀永远留在审查面内。
     """
-    return name.startswith(_DOC_SURFACE_PREFIXES) and not name.endswith(
-        _DOC_SURFACE_EXECUTABLE_SUFFIXES
+    return name.startswith(_DOC_SURFACE_PREFIXES) and name.endswith(
+        _DOC_SURFACE_PROJECTABLE_SUFFIXES
     )
 
 
