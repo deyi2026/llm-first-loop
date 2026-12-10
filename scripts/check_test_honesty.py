@@ -6,8 +6,8 @@
 区分。三层兜底 = R9 全量真实运行 + 本机械扫描 + test-surface 诚实性审查。
 
 用法：
-  python3 scripts/check_test_honesty.py               # 扫描全仓测试文件
-  python3 scripts/check_test_honesty.py --paths A B   # 只扫指定文件
+  python3 scripts/check_test_honesty.py               # 扫描 tests/ 与 webui/src 下的测试文件
+  python3 scripts/check_test_honesty.py --paths A B   # 只扫指定文件（绝对或相对仓库根）
 
 退出码：0=干净；1=发现恒真断言（打印 文件:行: 内容）。
 """
@@ -63,7 +63,10 @@ def main(argv: list[str]) -> int:
         for lineno, line in enumerate(text.splitlines(), 1):
             for rx, label in patterns:
                 if rx.search(line):
-                    rel = f.relative_to(ROOT)
+                    try:
+                        rel = f.relative_to(ROOT)
+                    except ValueError:
+                        rel = f  # --paths 指向仓库根之外的文件：显示绝对路径
                     findings.append(f"{rel}:{lineno}: [{label}] {line.strip()[:120]}")
     if findings:
         print("test-honesty: 恒真断言（必失败测试伪装为通过）", file=sys.stderr)
