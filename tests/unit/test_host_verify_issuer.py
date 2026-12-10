@@ -3542,3 +3542,16 @@ def test_plan_review_batches_solo_batch_and_stream_boundary():
     with pytest.raises(ValueError, match="review_batch_path_oversized"):
         plan_review_batches(
             [("src/big.py", 200_000)], ceiling_chars=144_000, max_batches=128)
+
+
+def test_stream_task_budget_covers_body_and_header():
+    """Gen502-F5：规划/下发/solo 三层预算一致性不变量——TASK（单流任务总预算）
+    ≥ SOLO_MAX（solo 片上界）≥ BODY+6K。实测暴露链：F3b 只扩 BODY→joint 片
+    下发（TASK 检查）拒 117K 片（初版 150K 对齐）→ solo 片 194KB 仍被 150K 拒
+    （终版 360K 流式边界对齐）。三层对齐锚定防再发。"""
+    from llm_loop.tools import review_host_admission as rha
+
+    assert rha._STREAM_REVIEW_TASK_CHARS >= rha._REVIEW_SOLO_BATCH_MAX_CHARS
+    assert rha._REVIEW_SOLO_BATCH_MAX_CHARS >= rha._STREAM_REVIEW_BODY_CHARS + 6_000
+    # 下发预算覆盖规划侧分片：joint 片 est ≤ BODY ≤ SOLO ≤ TASK，规划出的片必可下发
+    assert rha._STREAM_REVIEW_BODY_CHARS <= rha._STREAM_REVIEW_TASK_CHARS

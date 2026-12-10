@@ -1883,7 +1883,16 @@ def _section_path(label: object) -> str:
 # 有效上下文；3600s×100cps=360K 流式边界约束的是**总吞吐**而非单轮正文，
 # 144K 正文在单轮内可诚实审完。半预算 = 72K，超大治理文档（31KB 级）不再
 # oversized；单文件 >144K 仍 fail-closed（合法完整分片属后续 hunk 级支持）。
-_STREAM_REVIEW_TASK_CHARS = 42_000
+# Gen502-F5（V12 C20 实测对齐）：TASK（单流任务总预算）42K → **360K = 当前流式
+# 边界**（3600s × 100 chars/s，Owner 18:49 授权的硬上界）。依据链：
+# ① 360K chars ≈ 90K tokens < glm/deepseek 128K-token 有效上下文（输入可容纳）；
+# ② Reviewer 8 轮 × ~45K/轮 read = 360K，_REVIEW_UNIT_ROUNDS_MAX 轮次预算可证；
+# ③ 与 solo batch 上界（_REVIEW_SOLO_BATCH_MAX_CHARS=360K）一致——solo 片
+#    （194KB host_verify_issuer.py）≤ TASK 才能实际下发，规划/下发/solo 三层
+#    对齐（F3b 只扩规划 BODY、F5 初版 150K 均遗漏 solo 层，实测逐层暴露）。
+# 不变量：TASK ≥ SOLO_MAX ≥ BODY+6K（测试锚定）；>360K 的候选仍 fail-closed，
+# 模型物理窗口（800K tokens）不变。
+_STREAM_REVIEW_TASK_CHARS = 360_000
 _STREAM_REVIEW_BODY_CHARS = 144_000  # reserve 6K for actual task/header overhead
 # Gen501-F4（Owner 授权 18:49「超大文件采用合法完整分片或单独组」）：单文件段
 # 独立成片（solo batch）的上限 = 当前 360K 流式边界（3600s × 100 chars/s）。
