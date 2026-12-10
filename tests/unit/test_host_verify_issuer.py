@@ -3253,3 +3253,142 @@ def test_b40_format_error_redispatch_is_bounded_and_siblings_survive(batched_hos
     passes = [r for r in rows if r.get("state") == "pass"]
     assert passes
     assert all(r.get("batch_index") != 0 for r in passes)
+
+
+# ── Gen498（GOAL-20261210-e45cd68b）：测试面投影与 joint 计划帽豁免 ──
+
+def _mixed_surface_diff() -> tuple[list[str], str]:
+    names = ["src/app.py", "tests/unit/test_app.py"]
+    diff = (
+        "diff --git a/src/app.py b/src/app.py\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/src/app.py\n"
+        "+++ b/src/app.py\n"
+        "@@ -1 +1,2 @@\n"
+        "+VALUE = 1\n"
+        "diff --git a/tests/unit/test_app.py b/tests/unit/test_app.py\n"
+        "index 3333333..4444444 100644\n"
+        "--- a/tests/unit/test_app.py\n"
+        "+++ b/tests/unit/test_app.py\n"
+        "@@ -1 +1,2 @@\n"
+        "+def test_value():\n"
+        "+    assert VALUE == 1\n"
+    )
+    return names, diff
+
+
+def _plain_binding() -> dict[str, object]:
+    return {
+        "lane_id": "lane-000000ff", "base": "0" * 40, "head": "1" * 40,
+        "owner": "owner-session", "models": ["glm/glm-5.3-flash"],
+    }
+
+
+def test_batch_plan_projects_test_surface_and_binds_it_into_plan_id():
+    """Gen498 Fix1：units/coverage/契约/全局骨架只含运行面；测试面投影且其
+    diff blob sha256 绑定 plan_id——测试面任何字节变化都改变 plan_id。"""
+    names, diff = _mixed_surface_diff()
+    plan_id, _mode, _ceiling, units, brief = _batch_plan(diff, names, _plain_binding())
+    assert all("tests/" not in p for u in units for p in u.paths)
+    assert brief.paths == ("src/app.py",)
+    mutated_test = diff.replace("assert VALUE == 1", "assert VALUE == 2")
+    pid2, _m, _c, _u, _b = _batch_plan(mutated_test, names, _plain_binding())
+    assert pid2 != plan_id
+    mutated_run = diff.replace("+VALUE = 1", "+VALUE = 42")
+    pid3, _m, _c, _u, _b = _batch_plan(mutated_run, names, _plain_binding())
+    assert pid3 != plan_id
+
+
+def test_batch_plan_run_surface_empty_fail_closed():
+    """Gen498 Fix1：全测试面候选 fail-closed（独审无运行面可审）。"""
+    names = ["tests/unit/test_only.py"]
+    diff = (
+        "diff --git a/tests/unit/test_only.py b/tests/unit/test_only.py\n"
+        "index 5555555..6666666 100644\n"
+        "--- a/tests/unit/test_only.py\n"
+        "+++ b/tests/unit/test_only.py\n"
+        "@@ -1 +1,2 @@\n"
+        "+def test_x():\n"
+        "+    assert True\n"
+    )
+    with pytest.raises(HostVerifyError, match="review_material_run_surface_empty"):
+        _batch_plan(diff, names, _plain_binding())
+
+
+def test_source_snapshot_planning_allows_over_cap_default_refuses(
+    monkeypatch, tmp_path
+):
+    """Gen498 Fix2：allow_over_cap_for_planning=True 仅限联合「计划」阶段
+    （identity/sizes/分片计算，材料不下发 Reviewer）；默认路径超帽仍 fail-closed。
+    用小帽模拟超限，不构造真实 3MB 材料。"""
+    from llm_loop.tools import review_host_admission as rha
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@t"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "t"], check=True)
+    big = repo / "src"
+    big.mkdir()
+    (big / "big.py").write_text("x = 1\n" * 8000)
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "base"], check=True)
+    (big / "big.py").write_text("x = 2\n" * 8000)
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "delta"], check=True)
+    base = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD~1"],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    monkeypatch.setattr(rha, "_REVIEWER_STATIC_MATERIAL_CAP_BYTES", 512)
+    with pytest.raises(ValueError, match="review_artifact_exceeds_cap"):
+        rha._source_snapshot_sections(
+            str(repo), push_base=base, push_head="HEAD",
+            require_material=rha._FULL_TEST_NO_DELTA,
+            committed_projection="full",
+        )
+    sha, material, sections, _reviewed, _pushed = rha._source_snapshot_sections(
+        str(repo), push_base=base, push_head="HEAD",
+        require_material=rha._FULL_TEST_NO_DELTA, committed_projection="full",
+        allow_over_cap_for_planning=True,
+    )
+    assert sha and material and sections
+
+
+def test_full_test_joint_slice_over_cap_refused(monkeypatch, tmp_path):
+    """Gen498-F1 修订反例（Owner 现场核实）：联合分片的「下发切片」不受计划
+    豁免保护（豁免不得经 kwargs 连带泄露到切片）。joint 路径未传 push_head，
+    片材料=片内 committed delta（≤ceiling）；用小帽（512B）+ 大于帽的片 delta
+    构造超帽场景：修复后切片 fail-closed 拒绝；修复前豁免连带放行（缺陷已修）。"""
+    from llm_loop.tools import review_host_admission as rha
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@t"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "t"], check=True)
+    src = repo / "src"
+    src.mkdir()
+    for name in ("a.py", "b.py", "c.py"):
+        (src / name).write_text("v = 1\n" * 40)
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "base"], check=True)
+    for name in ("a.py", "b.py", "c.py"):
+        (src / name).write_text("v = 2\n" * 40)
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "delta"], check=True)
+    base = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD~1"],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    # 计划阶段：full_text=committed delta（~4KB）> 1024 → 不判 not_required；
+    # 每文件段 ~1.3KB ≤ 2000 → 有序装箱每段一组 = 3 组 ≥3 → pairs 可生成。
+    monkeypatch.setattr(rha, "_REVIEWER_STATIC_MATERIAL_CAP_BYTES", 512)
+    monkeypatch.setattr(rha, "_STREAM_REVIEW_TASK_CHARS", 1024)
+    monkeypatch.setattr(rha, "_STREAM_REVIEW_BODY_CHARS", 2000)
+    meta_plan = rha._full_test_joint_snapshot(str(repo), base, "HEAD", (), None)
+    chunk_paths = tuple(meta_plan[3]["full_test_joint_plan"][0]["paths"])
+    assert chunk_paths, "joint plan must produce at least one slice"
+    # 下发切片：片 delta ~630B > 帽 512B → 无豁免 → 必须 fail-closed 拒绝
+    with pytest.raises(ValueError, match="review_artifact_exceeds_cap"):
+        rha._full_test_joint_snapshot(str(repo), base, "HEAD", chunk_paths, None)

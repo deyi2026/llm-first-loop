@@ -2128,7 +2128,10 @@ def _full_test_joint_snapshot(
     from llm_loop.tools.review_batch_plan import plan_full_test_pairs
 
     kwargs = {"push_base": base or None, "first_push_ref": ref,
-              "require_material": _FULL_TEST_NO_DELTA, "committed_projection": "full"}
+              "require_material": _FULL_TEST_NO_DELTA, "committed_projection": "full",
+              # Gen498（GOAL-20261210-e45cd68b）：计划阶段只算 identity/sizes/分片，
+              # 材料不下发 Reviewer，允许超帽；分片下发仍受帽保护。
+              "allow_over_cap_for_planning": True}
     full_sha, full_text, sections, _, _ = _source_snapshot_sections(workdir, **kwargs)
     if len(full_text) <= _STREAM_REVIEW_TASK_CHARS:
         raise ValueError("full_test_joint_not_required: use scope=tree")
@@ -2146,8 +2149,15 @@ def _full_test_joint_snapshot(
     header = (("full_test_joint", "1"), ("full_test_joint_id", plan_id),
               ("full_test_joint_pair", f"{index + 1}/{len(pairs)}"),
               ("full_test_joint_full_sha", full_sha))
+    # Gen498-F1 修订（Owner 现场核实）：下发切片【不带】allow_over_cap_for_planning——
+    # 片材料 = 片内 committed delta + working/untracked（full_test 语义绑定树状态），
+    # plan 只按 committed 装箱，working 大文件可使片材料超 ceiling 直至静态帽；
+    # 该情形必须 fail-closed（原版语义：要求提交或清理），绝不随计划豁免放行。
     sha, text, sliced, _, _ = _source_snapshot_sections(
-        workdir, scope_paths=paths, tier_counts=tier_counts, extra_scope_header=header, **kwargs,
+        workdir, scope_paths=paths, tier_counts=tier_counts,
+        extra_scope_header=header,
+        push_base=base or None, first_push_ref=ref,
+        require_material=_FULL_TEST_NO_DELTA, committed_projection="full",
     )
     return sha, text, sliced, {"full_test_batch": {"plan_id": plan_id, "index": index,
                     "total": len(pairs), "paths": tuple(sorted(paths))}}
@@ -2263,6 +2273,7 @@ def _source_snapshot_sections(
     committed_projection: str = "full",
     identity_scope: str = "material",
     extra_scope_header: Sequence[tuple[str, str]] = (),
+    allow_over_cap_for_planning: bool = False,
 ) -> tuple[str, str, list[tuple[str, int]], str, str]:
     """Freeze committed delta vs the review base, tracked changes and untracked source.
 
@@ -2479,7 +2490,10 @@ def _source_snapshot_sections(
     sections = [(f"committed:{n}", len(t.encode("utf-8"))) for n, t in committed]
     sections += [(f"working:{n}", len(t.encode("utf-8"))) for n, t in working]
     sections += [(f"untracked:{n}", len(t.encode("utf-8"))) for n, _, t in new_files]
-    if total > _REVIEWER_STATIC_MATERIAL_CAP_BYTES:
+    # Gen498（GOAL-20261210-e45cd68b）：allow_over_cap_for_planning=True 仅限联合
+    # 分批「计划」阶段——只计算 identity/sizes/分片，材料不下发 Reviewer；每个
+    # 分片下发时仍 ≤ceiling 且受本帽保护。投影绝不把「拒绝」变成「通过」。
+    if total > _REVIEWER_STATIC_MATERIAL_CAP_BYTES and not allow_over_cap_for_planning:
         # EVO-20261021-ea18d5ce: refuse WITH attribution so the caller can
         # act (split/stash/commit) without a manual numstat/ls -la hunt.
         top = sorted(sections, key=lambda kv: kv[1], reverse=True)[:3]
@@ -3446,7 +3460,9 @@ def _full_test_target_for_command(workdir: str, command: str) -> tuple[str, str]
 
 # Pin the deployed policy's official gate bytes, not a candidate-writable Git ref.
 # If the gate changes, the old strict admission remains until the new pin is reviewed.
-_OFFICIAL_R9_GATE_SHA256 = "8a07a8982a9afbf6eab9463bd7e3a0796b1f1f90e2c702056d483fbd00cc1f4d"
+# Gen498（GOAL-20261210-e45cd68b Fix1b）：门脚本新增 test-honesty 扫描段，
+# pin 同步更新并随本 lane 一并接受独立审查（披露于提交信息）。
+_OFFICIAL_R9_GATE_SHA256 = "e3bdbdf2ccf3a973b93bcd7a6a8eb195697539af27770b56c518fd3fc7bbb198"
 
 
 _R9_WEBUI_PREFLIGHT_SHA256 = "1b1f0799f7737098a2498a95a298fe2e32b7d0eda98f29592903781ba3ee97d2"
