@@ -290,7 +290,9 @@ describe("V12-D2-01 过载让出交接投影：ChatQueue 真实展示与操作",
     installFetch(() => undefined);
     conversationStore.setState({ queueItems: [], overloadHandoffs: [], overloadHandoffsStatus: "available" });
     const { container } = render(<ChatQueue />);
-    expect(container.querySelector('[data-testid="chat-queue"]')).toBeNull();
+    // V12-C57 披露契约（独审batch4 P1 修复）：available+真实空 → 不得整坞隐藏，须如实披露「无交接项」。
+    expect(container.querySelector('[data-testid="chat-queue"]')).not.toBeNull();
+    expect(screen.getByTestId("chat-queue-handoff-empty")).toBeInTheDocument();
     conversationStore.setState({ queueItems: [], overloadHandoffs: [], overloadHandoffsStatus: "unknown" });
     const second = render(<ChatQueue />);
     expect(second.container.querySelector('[data-testid="chat-queue"]')).toBeNull();

@@ -720,3 +720,90 @@ def test_scan_tool_settlement_supports_plain_read(generation):
     assert result["status"] == "known"
     assert result["settled_count"] == 1
     assert result["unsettled"] == []
+
+
+# ── V12-C60（独审组4 P1）：D20 stream_error_zero_delivered / chain_bound 生产语义覆盖 ──
+
+
+def _stream_error_exc(*, facts_status=200, abort_reason="stream_error_retries_exhausted",
+                     delivered_output=False):
+    """D20 形态：HTTP 2xx + 流内 error 且零已投递（client 标注 rejection_kind）。
+
+    status 同时落在异常属性与 client 标注事实（build 的 2xx 闸读异常属性，
+    请求事实面读标注——两侧一致才代表真实 wire 状态）。
+    """
+    facts = dict(_DEFAULT_CLIENT_FACTS)
+    facts["rejection_kind"] = "stream_error_zero_delivered"
+    facts["status_code"] = facts_status
+    exc = _exhausted(status_code=facts_status, overload_abort_reason=abort_reason, overload_facts=facts)
+    exc.delivered_output = delivered_output
+    return exc
+
+
+def _record_stream(eng, exc, *, chain_bound=None, generation=None):
+    """走生产同路径（engine._record_overload_exhausted_fact）；chain_bound 经实例级
+    覆盖 _stream_error_chain_bound 注入（None 即非该形态/无链事实，与生产一致）。"""
+    eng._stream_error_chain_bound = lambda session_id, e: chain_bound
+    return eng._record_overload_exhausted_fact(
+        session_id=_SESSION,
+        exc=exc,
+        rounds=3,
+        sess=_sess({"human_turn_queue_id": _QUEUE_ID, "ingress_channel": "web", "ingress_entry": "web"}),
+        turn_metadata={
+            "human_turn_queue_id": _QUEUE_ID,
+            "ingress_channel": "web",
+            "ingress_entry": "web",
+        },
+    )
+
+
+def test_stream_error_zero_delivered_bounded_chain_recovers(generation):
+    store = _Store(_tool_events())
+    eng = _engine(store=store, hq=object())
+    receipt = _record_stream(eng, _stream_error_exc(), chain_bound={"prior": 1, "max": 2, "reason": "bounded"})
+    assert receipt is not None and receipt["persisted"] is True
+    assert receipt["auto_recoverable"] is True
+    assert receipt["not_recoverable_reasons"] == []
+    payload = receipt["payload"]
+    assert payload["chain"]["status"] == "known"
+    assert payload["recovery"]["mode"] == "continuation"
+
+
+def test_stream_error_zero_delivered_chain_cap_gives_visible_backoff(generation):
+    store = _Store(_tool_events())
+    eng = _engine(store=store, hq=object())
+    receipt = _record_stream(eng, _stream_error_exc(), chain_bound={"prior": 2, "max": 2, "reason": "cap"})
+    assert receipt is not None and receipt["persisted"] is True
+    assert fact_mod.NR_CHAIN_BOUNDED in receipt["not_recoverable_reasons"]
+    assert receipt["auto_recoverable"] is False
+    assert receipt["payload"]["recovery"]["mode"] == "visible_backoff"
+    assert receipt["payload"]["recovery"]["condition"] == "chain_resets_on_real_progress_or_new_human_task"
+
+
+def test_stream_error_zero_delivered_delivered_output_blocks_recovery(generation):
+    store = _Store(_tool_events())
+    eng = _engine(store=store, hq=object())
+    receipt = _record_stream(eng, _stream_error_exc(delivered_output=True), chain_bound={"prior": 0, "max": 2, "reason": "t"})
+    assert receipt is not None and receipt["persisted"] is True
+    assert fact_mod.NR_PARTIAL_OUTPUT in receipt["not_recoverable_reasons"]
+    assert receipt["auto_recoverable"] is False
+    assert receipt["payload"]["recovery"]["mode"] == "none"
+
+
+def test_stream_error_zero_delivered_non_2xx_blocks_recovery(generation):
+    store = _Store(_tool_events())
+    eng = _engine(store=store, hq=object())
+    receipt = _record_stream(eng, _stream_error_exc(facts_status=500), chain_bound={"prior": 0, "max": 2, "reason": "t"})
+    assert receipt is not None and receipt["persisted"] is True
+    assert fact_mod.NR_STATUS_NOT_RECOVERABLE in receipt["not_recoverable_reasons"]
+    assert receipt["auto_recoverable"] is False
+
+
+def test_stream_error_zero_delivered_chain_facts_unknown_blocks_recovery(generation):
+    store = _Store(_tool_events())
+    eng = _engine(store=store, hq=object())
+    receipt = _record_stream(eng, _stream_error_exc(), chain_bound={"prior": "x", "max": None, "reason": "bad"})
+    assert receipt is not None and receipt["persisted"] is True
+    assert fact_mod.NR_CHAIN_FACTS_UNKNOWN in receipt["not_recoverable_reasons"]
+    assert receipt["payload"]["chain"]["status"] == "unknown"
+    assert receipt["auto_recoverable"] is False

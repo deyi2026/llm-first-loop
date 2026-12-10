@@ -1237,6 +1237,7 @@ class ToolCycleService:
                     "protocol_repair": {
                         "reason_code": "provider_output_truncated",
                         "executed": False,
+                        "round": rounds,
                     }
                 },
             )

@@ -664,8 +664,21 @@ def verify_partial_source(
     return True, "verified", {"text_chars": len(text), "reasoning_chars": len(reasoning)}
 
 
-def _blocked_receipt_count(engine: Any, session_id: str) -> tuple[Any, str]:
-    """durable 会话里"截断未执行"回执条数；读不到即 ``(None, reason)``."""
+def _blocked_receipt_count(
+    engine: Any,
+    session_id: str,
+    *,
+    declared_round: Any = None,
+    declared_tool_names: tuple[str, ...] = (),
+) -> tuple[Any, str]:
+    """durable 会话里“截断未执行”回执条数；读不到即 ``(None, reason)``.
+
+    V12-C60（独审组1 P1 修复：跨轮污染）：BLOCKED 回执计数必须限定在该轮声明
+    的范围内，否则旧轮回执会污染 ``blocked >= declared`` 安全闸。新回执自带
+    ``round``（写入点 tool_cycle 原子附带）；legacy 回执无轮标识时回退到
+    ``declared_tool_names`` 匹配，两者都对不上则不计入——计数只会**低估**，
+    下游 ``blocked < declared`` 分支按 HOLD 处理（fail-closed 方向）。
+    """
 
     store = getattr(engine, "session", None)
     loader = getattr(store, "load", None)
@@ -690,6 +703,17 @@ def _blocked_receipt_count(engine: Any, session_id: str) -> tuple[Any, str]:
             continue
         if repair.get("executed") is not False:
             continue
+        receipt_round = repair.get("round")
+        if receipt_round is None:
+            tool_name = str(getattr(message, "tool_name", "") or "")
+            if tool_name not in declared_tool_names:
+                continue
+        else:
+            try:
+                if int(receipt_round) != int(declared_round):
+                    continue
+            except (TypeError, ValueError):
+                continue
         count += 1
     return count, ""
 
@@ -1411,7 +1435,19 @@ def attach_pending_yield(
                     "reason": "continuation_truncation_facts_invalid",
                     "handoff_seq": handoff_seq,
                 }
-            blocked_count, blocked_reason = _blocked_receipt_count(engine, str(session_id))
+            blocked_count, blocked_reason = _blocked_receipt_count(
+                engine,
+                str(session_id),
+                declared_round=live_truncation.get("round"),
+                declared_tool_names=tuple(
+                    str(x)
+                    for x in (
+                        live_truncation.get("declared_tool_names")
+                        if isinstance(live_truncation.get("declared_tool_names"), list)
+                        else []
+                    )
+                ),
+            )
             if blocked_count is None:
                 return {
                     "attached": False,

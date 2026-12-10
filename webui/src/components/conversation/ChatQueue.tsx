@@ -578,7 +578,7 @@ export function ChatQueue() {
           })}
         </ul>
       )}
-      {handoffStatus !== "unknown" || continuationStatus !== "unknown" || observationStatus !== "unknown" ? (
+      {needsProjectionVisibility ? (
         <section aria-label="接续与等待恢复" data-testid="chat-queue-projections">
           <div className="v2-chat-queue-handoff-head">
             <strong>接续与等待恢复</strong>
@@ -593,7 +593,7 @@ export function ChatQueue() {
               刷新
             </button>
           </div>
-        {handoffStatus !== "unknown" ? (
+        {handoffStatus !== "unknown" || handoffs.length > 0 ? (
         <section aria-label="过载让出与等待恢复" data-testid="chat-queue-handoffs">
           <div className="v2-chat-queue-handoff-head">
             <strong>过载让出 · 等待恢复</strong>
