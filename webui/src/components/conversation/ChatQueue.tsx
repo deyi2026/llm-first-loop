@@ -415,10 +415,13 @@ export function ChatQueue() {
   const queueSessionId = items[0]?.session_id;
   const projectionSessionId =
     handoffs[0]?.session_id ?? continuations[0]?.session_id ?? observations[0]?.session_id;
+  // V12-C57 P1 修复（独审batch4）：可见性闸与下方渲染闸对齐——unavailable/legacy/available
+  // 全部非 unknown 态都需要可见性（旧后端 legacy 与 available 空态在队列空时不得整坞 return null，
+  // 否则「真实空 ≠ 假空：unknown/legacy 不冒充『无交接项』」的披露契约不可达）。
   const needsProjectionVisibility =
-    handoffs.length > 0 || handoffStatus === "unavailable" ||
-    continuations.length > 0 || continuationStatus === "unavailable" ||
-    observations.length > 0 || observationStatus === "unavailable";
+    handoffs.length > 0 || handoffStatus !== "unknown" ||
+    continuations.length > 0 || continuationStatus !== "unknown" ||
+    observations.length > 0 || observationStatus !== "unknown";
   useEffect(() => {
     const sid = (queueSessionId ?? projectionSessionId) as string | undefined;
     if (!sid) return;
