@@ -2108,8 +2108,12 @@ def chat_stream(
             try:
                 from llm_loop.web.overload_handoff import observe_direct_turn
 
+                # V12-C65（独审 P1 修复 subagent_3a211767057b）：direct-send 分支
+                # 的 `_queue_store` 恒为 None（仅 `if _queue_id:` 分支赋值）——
+                # 改用 `_human_turn_queue(request)` 现取，观察项才真正落账
+                # （否则 AttributeError 被 except 吞掉，功能静默失效）。
                 observe_direct_turn(
-                    _queue_store,
+                    _human_turn_queue(request),
                     session_id=session_id,
                     event_store=getattr(engine, "_event_store", None),
                     workspace_scope=str(getattr(engine, "workspace_root", "") or ""),
