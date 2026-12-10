@@ -169,6 +169,10 @@ def _engine(*, store=None, bucket=None, receipts=0, frontier=(None, None),
         cancel_reason=lambda sid: cancel_reason,
     )
     eng._record_action = lambda *a, **k: None
+    # V12-C61 默认模型 fail-open 修复后，attach 的模型策略门要求 engine 提供
+    # 默认模型解析；fixture 的 handoff model_policy 允许集为 {"m"}。
+    eng._default_model_label = lambda: "m"
+    eng._planned_model_label = lambda *a, **k: "m"
     return eng
 
 

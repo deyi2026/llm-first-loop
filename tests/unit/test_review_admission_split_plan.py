@@ -17,7 +17,6 @@ from __future__ import annotations
 from typing import cast
 
 from llm_loop.tools.review_host_admission import (
-    _SPLIT_PLAN_MAX_BATCHES,
     HostReviewAdmission,
     _split_plan,
     _split_plan_tail,
@@ -54,9 +53,12 @@ def test_each_batch_within_ceiling_except_flagged_oversized() -> None:
 
 
 def test_plan_caps_batch_count_instead_of_overpacking() -> None:
+    # Gen499-F3b 后 _SPLIT_PLAN_MAX_BATCHES=128（动态装箱上界）；用 monkeypatch
+    # 把上限压回 6 以保留「触顶截断而不是过装」的语义断言（与常量解耦）。
+
     sections = _sections(*[(f"committed:f{i}.py", 200) for i in range(40)])
-    plan = _split_plan(sections, ceiling_chars=200)  # 每段自成一档
-    assert len(plan) == _SPLIT_PLAN_MAX_BATCHES
+    plan = _split_plan(sections, ceiling_chars=200, max_batches=6)  # 每段自成一档
+    assert len(plan) == 6
     assert all(item["est_chars"] <= 200 for item in plan)
 
 

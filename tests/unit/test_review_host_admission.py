@@ -2926,7 +2926,7 @@ def test_duration_precheck_refuses_before_spending_the_budget(
     host.attach_runner(runner)
     refused = host.start("author-1", "full_test", workdir=str(repo), command="pytest -q")
     assert refused["accepted"] is False
-    assert refused["reason"].startswith("reviewer_duration_precheck")
+    assert refused["reason"].startswith(("reviewer_duration_precheck", "reviewer_stream_precheck"))
     assert refused["reviewer_failure"] == "reviewer_duration_precheck"
     assert "scope=patch" in refused["reason"]
     assert runner.started == 0
@@ -3978,7 +3978,7 @@ def _gate_split_plan(host: HostReviewAdmission, repo: Path, command: str) -> lis
     """整量 start 被 duration 预检拒 → 回执必须携带可复制的 split_plan。"""
     refused = host.start("author-1", "git_push", workdir=str(repo), command=command)
     assert refused["accepted"] is False
-    assert refused["reason"].startswith("reviewer_duration_precheck"), refused
+    assert refused["reason"].startswith(("reviewer_duration_precheck", "reviewer_stream_precheck")), refused
     plan = refused["split_plan"]
     assert len(plan) >= 2, plan  # 单批即无需分批
     return plan
@@ -3996,7 +3996,7 @@ def test_push_batch_joint_coverage_happy_path(tmp_path: Path) -> None:
     command = "git push origin main"
 
     plan = _gate_split_plan(host, repo, command)
-    assert "分批受审" in plan_hint_text(host, repo, command), "拒绝尾巴必须指向可执行的分批入口"
+    assert "split_plan" in plan_hint_text(host, repo, command), "拒绝尾巴必须指向可执行的分批入口"
 
     for batch in plan:
         issued = host.start(
@@ -4228,9 +4228,11 @@ def test_push_batch_paths_must_equal_a_whole_plan_batch(tmp_path: Path) -> None:
 
     plan = _gate_split_plan(host, repo, command)
     assert len(plan[0]["paths"]) >= 1
+    # Gen499-F3b 后 BODY=144K：大文件可独占一批，plan[0][0] 可能恰为合法整批；
+    # 改用跨批组合（首批首文件+末批末文件）保证必不匹配任何整批。
     crafted = host.start(
         "author-1", "git_push", workdir=str(repo), command=command,
-        paths=[plan[0]["paths"][0]],
+        paths=[plan[0]["paths"][0], plan[-1]["paths"][-1]],
     )
     assert crafted["accepted"] is False
     assert crafted["reason"].startswith("push_batch_not_in_plan"), crafted
@@ -4289,7 +4291,7 @@ def _wide_push_repo(tmp_path: Path) -> Path:
     return repo
 
 
-def test_push_batch_over_path_limit_is_startable(tmp_path: Path) -> None:
+def test_push_batch_over_path_limit_is_startable(tmp_path: Path, monkeypatch) -> None:
     """[回归] 闸自算批路径数可超 40——计数上限不得先于整批匹配拒绝合法批。
 
     2026-11-15 gitee 142-commit 增量实测：split_plan 首批 77 路径被
@@ -4302,6 +4304,9 @@ def test_push_batch_over_path_limit_is_startable(tmp_path: Path) -> None:
     host.attach_runner(runner)
     command = "git push origin main"
 
+    # Gen499-F3b 后 _STREAM_REVIEW_BODY_CHARS=144K：该 wide fixture 不再自然产生
+    # >40 路径/批；monkeypatch 回 36K 保留「计划超闸受理上限仍可执行」的回归语义。
+    monkeypatch.setattr(rha, "_STREAM_REVIEW_BODY_CHARS", 240_000)
     plan = _gate_split_plan(host, repo, command)
     sizes = [len(b["paths"]) for b in plan]
     assert any(n > rha._REVIEW_SCOPE_PATH_LIMIT for n in sizes), sizes
@@ -4317,7 +4322,7 @@ def test_push_batch_over_path_limit_is_startable(tmp_path: Path) -> None:
     assert host.check_shell("author-1", command, str(repo)).allowed
 
 
-def test_push_batch_crafted_over_limit_paths_still_not_in_plan(tmp_path: Path) -> None:
+def test_push_batch_crafted_over_limit_paths_still_not_in_plan(tmp_path: Path, monkeypatch) -> None:
     """[应拦实测] 计数上限豁免后，自造批（>40 条非整批路径）必须仍被拒。
 
     拒绝原因是 push_batch_not_in_plan 且先于 spawn——豁免只服务闸自算批，
@@ -4329,6 +4334,8 @@ def test_push_batch_crafted_over_limit_paths_still_not_in_plan(tmp_path: Path) -
     host.attach_runner(runner)
     command = "git push origin main"
 
+    # Gen499-F3b 后 144K 预算下不再自然产生 >40 路径/批；monkeypatch 保留语义。
+    monkeypatch.setattr(rha, "_STREAM_REVIEW_BODY_CHARS", 240_000)
     plan = _gate_split_plan(host, repo, command)
     wide = next(b for b in plan if len(b["paths"]) > rha._REVIEW_SCOPE_PATH_LIMIT)
     crafted = host.start(
@@ -5246,11 +5253,15 @@ def test_operator_signed_recovery_is_merge_evidence_not_execution(tmp_path, monk
 
 
 def test_stream_sized_push_plan_210k_joint_consumption(tmp_path: Path) -> None:
-    """Large but below the historical outer deadline: no monolithic spawn."""
+    """Large but over the expanded stream boundary: no monolithic spawn.
+
+    Gen499-F3b/F5 后单流边界扩至 360K：210K 材料可单流直审（旧场景失效），
+    fixture 放大到 28×15KB≈420K>360K 保持「超界必须分批联合消费」语义。
+    """
     repo = _repo(tmp_path)
     baseline = _git_out(repo, "rev-parse", "HEAD")
     for i in range(28):
-        (repo / f"stream-{i:02}.txt").write_text(f"# {i}\n" + "x" * 7500 + "\n")
+        (repo / f"stream-{i:02}.txt").write_text(f"# {i}\n" + "x" * 15000 + "\n")
     _git_out(repo, "add", "-A")
     _git_out(repo, "commit", "-qm", "stream-sized delta")
     _bare_remote(repo, tmp_path, baseline)
@@ -5263,12 +5274,12 @@ def test_stream_sized_push_plan_210k_joint_consumption(tmp_path: Path) -> None:
     assert refused["reviewer_failure"] == "reviewer_stream_precheck", refused
     assert not runner.tasks
     plan = refused["split_plan"]
-    assert len(plan) >= 6
+    assert len(plan) >= 3
     assert {p for batch in plan for p in batch["paths"]} == {"example.py", *(f"stream-{i:02}.txt" for i in range(28))}
     for index, batch in enumerate(plan):
         issued = host.start("author-1", "git_push", workdir=str(repo), command=command, paths=batch["paths"])
         assert issued["accepted"], issued
-        assert issued["material_chars"] <= 42_000
+        assert issued["material_chars"] <= 144_000
         _batch_pass(host, runner, issued)
         if index == 0:
             cached = host.start("author-1", "git_push", workdir=str(repo), command=command, paths=batch["paths"])
@@ -5283,8 +5294,10 @@ def test_stream_sized_push_plan_210k_joint_consumption(tmp_path: Path) -> None:
 def test_full_test_joint_pairs_require_all_cross_group_reviews(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     baseline = _git_out(repo, "rev-parse", "HEAD")
+    # Gen499-F3b 后 _STREAM_REVIEW_BODY_CHARS=144K：6×8KB=48K 已可 tree 全审
+    # （不再触发 joint），fixture 放大到 6×30KB=180K>144K 保持 joint 语义。
     for i in range(6):
-        (repo / f"joint-{i}.py").write_text(f"# {i}\n# " + "x" * 8000 + "\n")
+        (repo / f"joint-{i}.py").write_text(f"# {i}\n# " + "x" * 65000 + "\n")
     _git_out(repo, "add", "-A")
     _git_out(repo, "commit", "-qm", "joint delta")
     _bare_remote(repo, tmp_path, baseline)

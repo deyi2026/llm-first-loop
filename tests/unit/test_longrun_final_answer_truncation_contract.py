@@ -501,6 +501,11 @@ def _fake_engine(*, store: _Store, bucket: _Bucket | None = None, obligations=()
         cancel_reason=lambda sid: cancel_reason,
     )
     eng._record_action = lambda *a, **k: None
+    # V12-C61 默认模型 fail-open 修复后，attach 的模型策略门要求 engine 提供
+    # 默认模型解析；fixture 的 handoff model_policy 允许集为 {"m"}（与
+    # test_longrun_round_progress_yield 同款 stub）。
+    eng._default_model_label = lambda: "m"
+    eng._planned_model_label = lambda *a, **k: "m"
     eng.episode_store = episode_store
     if session_error is not None:
         eng.session = SimpleNamespace(load=lambda sid: (_ for _ in ()).throw(session_error))
