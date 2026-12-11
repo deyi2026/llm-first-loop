@@ -564,9 +564,280 @@ def issue_review_resume(*, review_path: Path, request_path: Path, private_dir: P
             "candidate_sha256": payload["candidate_sha256"], "expires_at": payload["expires_at"]}
 
 
+# ── 跨进程 verify-receipt 审批见证（候选模式；与 R9 恢复同一信任根，不同的签名域）─────────
+# 审批记录的签名密钥每进程随机：CLI 进程发起的 verify_receipt 申请在 Web 审批进程恒为「他进程
+# 签名」。本模式让运营者离线核对**精确候选**后签发一份短时信封；Web 审批进程据此只发起一张
+# **待审**新卡，人工批准与凭证签发仍只在 Web 宿主内经 HostVerifyAuthority 完成。信封不含任何
+# 执行授权：不跳过审查、人工批准或 R9，失败一律 HOLD 且零签名。
+_WITNESS_TYPE = "lfl-verify-receipt-resume-v1"
+_WITNESS_TTL_MAX_S = 900
+_WITNESS_TTL_MIN_S = 60
+_WITNESS_REQUEST_MAX_BYTES = 64 * 1024
+_WITNESS_DIFF_MAX_BYTES = 8 * 1024 * 1024
+_WITNESS_NONCE_RE = re.compile(r"[0-9a-f]{32}\Z")
+_WITNESS_ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,128}\Z")
+_WITNESS_BRANCH_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}\Z")
+_WITNESS_BINDINGS = (
+    "lane_id", "base_sha", "head_sha", "branch", "worktree", "child_id", "review_sha256",
+    "reviewer_model", "owner_session_id", "goal_id", "scope", "source_request_id",
+    "source_record_sha256", "frozen_diff_sha256",
+)
+_WITNESS_BLOCKING_STATES = ("revise_or_fail", "in_flight", "unknown_after_restart", "unavailable")
+
+
+def check_witness_request(request: dict[str, Any]) -> None:
+    """The unsigned request is operator input only: exact shape, never authority."""
+    require(isinstance(request, dict) and set(request) == {
+        "type", "repo", "note", "target_process_nonce", "envelope_name", *_WITNESS_BINDINGS,
+    } and all(isinstance(request[key], str) for key in request), "witness_request_invalid")
+    require(request["type"] == _WITNESS_TYPE and request["repo"] == _REPO
+            and request["scope"] == "local_merge", "witness_request_invalid")
+    require(all(_SHA.fullmatch(request[key]) for key in ("base_sha", "head_sha"))
+            and all(_HEX256.fullmatch(request[key]) for key in (
+                "review_sha256", "source_record_sha256", "frozen_diff_sha256")),
+            "witness_request_invalid")
+    require(all(_WITNESS_ID_RE.fullmatch(request[key]) for key in (
+                "lane_id", "child_id", "owner_session_id", "goal_id", "source_request_id"))
+            and _MODEL_LABEL.fullmatch(request["reviewer_model"])
+            and _WITNESS_BRANCH_RE.fullmatch(request["branch"])
+            and ".." not in request["branch"], "witness_request_invalid")
+    worktree = request["worktree"]
+    require(worktree.startswith("/") and worktree != "/"
+            and str(Path(worktree).resolve()) == worktree, "witness_request_invalid")
+    nonce, name = request["target_process_nonce"], request["envelope_name"]
+    require(_WITNESS_NONCE_RE.fullmatch(nonce) and name == (
+        f"verify-receipt-resume-{request['source_record_sha256'][:16]}-{nonce}.json"),
+        "witness_request_invalid")
+
+
+def _unique_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        require(key not in result, "review_duplicate_json_key")
+        result[key] = value
+    return result
+
+
+def parse_merge_review_pass(text: str, *, lane_id: str, base: str, head: str) -> None:
+    """Same verbatim criteria as the merge gate's non-batched review parsing.
+
+    One JSON object (raw, or a single ```json fence without prose) echoing the exact
+    candidate identity, verdict PASS, integer p0=p1=0 and no findings.
+    """
+    raw = text.strip()
+    fence, marker = "```", "```json\n"
+    try:
+        payload = json.loads(raw, object_pairs_hook=_unique_object_pairs)
+    except (ValueError, TypeError):
+        require(raw.startswith(marker) and raw.count(fence) == 2 and raw.endswith("\n" + fence),
+                "review_not_structured")
+        try:
+            payload = json.loads(raw[len(marker):-len(fence) - 1].strip(),
+                                 object_pairs_hook=_unique_object_pairs)
+        except (ValueError, TypeError) as inner:
+            raise IssuerHoldError("review_not_structured") from inner
+    require(isinstance(payload, dict) and all(
+        payload.get(key) == value for key, value in (
+            ("gate", "merge"), ("verdict", "PASS"), ("lane_id", lane_id),
+            ("base_sha", base), ("head_sha", head),
+        )), "review_identity_or_verdict_invalid")
+    require(type(payload.get("p0")) is int and type(payload.get("p1")) is int, "review_p0_p1_invalid")
+    require(payload["p0"] == 0 and payload["p1"] == 0, "review_p0_p1_blocked")
+    findings = payload.get("findings", [])
+    require(isinstance(findings, list) and not findings, "review_pass_with_findings")
+
+
+def _witness_git(cwd: Path, *args: str) -> str:
+    try:
+        root = cwd.resolve(strict=True)
+        proc = subprocess.run(
+            ["/usr/bin/git", "-c", f"safe.directory={root}", "-C", str(root), *args],
+            capture_output=True, timeout=15, check=False,
+            env={"PATH": "/usr/bin:/bin", "HOME": "/var/empty", "LC_ALL": "C",
+                 "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+                 "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_REPLACE_OBJECTS": "1"})
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise IssuerHoldError("witness_git_unavailable") from exc
+    require(proc.returncode == 0 and len(proc.stdout) <= _WITNESS_DIFF_MAX_BYTES,
+            "witness_git_unavailable")
+    try:
+        return proc.stdout.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise IssuerHoldError("witness_git_unavailable") from exc
+
+
+def witness_candidate(request: dict[str, Any], *, repo_root: str = "") -> str:
+    """Live Git facts of the exact candidate; returns the frozen diff digest (host formula)."""
+    worktree = Path(request["worktree"])
+    base, head, branch = request["base_sha"], request["head_sha"], request["branch"]
+
+    def git(*args: str, cwd: Path = worktree) -> str:
+        return _witness_git(cwd, *args).strip()
+
+    require(git("rev-parse", "--verify", "HEAD") == head
+            and git("rev-parse", "--verify", f"refs/heads/{branch}") == head
+            and git("rev-parse", "--verify", "refs/heads/main") == base
+            and git("status", "--porcelain") == ""
+            and git("merge-base", base, head) == base, "witness_candidate_drift")
+    if repo_root:
+        main_common = (Path(repo_root) / git("rev-parse", "--git-common-dir", cwd=Path(repo_root))).resolve()
+        lane_common = (worktree / git("rev-parse", "--git-common-dir")).resolve()
+        require(main_common == lane_common, "witness_candidate_foreign_repo")
+    diff = git("diff", "--no-ext-diff", "--no-color", base, head)
+    require(bool(diff), "witness_candidate_drift")
+    return hashlib.sha256(diff.encode("utf-8")).hexdigest()
+
+
+def witness_state(request: dict[str, Any], audit_dir: Path, *, owner: int,
+                  repo_root: str = "") -> dict[str, Any]:
+    """Re-derive every binding from the Web-owned ledgers and live Git; the request proves nothing."""
+    lane = next((x for x in reversed(read_rows(audit_dir / "lanes.jsonl", owner))
+                 if x.get("lane_id") == request["lane_id"]), None)
+    require(isinstance(lane, dict) and lane.get("status") in ("verifying", "merging")
+            and type(lane.get("version")) is int and lane["version"] > 0
+            and all(lane.get(key) == request[value] for key, value in (
+                ("base_main_sha", "base_sha"), ("head_sha", "head_sha"), ("branch", "branch"),
+                ("worktree", "worktree"), ("owner_session_id", "owner_session_id"),
+                ("goal_id", "goal_id"),
+            )), "witness_lane_untrusted")
+    try:
+        rows = json.loads(public_bytes(audit_dir / "escalation_requests.json", owner))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise IssuerHoldError("witness_source_untrusted") from exc
+    source = next((x for x in reversed(rows) if isinstance(x, dict)
+                   and x.get("id") == request["source_request_id"]), None) if isinstance(rows, list) else None
+    require(isinstance(source, dict), "witness_source_untrusted")
+    canonical = json.dumps(source, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+    host = source.get("host_request")
+    require(hashlib.sha256(canonical).hexdigest() == request["source_record_sha256"]
+            and source.get("request_kind") == "verify_receipt"
+            and source.get("status") == "pending"
+            and source.get("session_id") == request["owner_session_id"]
+            and source.get("origin_goal_id") == request["goal_id"]
+            and isinstance(host, dict)
+            and all(host.get(key) == request[value] for key, value in (
+                ("host_lane_id", "lane_id"), ("host_base_sha", "base_sha"),
+                ("host_head_sha", "head_sha"), ("host_child_id", "child_id"),
+                ("host_review_sha256", "review_sha256"),
+                ("host_reviewer_model", "reviewer_model"), ("host_scope", "scope"),
+            )), "witness_source_untrusted")
+    latest: dict[str, dict[str, Any]] = {}
+    ledger = audit_dir / "review_obligations.jsonl"
+    for row in (read_rows(ledger, owner) if ledger.exists() else []):
+        if isinstance(row, dict) and row.get("child_id"):
+            latest[str(row["child_id"])] = row
+    key = (request["lane_id"], request["base_sha"], request["head_sha"])
+    candidate = {child: row for child, row in latest.items()
+                 if (row.get("lane_id"), row.get("base"), row.get("head")) == key}
+    own = candidate.get(request["child_id"])
+    require(isinstance(own, dict) and own.get("parent") == request["owner_session_id"]
+            and own.get("model") == request["reviewer_model"] and own.get("state") == "pass",
+            "witness_review_obligation_missing")
+    diff_sha = witness_candidate(request, repo_root=repo_root)
+    require(own.get("diff_sha256") == diff_sha == request["frozen_diff_sha256"], "witness_candidate_drift")
+    require(not [child for child, row in candidate.items()
+                 if str(row.get("state") or "") in _WITNESS_BLOCKING_STATES],
+            "witness_review_obligation_blocked")
+    return {"lane_version": lane["version"], "source": hashlib.sha256(canonical).hexdigest(),
+            "obligations": {child: str(row.get("state")) for child, row in sorted(candidate.items())},
+            "frozen_diff_sha256": diff_sha}
+
+
+def operator_confirm(request_sha256: str, facts: dict[str, Any]) -> None:
+    """Human approval on the controlling terminal; stdin carries the request itself."""
+    try:
+        with open("/dev/tty", "r+", encoding="utf-8") as tty:
+            tty.write(json.dumps(facts, ensure_ascii=False, sort_keys=True, indent=1) + "\n")
+            tty.write(f"Type APPROVE {request_sha256[:12]} to issue the witness envelope; "
+                      "anything else HOLDs: \n")
+            tty.flush()
+            reply = tty.readline().strip()
+    except OSError as exc:
+        raise IssuerHoldError("operator_confirmation_unavailable") from exc
+    require(reply == f"APPROVE {request_sha256[:12]}", "operator_confirmation_mismatch")
+
+
+def issue_verify_receipt_resume(*, request_bytes: bytes, request_sha256: str,
+                                review_path: Path, audit_dir: Path, private_dir: Path,
+                                output_dir: Path, repo_root: str = "",
+                                ttl_seconds: int = _WITNESS_TTL_MAX_S,
+                                expected_uid: int = _ISSUER_UID, web_uid: int = _WEB_UID,
+                                web_group_gid: int = 20, confirm: Any = None) -> dict:
+    """Operator-witnessed re-origination of one cross-process verify-receipt approval.
+
+    Signs only a <=900 s envelope bound to the exact source record, candidate and the
+    target approval process. No approval, execution or R9 skip is granted here: the Web
+    host re-derives every fact, requires a fresh human browser approval and lets only
+    HostVerifyAuthority issue the receipt.
+    """
+    require(os.geteuid() == expected_uid and expected_uid not in (0, web_uid), "issuer_uid_invalid")
+    st, private_st = output_dir.lstat(), private_dir.lstat()
+    require(stat.S_ISDIR(st.st_mode) and st.st_uid == expected_uid and st.st_gid == web_group_gid
+            and st.st_mode & 0o027 == 0, "output_dir_not_isolated")
+    require(stat.S_ISDIR(private_st.st_mode) and private_st.st_uid == expected_uid
+            and private_st.st_mode & 0o077 == 0, "private_dir_not_isolated")
+    require(review_path.resolve().is_relative_to(private_dir.resolve()), "receipt_outside_operator_dir")
+    require(isinstance(request_sha256, str) and bool(_HEX256.fullmatch(request_sha256))
+            and 0 < len(request_bytes) <= _WITNESS_REQUEST_MAX_BYTES
+            and hashlib.sha256(request_bytes).hexdigest() == request_sha256, "request_digest_mismatch")
+    request = read_json(request_bytes, "witness_request")
+    check_witness_request(request)
+    require(_WITNESS_TTL_MIN_S <= ttl_seconds <= _WITNESS_TTL_MAX_S, "witness_ttl_invalid")
+    review = read_json(secure_bytes(review_path, expected_uid), "witness_review")
+    answer = review.get("final_answer")
+    require(isinstance(answer, str) and bool(answer) and review.get("child_id") == request["child_id"],
+            "witness_review_receipt_invalid")
+    state = witness_state(request, audit_dir, owner=web_uid, repo_root=repo_root)
+    parse_merge_review_pass(answer, lane_id=request["lane_id"], base=request["base_sha"],
+                            head=request["head_sha"])
+    require(hashlib.sha256(answer.encode("utf-8")).hexdigest() == request["review_sha256"],
+            "witness_review_digest_mismatch")
+    (confirm or operator_confirm)(request_sha256, {
+        **{key: request[key] for key in _WITNESS_BINDINGS},
+        "target_process_nonce": request["target_process_nonce"],
+        "ttl_seconds": ttl_seconds, **state,
+    })
+    # Fresh read immediately before signing; stale lane/source/obligation/Git transitions HOLD.
+    require(witness_state(request, audit_dir, owner=web_uid, repo_root=repo_root) == state,
+            "witness_state_changed")
+    now = time.time()
+    payload = {"type": _WITNESS_TYPE, "repo": _REPO, **{key: request[key] for key in _WITNESS_BINDINGS},
+               "target_process_nonce": request["target_process_nonce"],
+               "checked_at": now, "expires_at": now + ttl_seconds}
+    envelope = sign_payload(payload, secure_bytes(private_dir / "host-ed25519.pem", expected_uid))
+    target = output_dir / request["envelope_name"]
+    staging = private_dir / (".witness-pending-" + secrets.token_hex(12))
+    fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640)
+    try:
+        write_all(fd, (json.dumps(envelope, sort_keys=True, ensure_ascii=False) + "\n").encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    try:
+        audit = {"ts": now, "event": "verify_receipt_witness_publish_intent",
+                 "name": request["envelope_name"], "lane_id": request["lane_id"],
+                 "head_sha": request["head_sha"], "source_request_id": request["source_request_id"],
+                 "child_id": request["child_id"],
+                 "target_process_nonce": request["target_process_nonce"], "key_id": envelope["key_id"]}
+        afd = os.open(private_dir / "issuer-audit.jsonl", os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        try:
+            write_all(afd, (json.dumps(audit, sort_keys=True) + "\n").encode())
+            os.fsync(afd)
+        finally:
+            os.close(afd)
+        os.link(staging, target, follow_symlinks=False)  # no overwrite: one envelope per name
+    finally:
+        staging.unlink(missing_ok=True)
+    return {"decision": "SIGNED_VERIFY_RECEIPT_WITNESS", "receipt_path": str(target),
+            "key_id": envelope["key_id"], "lane_id": request["lane_id"], "head_sha": request["head_sha"],
+            "expires_at": payload["expires_at"], "approval_authorized": False,
+            "execution_authorized": False, "r9_skip_authorized": False}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=("keygen", "issue", "issue-recovery", "issue-review-resume"), required=True)
+    parser.add_argument("--mode", choices=("keygen", "issue", "issue-recovery", "issue-review-resume",
+                                           "issue-verify-receipt-resume"), required=True)
     parser.add_argument("--pr", type=int)
     parser.add_argument("--run-id", type=int)
     parser.add_argument("--lane-id")
@@ -578,6 +849,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--resume-request")
     parser.add_argument("--r9-receipt")
     parser.add_argument("--integration-receipt")
+    parser.add_argument("--request-sha256")
+    parser.add_argument("--ttl-seconds", type=int, default=_WITNESS_TTL_MAX_S)
+    parser.add_argument("--repo-root")
     args = parser.parse_args(argv)
     try:
         # A same-UID model tool or non-isolated Python invocation cannot
@@ -587,6 +861,16 @@ def main(argv: list[str] | None = None) -> int:
                     "issuer_python_not_isolated")
         if args.mode == "keygen":
             result = keygen(_BASE / "private")
+        elif args.mode == "issue-verify-receipt-resume":
+            # The unsigned request arrives on stdin; approval is typed on /dev/tty.
+            require(bool(args.request_sha256 and args.review_receipt and args.audit_dir),
+                    "required_argument_missing")
+            result = issue_verify_receipt_resume(
+                request_bytes=sys.stdin.buffer.read(_WITNESS_REQUEST_MAX_BYTES + 1),
+                request_sha256=str(args.request_sha256), review_path=Path(args.review_receipt),
+                audit_dir=Path(args.audit_dir), private_dir=_BASE / "private",
+                output_dir=_BASE / "receipts", repo_root=args.repo_root or "",
+                ttl_seconds=int(args.ttl_seconds))
         elif args.mode == "issue-review-resume":
             require(bool(args.review_receipt and args.resume_request), "required_argument_missing")
             result = issue_review_resume(review_path=Path(args.review_receipt), request_path=Path(args.resume_request),
