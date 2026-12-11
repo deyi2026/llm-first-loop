@@ -3974,6 +3974,40 @@ select.v2-control-pill {
   color: var(--dsw-alias-label-tertiary);
   font-size: 11px;
 }
+/* V13-UX（20261211）：接续与等待恢复折叠状态栏——默认折叠为一行，点击展开原三分区详情；
+   三源全 0 且计数一致时摘要仅「无待恢复任务」，异常/未核验态在摘要显式提示（unknown 不冒充 0）。
+   展开只影响展示，不影响轮询与后台恢复。 */
+.v2-continuity-bar {
+  border-bottom: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 12px;
+}
+.v2-continuity-bar[aria-expanded="true"] {
+  border-bottom: 0;
+  border-radius: 12px 12px 0 0;
+}
+.v2-continuity-bar .v2-continuity-summary {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.v2-continuity-bar.v2-continuity-bar-alert .v2-continuity-summary {
+  color: var(--dsw-alias-state-business-primary);
+}
+.v2-continuity-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-top: 0;
+  border-radius: 0 0 12px 12px;
+  background: var(--dsw-specific-menu);
+}
+/* hidden 属性的 UA display:none 会被上面的 display:flex 覆盖，须显式还原折叠语义。 */
+.v2-continuity-body[hidden] {
+  display: none;
+}
 .v2-chat-queue-list {
   display: flex;
   flex-direction: column;

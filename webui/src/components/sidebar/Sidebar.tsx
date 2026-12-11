@@ -652,6 +652,8 @@ export function Sidebar({ collapsed, onNavigate }: { collapsed: boolean; onNavig
             type="button"
             className={`v2-tool-entry ${mainView === "tasks" ? "active" : ""}`}
             data-testid="sa-entry"
+            aria-label="任务"
+            title="任务中心"
             onClick={() => {
               mainViewStore.setView("tasks");
               onNavigate?.();
