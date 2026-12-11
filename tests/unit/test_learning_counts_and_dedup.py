@@ -151,7 +151,9 @@ def test_reflection_briefs_reserve_status_coverage_and_obey_character_budget() -
     joined = "\n".join(briefs)
 
     # 2026-12-11 知识治理：主扫描 + retired/invalidated 定向补扫（处置卡无论
-    # updated_at 多老都必须进入去重上下文）。
+    # updated_at 多老都必须进入去重上下文）。夹具：retired-000..007 共 8 张
+    # （ts=10-01..08 递增）；补扫 limit=20 全量进候选，渲染配额 retired=3 按 (ts,id) 倒序取
+    # 最新 3 张 → retired-007(ts=10-08) 必入选；fake inventory(status=) 与生产签名同型。
     assert store.inventory_calls == 3, "briefs must scan main window plus one targeted pass per disposition status"
     assert set(store.inventory_status_calls) == {"", "invalidated", "retired"}
     assert store.list_calls == 0

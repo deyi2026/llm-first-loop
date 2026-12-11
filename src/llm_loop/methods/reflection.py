@@ -375,7 +375,8 @@ def _existing_method_briefs(store: MethodStore) -> list[str]:
             cards = snapshot.get("records", []) if isinstance(snapshot, dict) else []
             # 2026-12-11 知识治理：处置态卡（retired/invalidated）可能排在 updated_at
             # 扫描窗口之外（总数超过 _MAX_EXISTING_METHOD_SCAN 时结构性不可达），
-            # 按 status 定向补扫，保证已知死知识始终进入去重上下文。
+            # 按 status 定向补扫，保证已知死知识始终进入去重上下文。生产契约：
+            # MethodStore.inventory(status=keyword-only) 见 methods/store.py:1509，status 过滤 :1533。
             for disposition_status in sorted(_DISPOSITION_SCAN_STATUSES):
                 try:
                     disposed = inventory(
