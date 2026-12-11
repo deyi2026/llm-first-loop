@@ -74,6 +74,7 @@ from .schemas import (
     ChatRequest,
     ChatResponse,
     ContinuationRecheckRequest,
+    ContinuationSettleRequest,
     ErrorResponse,
     EvolutionReviewRequest,
     FeedbackRequest,
@@ -2650,6 +2651,107 @@ def continuation_recheck(payload: ContinuationRecheckRequest, request: Request) 
             "state": str(item.get("status") or ""),
             "hold_reason": str(item.get("hold_reason") or ""),
             "recheck_at": float(item.get("recheck_at") or 0),
+            "item": item,
+        },
+    )
+
+
+@router.post("/api/v1/chat/queue/continuation/settle", status_code=202)
+def continuation_settle(payload: ContinuationSettleRequest, request: Request) -> Response:
+    """接续项「已承接结清」的最小幂等入口（V13-D2，Owner 2026-12-11 授权链）.
+
+    语义（不新建调度层、不绕过授权、不产生未知副作用）：
+    - 仅把**终态 HOLD 且无未结算面**的接续项记为由新 run 承接（``absorbed`` 终态）；
+      机械前置在账本层 ``settle_continuation_absorbed`` fail-closed 核验（终态 HOLD、
+      handoff_id/facts_sha 精确匹配、无未结算面、承接代次 ≠ 原代次、goal 绑定一致）；
+    - 不签发凭据、不启动 run、不重放、不重算预算、不删除任何事实（审计保留）；
+    - 幂等键 = ``handoff_id``：同一 handoff 重复请求只触达同一行
+      （already_absorbed=True），绝不重复结算；
+    - 响应回原 ``queue_id`` 与**权威状态**；202 = 已结清（账本层原子 CAS 后即终态），
+      409 = 状态冲突/机械前置不满足（零写入），404 = 不存在，
+      503 = 账本未知/持久化不确定。403 保留给路由级鉴权（require_api_key）。
+    """
+
+    hq = _human_turn_queue(request)
+    from llm_loop.web.human_turn_queue import (
+        YIELD_CONTINUATION_ORIGIN,
+        handoff_facts_sha256,
+    )
+
+    try:
+        items = hq.continuation_items()
+    except Exception:  # noqa: BLE001 — 账本不可读即未知（不得以 200/202 冒充结清）
+        logger.warning("continuation settle 账本不可读", exc_info=True)
+        return UTF8JSONResponse(
+            status_code=503,
+            content={
+                "error": "continuation_settle_unavailable",
+                "detail": "账本暂不可读；未受理、未改变任何状态",
+            },
+        )
+    target = next(
+        (
+            it
+            for it in items
+            if str(it.get("queue_id") or "") == payload.queue_id
+            and str(it.get("session_id") or "") == payload.session_id
+            and it.get("origin") == YIELD_CONTINUATION_ORIGIN
+        ),
+        None,
+    )
+    if target is None:
+        return UTF8JSONResponse(
+            status_code=404,
+            content={
+                "error": "continuation_not_found",
+                "detail": "该会话下没有此接续项",
+            },
+        )
+    facts = target.get("handoff") if isinstance(target.get("handoff"), dict) else {}
+    receipt = hq.settle_continuation_absorbed(
+        payload.queue_id,
+        expected_handoff_id=payload.handoff_id,
+        expected_facts_sha256=handoff_facts_sha256(facts),
+        absorbed_by_run_generation=payload.absorbed_by_run_generation,
+        absorbed_goal_id=payload.absorbed_goal_id,
+        absorbed_evidence=payload.absorbed_evidence,
+        now=time.time(),
+    )
+    if not receipt.get("applied"):
+        reason = str(receipt.get("reason_code") or "")
+        if reason in {"yield_continuation_persist_uncertain", "yield_continuation_not_committed"}:
+            status_code = 503
+            error = "continuation_settle_unavailable"
+        elif reason == "yield_continuation_missing":
+            return UTF8JSONResponse(
+                status_code=404,
+                content={"error": "continuation_not_found", "detail": "接续项不存在"},
+            )
+        else:
+            status_code = 409
+            error = "continuation_settle_conflict"
+        return UTF8JSONResponse(
+            status_code=status_code,
+            content={
+                "error": error,
+                "reason_code": reason,
+                "queue_id": payload.queue_id,
+                "state": str(receipt.get("status") or target.get("status") or ""),
+                "detail": str(receipt.get("detail") or "")[:300],
+            },
+        )
+    item = receipt.get("item") or {}
+    return UTF8JSONResponse(
+        status_code=202,
+        content={
+            "ok": True,
+            "absorbed": True,
+            "queue_id": payload.queue_id,
+            "handoff_id": payload.handoff_id,
+            "already_absorbed": bool(receipt.get("already_absorbed")),
+            "state": str(item.get("status") or ""),
+            "absorbed_by_run_generation": str(item.get("absorbed_by_run_generation") or ""),
+            "absorbed_at": float(item.get("absorbed_at") or 0),
             "item": item,
         },
     )

@@ -102,6 +102,8 @@ RC_CLAIM_REVOKED_UNCONSUMED = "yield_continuation_claim_revoked_unconsumed"
 RC_CLAIM_REVOKED_UNDISPATCHED = "yield_continuation_claim_revoked_undispatched"
 RC_CLAIM_CONSUMED = "yield_continuation_claim_consumed"
 RC_RECHECK_REQUESTED = "yield_continuation_recheck_requested"
+# V13-D2：人工授权「已承接结清」终态（absorbed）——不再等待、不再派发、审计保留。
+RC_ABSORBED = "yield_continuation_absorbed_by_new_run"
 RC_DISPATCHABLE_CONFLICT = "yield_continuation_dispatchable_conflict"
 RC_DELEGATED_AUTHORIZATION_UNKNOWN = "yield_continuation_delegated_authorization_unknown"
 RC_DELEGATED_AUTHORIZATION_INACTIVE = "yield_continuation_delegated_authorization_inactive"
@@ -241,6 +243,7 @@ __all__ = [
     "RC_DELEGATED_AUTHORIZATION_INACTIVE",
     "RC_DELEGATED_AUTHORIZATION_UNKNOWN",
     "RC_DISPATCHABLE_CONFLICT",
+    "RC_ABSORBED",
     "RC_OVERLOAD_OBS_BOUND",
     "RC_OVERLOAD_OBS_FACTS_UNAVAILABLE",
     "RC_OVERLOAD_OBS_NO_HANDOFF",
@@ -1227,7 +1230,11 @@ def continuation_view(
         next_at = float(facts.get("next_at") or 0)
         recheck_at = float(item.get("recheck_at") or 0)
         wake_at = recheck_at or next_at
-        if hold_reason:
+        if state == "absorbed":
+            # V13-D2：absorbed 是终态（已由新 run 承接结清），不再等待任何恢复时间。
+            reason_code = RC_ABSORBED
+            wake_at = 0.0
+        elif hold_reason:
             reason_code = hold_reason
         elif state == HANDOFF_PENDING_STATUS:
             reason_code = RC_WAITING
@@ -1426,6 +1433,19 @@ def continuation_view(
                 and bool(item.get("handoff_hold_final")),
                 "reapply_endpoint": "/api/v1/chat/queue/continuation/recheck",
                 "reapply_request_count": int(item.get("recheck_request_count") or 0),
+                # V13-D2 已承接结清：终态 HOLD 可由人工授权后经 settle 端点记为 absorbed
+                # 终态（账本层机械核验无未结算面/代次/goal 绑定；审计保留，不重放不启动）。
+                "settle_available": state == HANDOFF_PENDING_STATUS
+                and bool(item.get("handoff_hold_final")),
+                "settle_endpoint": "/api/v1/chat/queue/continuation/settle",
+                # absorbed 终态事实（state=absorbed 时如实展示承接方与证据；否则空块）。
+                "absorbed": {
+                    "absorbed": state == "absorbed",
+                    "by_run_generation": str(item.get("absorbed_by_run_generation") or ""),
+                    "goal_id": str(item.get("absorbed_goal_id") or ""),
+                    "at": float(item.get("absorbed_at") or 0),
+                    "evidence": str(item.get("absorbed_evidence") or ""),
+                },
             },
             # ── 真实跳转目标（端点存在性已核；goal 未核验存在时不放假链接）──
             "jump_targets": {

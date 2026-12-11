@@ -115,6 +115,11 @@ RC_CONTINUATION_CLAIM_INVALID = "yield_continuation_claim_invalid"
 RC_CONTINUATION_DISPATCHABLE_CONFLICT = "yield_continuation_dispatchable_conflict"
 RC_CONTINUATION_RECHECK_REQUESTED = "yield_continuation_recheck_requested"
 RC_CONTINUATION_RECHECK_NOT_ELIGIBLE = "yield_continuation_recheck_not_eligible"
+# ── V13-D2：人工授权「已承接结清」（终态 HOLD 的唯一正规终态出口）──
+RC_CONTINUATION_ABSORB_NOT_ELIGIBLE = "yield_continuation_absorb_not_eligible"
+RC_CONTINUATION_ABSORB_UNSETTLED = "yield_continuation_absorb_unsettled"
+RC_CONTINUATION_ABSORB_GOAL_MISMATCH = "yield_continuation_absorb_goal_mismatch"
+RC_CONTINUATION_ABSORB_INVALID = "yield_continuation_absorb_invalid"
 
 # ── V12-B6：过载旧账本条目只作观测/绑定（可派发权威唯一 = run.yield_handoff 接续项）──
 # 观测标记写入后条目永不可领取、不可提升；已 queued/claimed 的旧条目被降级回非活跃。
@@ -1995,6 +2000,162 @@ class HumanTurnQueue:
                     else:
                         it.pop("recheck_at", None)
                         it["handoff_hold_final"] = True
+                try:
+                    self._save()
+                except QueuePersistError as exc:
+                    for key, value in before.items():
+                        if value is None:
+                            it.pop(key, None)
+                        else:
+                            it[key] = value
+                    uncertain = exc.stage == "commit_outcome_uncertain"
+                    return {
+                        "applied": False,
+                        "reason_code": (
+                            RC_CONTINUATION_PERSIST_UNCERTAIN
+                            if uncertain
+                            else RC_CONTINUATION_NOT_COMMITTED
+                        ),
+                        "persist_uncertain": uncertain,
+                        "detail": str(exc),
+                    }
+                return {"applied": True, "item": self._public(it)}
+            return {"applied": False, "reason_code": RC_CONTINUATION_MISSING}
+
+    def settle_continuation_absorbed(
+        self,
+        queue_id: str,
+        *,
+        expected_handoff_id: str,
+        expected_facts_sha256: str,
+        absorbed_by_run_generation: str,
+        absorbed_goal_id: str,
+        absorbed_evidence: str = "",
+        now: float,
+    ) -> dict[str, Any]:
+        """V13-D2 人工授权「已承接结清」：终态 HOLD 接续项的唯一终态出口。
+
+        背景（Owner 2026-12-11 实测 q_ea52255391d6）：superseded 终态 HOLD 属
+        FINAL_HOLD_REASONS，不再自动重查；``request_continuation_recheck`` 交回重判
+        后判据仍命中 superseded（死循环）；``cancel_with_item`` 仅接受 queued——
+        「需人工处置」此前没有任何处置入口。本方法是该缺口的唯一正规出口。
+
+        仅当满足以下机械前置才转移（fail-closed，任一不满足即拒绝**零写入**）：
+        - origin=yield_continuation 且 status=handoff_pending 且 handoff_hold_final=True
+          （终态 HOLD 才结清；自然非终态 HOLD 由 bounded tick 走判据，不抢先）；
+        - handoff_id 与 facts_sha256 精确匹配（同一条权威事实，CAS）；
+        - facts 内无未结算面：unfinished.pending_tool_declarations==0、
+          obligations.outstanding==0、tool_settlement 无 unsettled/pending_receipt_recovery
+          （不得掩盖任何未完成工作——有未结算面必须先结算/恢复）；
+        - absorbed_by_run_generation 非空且 ≠ facts.origin_run_generation（不得承接自己）；
+        - absorbed_goal_id 非空且 == facts.goal_id 且 facts.goal_id 非空
+          （同一目标绑定；不匹配即拒绝——不得跨目标结清）。
+
+        语义：不签发凭据、不启动 run、不重放、不重算预算、不删除任何事实（审计保留）；
+        status → "absorbed"（终态：退出待恢复视图 pending_continuations；continuation_items
+        与 D2 投影保留展示），写 absorbed_at/absorbed_by_run_generation/absorbed_goal_id/
+        absorbed_evidence，保留 hold_reason/held_at 历史审计字段。
+        幂等：已 absorbed 且同一承接代次 → applied=True + already_absorbed=True（重复
+        处置安全）；不同承接代次或非终态一律拒绝（不覆盖、不改绑）。
+        持久化失败 → 内存回滚 + 如实标注（uncertain/not_committed），与既有 CAS 同构。
+        """
+
+        gen = str(absorbed_by_run_generation or "")
+        goal = str(absorbed_goal_id or "")
+        if not gen:
+            return {"applied": False, "reason_code": RC_CONTINUATION_ABSORB_INVALID,
+                    "detail": "absorbed_by_run_generation missing"}
+        if not goal:
+            return {"applied": False, "reason_code": RC_CONTINUATION_ABSORB_INVALID,
+                    "detail": "absorbed_goal_id missing"}
+        with self._exclusive_locked():
+            for it in self._items:
+                if it.get("queue_id") != queue_id or it.get("origin") != YIELD_CONTINUATION_ORIGIN:
+                    continue
+                raw_handoff = it.get("handoff")
+                facts: dict[str, Any] = raw_handoff if isinstance(raw_handoff, dict) else {}
+                if str(facts.get("handoff_id") or "") != str(expected_handoff_id or "") or (
+                    handoff_facts_sha256(facts) != str(expected_facts_sha256)
+                ):
+                    return {"applied": False, "reason_code": RC_CONTINUATION_FACTS_CHANGED}
+                if it.get("status") == "absorbed":
+                    # 幂等：已 absorbed 且同一承接代次 → 不重复处置；不同代次拒绝（不改绑）。
+                    if str(it.get("absorbed_by_run_generation") or "") == gen:
+                        return {"applied": True, "item": self._public(it),
+                                "already_absorbed": True}
+                    return {
+                        "applied": False,
+                        "reason_code": RC_CONTINUATION_ABSORB_NOT_ELIGIBLE,
+                        "detail": "already_absorbed_by_other_generation",
+                        "status": it.get("status"),
+                    }
+                if it.get("status") != HANDOFF_PENDING_STATUS:
+                    return {
+                        "applied": False,
+                        "reason_code": RC_CONTINUATION_ABSORB_NOT_ELIGIBLE,
+                        "status": it.get("status"),
+                    }
+                if not it.get("handoff_hold_final"):
+                    return {
+                        "applied": False,
+                        "reason_code": RC_CONTINUATION_ABSORB_NOT_ELIGIBLE,
+                        "detail": "not_final_hold",
+                        "status": it.get("status"),
+                    }
+                # 机械前置：无未结算面（不得掩盖未完成工作）。
+                unfinished = (
+                    facts.get("unfinished") if isinstance(facts.get("unfinished"), dict) else {}
+                )
+                obligations = (
+                    facts.get("obligations") if isinstance(facts.get("obligations"), dict) else {}
+                )
+                settlement = (
+                    facts.get("tool_settlement")
+                    if isinstance(facts.get("tool_settlement"), dict)
+                    else {}
+                )
+                if (
+                    int(unfinished.get("pending_tool_declarations") or 0) != 0
+                    or int(obligations.get("outstanding") or 0) != 0
+                    or settlement.get("unsettled")
+                    or settlement.get("pending_receipt_recovery")
+                ):
+                    return {
+                        "applied": False,
+                        "reason_code": RC_CONTINUATION_ABSORB_UNSETTLED,
+                        "detail": "unfinished/obligations/settlement not clean",
+                    }
+                # 机械前置：承接代次 ≠ 原代次；同一目标绑定。
+                if gen == str(facts.get("origin_run_generation") or ""):
+                    return {
+                        "applied": False,
+                        "reason_code": RC_CONTINUATION_ABSORB_INVALID,
+                        "detail": "absorbed_by_run_generation == origin_run_generation",
+                    }
+                facts_goal = str(facts.get("goal_id") or "")
+                if not facts_goal or facts_goal == "unknown":
+                    return {
+                        "applied": False,
+                        "reason_code": RC_CONTINUATION_ABSORB_INVALID,
+                        "detail": "facts.goal_id unknown; goal binding unverifiable",
+                    }
+                if goal != facts_goal:
+                    return {
+                        "applied": False,
+                        "reason_code": RC_CONTINUATION_ABSORB_GOAL_MISMATCH,
+                        "detail": "absorbed_goal_id != facts.goal_id",
+                    }
+                keys = (
+                    "status", "absorbed_at", "absorbed_by_run_generation",
+                    "absorbed_goal_id", "absorbed_evidence",
+                )
+                before = {k: it.get(k) for k in keys}
+                it["status"] = "absorbed"
+                it["absorbed_at"] = float(now)
+                it["absorbed_by_run_generation"] = gen
+                it["absorbed_goal_id"] = goal
+                it["absorbed_evidence"] = str(absorbed_evidence or "")[:512]
+                # hold_reason/held_at/handoff_hold_final 保留为历史审计（不 pop）。
                 try:
                     self._save()
                 except QueuePersistError as exc:
