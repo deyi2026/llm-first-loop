@@ -1,0 +1,60 @@
+{
+  "gate": "merge",
+  "rule": "RULE-AI-34",
+  "verdict": "PASS",
+  "reviewed_at": "2026-11-27",
+  "goal_id": "GOAL-20261127-e311aaf4",
+  "evolution": "EVO-20261127-9fd075f9（合并队列 S0 预检忽略已终态 lane 的遗留队列项）+ EVO-20261127-e770b7cb（first-push 审查锚落后基线时拒绝并提示先变基）；两案经 web 面板 2026-11-27 07:59 人工批准",
+  "lane_id": "lane-0d716835",
+  "pull_request": 146,
+  "branch": "fix/review-anchor-queue-precheck-20261127",
+  "based_on_main": "6adcf90bd8cd7f67cd221dc42e76f805809c5f2f",
+  "head_sha": "49b9e09aad000509f17d010a0a671e6313660aec",
+  "main_sha_after": "1229fa9247fd423a7de0e275264baa62b0d860e7",
+  "merged_at": "2026-11-27T09:18:37+08:00",
+  "main_sha_verification": "gh pr view 146：state=MERGED，mergeCommit=1229fa9247fd423a7de0e275264baa62b0d860e7，mergedAt=2026-11-27T01:18:37Z；git ls-remote origin refs/heads/main=1229fa9247fd423a7de0e275264baa62b0d860e7",
+  "merge_mode": "merge_commit（受保护 main：gh pr merge 146 --merge --match-head-commit 49b9e09aa…；父提交 6adcf90bd8 + 49b9e09aa）",
+  "conflicts_resolved": [],
+  "commits": [
+    "164516b26 fix(review,queue): S0 预检忽略终态 lane 遗留队列项 + first-push 锚落后基线拒绝并提示先变基",
+    "64886cfbb docs(governance): 全量门禁回执（EVO-20261127-9fd075f9+e770b7cb，ci_gate exit 0，8 新用例，闸引用）",
+    "49b9e09aa docs(governance): A.5 架构提交清单（EVO-20261127-9fd075f9+e770b7cb，2 控制组件+测试+回执）"
+  ],
+  "gates": {
+    "code_gate": "review_admission full_test/patch PASS（subagent_41baa580bca5，candidate 7dff8a91…，tree scope）",
+    "push_gate": "三轮 git_push PASS：subagent_46fe95a23185（21b7ee97，未消费——回执落盘后树变更按 RULE-AI-28 重发）；subagent_cdb9bdf7792f（7a7488db，推送 64886cfbb）；subagent_787f87642166（19b277fb，推送 49b9e09aa）",
+    "full_test_gate": "本机 ci_gate.sh exit 0（164516b26；ruff new=0、pyright new=0、改动文件零诊断；job-b5d9f870f5034fcb97a3）",
+    "a5_manifest": "docs/governance/submissions/20261127-review-anchor-queue-precheck.json；本机 check_architecture_submission.py --base 6adcf90bd --head HEAD 严格 PASS（6 路径/5 组件/2 控制机器）；远端 A.5 检查 pass（首跑因缺清单 fail，补清单后重跑通过）",
+    "merge_review": "独立合并审查 PASS（subagent_6f7f44ed3122，p0=0 p1=0，base 6adcf90bd head 64886cfbb）",
+    "verify_ref": "lane-0d716835:6adcf90b（web 面板人工签发，request ESC-20261127-64042d8e）",
+    "remote_ci": "PR #146 全绿：门禁 12m36s pass、A.5 pass、安全扫描 pass、双架构安装验收 pass、privacy/deploy-env/managed-premerge pass"
+  },
+  "tests": {
+    "new_cases": 8,
+    "target_modules": "362 passed / 0 failed（两次，head 164516b26）",
+    "guards": "tests/unit/test_arch_guards.py 51+ passed（棘轮零增长、runtime 环恒 0）"
+  },
+  "merge_queue": [
+    {
+      "queue_id": "mq-adc56155",
+      "note": "首次入队（head 64886cfbb）S0 4/4 pass、confirm 进 merging 后因 A.5 清单缺失补提交使 head 前进，abort 释放槽（v5，reason=head 前进）",
+      "s0": "4/4 pass",
+      "abort_at": "2026-11-27T09:18:17+08:00"
+    },
+    {
+      "queue_id": "mq-74a92694",
+      "verify_ref": "lane-0d716835:6adcf90b",
+      "s0": "4/4 pass（base_main_current、merge_tree_clean、paths_disjoint、verify_covers_base）",
+      "enqueued_at": "2026-11-27T09:18:23+08:00",
+      "confirm_at": "2026-11-27T09:18:29+08:00",
+      "done_at": "2026-11-27T09:18:50+08:00",
+      "merge_commit": "1229fa9247fd423a7de0e275264baa62b0d860e7"
+    }
+  ],
+  "post_merge_notes": [
+    "paths_disjoint 机检在两次 S0 中均显示 checked_against=[lane-6ff5d250]（mq-d8b7ee21，closed lane 遗留项）：本 lane paths 与其无重叠故放行；9fd075f9 的新剔除逻辑在 LFL 进程重启/部署前不生效（进程内模块），PR #144 重投前须实测 RULE-AI-35。",
+    "e770b7cb 锚守卫同属进程内模块，生产生效待宿主重启；生效前后均不影响已放行分支（仅新增对落后分支的拒绝）。",
+    "本机全量门禁与远端 CI 均基于旧进程代码执行闸机制——审查材料层已覆盖新逻辑 diff，机制生效层待重启实测。"
+  ],
+  "recorded_at": "2026-11-27T09:22:00+08:00"
+}

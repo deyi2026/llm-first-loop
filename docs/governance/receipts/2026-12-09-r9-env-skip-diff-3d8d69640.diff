@@ -1,0 +1,107 @@
+diff --git a/tests/env_channel.py b/tests/env_channel.py
+index 5ab7872b8..2f6bfe06d 100644
+--- a/tests/env_channel.py
++++ b/tests/env_channel.py
+@@ -197,6 +197,33 @@ def docker_cli_available() -> bool:
+     return shutil.which("docker") is not None
+ 
+ 
++def _probe_world_writable_test_ancestor() -> bool:
++    """本套测试文件的真实路径存在 group/other 写位祖先目录。
++
++    R9 全量门通道（D-B2-09 probe 副本）把测试树拷贝到隔离 HOME 的
++    lfl-r9probe 副本（darwin 落在 1777 的 /private/tmp 下）运行；依赖
++    「祖先链不可他写」安全前提的用例（private trust anchor、rootless
++    receipt 路径链）在副本位置结构性不成立——前提失效是通道噪音，不是
++    代码回归。主检出区、.worktrees 与 CI 的祖先链均为 workspace（非他
++    写），谓词为 False，用例照常全量运行。
++    """
++    here = Path(__file__).resolve()
++    for ancestor in (here, *here.parents):
++        try:
++            info = _lstat(ancestor)
++        except OSError:
++            continue
++        if stat.S_ISDIR(info.st_mode) and info.st_mode & 0o022:
++            return True
++    return False
++
++
++@functools.lru_cache(maxsize=1)
++def world_writable_test_ancestor() -> bool:
++    """测试树被部署在含 group/other 写位祖先的目录下（R9 probe 副本通道）。"""
++    return _probe_world_writable_test_ancestor()
++
++
+ def reset_caches() -> None:
+     """清空谓词缓存（自测钩子；进程内探测只应发生一次）。"""
+     nested_sandbox_exec.cache_clear()
+@@ -204,3 +231,4 @@ def reset_caches() -> None:
+     in_git_worktree_detached_root.cache_clear()
+     tmpdir_unwritable.cache_clear()
+     docker_cli_available.cache_clear()
++    world_writable_test_ancestor.cache_clear()
+diff --git a/tests/unit/test_host_task_lease_issuer.py b/tests/unit/test_host_task_lease_issuer.py
+index e9a8be0ab..d05e6018d 100644
+--- a/tests/unit/test_host_task_lease_issuer.py
++++ b/tests/unit/test_host_task_lease_issuer.py
+@@ -19,6 +19,7 @@ from Crypto.Signature import eddsa
+ from llm_loop.core.task_capabilities import CapabilityRequest
+ from llm_loop.tools.task_authority import TaskAuthorityError, verify_signed_task_lease
+ from scripts import host_task_lease_issuer as issuer
++from tests import env_channel
+ 
+ NOW = datetime(2026, 11, 19, 2, 0, tzinfo=UTC)
+ 
+@@ -1368,6 +1369,12 @@ def test_v13_cli_recovery_holds_without_revise_evidence(
+     assert len(list((base / "leases").glob("*.json"))) == 1
+ 
+ 
++@pytest.mark.skipif(
++    env_channel.world_writable_test_ancestor(),
++    reason="R9 probe 副本位于隔离 HOME（/tmp 系 world-writable 链）时，"
++           "private trust anchor 的「祖先链不可他写」前提结构性不成立"
++           "（EVO-20261025-d00c717d 环境自检 skip 模式）；主检出区/CI 照常全量运行",
++)
+ def test_v13_renew_then_discover_run_continuation_end_to_end(
+     monkeypatch, tmp_path,
+ ):
+diff --git a/tests/unit/test_linux_polkit_probe.py b/tests/unit/test_linux_polkit_probe.py
+index 777f51b31..713e2bd85 100644
+--- a/tests/unit/test_linux_polkit_probe.py
++++ b/tests/unit/test_linux_polkit_probe.py
+@@ -10,6 +10,8 @@ from xml.etree import ElementTree as ET
+ 
+ import pytest
+ 
++from tests import env_channel
++
+ ROOT = Path(__file__).resolve().parents[2]
+ HELPER = ROOT / "scripts/linux/lfl_task_host_probe.py"
+ POLICY = ROOT / "packaging/linux/org.llmfirstloop.task-host-probe.policy"
+@@ -73,6 +75,12 @@ def test_helper_only_one_root_owned_fixed_directory_and_no_shell():
+     assert "O_EXCL" in source and "O_NOFOLLOW" in source
+ 
+ 
++@pytest.mark.skipif(
++    env_channel.world_writable_test_ancestor(),
++    reason="R9 probe 副本位于隔离 HOME（/tmp 系 world-writable 链）时，"
++           "rootless receipt 的「祖先链 root/uid 属主且非组写」前提结构性"
++           "不成立（EVO-20261025-d00c717d 环境自检 skip 模式）；主检出区/CI 照常全量运行",
++)
+ def test_rootless_private_dir_exact_receipt_and_replay_deny(trusted_tmp_path):
+     module = _load()
+     directory = trusted_tmp_path / "receipts"
+@@ -177,6 +185,12 @@ def test_main_one_operation_and_no_environment_path_override(monkeypatch, capsys
+     assert Path("/var/lib/lfl-task-host-probe/receipts") == module.RECEIPT_DIR
+ 
+ 
++@pytest.mark.skipif(
++    env_channel.world_writable_test_ancestor(),
++    reason="R9 probe 副本位于隔离 HOME（/tmp 系 world-writable 链）时，"
++           "rootless receipt 的「祖先链 root/uid 属主且非组写」前提结构性"
++           "不成立（EVO-20261025-d00c717d 环境自检 skip 模式）；主检出区/CI 照常全量运行",
++)
+ def test_rootless_receipt_limit_is_bounded_and_no_new_file(trusted_tmp_path):
+     module = _load()
+     directory = trusted_tmp_path / "receipts"
