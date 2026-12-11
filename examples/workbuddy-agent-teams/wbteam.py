@@ -242,6 +242,10 @@ def do_setup(plan, repo, verbose=True):
     wtd = wt_dir_of(plan, repo)
     wtd.mkdir(parents=True, exist_ok=True)
     excl = repo / ".git" / "info" / "exclude"
+    if not (repo / ".git").is_dir():  # linked worktree 的 .git 是文件而非目录
+        raise WbError(
+            f"--repo 指向 linked worktree（.git 为文件），无法写 {excl.parent}；请改用主检出根"
+        )
     excl.parent.mkdir(parents=True, exist_ok=True)
     line = plan.get("wt_dir", ".wbteam") + "/"
     cur = excl.read_text(encoding="utf-8") if excl.exists() else ""

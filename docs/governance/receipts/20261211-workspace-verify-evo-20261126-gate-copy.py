@@ -4,6 +4,13 @@
 内存为旧模块——本脚本显式把工作区 src 插到 sys.path 首位，验证磁盘上的
 新代码本身。对照事实：2026-11-26 15:2x 宿主旧代码对 V1 同款零 git 词只读
 管道真实拒绝（exception_log 可查），新代码同输入应放行。
+
+【2026-12-11 治理留档说明（独审 P1 回应）】本文件是 scripts/verify_evo_20261126_gate.py
+的原样存证副本（EVO-20261126-3215b169 工作区实现经 RULE-AI-35 双版实测判定 main 已覆盖且
+更先进，未采纳；完整 diff 见 20261211-workspace-guard-evo20261126-diff.patch）。原样保留含
+原路径语义：下方 _WS_SRC=parent.parent 仅在原位置 scripts/（仓库根下第 2 层）解析正确；
+从本留档路径（docs/governance/receipts/，第 3 层）执行必失败（解析到 docs/governance/src）。
+复跑请放回 scripts/ 或把 parent.parent 改为 parents[3]。
 """
 import sys
 from pathlib import Path
