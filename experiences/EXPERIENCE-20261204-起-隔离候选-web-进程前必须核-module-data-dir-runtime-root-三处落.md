@@ -1,0 +1,14 @@
+---
+title: 起「隔离候选」Web 进程前必须核 module/data_dir/runtime_root 三处落点，否则会写进生产 data/runtime
+scenario: "2026-12-04 V12-D2-01 前端 Lane 做真实浏览器验证时，在自己的 worktree 里用 `PYTHONPATH=<worktree>/src UI_V2_DIR=<worktree>/webui/dist WEB_PORT=8791 .venv/bin/python -m llm_loop.web` 起「隔离候选」Web 进程。进程确实加载了我的 worktree 源码（manifest 里 llm_loop_module 指向 worktree），data_dir 也是 worktree/data（proc_versions.jsonl、knowledge_scores/runner_state.json 写在那里），但 runtime_root 仍是根仓 `~/Project/llm-first-loop-mirror`，于是 `write_runtime_manifest` 把 `data/runtime/runtime_manifest.web.json` 与 `runtime_manifest.json` 写进了根仓（生产 data），内容是已死亡的 pid 50951。identity 只报 shadow WARN 且 main() 仍继续启动（\"refusing to start\" 字样出现在 shadow 模式日志里但未阻断）。约 75 秒后我主动 kill。"
+root_cause: "三个落点被混为一谈：①module（PYTHONPATH 决定）②data_dir（config.py:23 `_DEFAULT_DATA_DIR = _CODE_ROOT/data`，跟随 module）③runtime_root（identity/resolver 决定，manifest 与部分 runtime 文件跟随它）。只设 PYTHONPATH 只隔离了前两个，第三个仍指向生产根仓；且 `main()` 会 `load_env_file(LFL_ENV_FILE or CWD/.env)`，继承到的 LFL_ENV_FILE 可能加载根仓 .env，使 sessions 等读取生产数据。identity shadow 模式不阻断启动，所以「进程起来了」不能当作「隔离成功」。"
+solution: "起隔离候选前先核三处落点，且必须显式覆盖 env 而不是只设 PYTHONPATH：`LFL_RUNTIME_ROOT=<worktree>`（使 runtime_root=worktree，manifest 写回 worktree）、`DATA_DIR=<worktree>/data`（config.py:1027 证明该 env 名有效）、`LFL_ENV_FILE=<worktree>/.env-nonexistent`（阻止加载根仓 .env）、`UI_V2_DIR=<worktree>/webui/dist`、`WEB_HOST=127.0.0.1 WEB_PORT=<非生产端口>`。启动后先验证再使用：①`curl /health` 的 build.git_head 是否等于候选 commit；②`data/runtime/runtime_manifest.web.json` 的 pid/workspace_root 是否指向候选；③候选 data 目录是否出现新文件而根仓 data/runtime 无新 mtime；④`GET /api/v1/chat/queue` 的顶层键形状（判断是 legacy 还是含 overload_handoffs_available）。任一不符立即 kill。验证「未污染生产」的最小判据：根仓 `data/human_turn_queue.json` mtime 未变、`service_control(action=status)` 的 web pid/started_at 与事故前一致。"
+evidence: "工具回执（2026-12-04 22:08-22:10）：实例 A 日志 `.cache/v12-d2-01-webA.log` 的 `[runtime-identity][shadow][WARN] FATAL_RUNTIME_IDENTITY_MISMATCH ... runtime_root=~/Project/llm-first-loop-mirror ... cwd_match=False`；根仓 `data/runtime/runtime_manifest.web.json` 内容 `\"pid\": 50951, \"workspace_root\": \".../.releases/18e30d78f...\", \"llm_loop_module\": \".../v12-d2-01-ui-closure-20261204/src/llm_loop/__init__.py\", \"identity_ok\": false`、mtime 22:08:43；根仓 `data/human_turn_queue.json` mtime 仍为 19:19:57（未被触碰）；`service_control(action=status,target=web)` 回执 `pid 88051, alive true, started_at 22:08:43, verify ok, restart_required false`；kill 后 `curl 127.0.0.1:8791/health` DOWN。未验证项：根仓 data 下其它近期 mtime 文件（audit/*.jsonl、schedule.json、heartbeat）无法逐条归因是否含本实例写入。"
+tags: [isolated-candidate, web-process, data_dir, runtime_root, production-data, identity-shadow, V12-D2-01]
+source: {}
+status: active
+record_kind: lesson
+verification_state: verified
+created_at: "2026-12-04T22:11:31.548186+08:00"
+updated_at: "2026-12-04T22:11:31.548186+08:00"
+---
