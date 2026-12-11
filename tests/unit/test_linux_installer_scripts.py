@@ -130,6 +130,9 @@ def linux_shell(tmp_path: Path) -> dict[str, str]:
               target=''
               for arg in "$@"; do target="$arg"; done
               mkdir -p "$target/bin"
+              case "$target" in
+                */dev/venv) [ -z "${FAKE_UV_FAIL_DEV_VENV:-}" ] || exit 75 ;;
+              esac
               ln -s "$(command -v python3)" "$target/bin/python"
               exit 0
             fi
@@ -137,22 +140,34 @@ def linux_shell(tmp_path: Path) -> dict[str, str]:
               shift 2
               python_bin=''
               wheel=''
+              editable=''
               while [ $# -gt 0 ]; do
-                if [ "$1" = "--python" ]; then
-                  shift
-                  python_bin="$1"
-                else
-                  wheel="$1"
-                fi
+                case "$1" in
+                  --python) shift; python_bin="$1" ;;
+                  -e|--editable) shift; editable="$1" ;;
+                  *) wheel="$1" ;;
+                esac
                 shift
               done
-              version="$("$python_bin" - "$wheel" <<'PY'
+              if [ -n "$editable" ]; then
+                [ -z "${FAKE_UV_FAIL_EDITABLE:-}" ] || exit 73
+                if [ -n "${FAKE_UV_DEV_LOG:-}" ]; then printf '%s\\n' "editable $editable" >> "$FAKE_UV_DEV_LOG"; fi
+                version="$("$python_bin" - <<'PY'
+            import re
+            text = open('pyproject.toml', encoding='utf-8').read()
+            match = re.search(r'^version\\s*=\\s*"([^"]+)"', text, re.M)
+            print(match.group(1) if match else '')
+            PY
+            )"
+              else
+                version="$("$python_bin" - "$wheel" <<'PY'
             import email, sys, zipfile
             with zipfile.ZipFile(sys.argv[1]) as z:
                 name = next(n for n in z.namelist() if n.endswith('/METADATA'))
                 print(email.message_from_bytes(z.read(name))['Version'])
             PY
             )"
+              fi
               if [ "${FAKE_UV_FAIL_VERSION:-}" = "$version" ]; then exit 73; fi
               cat > "$(dirname "$python_bin")/lfl" <<EOF
             #!/bin/sh
@@ -165,7 +180,12 @@ def linux_shell(tmp_path: Path) -> dict[str, str]:
               chmod 755 "$(dirname "$python_bin")/lfl"
               exit 0
             fi
-            if [ "${1:-}" = "pip" ] && [ "${2:-}" = "check" ]; then exit 0; fi
+            if [ "${1:-}" = "pip" ] && [ "${2:-}" = "check" ]; then
+              case "${4:-}" in
+                */dev/venv/bin/python) [ -z "${FAKE_UV_FAIL_DEV_PIP_CHECK:-}" ] || exit 74 ;;
+              esac
+              exit 0
+            fi
             echo "unexpected fake uv arguments: $*" >&2
             exit 2
             """
@@ -1719,3 +1739,488 @@ def test_real_curl_retries_api_429_then_200(linux_shell: dict[str, str], tmp_pat
 
     assert result.returncode == 0, result.stderr
     assert state.api_calls == 2, state.requests
+
+
+# ---------------------------------------------------------------------------
+# 双模式安装：标准 Wheel 安装默认不变，可选 --dev（首次）/ --enable-dev（已有安装）
+# 提供独立 Git 源码工作区与开发依赖；生产运行环境与开发环境隔离。
+# ---------------------------------------------------------------------------
+
+_DEV_GIT_ENV = {
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_SYSTEM": os.devnull,
+    "GIT_AUTHOR_NAME": "lfl-test",
+    "GIT_AUTHOR_EMAIL": "lfl-test@example.invalid",
+    "GIT_COMMITTER_NAME": "lfl-test",
+    "GIT_COMMITTER_EMAIL": "lfl-test@example.invalid",
+}
+
+
+def _dev_git(path: Path, *args: str) -> str:
+    result = subprocess.run(
+        ["git", "-C", str(path), *args],
+        env={**os.environ, **_DEV_GIT_ENV},
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    return result.stdout.strip()
+
+
+def _dev_origin_repo(
+    tmp_path: Path,
+    versions: tuple[str, ...] = ("0.6.31", "0.6.32"),
+    *,
+    project_name: str = "llm-first-loop",
+    version_override: dict[str, str] | None = None,
+) -> tuple[Path, dict[str, str]]:
+    """Create a real local origin repository with one tagged commit per version."""
+    repo = tmp_path / "origin"
+    repo.mkdir()
+    commits: dict[str, str] = {}
+    _dev_git(repo, "init", "--quiet", "--initial-branch=main")
+    for version in versions:
+        declared = (version_override or {}).get(version, version)
+        (repo / "pyproject.toml").write_text(
+            f'[project]\nname = "{project_name}"\nversion = "{declared}"\n\n'
+            '[project.optional-dependencies]\ndev = ["pytest>=8.0"]\n',
+            encoding="utf-8",
+        )
+        package = repo / "src" / "llm_loop"
+        package.mkdir(parents=True, exist_ok=True)
+        (package / "__init__.py").write_text(f'__version__ = "{declared}"\n', encoding="utf-8")
+        _dev_git(repo, "add", "-A")
+        _dev_git(repo, "commit", "--quiet", "-m", f"release {version}")
+        _dev_git(repo, "tag", f"v{version}")
+        commits[version] = _dev_git(repo, "rev-parse", "HEAD")
+    return repo, commits
+
+
+def _git_watch_environment(env: dict[str, str]) -> dict[str, str]:
+    """Log every git invocation made by the installer while delegating to the real git."""
+    bin_dir = Path(env["PATH"].split(":", 1)[0])
+    real_git = shutil.which("git")
+    assert real_git, "a real git is required to test the development workspace"
+    log = Path(env["TMPDIR"]) / "git.log"
+    (bin_dir / "git").write_text(
+        "#!/bin/sh\n"
+        'printf "%s\\n" "$*" >> "$FAKE_GIT_LOG"\n'
+        f"exec {real_git} \"$@\"\n",
+        encoding="utf-8",
+    )
+    (bin_dir / "git").chmod(0o755)
+    # The full install path runs python3 many times; pin it to the test interpreter
+    # so a nested sandbox cannot fall back to the xcode-select shim.
+    python_wrapper = bin_dir / "python3"
+    python_wrapper.write_text(
+        "#!/bin/sh\nexec " + shlex.quote(sys.executable) + ' "$@"\n',
+        encoding="utf-8",
+    )
+    python_wrapper.chmod(0o755)
+    return {**env, "FAKE_GIT_LOG": str(log)}
+
+
+def _dev_environment(env: dict[str, str], tmp_path: Path, repo: Path) -> dict[str, str]:
+    return {
+        **_git_watch_environment(env),
+        "FAKE_UV_DEV_LOG": str(tmp_path / "uv-dev.log"),
+        "LFL_DEV_SOURCE_URL": f"file://{repo}",
+        "LFL_DEV_SOURCE_ALLOW_FILE": "1",
+    }
+
+
+def _git_calls(env: dict[str, str]) -> list[str]:
+    log = Path(env["FAKE_GIT_LOG"])
+    if not log.exists():
+        return []
+    return [line for line in log.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _dev_record(env: dict[str, str]) -> dict[str, object]:
+    return json.loads((Path(env["LFL_HOME"]) / "dev" / ".lfl-dev-source.json").read_text(encoding="utf-8"))
+
+
+def _candidate(tmp_path: Path, version: str) -> tuple[Path, str]:
+    wheel = tmp_path / f"llm_first_loop-{version}-py3-none-any.whl"
+    return wheel, _wheel(wheel, version)
+
+
+def test_help_documents_dev_entry_points() -> None:
+    result = subprocess.run(["bash", str(INSTALLER), "--help"], capture_output=True, text=True)
+    assert result.returncode == 0
+    assert "--dev" in result.stdout
+    assert "--enable-dev" in result.stdout
+
+
+def test_standard_install_never_touches_git_or_dev_workspace(
+    linux_shell: dict[str, str], tmp_path: Path,
+) -> None:
+    env = _git_watch_environment(linux_shell)
+    wheel, digest = _candidate(tmp_path, "0.6.31")
+
+    result = _install(env, wheel, digest)
+
+    assert result.returncode == 0, result.stderr
+    root = Path(env["LFL_HOME"])
+    assert (root / ".LFL-active-version").read_text(encoding="ascii").strip() == "0.6.31"
+    assert not (root / "dev").exists()
+    assert _git_calls(env) == [], "the standard wheel install must never fetch source"
+
+
+def test_first_dev_install_creates_isolated_source_workspace(
+    linux_shell: dict[str, str], tmp_path: Path,
+) -> None:
+    repo, commits = _dev_origin_repo(tmp_path)
+    env = _dev_environment(linux_shell, tmp_path, repo)
+    wheel, digest = _candidate(tmp_path, "0.6.31")
+
+    result = _run(INSTALLER, ["--candidate", str(wheel), "--expected-sha256", digest, "--dev"], env)
+
+    assert result.returncode == 0, result.stderr
+    root = Path(env["LFL_HOME"])
+    # The production install is exactly what the standard path leaves behind.
+    assert (root / ".LFL-active-version").read_text(encoding="ascii").strip() == "0.6.31"
+    assert (root / "releases/LFL-0.6.31/venv/bin/lfl").is_file()
+    assert not (root / ".LFL-previous-version").exists()
+    assert not (root / ".linux-install.lock").exists()
+    # Development workspace: real git checkout of the pinned tag.
+    src = root / "dev" / "src"
+    assert (src / ".git").exists()
+    assert (src / "pyproject.toml").is_file()
+    assert _dev_git(src, "rev-parse", "HEAD") == commits["0.6.31"]
+    assert _dev_git(src, "status", "--porcelain") == ""
+    record = _dev_record(env)
+    assert record["source_url"] == env["LFL_DEV_SOURCE_URL"]
+    assert record["ref"] == "v0.6.31"
+    assert record["commit"] == commits["0.6.31"]
+    assert record["source_version"] == "0.6.31"
+    # Isolation: dev venv/home/launcher never resolve to the production release.
+    assert (root / "dev" / "venv" / "bin" / "python").exists()
+    assert (root / "dev" / "home").is_dir()
+    launcher = (root / "dev" / "bin" / "lfl").read_text(encoding="utf-8")
+    assert str(root / "dev" / "venv" / "bin" / "lfl") in launcher
+    assert str(root / "dev" / "home") in launcher
+    assert "releases/LFL-" not in launcher
+    # Development dependencies are installed into the dev venv only.
+    dev_log = Path(env["FAKE_UV_DEV_LOG"]).read_text(encoding="utf-8")
+    assert "editable" in dev_log and "[dev]" in dev_log
+    # Host-side components are never installed by the installer.
+    assert "Host" in result.stdout
+
+
+def test_enable_dev_adds_workspace_without_touching_production(
+    linux_shell: dict[str, str], tmp_path: Path,
+) -> None:
+    repo, commits = _dev_origin_repo(tmp_path)
+    env = _dev_environment(_weak_network_environment(linux_shell, tmp_path), tmp_path, repo)
+    wheel, digest = _candidate(tmp_path, "0.6.31")
+    seed = _install(env, wheel, digest)
+    assert seed.returncode == 0, seed.stderr
+
+    root = Path(env["LFL_HOME"])
+    production_lfl = root / "releases/LFL-0.6.31/venv/bin/lfl"
+    before = production_lfl.read_bytes()
+    active_before = (root / ".LFL-active-version").read_text(encoding="ascii")
+    curl_before = _curl_calls(Path(env["FAKE_CURL_LOG"]))
+    units_before = (Path(env["HOME"]) / "systemctl.calls").read_text(encoding="utf-8")
+
+    result = _run(INSTALLER, ["--enable-dev"], env)
+
+    assert result.returncode == 0, result.stderr
+    assert (root / ".LFL-active-version").read_text(encoding="ascii") == active_before
+    assert not (root / ".LFL-previous-version").exists()
+    assert production_lfl.read_bytes() == before
+    assert _curl_calls(Path(env["FAKE_CURL_LOG"])) == curl_before, "enable-dev must not download a release"
+    assert (Path(env["HOME"]) / "systemctl.calls").read_text(encoding="utf-8") == units_before
+    assert not (root / ".linux-install.lock").exists()
+    assert _dev_git(root / "dev" / "src", "rev-parse", "HEAD") == commits["0.6.31"]
+
+
+def test_enable_dev_is_idempotent_without_network(
+    linux_shell: dict[str, str], tmp_path: Path,
+) -> None:
+    repo, commits = _dev_origin_repo(tmp_path)
+    env = _dev_environment(_weak_network_environment(linux_shell, tmp_path), tmp_path, repo)
+    wheel, digest = _candidate(tmp_path, "0.6.31")
+    assert _install(env, wheel, digest).returncode == 0
+    first = _run(INSTALLER, ["--enable-dev"], env)
+    assert first.returncode == 0, first.stderr
+
+    root = Path(env["LFL_HOME"])
+    record_before = (root / "dev" / ".lfl-dev-source.json").read_text(encoding="utf-8")
+    git_before = _git_calls(env)
+    uv_dev_before = Path(env["FAKE_UV_DEV_LOG"]).read_text(encoding="utf-8")
+    curl_before = _curl_calls(Path(env["FAKE_CURL_LOG"]))
+
+    second = _run(INSTALLER, ["--enable-dev"], env)
+
+    assert second.returncode == 0, second.stderr
+    assert "already" in second.stdout.lower()
+    new_git = _git_calls(env)[len(git_before):]
+    assert [call for call in new_git if "fetch" in call or "clone" in call or "checkout" in call] == [], new_git
+    assert Path(env["FAKE_UV_DEV_LOG"]).read_text(encoding="utf-8") == uv_dev_before
+    assert _curl_calls(Path(env["FAKE_CURL_LOG"])) == curl_before
+    assert (root / "dev" / ".lfl-dev-source.json").read_text(encoding="utf-8") == record_before
+    assert _dev_git(root / "dev" / "src", "rev-parse", "HEAD") == commits["0.6.31"]
+
+
+def test_dev_setup_refuses_dirty_source_workspace(
+    linux_shell: dict[str, str], tmp_path: Path,
+) -> None:
+    repo, _commits = _dev_origin_repo(tmp_path)
+    env = _dev_environment(linux_shell, tmp_path, repo)
+    wheel, digest = _candidate(tmp_path, "0.6.31")
+    assert _install(env, wheel, digest).returncode == 0
+
+    root = Path(env["LFL_HOME"])
+    src = root / "dev" / "src"
+    src.mkdir(parents=True)
+    _dev_git(src, "init", "--quiet", "--initial-branch=main")
+    _dev_git(src, "remote", "add", "origin", env["LFL_DEV_SOURCE_URL"])
+    (src / "pyproject.toml").write_text('[project]\nname = "llm-first-loop"\nversion = "0.6.31"\n', encoding="utf-8")
+    (src / "dirty.txt").write_text("uncommitted work\n", encoding="utf-8")
+
+    result = _run(INSTALLER, ["--enable-dev"], env)
+
+    assert result.returncode != 0
+    assert "uncommitted" in result.stderr.lower() or "dirty" in result.stderr.lower()
+    assert (src / "dirty.txt").read_text(encoding="utf-8") == "uncommitted work\n"
+    assert not (root / "dev" / ".lfl-dev-source.json").exists()
+    assert not (root / "dev" / "venv").exists()
+    assert not (root / ".linux-install.lock").exists()
+
+
+def test_dev_setup_network_failure_keeps_production_active(
+    linux_shell: dict[str, str], tmp_path: Path,
+) -> None:
+    repo, _commits = _dev_origin_repo(tmp_path)
+    env = _dev_environment(linux_shell, tmp_path, repo)
+    env["LFL_DEV_SOURCE_URL"] = f"file://{tmp_path / 'missing-origin'}"
+    wheel, digest = _candidate(tmp_path, "0.6.31")
+
+    result = _run(INSTALLER, ["--candidate", str(wheel), "--expected-sha256", digest, "--dev"], env)
+
+    assert result.returncode != 0
+    root = Path(env["LFL_HOME"])
+    assert (root / ".LFL-active-version").read_text(encoding="ascii").strip() == "0.6.31"
+    assert (root / "releases/LFL-0.6.31/venv/bin/lfl").is_file()
+    assert not (root / "dev").exists()
+    assert "--enable-dev" in result.stderr
+    assert not (root / ".linux-install.lock").exists()
+
+
+def test_dev_mode_keeps_versions_isolated_and_rollback_intact(
+    linux_shell: dict[str, str], tmp_path: Path,
+) -> None:
+    repo, commits = _dev_origin_repo(tmp_path)
+    env = _dev_environment(linux_shell, tmp_path, repo)
+    wheel31, sha31 = _candidate(tmp_path, "0.6.31")
+    wheel32, sha32 = _candidate(tmp_path, "0.6.32")
+
+    first = _run(INSTALLER, ["--candidate", str(wheel31), "--expected-sha256", sha31, "--dev"], env)
+    assert first.returncode == 0, first.stderr
+    second = _run(INSTALLER, ["--candidate", str(wheel32), "--expected-sha256", sha32, "--dev"], env)
+    assert second.returncode == 0, second.stderr
+
+    root = Path(env["LFL_HOME"])
+    assert (root / ".LFL-active-version").read_text(encoding="ascii").strip() == "0.6.32"
+    assert (root / ".LFL-previous-version").read_text(encoding="ascii").strip() == "0.6.31"
+    assert (root / "releases/LFL-0.6.31/venv/bin/lfl").is_file()
+    assert (root / "releases/LFL-0.6.32/venv/bin/lfl").is_file()
+    record = _dev_record(env)
+    assert record["ref"] == "v0.6.32"
+    assert record["commit"] == commits["0.6.32"]
+    assert _dev_git(root / "dev" / "src", "rev-parse", "HEAD") == commits["0.6.32"]
+
+    rollback = _run(INSTALLER, ["--rollback"], env)
+    assert rollback.returncode == 0, rollback.stderr
+    assert (root / ".LFL-active-version").read_text(encoding="ascii").strip() == "0.6.31"
+    assert _dev_git(root / "dev" / "src", "rev-parse", "HEAD") == commits["0.6.32"]
+    assert _dev_record(env)["commit"] == commits["0.6.32"]
+
+
+def test_dev_source_url_with_embedded_credentials_is_refused_without_leaking(
+    linux_shell: dict[str, str], tmp_path: Path,
+) -> None:
+    repo, _commits = _dev_origin_repo(tmp_path)
+    env = _dev_environment(linux_shell, tmp_path, repo)
+    env["LFL_DEV_SOURCE_URL"] = "https://x-access-token:supersecret@example.invalid/private.git"
+    wheel, digest = _candidate(tmp_path, "0.6.31")
+
+    result = _run(INSTALLER, ["--candidate", str(wheel), "--expected-sha256", digest, "--dev"], env)
+
+    assert result.returncode != 0
+    assert "supersecret" not in result.stdout
+    assert "supersecret" not in result.stderr
+    assert "credential" in result.stderr.lower()
+    assert _git_calls(env) == []
+    assert not Path(env["LFL_HOME"]).exists()
+
+
+def test_dev_source_ref_rejects_option_injection(
+    linux_shell: dict[str, str], tmp_path: Path,
+) -> None:
+    repo, _commits = _dev_origin_repo(tmp_path)
+    env = _dev_environment(linux_shell, tmp_path, repo)
+    env["LFL_DEV_SOURCE_REF"] = "--upload-pack=/bin/false"
+    wheel, digest = _candidate(tmp_path, "0.6.31")
+
+    result = _run(INSTALLER, ["--candidate", str(wheel), "--expected-sha256", digest, "--dev"], env)
+
+    assert result.returncode != 0
+    assert _git_calls(env) == []
+    assert not Path(env["LFL_HOME"]).exists()
+
+
+def test_dev_entry_points_reject_invalid_combinations(
+    linux_shell: dict[str, str], tmp_path: Path,
+) -> None:
+    repo, _commits = _dev_origin_repo(tmp_path)
+    env = _dev_environment(linux_shell, tmp_path, repo)
+    wheel, digest = _candidate(tmp_path, "0.6.31")
+
+    for args in (
+        ["--enable-dev", "--version", "0.6.31"],
+        ["--version", "0.6.31", "--enable-dev"],
+        ["--enable-dev", "--rollback"],
+        ["--dev", "--enable-dev"],
+        ["--enable-dev", "--candidate", str(wheel), "--expected-sha256", digest],
+    ):
+        result = _run(INSTALLER, args, env)
+        assert result.returncode != 0, args
+        assert not Path(env["LFL_HOME"]).exists(), args
+        assert _git_calls(env) == [], args
+
+
+def test_enable_dev_requires_an_existing_install(
+    linux_shell: dict[str, str], tmp_path: Path,
+) -> None:
+    repo, _commits = _dev_origin_repo(tmp_path)
+    env = _dev_environment(linux_shell, tmp_path, repo)
+
+    result = _run(INSTALLER, ["--enable-dev"], env)
+
+    assert result.returncode != 0
+    assert "install" in result.stderr.lower()
+    assert not Path(env["LFL_HOME"]).exists()
+    assert _git_calls(env) == []
+
+
+def test_dev_setup_refuses_source_that_is_not_this_project(
+    linux_shell: dict[str, str], tmp_path: Path,
+) -> None:
+    repo, _commits = _dev_origin_repo(tmp_path, ("0.6.31",), project_name="some-other-project")
+    env = _dev_environment(linux_shell, tmp_path, repo)
+    wheel, digest = _candidate(tmp_path, "0.6.31")
+
+    result = _run(INSTALLER, ["--candidate", str(wheel), "--expected-sha256", digest, "--dev"], env)
+
+    assert result.returncode != 0
+    assert "llm-first-loop" in result.stderr
+    root = Path(env["LFL_HOME"])
+    assert (root / ".LFL-active-version").read_text(encoding="ascii").strip() == "0.6.31"
+    assert not (root / "dev").exists()
+
+
+def test_dev_setup_refuses_source_version_mismatch(
+    linux_shell: dict[str, str], tmp_path: Path,
+) -> None:
+    repo, _commits = _dev_origin_repo(tmp_path, ("0.6.31",), version_override={"0.6.31": "9.9.9"})
+    env = _dev_environment(linux_shell, tmp_path, repo)
+    wheel, digest = _candidate(tmp_path, "0.6.31")
+
+    result = _run(INSTALLER, ["--candidate", str(wheel), "--expected-sha256", digest, "--dev"], env)
+
+    assert result.returncode != 0
+    assert "9.9.9" in result.stderr or "version" in result.stderr.lower()
+    root = Path(env["LFL_HOME"])
+    assert (root / ".LFL-active-version").read_text(encoding="ascii").strip() == "0.6.31"
+    assert not (root / "dev").exists()
+
+
+# 校验之后的失败（bootstrap_uv / uv venv / editable 安装 / pip check / 入口与记录写入）
+# 与 fetch、checkout、校验失败一样，必须撤销本次新建的开发工作区，不留半成品
+# （docs/installation.md「失败不破坏生产」）。
+@pytest.mark.parametrize(
+    "failure",
+    ["bootstrap-uv", "venv", "editable-install", "pip-check", "launcher", "record"],
+)
+def test_fresh_dev_post_verification_failure_leaves_no_half_built_workspace(
+    linux_shell: dict[str, str], tmp_path: Path, failure: str,
+) -> None:
+    repo, _commits = _dev_origin_repo(tmp_path)
+    env = _dev_environment(linux_shell, tmp_path, repo)
+    wheel, digest = _candidate(tmp_path, "0.6.31")
+    if failure == "bootstrap-uv":
+        # 已有安装但本机没有 uv：--enable-dev 在 bootstrap_uv 处失败（源码工作区已新建）。
+        assert _install(env, wheel, digest).returncode == 0
+        bin_dir = Path(env["PATH"].split(":", 1)[0])
+        (bin_dir / "uv").unlink()
+        env = {**env, "PATH": f"{bin_dir}:/usr/bin:/bin"}
+        args = ["--enable-dev"]
+    else:
+        args = ["--candidate", str(wheel), "--expected-sha256", digest, "--dev"]
+        if failure == "venv":
+            env["FAKE_UV_FAIL_DEV_VENV"] = "1"
+        elif failure == "editable-install":
+            env["FAKE_UV_FAIL_EDITABLE"] = "1"
+        elif failure == "pip-check":
+            env["FAKE_UV_FAIL_DEV_PIP_CHECK"] = "1"
+        elif failure == "launcher":
+            (Path(env["LFL_HOME"]) / "dev" / "bin" / "lfl").mkdir(parents=True)
+        else:
+            (Path(env["LFL_HOME"]) / "dev" / ".lfl-dev-source.json").mkdir(parents=True)
+
+    result = _run(INSTALLER, args, env)
+
+    assert result.returncode != 0
+    root = Path(env["LFL_HOME"])
+    # 生产安装保持完整，活动版本与安装锁不受影响。
+    assert (root / ".LFL-active-version").read_text(encoding="ascii").strip() == "0.6.31"
+    assert (root / "releases/LFL-0.6.31/venv/bin/lfl").is_file()
+    assert not (root / ".linux-install.lock").exists()
+    # 本次新建的源码工作区、虚拟环境与开发数据目录全部撤销。
+    assert not (root / "dev" / "src").exists()
+    assert not (root / "dev" / "venv").exists()
+    assert not (root / "dev" / "home").exists()
+    if failure == "launcher":
+        # 测试预置的阻塞项在本次运行之前就存在，必须原样保留。
+        assert (root / "dev" / "bin" / "lfl").is_dir()
+    elif failure == "record":
+        assert (root / "dev" / ".lfl-dev-source.json").is_dir()
+    else:
+        assert not (root / "dev").exists()
+
+
+def test_dev_post_verification_failure_never_deletes_an_existing_workspace(
+    linux_shell: dict[str, str], tmp_path: Path,
+) -> None:
+    """失败只撤销本次运行新建的路径；已有安装的源码树、虚拟环境、数据与记录原样保留。"""
+    repo, commits = _dev_origin_repo(tmp_path)
+    env = _dev_environment(linux_shell, tmp_path, repo)
+    wheel, digest = _candidate(tmp_path, "0.6.31")
+    first = _run(INSTALLER, ["--candidate", str(wheel), "--expected-sha256", digest, "--dev"], env)
+    assert first.returncode == 0, first.stderr
+
+    root = Path(env["LFL_HOME"])
+    record_before = (root / "dev" / ".lfl-dev-source.json").read_text(encoding="utf-8")
+    launcher_before = (root / "dev" / "bin" / "lfl").read_text(encoding="utf-8")
+
+    # 切到新 ref（绕过幂等短路）并让开发依赖安装失败。
+    result = _run(
+        INSTALLER,
+        ["--enable-dev"],
+        {**env, "LFL_DEV_SOURCE_REF": "v0.6.32", "FAKE_UV_FAIL_EDITABLE": "1"},
+    )
+
+    assert result.returncode != 0
+    src = root / "dev" / "src"
+    assert src.is_dir()
+    assert _dev_git(src, "rev-parse", "HEAD") == commits["0.6.32"]
+    assert _dev_git(src, "status", "--porcelain") == ""
+    assert (root / "dev" / "venv" / "bin" / "python").exists()
+    assert (root / "dev" / "home").is_dir()
+    assert (root / "dev" / "bin" / "lfl").read_text(encoding="utf-8") == launcher_before
+    assert (root / "dev" / ".lfl-dev-source.json").read_text(encoding="utf-8") == record_before
+    assert (root / ".LFL-active-version").read_text(encoding="ascii").strip() == "0.6.31"
+    assert not (root / ".linux-install.lock").exists()

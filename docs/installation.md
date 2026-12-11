@@ -74,6 +74,56 @@ LFL_INSTALL_UV_HTTP_RETRIES=10      # uv 未显式配置时的 UV_HTTP_RETRIES
 LFL_INSTALL_CACHE_DIR=/abs/path     # 下载缓存目录（必须是绝对路径）
 ~~~
 
+### 可选开发模式（`--dev` / `--enable-dev`）
+
+标准 Wheel 安装默认行为不变：不带开发参数时安装器**不会**下载任何源码，也不会创建开发目录。
+需要在本机改源码、跑测试时，再显式选择开发模式（需要系统提供 `git`，缺失时在任何文件变更前拒绝）：
+
+~~~bash
+# 首次：完成标准安装后，追加独立的 Git 源码工作区与开发依赖
+bash lfl-install.sh --dev
+# 已有安装：只追加开发工作区，不下载、不安装、不切换任何 release
+bash lfl-install.sh --enable-dev
+~~~
+
+`--dev` 可与 `--version` / `--candidate` / `--no-start` 组合；`--enable-dev` 不能与任何安装模式、
+`--dev` 或 `--rollback` 组合（非法组合会在任何文件变更前被拒绝）。开发环境全部落在 `$LFL_HOME/dev`
+下，与生产运行环境隔离：
+
+| 路径 | 用途 |
+| --- | --- |
+| `$LFL_HOME/dev/src` | 独立 Git 源码工作区（detached HEAD，固定到可核验的 ref） |
+| `$LFL_HOME/dev/venv` | 开发虚拟环境（`uv`，Python 3.13），以 editable 方式安装 `.[dev]` |
+| `$LFL_HOME/dev/home` | 开发运行使用的 `LFL_HOME`，开发运行不写生产数据 |
+| `$LFL_HOME/dev/bin/lfl` | 开发入口（固定 `LFL_HOME=$LFL_HOME/dev/home`） |
+| `$LFL_HOME/dev/.lfl-dev-source.json` | 来源与版本记录：`source_url` / `ref` / `commit` / `source_version` |
+
+隔离与安全保证：
+
+- 开发步骤**不改写**生产 release 目录、`.LFL-active-version` / `.LFL-previous-version` 指针、
+  `~/.local/bin/lfl` 启动器与 systemd user 单元；`--enable-dev` 也不下载任何 release。
+- **不覆盖脏源码**：源码工作区存在未提交改动时直接拒绝；工作区已存在但不是 Git 仓库、
+  或其 `origin` 与 `LFL_DEV_SOURCE_URL` 不一致时同样拒绝。
+- **来源与版本可核验**：默认 ref 是与已安装版本一致的 tag `v<版本>`；检出后记录完整 commit，
+  并要求 `pyproject.toml` 的工程名是 `llm-first-loop`、声明版本与固定的 tag 一致
+  （显式覆盖 ref 时只记录来源，不强制版本一致）。
+- **私有仓库授权不泄露**：URL 中带凭据（`https://user:token@host/...`、`ssh://user:pass@host/...`）
+  一律在联网前拒绝，错误信息不回显该 URL；请改用 git credential helper、SSH agent 或 `GIT_ASKPASS`。
+- **不自动安装 Host**：安装器不会安装任何 Host 侧组件（task lease issuer、桌面自动化等）。
+- **失败不破坏生产**：开发步骤失败时如实报告并保留已安装的生产版本与活动指针，可用 `--enable-dev` 重试；
+  本次新建的源码工作区会被撤销，不留半成品。
+- **重复执行幂等**：来源、ref、commit 与开发入口都一致且工作区干净时直接报告已完成，不再联网。
+- **卸载不动开发工作区**：`uninstall_linux.sh` 只删除受管的应用版本与启动入口，`$LFL_HOME/dev`
+  下的源码工作区属于用户工作，会被保留；不需要时由用户自行删除。
+
+开发模式可用环境变量（非法值同样在任何文件变更前拒绝）：
+
+~~~bash
+LFL_DEV_SOURCE_URL=https://github.com/deyi2026/llm-first-loop.git  # 源码仓库（https://、ssh://、git@host:path）
+LFL_DEV_SOURCE_REF=v0.6.63          # 覆盖默认 ref（tag/分支/SHA；拒绝以 - 开头或含 .. 的值）
+LFL_DEV_SOURCE_ALLOW_FILE=1         # 仅在离线镜像或测试时允许 file:// 本地仓库
+~~~
+
 应用版本分别保存在 `$LFL_HOME/releases/`，默认 `$XDG_DATA_HOME/lfl/releases/` 或
 `~/.local/share/lfl/releases/`；配置和用户数据在这些版本目录之外。重复运行脚本会复用相同
 版本，不会覆盖现有数据。升级会保留旧版本并原子切换活动版本；升级、回滚和卸载前应先退出
