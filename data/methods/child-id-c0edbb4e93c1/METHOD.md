@@ -7,8 +7,10 @@ source_model: glm/glm-5.3
 source_episode_refs: episode:35effbfe-0312-45d2-a1bd-0418c1706ecd:91:09b2dff8eb8e9c779245
 freshness_refs: docs/promotion/receipts/20261018-daily18-publish.json,docs/promotion/receipts/20261018-daily18-toutiao-local.json
 created_at: 2026-10-18T21:01:05.493533+08:00
-updated_at: 2026-10-18T23:31:58.426641+08:00
+updated_at: 2026-12-11T15:58:00+08:00
 ---
+## 适用条件（2026-12-11 知识治理注记）
+- 正文落点示例 docs/promotion/receipts/ 自 2026-11-10 起为历史归档（只读不新增，被 .git/info/exclude 遮蔽、新 clone 不含；生产工作区历史文件仍在盘）——见 RULE-AI-28 文稿闸条款。新审查回执落 docs/receipts/。『审查回执文件名必须嵌 child_id 防同名覆盖』方法论不变。
 ## Trigger
 需要 spawn 独立审查/评审子代理并让其落盘回执或报告文件（docs/promotion/receipts/ 等），且同一主题可能多轮审查。
 

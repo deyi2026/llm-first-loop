@@ -1,0 +1,519 @@
+diff --git a/src/llm_loop/core/lane_main_write_guard.py b/src/llm_loop/core/lane_main_write_guard.py
+index 6090e4870..e77a8e501 100644
+--- a/src/llm_loop/core/lane_main_write_guard.py
++++ b/src/llm_loop/core/lane_main_write_guard.py
+@@ -144,6 +144,20 @@
+   ``;;``/``esac`` 仅命令位识别（数据词 ``echo ";;"`` 不参与状态机），单行
+   case 的 esac 漏识别只会延续降级（过拦方向）。
+ 
++2026-11-26（EVO-20261126-3215b169，人工批准 exec_override）：
++- **git 前提收口（建议 2）**：原文不含词边界 ``git`` 的命令直接返回空动词
++  （git 可执行必然以字面 ``git`` 出现——直接调用/全路径/别名定义/变量赋值/
++  命令替换体均含该词）。此时一切保守哨兵（不可解析 → 当 main 上的 commit
++  判定）必为误判——2026-11-26 14:08 只读 ``du|find|awk`` 统计管道被误报
++  「命令含 git commit 目标 main」的实证根因。含 git 词的不可解析命令保持
++  哨兵（fail-closed 不放松）。已知残余（启发式边界，非安全声明）：
++  ``"$(printf g)it commit"`` 类动态拼词绕过词检测。
++- **拒绝可观测性（建议 1/3）**：``_git_verbs`` 经 ``sentinel_reason`` 累积器
++  外传哨兵原因；拒绝事实附 ``matched``（命中片段）/``sentinel``（哨兵原因或
++  None）/``command_sha256_12``；回执由 :func:`format_denial_receipt` 组装，
++  显式含规则 id（reason_code）。工具框架把回执 content 镜像进 exception_log
++  台账——回归定位与误判统计一次成型。
++
+ 无法判定（无 audit_dir / 无法解析分支 / 读账本失败 / 无法证明闲置可回收）→
+ 放行或按 live 计，不把"无法判定"伪造成"无冲突"（fail-open，与命令闸的错误处理
+ 一致：拒绝必须基于已证事实）。
+@@ -156,6 +170,7 @@ update-ref 也收进动词，但它不计入 commit/push 命中。见
+ """
+ from __future__ import annotations
+ 
++import hashlib
+ import json
+ import logging
+ import os
+@@ -216,8 +231,27 @@ _PUSH_FLAGS_WITH_VALUE = frozenset(
+ )
+ 
+ 
++_GIT_WORD_RE = re.compile(r"\bgit\b")
++
++
++def _sentinel(
++    sentinel_reason: list[str] | None, label: str
++) -> list[tuple[str, list[str], str | None]]:
++    """返回保守哨兵动词对，并可选记录哨兵原因（EVO-20261126-3215b169）。
++
++    哨兵派生的「commit 目标 main」判定必须在回执中与真实解析区分，否则模型
++    无法识别误判：原因标签经 ``sentinel_reason`` 累积器首因写入。
++    """
++    if sentinel_reason is not None and not sentinel_reason:
++        sentinel_reason.append(label)
++    return [("commit", [], "")]
++
++
+ def _git_verbs(
+-    command: str, workdir: str | None = None
++    command: str,
++    workdir: str | None = None,
++    *,
++    sentinel_reason: list[str] | None = None,
+ ) -> list[tuple[str, list[str], str | None]]:
+     """抽出 ``(verb, refspec_tokens, 目标仓库路径)``；动词识别 commit/push/update-ref。
+ 
+@@ -227,7 +261,17 @@ def _git_verbs(
+     独立成 token，粘写不再逃过动词识别），并跟踪 shell 层段首 ``cd`` 链——
+     无重定向的动词以 cd 链落点为判定 cwd（无 cd 段时仍为 workdir 参数，历史
+     行为不变）；``|``/``&``/``||`` 子壳/异步语义按未知（""）fail-closed。
++    EVO-20261126-3215b169：``sentinel_reason`` 为可选累积器，返回哨兵时记入
++    首因标签（回执观测用）；正常解析返回时不写入。
+     """
++    if not _GIT_WORD_RE.search(command):
++        # 原文无词边界 `git` ⇒ 任何执行路径都不可能产生 git 动词（git 可执行
++        # 必然以字面 git 出现：直接调用/全路径/别名定义/变量赋值/命令替换体
++        # 均含该词）→ 全部保守哨兵对此类命令必为误判，直接空返回（建议 2）。
++        # 残余缺口（已知启发式边界，非安全声明）：`"$(printf g)it commit"`
++        # 类动态拼词可绕过本词检测。
++        return []
++
+     try:
+         from llm_loop.core.command_scope_guard import _strip_heredocs
+ 
+@@ -236,7 +280,10 @@ def _git_verbs(
+             # 剥离后为空（如引号未闭合被判"跨行延续到命令末尾"）：命令的真实
+             # 执行形态不可解析（bash 对未闭合引号是语法错误、不执行任何命令）
+             # → 保守哨兵，不盲放行（ecc9877d2e93 P2-3 真实机制）。
+-            return [("commit", [], "")]
++            return _sentinel(
++                sentinel_reason,
++                "heredoc/herestring 剥离后为空（引号未闭合等，执行形态不可解析）",
++            )
+         text = stripped
+     except Exception:  # noqa: BLE001 — 剥离失败不阻断（按原串保守解析）
+         text = command
+@@ -254,7 +301,9 @@ def _git_verbs(
+                 # 词中未加引号 #（review subagent_89ba9fb91a5f P2-1 实测升级）：
+                 # shlex 截断整行余部致 git 动词对判定不可见（fail-open）→
+                 # 保守哨兵，与词法失败同级。
+-                return [("commit", [], "")]
++                return _sentinel(
++                    sentinel_reason, "词中未加引号 #（词法截断不可解析）"
++                )
+             if _li and tokens:
+                 tokens.append(";")
+             _tok_start = len(tokens)
+@@ -285,7 +334,7 @@ def _git_verbs(
+     except ValueError:
+         # 词法失败（引号不配对等，bash 语法错误本就不执行任何命令）→ 保守哨兵：
+         # 按 "" 目标上的 commit 判定（调用方当 main），不盲放行（ecc9877d2e93 P2-3）。
+-        return [("commit", [], "")]
++        return _sentinel(sentinel_reason, "词法失败（引号不配对等，bash 语法错误不执行）")
+     # 数字 fd 重定向合并（18c9ecb809a5 P1-1）：`2>/dev/null` → ["2", ">", "/dev/null"]
+     # → ["2>", "/dev/null"]，段边界判定不再把裸数字误当操作数。
+     merged: list[str] = []
+@@ -346,7 +395,9 @@ def _git_verbs(
+     # 进程替换（review subagent_c50061b2c402 P0-1）：`<(`/`>(`（含 `2>(` fd 形）
+     # 的子 shell 会真实执行且内部 cd/git 对判定不可见 → 同入哨兵（保守当 main）。
+     if any("$(" in _tok or "`" in _tok or "<(" in _tok or ">(" in _tok for _tok in tokens):
+-        return [("commit", [], "")]
++        return _sentinel(
++            sentinel_reason, "命令替换/反引号/进程替换（内部对判定不可见）"
++        )
+     out: list[tuple[str, list[str], str | None]] = []
+     # EVO-20261119-0fa86cab：shell 层 ``cd`` 链跟踪。None=未见 cd（沿用 workdir
+     # 参数判定，行为与历史一致）；""=不可解析/子壳语义（调用方保守当 main）。
+@@ -507,7 +558,10 @@ def _git_verbs(
+                 and tokens[_k] not in ("(", ")")
+             ):
+                 if _OPAQUE_CMDPOS_RE.search(tokens[_k]):
+-                    return [("commit", [], "")]
++                    return _sentinel(
++                        sentinel_reason,
++                        "eval/pushd 等命令位载荷含不透明词（隐藏 git 动词不可见）",
++                    )
+                 _k += 1
+             seg_start = False
+             shell_cwd = ""
+@@ -523,7 +577,9 @@ def _git_verbs(
+             # 命令位不透明词（审查 subagent_3eab63eb5e61 P2-2）：含空白/段界
+             # 标点的单 token（引号折叠产物，如 eval "cd wt && git commit"）
+             # 可能携带隐藏 git 动词 → 保守哨兵（当 main 上的 commit 判定）。
+-            return [("commit", [], "")]
++            return _sentinel(
++                sentinel_reason, "命令位不透明词（引号折叠，隐藏 git 动词不可见）"
++            )
+         if seg_start and tokens[i] == "cd":
+             # bash cd 选项处理（review subagent_f8b3178c6f57 P1-2、
+             # subagent_02c9e0493bb0 P1-1、subagent_36174c1824ec P1-1）：
+@@ -548,7 +604,9 @@ def _git_verbs(
+                 and len(tokens[_opt]) > 1
+             ):
+                 # 有效性不明的选项形：cd 语义不可静态裁决 → 保守哨兵
+-                return [("commit", [], "")]
++                return _sentinel(
++                    sentinel_reason, "cd 选项有效性随 bash 版本不明（落点不可静态裁决）"
++                )
+             else:
+                 nxt = tokens[_opt] if _opt < len(tokens) else ""
+                 extra = tokens[_opt + 1] if _opt + 1 < len(tokens) else ""
+@@ -1472,6 +1530,69 @@ def _stale_payload(stale: list[dict[str, Any]]) -> list[dict[str, Any]]:
+     ]
+ 
+ 
++def _verbs_fragment(
++    verbs: list[tuple[str, list[str], str | None]], limit: int = 3
++) -> str:
++    """把动词对渲染为脱敏命中片段（EVO-20261126-3215b169 建议 1）。
++
++    只取前 ``limit`` 段、refs 截前 2 个 token——片段用于定位判定依据，不做
++    完整还原。哨兵派生动词（目标 ``""``）显式标注「目标未知(保守当 main)」。
++    """
++    parts: list[str] = []
++    for verb, refs, cwd in verbs[:limit]:
++        seg = f"git {verb}"
++        if refs:
++            seg += " " + " ".join(refs[:2])
++        if cwd == "":
++            seg += " @目标未知(保守当main)"
++        elif cwd:
++            seg += f" @ {cwd}"
++        parts.append(seg)
++    return "; ".join(parts)
++
++
++def _attach_probe(
++    decision: dict[str, Any],
++    *,
++    verbs: list[tuple[str, list[str], str | None]],
++    command: str,
++    sentinel: list[str],
++) -> dict[str, Any]:
++    """给拒绝事实附观测三元组（EVO-20261126-3215b169 建议 1/3）。
++
++    ``matched``=命中片段；``sentinel``=哨兵原因（None=真实解析）；
++    ``command_sha256_12``=命令摘要哈希。exception_log 台账由工具框架镜像回执
++    content——观测字段一次成型，供误判统计与回归定位。
++    """
++    decision["matched"] = _verbs_fragment(verbs)
++    decision["sentinel"] = sentinel[0] if sentinel else None
++    decision["command_sha256_12"] = hashlib.sha256(
++        command.encode("utf-8", "replace")
++    ).hexdigest()[:12]
++    return decision
++
++
++def format_denial_receipt(decision: dict[str, Any]) -> str:
++    """把拒绝事实渲染为单行回执（EVO-20261126-3215b169 建议 1/3）。
++
++    规则 id（``reason_code``）必须显式出现：模型据此区分真实拦截与哨兵误判。
++    """
++    receipt = (
++        f"[main 直写拒绝] {decision.get('reason', '')}"
++        f"/{decision.get('reason_code', '')}：{decision.get('detail', '')}"
++    )
++    extras = []
++    if decision.get("matched"):
++        extras.append(f"命中: {decision['matched']}")
++    if decision.get("sentinel"):
++        extras.append(f"哨兵原因: {decision['sentinel']}")
++    if decision.get("command_sha256_12"):
++        extras.append(f"命令摘要: {decision['command_sha256_12']}")
++    if extras:
++        receipt += "；" + "；".join(extras)
++    return receipt
++
++
+ def _deny(
+     code: str,
+     operation: str,
+@@ -1710,11 +1831,13 @@ def check_git_main_write(
+     """判定命令是否构成「他人 live lane 存在时直写 main」。
+ 
+     返回 None=放行；返回 dict={reason, reason_code, operation, detail, lanes,
+-    stale_lanes} 表示拒绝事实。
++    stale_lanes} 表示拒绝事实；EVO-20261126-3215b169 起另附 ``matched``/
++    ``sentinel``/``command_sha256_12`` 观测字段（见 :func:`_attach_probe`）。
+     """
+     if not command or not audit_dir:
+         return None
+-    verbs = _git_verbs(command, workdir)
++    sentinel: list[str] = []
++    verbs = _git_verbs(command, workdir, sentinel_reason=sentinel)
+     if not verbs:
+         return None
+     commit_hits, pushes, push_all, push_delete_main, basis_workdir = (
+@@ -1747,43 +1870,55 @@ def check_git_main_write(
+                 _lanes_note(live),
+             )
+         else:
+-            return _deny(
+-                "main_commit_other_lane",
+-                "commit",
+-                live,
+-                stale,
+-                "命令含 git commit 目标 main，且存在他人 live lane："
+-                f"{_lanes_note(live)}。"
+-                "并行会话期间 main 直写会与他人合并闸竞争（2026-11-05/06 两次事故）。"
+-                "建议: 先 lane_open 登记并在分支提交，或等对方 lane 合并后再动 main；"
+-                "合并建议可用 lane_merge_advice。"
+-                "（仅 `git commit -m <msg> -- docs/governance/receipts/...` 这类显式"
+-                "回执/证据路径提交可豁免：receipts/、review-receipts/、verification/；"
+-                "路径按 git 命令 cwd 归一后判定。）",
++            return _attach_probe(
++                _deny(
++                    "main_commit_other_lane",
++                    "commit",
++                    live,
++                    stale,
++                    "命令含 git commit 目标 main，且存在他人 live lane："
++                    f"{_lanes_note(live)}。"
++                    "并行会话期间 main 直写会与他人合并闸竞争（2026-11-05/06 两次事故）。"
++                    "建议: 先 lane_open 登记并在分支提交，或等对方 lane 合并后再动 main；"
++                    "合并建议可用 lane_merge_advice。"
++                    "（仅 `git commit -m <msg> -- docs/governance/receipts/...` 这类显式"
++                    "回执/证据路径提交可豁免：receipts/、review-receipts/、verification/；"
++                    "路径按 git 命令 cwd 归一后判定。）",
++                ),
++                verbs=verbs,
++                command=command,
++                sentinel=sentinel,
+             )
+     if pushes:
+         denial = _push_lane_denial(
+             pushes, push_all, push_delete_main, live, stale, now
+         )
+         if denial is not None:
+-            return denial
++            return _attach_probe(
++                denial, verbs=verbs, command=command, sentinel=sentinel
++            )
+         pushes = [p for p in pushes if p[0] != "__REPO_OPTION__"]
+         for branch, local_ref, target_workdir, remote in pushes:
+             if local_ref == "":  # 删除型 refspec：无"快进"语义（前面已按删除判定）
+                 continue
+             if _push_is_non_ff(branch, remote, target_workdir, local_ref=local_ref):
+-                return {
+-                    "reason": "lane_main_write_conflict",
+-                    "reason_code": "main_push_not_fast_forward",
+-                    "operation": "push",
+-                    "detail": (
+-                        f"git push {branch} 非快进：远端 {remote}/{branch} "
+-                        "有本地未包含的提交。先 git fetch 并 rebase/merge 后再推"
+-                        "（本闸只做只读校验，不会自动改远端）。"
+-                    ),
+-                    "lanes": [],
+-                    "stale_lanes": [],
+-                }
++                return _attach_probe(
++                    {
++                        "reason": "lane_main_write_conflict",
++                        "reason_code": "main_push_not_fast_forward",
++                        "operation": "push",
++                        "detail": (
++                            f"git push {branch} 非快进：远端 {remote}/{branch} "
++                            "有本地未包含的提交。先 git fetch 并 rebase/merge 后再推"
++                            "（本闸只做只读校验，不会自动改远端）。"
++                        ),
++                        "lanes": [],
++                        "stale_lanes": [],
++                    },
++                    verbs=verbs,
++                    command=command,
++                    sentinel=sentinel,
++                )
+     return None
+ 
+ 
+@@ -1802,7 +1937,8 @@ def check_push_lane_block(
+     """
+     if not command or not audit_dir:
+         return None
+-    verbs = _git_verbs(command, workdir)
++    _sentinel_seen: list[str] = []
++    verbs = _git_verbs(command, workdir, sentinel_reason=_sentinel_seen)
+     if not verbs:
+         return None
+     _commit_hits, pushes, push_all, push_delete_main, basis_workdir = (
+@@ -1815,7 +1951,12 @@ def check_push_lane_block(
+         return None
+     now = datetime.now().astimezone()
+     live, stale = _split_stale_lanes(others, workdir=basis_workdir, now=now)
+-    return _push_lane_denial(pushes, push_all, push_delete_main, live, stale, now)
++    denial = _push_lane_denial(pushes, push_all, push_delete_main, live, stale, now)
++    if denial is not None:
++        return _attach_probe(
++            denial, verbs=verbs, command=command, sentinel=_sentinel_seen
++        )
++    return None
+ 
+ 
+ # --- update-ref 挪 main 指针（2026-11-25 用户确认的同步规矩） ------------------------
+diff --git a/src/llm_loop/tools/builtin/execute_command.py b/src/llm_loop/tools/builtin/execute_command.py
+index 91ed39bdd..b9191fe04 100644
+--- a/src/llm_loop/tools/builtin/execute_command.py
++++ b/src/llm_loop/tools/builtin/execute_command.py
+@@ -1621,6 +1621,7 @@ class ExecuteCommandTool:
+             from llm_loop.core.lane_main_write_guard import (
+                 check_git_main_write,
+                 check_update_ref_main_move,
++                format_denial_receipt,
+             )
+ 
+             # 先判不以他人 live lane 为条件的指针移动规则，再判 lane 规则。
+@@ -1639,9 +1640,12 @@ class ExecuteCommandTool:
+             return None
+         if decision is None:
+             return None
++        # EVO-20261126-3215b169：回执含规则 id（reason_code）+命中片段+哨兵原因+
++        # 命令摘要哈希——模型据此区分真实拦截与哨兵误判；exception_log 台账由
++        # 框架镜像本 content，回归定位字段一次成型。
+         return ToolResult(
+             status=ToolResultStatus.ERROR,
+-            content=f"[main 直写拒绝] {decision['reason']}：{decision['detail']}",
++            content=format_denial_receipt(decision),
+             tool_call_id="",
+             tool_name=self.name,
+             error_type="lane_main_write_denied",
+diff --git a/tests/unit/test_lane_main_write_guard.py b/tests/unit/test_lane_main_write_guard.py
+index 89373fef9..967675c67 100644
+--- a/tests/unit/test_lane_main_write_guard.py
++++ b/tests/unit/test_lane_main_write_guard.py
+@@ -2293,6 +2293,139 @@ def test_block_cd_physical_option_into_main_repo(tmp_path):
+     assert out is not None and out["reason"] == "lane_main_write_conflict"
+ 
+ 
++# ---------------------------------------------------------------------------
++# EVO-20261126-3215b169（人工批准 exec_override，2026-11-26 15:01）
++# git 前提收口 + 拒绝回执可观测性（建议 1/2/3）
++# ---------------------------------------------------------------------------
++
++
++def test_git_free_unparseable_command_yields_no_verbs():
++    """建议 2 核心回归：原文无词边界 git 的只读诊断命令——即使解析不可行
++    （命令替换/词中 #/引号不配对）也不得产生哨兵动词（14:08 du|find 管道
++    被误报「命令含 git commit 目标 main」的实证根因）。"""
++    for cmd in (
++        'find data -name "*.jsonl" -print0 | xargs -0 wc -c | sort -rn'
++        ' | head -5; echo "done $(date)"',
++        "du -sh data/* | awk -F# '{print $2}' # 统计",
++        "echo '统计开始",
++    ):
++        assert guard_module._git_verbs(cmd, "/tmp") == [], cmd
++
++
++def test_git_word_boundary_not_matched_inside_words():
++    """digit/legitimate 等仅含 git 子串的词不构成 git 前提。"""
++    assert guard_module._git_verbs("echo legitimate", "/tmp") == []
++    assert guard_module._git_verbs("echo digit", "/tmp") == []
++
++
++def test_git_containing_unparseable_still_sentinel():
++    """建议 2 反面：含 git 的不可解析命令保持哨兵（fail-closed 不放松）。"""
++    assert guard_module._git_verbs("git commit -m 'x", "/tmp") == [
++        ("commit", [], "")
++    ]
++
++
++def test_sentinel_reason_recorded_for_observability():
++    """建议 1：哨兵原因经 sentinel_reason 累积器外传；正常解析不写。"""
++    seen: list[str] = []
++    guard_module._git_verbs("git commit -m 'x", "/tmp", sentinel_reason=seen)
++    # 未闭合引号先命中 strip 哨兵（heredoc/herestring 剥离先于词法，既有优先级）
++    assert seen and "剥离后为空" in seen[0]
++    seen_ok: list[str] = []
++    guard_module._git_verbs(
++        "git commit -m x", "/tmp", sentinel_reason=seen_ok
++    )
++    assert seen_ok == []
++    seen_subst: list[str] = []
++    guard_module._git_verbs(
++        'echo "done $(date)" && git commit -m y', "/tmp", sentinel_reason=seen_subst
++    )
++    assert seen_subst and "命令替换" in seen_subst[0]
++
++
++def test_git_free_command_allowed_even_with_live_lane(tmp_path):
++    """RULE-AI-35 双向：git 免疫的只读管道在他人 live lane 下必须放行。"""
++    repo = _git_repo(tmp_path / "repo", "main")
++    audit = _ledger(tmp_path / "audit", [_lane("lane-a", "active", "sess-other")])
++    out = check_git_main_write(
++        'find data -name "*.jsonl" | wc -l; echo "done $(date)"',
++        audit_dir=audit,
++        session_id="sess-me",
++        workdir=str(repo),
++    )
++    assert out is None
++
++
++def test_true_positive_denial_carries_probe_fields(tmp_path):
++    """建议 1/3：真拒绝带 reason_code+命中片段+哨兵原因+命令摘要哈希；
++    哨兵派生判定显式标注，供区分误判与真拦。"""
++    repo = _git_repo(tmp_path / "repo", "main")
++    audit = _ledger(tmp_path / "audit", [_lane("lane-a", "active", "sess-other")])
++    cmd = "git commit -m 'x"
++    out = check_git_main_write(
++        cmd, audit_dir=audit, session_id="sess-me", workdir=str(repo)
++    )
++    assert out is not None
++    assert out["reason_code"] == "main_commit_other_lane"
++    assert out["sentinel"]  # 哨兵派生——回执可见
++    assert "git commit" in out["matched"]
++    assert "目标未知" in out["matched"]
++    assert len(out["command_sha256_12"]) == 12
++
++
++def test_parsed_commit_denial_matched_not_sentinel(tmp_path):
++    """正常解析出的 commit：matched 记真实片段，sentinel=None。"""
++    repo = _git_repo(tmp_path / "repo", "main")
++    audit = _ledger(tmp_path / "audit", [_lane("lane-a", "active", "sess-other")])
++    out = check_git_main_write(
++        "git commit -m change",
++        audit_dir=audit,
++        session_id="sess-me",
++        workdir=str(repo),
++    )
++    assert out is not None
++    assert out["sentinel"] is None
++    assert "git commit -m" in out["matched"]
++
++
++def test_push_denial_also_carries_probe_fields(tmp_path):
++    """push 闸拒绝同样附观测字段（_push_lane_denial 两个调用路径全覆盖）。"""
++    repo = _git_repo(tmp_path / "repo", "main")
++    audit = _ledger(tmp_path / "audit", [_lane("lane-m", "merging", "sess-other")])
++    out = check_git_main_write(
++        "git push origin main",
++        audit_dir=audit,
++        session_id="sess-me",
++        workdir=str(repo),
++    )
++    assert out is not None
++    assert out["matched"].startswith("git push")
++    assert out["sentinel"] is None
++    assert len(out["command_sha256_12"]) == 12
++
++
++def test_format_denial_receipt_includes_rule_id_and_probe():
++    """回执组装：规则 id（reason_code）显式出现；观测字段齐全。"""
++    decision = {
++        "reason": "lane_main_write_conflict",
++        "reason_code": "main_commit_other_lane",
++        "detail": "命令含 git commit 目标 main。",
++        "matched": "git commit @目标未知(保守当main)",
++        "sentinel": "词法失败（引号不配对等，bash 语法错误不执行）",
++        "command_sha256_12": "abcdef123456",
++    }
++    receipt = guard_module.format_denial_receipt(decision)
++    assert "lane_main_write_conflict/main_commit_other_lane" in receipt
++    assert "命中: git commit" in receipt
++    assert "哨兵原因: 词法失败" in receipt
++    assert "命令摘要: abcdef123456" in receipt
++    # 观测字段缺失时回执仍可用（向后兼容旧 decision）
++    minimal = guard_module.format_denial_receipt(
++        {"reason": "r", "reason_code": "c", "detail": "d"}
++    )
++    assert minimal == "[main 直写拒绝] r/c：d"
++
++
+ # --- update-ref 挪 main 指针（2026-11-25，RULE-AI-35 双向） ---
+ 
+ 

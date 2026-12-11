@@ -1,0 +1,31 @@
+src/llm_loop/core/loop/engine_services/run_yield_handoff.py src/llm_loop/web/yield_continuation.py src/llm_loop/web/overload_handoff.py 
+==G==
+
+src/llm_loop/core/loop/engine.py src/llm_loop/web/human_turn_queue.py tests/unit/test_truncation_joint_e2e.py tests/unit/test_longrun_final_answer_truncation_contract.py 
+==G==
+
+src/llm_loop/llm/client.py tests/unit/test_yield_continuation_b6.py src/llm_loop/runtime/manifest.py tests/unit/test_longrun_d20_stream_error_zero_delivered.py tests/unit/test_longrun_stream_error_continuation.py 
+==G==
+
+tests/unit/test_longrun_unified_continuation_contract.py webui/src/components/conversation/ChatQueue.tsx tests/unit/test_overload_handoff.py webui/src/v12-d2-03-b6-wiring.test.tsx tests/unit/test_longrun_overload_exhausted_fact.py src/llm_loop/core/loop/engine_services/overload_exhausted_fact.py 
+==G==
+
+webui/src/core/chat.ts tests/unit/test_longrun_round_progress_yield.py tests/unit/test_overload_direct_handoff.py docs/governance/submissions/v12d2_04_stage_isolation.py tests/unit/test_yield_continuation.py tests/unit/test_longrun_output_budget_exhausted_continuation.py tests/unit/test_yield_continuation_joint_e2e.py src/llm_loop/web/routes.py 
+==G==
+
+tests/unit/test_longrun_output_budget_recovery_chain.py tests/unit/test_web_runtime_budget_projection.py src/llm_loop/core/lane_main_write_guard.py tests/unit/test_longrun_overload_protocol_retry.py webui/src/v12-d2-22-ui13-budget-projection.test.tsx webui/src/v12-d2-02-continuation-projection.test.tsx tests/unit/test_longrun_overload_recovery.py tests/unit/test_longrun_d20_b_queue_auto_claim.py webui/src/v12-d2-01-overload-handoff.test.tsx tests/unit/test_merge_queue_refresh_baseline.py 
+==G==
+
+tests/unit/test_launch_manifest_start_gate.py tests/unit/test_overload_handoff_joint_d_source.py webui/src/core/budgetProjection.ts tests/unit/test_runtime_manifest_write_authority.py tests/unit/test_longrun_d21_reviewer_wire_budget.py tests/unit/test_longrun_overload_handoff_engine.py tests/unit/test_overload_handoff_recovery.py tests/unit/test_longrun_overload_exhausted_joint_contract.py tests/unit/test_longrun_yield_claim_trust.py tests/unit/test_host_verify_review_lifecycle.py src/llm_loop/web/queue_recovery.py 
+==G==
+
+tests/unit/test_longrun_output_budget_per_request.py tests/unit/test_longrun_output_budget_resolution.py tests/unit/test_longrun_yield_continuation_gates.py tests/unit/test_longrun_yield_engine_wiring.py src/llm_loop/core/loop/engine_services/round_progress_guard.py scripts/v12c4_isolation_precheck.py tests/unit/test_longrun_yield_continuation_joint_web.py tests/unit/test_runtime_manifest_checked_contract.py src/llm_loop/llm/output_budget.py tests/unit/test_err1210_recovery.py tests/unit/test_web_startup_isolation_b8.py tests/unit/test_web_startup_isolation.py tests/unit/test_lane_main_write_guard.py tests/unit/test_longrun_truncation_partial_source.py tests/unit/test_longrun_round_budget_migration.py 
+==G==
+
+scripts/verify_guard_gate.py src/llm_loop/core/loop/engine_services/tool_cycle.py src/llm_loop/core/loop/engine_services/run_finalizer.py src/llm_loop/introspection/tools_merge_queue.py webui/src/v12-d2-04-goal-jump.test.tsx tests/unit/test_yield_continuation_b7.py src/llm_loop/core/loop/engine_services/output_budget_recovery.py webui/src/v12-d2-27-goal-detail-locate.test.tsx tests/unit/test_runtime_manifest_c7_frozen_roots.py tests/unit/test_job_registry_restart_reconciliation.py src/llm_loop/web/runtime_isolation.py tests/unit/test_r9_receipt_status_probe.py tests/unit/test_longrun_truncated_tool_gate.py src/llm_loop/core/loop/engine_services/yield_continuation_claim.py tests/unit/test_longrun_truncation_persistence.py src/llm_loop/web/schemas.py tests/unit/test_escalation_resume_claim_hold.py src/llm_loop/tools/builtin/job_registry.py tests/unit/test_runtime_manifest_live_guard.py tests/unit/test_longrun_declared_output_budget_facts.py src/llm_loop/subagent/runner.py src/llm_loop/introspection/merge_queue.py 
+==G==
+
+tests/unit/test_longrun_round_budget_retention.py src/llm_loop/llm/errors.py webui/src/core/conversation.ts tests/web/test_local_runtime_admin_output_budget_default.py src/llm_loop/web/__init__.py tests/unit/test_longrun_round_budget_projection.py webui/src/components/layout/BudgetProjectionPanel.tsx scripts/r9_commit.sh tests/unit/test_dev_commit_host_authority.py tests/fixtures/ui13_runtime_budget_projection.response.json src/llm_loop/runtime/launch.py src/llm_loop/tools/review_host_admission.py docs/governance/submissions/20261204-longrun-l01-l02-budget-migration.json src/llm_loop/core/runtime_params.py webui/src/v12-d2-30-handoff-actions-reachable.test.tsx webui/src/core/goalFocus.ts webui/src/components/tasks/GoalProgress.tsx docs/governance/submissions/20261204-longrun-d9-final-answer-truncation-receipt.md tests/unit/test_resource_transport_shadow.py tests/unit/test_review_preflight_registry.py tests/unit/test_glm_busy_1305_retry.py webui/src/v12-d2-05-handoff-layout.test.ts 
+==G==
+
+src/llm_loop/config.py tests/unit/test_guard_request_context.py src/llm_loop/core/loop/runstate.py scripts/dev_commit_host_authority.py tests/unit/test_runtime_manifest.py webui/src/tokens/conversation.css src/llm_loop/factory.py tests/unit/test_runtime_startup_sot.py src/llm_loop/core/loop/events.py src/llm_loop/core/loop/engine_services/runtime_params.py tests/unit/test_web_fd_softlimit.py src/llm_loop/llm/providers.py src/llm_loop/core/loop/engine_services/fallback.py src/llm_loop/core/loop/engine_services/recovery_controller.py src/llm_loop/llm/pool.py src/llm_loop/web/local_runtime_admin.py webui/src/components/tasks/TasksCenter.tsx tests/unit/test_client.py webui/src/components/layout/ProviderManager.tsx 

@@ -10,8 +10,9 @@ status: active
 record_kind: experience
 verification_state: verified
 created_at: "2026-09-18T11:19:29.876141+08:00"
-updated_at: "2026-09-18T11:19:29.876141+08:00"
+updated_at: "2026-12-11T16:05:00+08:00"
 ---
+【适用条件 2026-12-11 知识治理注记】本卡调用合同细节（target_id=短 el_id/page scope_ref、browser_action/browser_semantic_execute 派发）绑定 2026-09 SMC Phase 1 工具面；当前 provider 可见浏览器能力已收敛为 browser_perceive（只读）+ browser_operate（写，exact kind+name/name_normalized/grounding_ref 寻址，EVO-20261010）。
 
 在 LFL web 会话中用 browser_perceive + browser_semantic_execute 实操（2026-09-18，loopback fixture + Chrome headless CDP）：
 1) 动作幂等护栏：action_id 由 (grounding_ref, verb, args) 内容哈希派生。同一 grounding_ref 重复 click → receipt status=rejected, reason=duplicate_action_id，动作未派发。解除方式不是等待（rejection≠not-ready），而是 browser_perceive 重拍快照取新 ref（action_id 含快照谱系 → 新 id）再 dispatch，即刻成功。

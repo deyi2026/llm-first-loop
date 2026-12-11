@@ -10,6 +10,7 @@ status: active
 record_kind: lesson
 verification_state: verified
 created_at: "2026-11-07T20:32:51.452900+08:00"
-updated_at: "2026-11-07T20:32:51.452900+08:00"
+updated_at: "2026-12-11T16:08:00+08:00"
 supersedes: [EXPERIENCE-20261106-某篇论文命中哪个检索组-必须脚本化核对归属-不能凭印象写进参考来源]
 ---
+【适用条件 2026-12-11 知识治理注记】卡内『当前性验证』命令依赖本机历史归档文件：docs/promotion/receipts/ 自 2026-11-10 起为只读归档（.git/info/exclude 遮蔽，新 clone 不含；生产工作区历史文件仍在盘）。历史证据路径按 RULE-AI-28 不改写。
