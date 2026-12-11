@@ -86,7 +86,8 @@ def reconcile_served_escalation_resumes(
     scope=merge PASS + lane head 可达 main）：全部成立 → 直接落 served 终态（退出
     待发队列，不等 FIFO 队首、不等模型逐条消费）。账本不可读/签名不可核/未合并 →
     保持 queued（HOLD 语义：不误取消、不误生效）；已生效幂等不重复处置。有界：
-    单次至多 max_items 条，剩余由下一 tick 收敛（不漏不重）。
+    单次探测尝试与 settle 合计至多 max_items 条（held/未成立条目不得单 tick
+    无限重探放大 shared tick），剩余由下一 tick 收敛（不漏不重）。
     """
     from llm_loop.tools.escalation import verify_receipt_served_fact
     from llm_loop.web.human_turn_queue import ESCALATION_RESUME_ORIGIN
@@ -94,14 +95,16 @@ def reconcile_served_escalation_resumes(
     if not repo_root:
         return 0
     settled = 0
+    probed = 0
     for it in hq.snapshot_items():
-        if settled >= max_items:
+        if settled >= max_items or probed >= max_items:
             break
         if it.get("origin") != ESCALATION_RESUME_ORIGIN or it.get("status") != "queued":
             continue
         rid = str(it.get("origin_operation_id") or "")
         if not rid:
             continue
+        probed += 1  # 探测尝试与 settle 同受 max_items 约束，防 held 条目逐 tick 重探放大
         fact = verify_receipt_served_fact(rid, audit_dir=str(audit_dir), repo_root=repo_root)
         if fact.get("verdict") != "served":
             # held/unreadable：保持 queued，不误处置（HOLD 语义与领取闸一致）。

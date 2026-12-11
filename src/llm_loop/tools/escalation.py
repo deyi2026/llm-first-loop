@@ -2390,6 +2390,7 @@ def verify_receipt_served_fact(request_id: str, *, audit_dir: str, repo_root: st
         return out
     if not all(request.get(k) for k in (
         "host_lane_id", "host_base_sha", "host_head_sha",
+        "host_review_sha256",
     )):
         out["reason"] = "host_request_incomplete"
         return out
@@ -2403,7 +2404,7 @@ def verify_receipt_served_fact(request_id: str, *, audit_dir: str, repo_root: st
         return out
     row = receipts.get(ref) or {}
     evidence = str(row.get("evidence") or "")
-    suffix = f":{request['host_review_sha256']}:request:{rid}:approver:{rec.get('decided_by')}"
+    suffix = f":{request.get('host_review_sha256') or ''}:request:{rid}:approver:{rec.get('decided_by')}"
     if (not evidence.startswith(("host-review:", "host-code-review-reuse:", "host-local-validation:"))
             or not evidence.endswith(suffix)
             or row.get("reviewer") != request.get("host_reviewer_model")
@@ -2419,6 +2420,9 @@ def verify_receipt_served_fact(request_id: str, *, audit_dir: str, repo_root: st
     head_sha = str(row.get("head_sha") or request.get("host_head_sha") or "")
     if not head_sha:
         out["reason"] = "receipt_head_missing"
+        return out
+    if not re.fullmatch(r"[0-9a-fA-F]{40,64}", head_sha):
+        out["reason"] = "receipt_head_not_hex"
         return out
     import subprocess as _subprocess
 
