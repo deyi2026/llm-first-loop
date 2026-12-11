@@ -387,6 +387,9 @@ export function ChatQueue() {
   const conv = useConversation();
   const currentSessionId = useCurrentSessionId();
   const [expanded, setExpanded] = useState(true);
+  // V13-UX（Owner 指令 2026-12-11）：接续与等待恢复三区默认折叠；展开只影响展示，
+  // 不影响轮询/可见性恢复语义（后台接续不因折叠停止）。
+  const [projectionsExpanded, setProjectionsExpanded] = useState(false);
   const [feedback, setFeedback] = useState("");
   const [cancelling, setCancelling] = useState<string | null>(null);
   const [reapplying, setReapplying] = useState<string | null>(null);
@@ -489,6 +492,78 @@ export function ChatQueue() {
     }
   };
 
+  // V13-UX 折叠状态栏摘要契约：三源 available 且计数/数组一致且全 0 → 仅「无待恢复任务」；
+  // 有项显示真实分类数量与恢复中数量（next_recovery_at>0 = 后端已排程自动恢复）；
+  // 需人工处置（无自动恢复时间）/过期观察/读取失败/旧响应/计数不一致显式提示；
+  // unknown（权威未知）绝不伪装成 0。分类各自计数、不做跨类加总，避免把同一权威恢复项重复计入总数。
+  const handoffRecovering = handoffs.filter((r) => r.next_recovery_at > 0).length;
+  const continuationRecovering = continuations.filter((r) => r.next_recovery_at > 0).length;
+  const handoffManual = handoffs.length - handoffRecovering;
+  const continuationManual = continuations.length - continuationRecovering;
+  const projectionsAllZeroReady =
+    handoffStatus === "available" &&
+    handoffCount === handoffs.length &&
+    continuationStatus === "available" &&
+    continuationCount === continuations.length &&
+    observationStatus === "available" &&
+    observationCount === observations.length &&
+    handoffs.length === 0 &&
+    continuations.length === 0 &&
+    observations.length === 0;
+  const projectionSegments: string[] = [];
+  if (handoffs.length > 0) {
+    projectionSegments.push(
+      `交接 ${handoffs.length}` +
+        (handoffStatus === "unknown"
+          ? "（状态未核验）"
+          : handoffRecovering > 0
+            ? `（恢复中 ${handoffRecovering}）`
+            : ""),
+    );
+  }
+  if (continuations.length > 0) {
+    projectionSegments.push(
+      `接续 ${continuations.length}` +
+        (continuationStatus === "unknown"
+          ? "（状态未核验）"
+          : continuationRecovering > 0
+            ? `（恢复中 ${continuationRecovering}）`
+            : ""),
+    );
+  }
+  if (observations.length > 0) {
+    projectionSegments.push(`过期观察 ${observations.length}`);
+  }
+  if (handoffManual > 0 || continuationManual > 0) {
+    projectionSegments.push(`需人工处置 ${handoffManual + continuationManual}`);
+  }
+  if (handoffStatus === "unavailable") projectionSegments.push("交接读取失败");
+  if (continuationStatus === "unavailable") projectionSegments.push("接续读取失败");
+  if (observationStatus === "unavailable") projectionSegments.push("观察读取失败");
+  if (handoffStatus === "legacy") projectionSegments.push("交接旧响应");
+  if (continuationStatus === "legacy") projectionSegments.push("接续旧响应");
+  if (observationStatus === "legacy") projectionSegments.push("观察旧响应");
+  if (handoffStatus === "available" && handoffCount !== handoffs.length) {
+    projectionSegments.push(`交接计数不一致（后端 ${handoffCount}/展示 ${handoffs.length}）`);
+  }
+  if (continuationStatus === "available" && continuationCount !== continuations.length) {
+    projectionSegments.push(`接续计数不一致（后端 ${continuationCount}/展示 ${continuations.length}）`);
+  }
+  if (observationStatus === "available" && observationCount !== observations.length) {
+    projectionSegments.push(`观察计数不一致（后端 ${observationCount}/展示 ${observations.length}）`);
+  }
+  if (handoffStatus === "unknown" && handoffs.length === 0) projectionSegments.push("交接未核验");
+  if (continuationStatus === "unknown" && continuations.length === 0) projectionSegments.push("接续未核验");
+  if (observationStatus === "unknown" && observations.length === 0) projectionSegments.push("观察未核验");
+  const projectionSummaryText = projectionsAllZeroReady
+    ? "无待恢复任务"
+    : projectionSegments.join(" · ");
+  const projectionsAlert = !projectionsAllZeroReady;
+  const projectionsUnverified: string[] = [];
+  if (handoffStatus === "unknown" && handoffs.length === 0) projectionsUnverified.push("过载让出");
+  if (continuationStatus === "unknown" && continuations.length === 0) projectionsUnverified.push("接续");
+  if (observationStatus === "unknown" && observations.length === 0) projectionsUnverified.push("过期观察");
+
   return (
     <div className="v2-chat-queue" data-testid="chat-queue">
       {items.length > 0 && <button
@@ -579,7 +654,32 @@ export function ChatQueue() {
         </ul>
       )}
       {needsProjectionVisibility ? (
-        <section aria-label="接续与等待恢复" data-testid="chat-queue-projections">
+        <section
+          aria-label="接续与等待恢复"
+          data-testid="chat-queue-projections"
+          className="v2-continuity-dock"
+        >
+          <button
+            type="button"
+            className={`v2-chat-queue-bar v2-continuity-bar${projectionsAlert ? " v2-continuity-bar-alert" : ""}`}
+            aria-label="接续与恢复"
+            aria-expanded={projectionsExpanded}
+            aria-controls="chat-queue-projections-body"
+            onClick={() => setProjectionsExpanded((v) => !v)}
+            data-testid="chat-queue-projections-toggle"
+          >
+            <span className="v2-chat-queue-bar-icon" aria-hidden="true">↻</span>
+            <span className="v2-continuity-summary" data-testid="chat-queue-projections-summary">
+              {projectionSummaryText}
+            </span>
+            <span className="v2-chat-queue-caret" aria-hidden="true">{projectionsExpanded ? "▴" : "▾"}</span>
+          </button>
+          <div
+            className="v2-continuity-body"
+            id="chat-queue-projections-body"
+            data-testid="chat-queue-projections-body"
+            hidden={!projectionsExpanded}
+          >
           <div className="v2-chat-queue-handoff-head">
             <strong>接续与等待恢复</strong>
             <button
@@ -593,6 +693,11 @@ export function ChatQueue() {
               刷新
             </button>
           </div>
+          {projectionsUnverified.length ? (
+            <div role="status" data-testid="chat-queue-projections-unverified">
+              投影状态未核验（后端未提供）：{projectionsUnverified.join("、")}；不能确认有无对应恢复项，不以空冒充 0。
+            </div>
+          ) : null}
         {handoffStatus !== "unknown" || handoffs.length > 0 ? (
         <section aria-label="过载让出与等待恢复" data-testid="chat-queue-handoffs">
           <div className="v2-chat-queue-handoff-head">
@@ -880,6 +985,7 @@ export function ChatQueue() {
           ))}
         </section>
         ) : null}
+          </div>
         </section>
       ) : null}
       {feedback && (
