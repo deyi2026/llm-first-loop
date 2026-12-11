@@ -10,7 +10,8 @@ status: active
 record_kind: experience
 verification_state: verified
 created_at: "2026-09-18T13:42:27.840570+08:00"
-updated_at: "2026-09-18T13:42:27.840570+08:00"
+updated_at: "2026-12-11T16:05:00+08:00"
 ---
+【适用条件 2026-12-11 知识治理注记】本卡调用合同细节（target_id=短 el_id/page scope_ref、browser_action/browser_semantic_execute 派发）绑定 2026-09 SMC Phase 1 工具面；当前 provider 可见浏览器能力已收敛为 browser_perceive（只读）+ browser_operate（写，exact kind+name/name_normalized/grounding_ref 寻址，EVO-20261010）。
 
 gen14 实测（2026-09-18）：browser_action 的 target_id 传完整 grounding://.../object/el_xxx URL 会被拒（version_precondition_indeterminate:target_not_in_expected_version），传短 id（el_xxx）通过——因为 perception.assess_version_precondition 的 object_grounding 匹配键是短 id，而工具描述写的是 "use SemanticObject.grounding_ref"。导航回小页后 escape receipt 的 before_version 是模型手里最后可用版本（bsnap-7-8aa419b7f94fa364，即轻量 assess 的 expected==observed）。大页根因定位：4.5MB fixture 上 DOMSnapshot 响应序列化 resp_chars≈18.36M，失败模式 frame_too_large（超 64MiB 帧上限），非 5s 超时——为 EVO-a2727fb2 Phase2 分段采集设计提供了方向。

@@ -7,8 +7,10 @@ source_model: glm/glm-5.3
 source_episode_refs: episode:7f642f54-b19e-40e5-801f-c8b92661d01e:265:a628b20456a7558d3325
 evidence_refs: learning:learn:ed874cadaefb
 created_at: 2026-09-18T02:24:37.112930+00:00
-updated_at: 2026-09-18T02:24:37.112930+00:00
+updated_at: 2026-12-11T15:58:00+08:00
 ---
+## 适用条件（2026-12-11 知识治理注记）
+- 正文实例『browser_perceive→browser_semantic_execute 调用循环』绑定 2026-09 SMC Phase 1 工具面；当前 provider 可见浏览器能力已收敛为 browser_perceive/browser_operate（LFL_BROWSER_ACTION_ENABLED 启用时注册写通道），browser_semantic_execute/browser_action/browser_wait_* 不再作为模型工具暴露。『术语先落工具与入口→repo 自带 qualification 脚本当权威测试线→声明覆盖边界』方法论不变。
 ## Trigger
 用户要求测试/演示/验证一个缩写或内部命名的能力，且该术语在当前仓库或记录系统中有实体（方法卡、evals、qualification 脚本等）
 

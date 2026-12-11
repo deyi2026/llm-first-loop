@@ -7,8 +7,10 @@ source_model: glm/glm-5.3
 source_episode_refs: episode:7f642f54-b19e-40e5-801f-c8b92661d01e:265:a628b20456a7558d3325
 evidence_refs: learning:learn:ed874cadaefb
 created_at: 2026-09-18T02:25:14.535120+00:00
-updated_at: 2026-09-18T02:25:14.535120+00:00
+updated_at: 2026-12-11T15:58:00+08:00
 ---
+## 适用条件（2026-12-11 知识治理注记）
+- 本卡正文实例绑定 2026-09 SMC Phase 1 工具面（perceive→browser_semantic_execute→receipt）。当前 provider 可见浏览器能力已收敛为 browser_perceive（只读感知/等待）与 browser_operate（写，LFL_BROWSER_ACTION_ENABLED 启用时注册）；browser_semantic_execute / browser_action / browser_wait_* 已不再作为模型工具暴露（factory.py 收敛注释，2026-10 起）。qualification-first 方法论与『注册表规范工具名→live 脚本退出码合同』核心不变。
 ## Trigger
 会话代理收到『测试一下 X 操控/驱动 Y』类请求；X 是缩写或仓内能力名；首轮工作区搜索结果同时列出可执行 qualification/live 脚本命名空间与大量版本化实验协议目录（evals/ 变体）
 

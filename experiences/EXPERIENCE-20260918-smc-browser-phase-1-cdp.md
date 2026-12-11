@@ -10,8 +10,9 @@ status: active
 record_kind: experience
 verification_state: verified
 created_at: "2026-09-18T20:07:00.011317+08:00"
-updated_at: "2026-09-18T20:07:00.011317+08:00"
+updated_at: "2026-12-11T16:05:00+08:00"
 ---
+【适用条件 2026-12-11 知识治理注记】本卡调用合同细节（target_id=短 el_id/page scope_ref、browser_action/browser_semantic_execute 派发）绑定 2026-09 SMC Phase 1 工具面；当前 provider 可见浏览器能力已收敛为 browser_perceive（只读）+ browser_operate（写，exact kind+name/name_normalized/grounding_ref 寻址，EVO-20261010）。
 
 ## 实测链路（2026-09-18 晚，gen28，Chrome 153 loopback CDP）
 
