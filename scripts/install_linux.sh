@@ -16,6 +16,8 @@ Usage:
   bash install_linux.sh --version 0.6.36
   bash install_linux.sh --candidate ./llm_first_loop-0.6.36-py3-none-any.whl --expected-sha256 SHA256
   bash install_linux.sh --rollback
+  bash install_linux.sh --dev
+  bash install_linux.sh --enable-dev
 
 Options:
   --version VERSION                 Install a published stable release; use an installed version offline.
@@ -23,6 +25,11 @@ Options:
                                     Install a local wheel after verifying its exact SHA-256.
   --no-start                        Prepare units without restarting or enabling services.
   --rollback                        Switch back to the previous retained release, without network access.
+  --dev                             After the standard install completes, also prepare an isolated Git
+                                    source workspace and development dependencies. The production
+                                    release, pointers, launcher and units are left exactly as installed.
+  --enable-dev                      Add the development workspace to an existing install without
+                                    downloading, installing or switching any release.
   -h, --help                        Show this help.
 EOF
 }
@@ -41,11 +48,14 @@ NO_START="0"
 REQUESTED_VERSION=""
 CANDIDATE=""
 EXPECTED_SHA=""
+DEV_MODE="0"
+ENABLE_DEV="0"
 while (($#)); do
   case "$1" in
     --version)
       (($# >= 2)) || die "--version requires a version"
       [[ "$MODE" == "latest" && -z "$CANDIDATE" ]] || die "--version cannot be combined with another install mode"
+      [[ "$ENABLE_DEV" == "0" ]] || die "--enable-dev cannot be combined with --version"
       MODE="version"
       REQUESTED_VERSION="${2#v}"
       shift 2
@@ -53,6 +63,7 @@ while (($#)); do
     --candidate)
       (($# >= 2)) || die "--candidate requires a wheel path"
       [[ "$MODE" == "latest" && -z "$CANDIDATE" ]] || die "--candidate cannot be combined with another install mode"
+      [[ "$ENABLE_DEV" == "0" ]] || die "--enable-dev cannot be combined with --candidate"
       MODE="candidate"
       CANDIDATE="$2"
       shift 2
@@ -68,7 +79,20 @@ while (($#)); do
       ;;
     --rollback)
       [[ "$MODE" == "latest" && -z "$CANDIDATE" ]] || die "--rollback cannot be combined with an install mode"
+      [[ "$ENABLE_DEV" == "0" && "$DEV_MODE" == "0" ]] || die "--rollback cannot be combined with --dev or --enable-dev"
       MODE="rollback"
+      shift
+      ;;
+    --dev)
+      [[ "$ENABLE_DEV" == "0" ]] || die "--dev cannot be combined with --enable-dev"
+      [[ "$MODE" != "rollback" ]] || die "--dev cannot be combined with --rollback"
+      DEV_MODE="1"
+      shift
+      ;;
+    --enable-dev)
+      [[ "$MODE" == "latest" && -z "$CANDIDATE" && -z "$EXPECTED_SHA" && "$DEV_MODE" == "0" ]] \
+        || die "--enable-dev cannot be combined with an install mode, --dev or --rollback"
+      ENABLE_DEV="1"
       shift
       ;;
     -h|--help)
@@ -134,6 +158,74 @@ if [[ "$MODE" == "candidate" ]]; then
   [[ -n "$EXPECTED_SHA" && "$EXPECTED_SHA" =~ ^[0-9a-fA-F]{64}$ ]] || die "--candidate requires a 64-character --expected-sha256"
 elif [[ -n "$EXPECTED_SHA" ]]; then
   die "--expected-sha256 is only valid with --candidate"
+fi
+
+# ---------------------------------------------------------------------------
+# 可选开发模式（--dev 首次 / --enable-dev 已有安装）
+#
+# 标准 Wheel 安装路径完全不变；开发模式只在 $LFL_HOME/dev 下准备独立的 Git
+# 源码工作区与开发依赖，绝不改写生产 release、版本指针、启动器或 systemd 单元，
+# 也绝不自动安装 Host 侧组件。来源与版本可核验；带凭据的私有仓库 URL 一律拒绝，
+# 凭据只能走 git credential helper / SSH agent / GIT_ASKPASS，绝不写入配置或输出。
+# ---------------------------------------------------------------------------
+DEV_SOURCE_URL="${LFL_DEV_SOURCE_URL:-https://github.com/${REPO_OWNER}/${REPO_NAME}.git}"
+DEV_SOURCE_REF_INPUT="${LFL_DEV_SOURCE_REF:-}"
+DEV_ALLOW_FILE_SOURCE="${LFL_DEV_SOURCE_ALLOW_FILE:-0}"
+
+validate_dev_source_url() {
+  python3 - "$1" "$DEV_ALLOW_FILE_SOURCE" <<'PY'
+import re, sys
+
+url, allow_file = sys.argv[1], sys.argv[2]
+if not url or url != url.strip() or any(ch.isspace() or ord(ch) < 32 for ch in url):
+    raise SystemExit("refusing an invalid development source URL")
+if url.startswith("-"):
+    raise SystemExit("refusing a development source URL that looks like an option")
+if url.startswith("https://"):
+    authority = url[len("https://"):].split("/", 1)[0]
+    if "@" in authority:
+        raise SystemExit(
+            "refusing a development source URL with embedded credentials; "
+            "use a git credential helper, SSH agent or GIT_ASKPASS instead"
+        )
+    if not authority:
+        raise SystemExit("refusing a development source URL without a host")
+    raise SystemExit(0)
+if url.startswith("ssh://"):
+    authority = url[len("ssh://"):].split("/", 1)[0]
+    userinfo = authority.rsplit("@", 1)[0] if "@" in authority else ""
+    if ":" in userinfo:
+        raise SystemExit(
+            "refusing a development source URL with embedded credentials; use an SSH agent instead"
+        )
+    raise SystemExit(0)
+if re.fullmatch(r"[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:[^\s]+", url):
+    raise SystemExit(0)
+if url.startswith("file://") and allow_file == "1":
+    raise SystemExit(0)
+raise SystemExit(
+    "refusing an unsupported development source URL scheme; use https://, ssh:// or "
+    "git@host:path, or set LFL_DEV_SOURCE_ALLOW_FILE=1 for a local file:// mirror"
+)
+PY
+}
+
+validate_dev_ref() {
+  python3 - "$1" <<'PY'
+import re, sys
+
+ref = sys.argv[1]
+if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,119}", ref) or ".." in ref or ref.endswith("/"):
+    raise SystemExit("refusing an unsafe development source ref")
+PY
+}
+
+if [[ "$DEV_MODE" == "1" || "$ENABLE_DEV" == "1" ]]; then
+  command -v git >/dev/null 2>&1 || die "git is required for the development workspace; no files were changed"
+  validate_dev_source_url "$DEV_SOURCE_URL" || die "invalid LFL_DEV_SOURCE_URL; no files were changed"
+  if [[ -n "$DEV_SOURCE_REF_INPUT" ]]; then
+    validate_dev_ref "$DEV_SOURCE_REF_INPUT" || die "invalid LFL_DEV_SOURCE_REF; no files were changed"
+  fi
 fi
 
 if [[ -n "${LFL_HOME:-}" ]]; then
@@ -855,6 +947,286 @@ install_system_units() {
   printf '%s\n' "$output"
 }
 
+# ---------------------------------------------------------------------------
+# 开发工作区实现（仅 --dev / --enable-dev 调用；生产安装状态只读）
+# ---------------------------------------------------------------------------
+DEV_ROOT=""
+DEV_SRC=""
+DEV_VENV=""
+DEV_HOME_DIR=""
+DEV_LAUNCHER=""
+DEV_RECORD=""
+
+dev_paths_init() {
+  DEV_ROOT="$ROOT/dev"
+  DEV_SRC="$DEV_ROOT/src"
+  DEV_VENV="$DEV_ROOT/venv"
+  DEV_HOME_DIR="$DEV_ROOT/home"
+  DEV_LAUNCHER="$DEV_ROOT/bin/lfl"
+  DEV_RECORD="$DEV_ROOT/.lfl-dev-source.json"
+}
+
+dev_ensure_private_dir() {
+  python3 - "$1" <<'PY'
+import os, stat, sys
+
+path = os.path.abspath(sys.argv[1])
+if os.path.islink(path):
+    raise SystemExit("refusing a symlinked development path: " + path)
+if not os.path.exists(path):
+    os.makedirs(path, mode=0o700, exist_ok=True)
+st = os.lstat(path)
+if not stat.S_ISDIR(st.st_mode):
+    raise SystemExit("development path is not a directory: " + path)
+if st.st_uid != os.getuid():
+    raise SystemExit("development path is not owned by the current user: " + path)
+os.chmod(path, 0o700)
+PY
+}
+
+dev_read_record() {
+  python3 - "$DEV_RECORD" <<'PY'
+import json, os, sys
+
+path = sys.argv[1]
+if os.path.islink(path) or not os.path.isfile(path):
+    raise SystemExit(1)
+with open(path, encoding="utf-8") as stream:
+    record = json.load(stream)
+print(chr(9).join(str(record.get(key, "")) for key in ("source_url", "ref", "commit")))
+PY
+}
+
+# 失败时只撤销本次运行自己创建的路径（由 dev_note_created 记录）；已有安装的源码树、
+# 虚拟环境、开发数据与来源记录永不删除。
+DEV_CREATED_PATHS=()
+
+dev_note_created() {
+  [[ -e "$1" || -L "$1" ]] || DEV_CREATED_PATHS+=("$1")
+}
+
+dev_cleanup_created_source() {
+  python3 - "$DEV_ROOT" "${DEV_CREATED_PATHS[@]}" <<'PY'
+import os, shutil, stat, sys
+
+root = os.path.abspath(sys.argv[1])
+failed = False
+for raw in sys.argv[2:]:
+    path = os.path.abspath(raw)
+    if path == root or os.path.commonpath((root, path)) != root:
+        continue
+    try:
+        st = os.lstat(path)
+    except OSError:
+        continue
+    # 只删除本人属主的真实目录/普通文件；符号链接与他人属主的路径一律不碰。
+    if stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid():
+        continue
+    try:
+        if stat.S_ISDIR(st.st_mode):
+            shutil.rmtree(path)
+        elif stat.S_ISREG(st.st_mode):
+            os.unlink(path)
+    except OSError:
+        failed = True
+try:
+    if os.path.isdir(root) and not os.path.islink(root) and not os.listdir(root):
+        os.rmdir(root)
+except OSError:
+    pass
+raise SystemExit(1 if failed else 0)
+PY
+}
+
+dev_fail() {
+  if ((${#DEV_CREATED_PATHS[@]})); then
+    dev_cleanup_created_source \
+      || printf 'LFL installer: warning: could not fully revoke the development workspace created by this run\n' >&2
+  fi
+  die "$@"
+}
+
+dev_verify_source_project() {
+  python3 - "$DEV_SRC/pyproject.toml" "$1" <<'PY'
+import re, sys
+
+path, expected = sys.argv[1], sys.argv[2]
+try:
+    text = open(path, encoding="utf-8").read()
+except OSError:
+    raise SystemExit("the development source checkout has no pyproject.toml; refusing to install it")
+name = re.search('^name[ ]*=[ ]*"([^"]+)"', text, re.M)
+version = re.search('^version[ ]*=[ ]*"([^"]+)"', text, re.M)
+if not name or name.group(1).lower().replace("_", "-") != "llm-first-loop":
+    raise SystemExit("the development source checkout is not the llm-first-loop project; refusing to install it")
+if not version:
+    raise SystemExit("the development source checkout declares no version; refusing to install it")
+declared = version.group(1)
+if expected and declared != expected:
+    raise SystemExit(
+        "the development source checkout declares version " + declared
+        + " but the pinned ref expects " + expected + "; refusing to install it"
+    )
+print(declared)
+PY
+}
+
+dev_write_launcher() {
+  python3 - "$DEV_LAUNCHER" "$DEV_VENV/bin/lfl" "$DEV_HOME_DIR" <<'PY'
+import os, shlex, sys
+
+path, target, dev_home = sys.argv[1:]
+text = (
+    "#!/bin/sh\n"
+    "# LFL_LINUX_DEV_LAUNCHER_V1\n"
+    "set -eu\n"
+    "export LFL_HOME=" + shlex.quote(dev_home) + "\n"
+    "export PYTHONNOUSERSITE=1\n"
+    "exec " + shlex.quote(target) + " \"$@\"\n"
+)
+with open(path, "w", encoding="utf-8") as stream:
+    stream.write(text)
+os.chmod(path, 0o755)
+PY
+}
+
+dev_write_record() {
+  python3 - "$DEV_RECORD" "$DEV_SOURCE_URL" "$1" "$2" "$3" "$DEV_VENV" "$DEV_HOME_DIR" "$DEV_LAUNCHER" <<'PY'
+import json, os, sys, tempfile
+
+path, url, ref, commit, version, venv, home, launcher = sys.argv[1:]
+payload = {
+    "source_url": url,
+    "ref": ref,
+    "commit": commit,
+    "source_version": version,
+    "dev_venv": venv,
+    "dev_home": home,
+    "dev_launcher": launcher,
+}
+directory = os.path.dirname(os.path.abspath(path))
+fd, temporary = tempfile.mkstemp(prefix=".dev-source.", dir=directory)
+try:
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        json.dump(payload, stream, ensure_ascii=False, indent=2, sort_keys=True)
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, path)
+finally:
+    if os.path.exists(temporary):
+        os.unlink(temporary)
+PY
+}
+
+setup_dev_workspace() {
+  local version="$1" ref expected_version head_commit status_line existing_url
+  local record_line record_url record_ref record_commit uv_bin source_version
+  dev_paths_init
+  dev_ensure_private_dir "$DEV_ROOT" \
+    || die "refusing to use an unsafe development root at $DEV_ROOT; the production install is unchanged"
+  ref="${DEV_SOURCE_REF_INPUT:-v$version}"
+  validate_dev_ref "$ref" || die "invalid development source ref; the production install is unchanged"
+  if [[ -n "$DEV_SOURCE_REF_INPUT" ]]; then expected_version=""; else expected_version="$version"; fi
+  export GIT_TERMINAL_PROMPT=0
+
+  # 幂等：来源、ref、提交与开发入口都一致且工作区干净时不再联网。
+  if [[ -f "$DEV_RECORD" && -d "$DEV_SRC" && -x "$DEV_VENV/bin/python" && -x "$DEV_LAUNCHER" ]]; then
+    record_line="$(dev_read_record 2>/dev/null || true)"
+    if [[ -n "$record_line" ]]; then
+      IFS=$'\t' read -r record_url record_ref record_commit <<< "$record_line"
+      if [[ "$record_url" == "$DEV_SOURCE_URL" && "$record_ref" == "$ref" && "$record_commit" =~ ^[0-9a-f]{40}$ ]]; then
+        head_commit="$(git -C "$DEV_SRC" rev-parse HEAD 2>/dev/null || true)"
+        status_line="$(git -C "$DEV_SRC" status --porcelain 2>/dev/null || true)"
+        if [[ "$head_commit" == "$record_commit" && -z "$status_line" ]]; then
+          printf 'LFL development workspace is already set up at %s (ref %s, commit %s); nothing to do.\n' \
+            "$DEV_ROOT" "$ref" "$record_commit"
+          return 0
+        fi
+      fi
+    fi
+  fi
+
+  if [[ -e "$DEV_SRC" || -L "$DEV_SRC" ]]; then
+    [[ -d "$DEV_SRC" && ! -L "$DEV_SRC" ]] || die "refusing to use an unsafe development source path: $DEV_SRC"
+    git -C "$DEV_SRC" rev-parse --git-dir >/dev/null 2>&1 \
+      || die "refusing to overwrite a non-git directory at $DEV_SRC"
+    status_line="$(git -C "$DEV_SRC" status --porcelain)" \
+      || die "could not inspect the development source workspace at $DEV_SRC"
+    [[ -z "$status_line" ]] \
+      || die "refusing to overwrite uncommitted changes in $DEV_SRC; commit or stash them first"
+    existing_url="$(git -C "$DEV_SRC" remote get-url origin 2>/dev/null || true)"
+    [[ "$existing_url" == "$DEV_SOURCE_URL" ]] \
+      || die "the development source workspace at $DEV_SRC tracks a different remote; remove it or point LFL_DEV_SOURCE_URL at that remote"
+  else
+    dev_ensure_private_dir "$DEV_ROOT" || die "could not prepare the development root at $DEV_ROOT"
+    dev_note_created "$DEV_SRC"
+    git init --quiet "$DEV_SRC" || dev_fail "could not create the development source workspace at $DEV_SRC"
+    git -C "$DEV_SRC" remote add origin "$DEV_SOURCE_URL" \
+      || dev_fail "could not configure the development source remote"
+  fi
+
+  if ! git -C "$DEV_SRC" fetch --depth 1 origin "$ref"; then
+    dev_fail "could not fetch $ref from the development source remote; the production install is unchanged. Retry with --enable-dev once the source is reachable"
+  fi
+  if ! git -C "$DEV_SRC" checkout --detach FETCH_HEAD; then
+    dev_fail "could not check out $ref in the development source workspace; the production install is unchanged. Retry with --enable-dev"
+  fi
+  head_commit="$(git -C "$DEV_SRC" rev-parse HEAD 2>/dev/null || true)"
+  status_line="$(git -C "$DEV_SRC" status --porcelain 2>/dev/null || true)"
+  if [[ ! "$head_commit" =~ ^[0-9a-f]{40}$ || -n "$status_line" ]]; then
+    dev_fail "the development source checkout is not a clean verifiable commit; the production install is unchanged"
+  fi
+  if ! source_version="$(dev_verify_source_project "$expected_version")"; then
+    dev_fail "the development source checkout failed verification; the production install is unchanged. Retry with --enable-dev"
+  fi
+
+  export_uv_network_policy
+  if ! uv_bin="$(bootstrap_uv)"; then
+    dev_fail "could not bootstrap uv for the development workspace; the production install is unchanged"
+  fi
+  [[ -x "$uv_bin" ]] || dev_fail "uv executable not found after bootstrap; the production install is unchanged"
+  if [[ ! -x "$DEV_VENV/bin/python" ]]; then
+    dev_note_created "$DEV_VENV"
+    "$uv_bin" venv --python 3.13 "$DEV_VENV" \
+      || dev_fail "could not create the development virtual environment; the production install is unchanged"
+  fi
+  if ! (cd "$DEV_SRC" && "$uv_bin" pip install --python "$DEV_VENV/bin/python" -e ".[dev]"); then
+    dev_fail "could not install the development dependencies; the production install is unchanged. Retry with --enable-dev"
+  fi
+  "$uv_bin" pip check --python "$DEV_VENV/bin/python" \
+    || dev_fail "the development environment failed uv pip check; the production install is unchanged"
+
+  dev_ensure_private_dir "$DEV_ROOT" || dev_fail "could not prepare the development root at $DEV_ROOT"
+  dev_note_created "$DEV_HOME_DIR"
+  dev_ensure_private_dir "$DEV_HOME_DIR" || dev_fail "could not prepare the development data directory"
+  dev_note_created "$DEV_ROOT/bin"
+  dev_ensure_private_dir "$DEV_ROOT/bin" || dev_fail "could not prepare the development bin directory"
+  dev_note_created "$DEV_LAUNCHER"
+  dev_write_launcher || dev_fail "could not write the development launcher"
+  dev_write_record "$ref" "$head_commit" "$source_version" \
+    || dev_fail "could not record the development source provenance"
+
+  printf 'LFL development workspace is ready at %s\n' "$DEV_ROOT"
+  printf '  source: %s @ %s (%s)\n' "$DEV_SOURCE_URL" "$ref" "$head_commit"
+  printf '  development entry: %s (runs with LFL_HOME=%s; production data is untouched)\n' \
+    "$DEV_LAUNCHER" "$DEV_HOME_DIR"
+  printf '  the production release, version pointers, launcher and systemd units were not modified by this step.\n'
+  printf '  Host-side components (task lease issuer, desktop automation) are never installed by this installer.\n'
+}
+
+if [[ "$ENABLE_DEV" == "1" ]]; then
+  [[ -d "$ROOT" && ! -L "$ROOT" ]] || die "no managed LFL install found at $ROOT; run the installer first"
+  CURRENT_VERSION="$(read_pointer "$ACTIVE_FILE" 2>/dev/null || true)"
+  [[ -n "$CURRENT_VERSION" ]] || die "no active LFL version is installed; run the installer first"
+  [[ -d "$RELEASES/LFL-$CURRENT_VERSION" && ! -L "$RELEASES/LFL-$CURRENT_VERSION" ]] \
+    || die "the active LFL release directory is missing; repair the install before enabling development mode"
+  prepare_root_and_lock
+  setup_dev_workspace "$CURRENT_VERSION"
+  exit 0
+fi
+
 if [[ "$MODE" == "candidate" ]]; then
   [[ -f "$CANDIDATE" && ! -L "$CANDIDATE" ]] || die "candidate must be a regular non-symlink wheel file"
   CANDIDATE="$(python3 - "$CANDIDATE" <<'PY'
@@ -1071,3 +1443,9 @@ if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
   printf '  The installer never edits your shell rc files itself.\n'
 fi
 printf 'Next: lfl start (first run configures and live-checks the model), or lfl doctor --online to verify credentials.\n'
+
+# 开发模式是标准安装完成后的追加步骤：生产 release、指针、启动器与 systemd 单元
+# 此时已提交并通过校验；开发步骤失败只报告并保留生产安装，可用 --enable-dev 重试。
+if [[ "$DEV_MODE" == "1" ]]; then
+  setup_dev_workspace "$RELEASE_VERSION"
+fi
