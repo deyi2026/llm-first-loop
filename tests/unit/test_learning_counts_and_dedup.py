@@ -98,7 +98,9 @@ def test_reflection_payload_carries_existing_methods_gate() -> None:
     joined = "\n".join(briefs)
     assert "active-one" in joined and "qual-two" in joined
     assert "cand-three" in joined and "hold-four" in joined
-    assert "retired-five" not in joined
+    # 2026-12-11 知识治理：retired 与 invalidated 同为已知死知识，必须进入反思
+    # 去重上下文，防止旧 episode 反思重新生成已退休建议的同主题新候选。
+    assert "retired-five" in joined
 
 
 def test_reflection_briefs_reserve_status_coverage_and_obey_character_budget() -> None:
@@ -127,12 +129,18 @@ def test_reflection_briefs_reserve_status_coverage_and_obey_character_budget() -
     class _CrowdedStore:
         def __init__(self) -> None:
             self.inventory_calls = 0
+            self.inventory_status_calls: list[str] = []
             self.list_calls = 0
 
-        def inventory(self, query: str = "", limit: int = 200):
+        def inventory(self, query: str = "", limit: int = 200, status: str = ""):
             assert query == ""
             self.inventory_calls += 1
-            return {"records": cards[:limit], "counts": {}}
+            self.inventory_status_calls.append(status)
+            if status:
+                rows = [c for c in cards if c["status"] == status]
+            else:
+                rows = cards
+            return {"records": rows[:limit], "counts": {}}
 
         def list(self, query: str = "", limit: int = 20):
             self.list_calls += 1
@@ -142,13 +150,18 @@ def test_reflection_briefs_reserve_status_coverage_and_obey_character_budget() -
     briefs = refl._existing_method_briefs(store)  # type: ignore[arg-type]
     joined = "\n".join(briefs)
 
-    assert store.inventory_calls == 1, "brief selection must inspect status-diverse inventory, not the ID-sorted first page"
+    # 2026-12-11 知识治理：主扫描 + retired/invalidated 定向补扫（处置卡无论
+    # updated_at 多老都必须进入去重上下文）。夹具：retired-000..007 共 8 张
+    # （ts=10-01..08 递增）；补扫 limit=20 全量进候选，渲染配额 retired=3 按 (ts,id) 倒序取
+    # 最新 3 张 → retired-007(ts=10-08) 必入选；fake inventory(status=) 与生产签名同型。
+    assert store.inventory_calls == 3, "briefs must scan main window plus one targeted pass per disposition status"
+    assert set(store.inventory_status_calls) == {"", "invalidated", "retired"}
     assert store.list_calls == 0
     assert "teacher-" in joined
     assert "active-" in joined
     assert "qualified-" in joined
     assert "candidate-" in joined
-    assert "retired-000" not in joined
+    assert "retired-007" in joined
     assert len(briefs) <= 30
     assert len(joined) <= 4800
     assert sum("candidate-" in row for row in briefs) >= 6

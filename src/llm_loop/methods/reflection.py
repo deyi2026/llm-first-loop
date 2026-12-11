@@ -328,9 +328,13 @@ def render_candidate_body(value: dict[str, Any]) -> str:
 _MAX_EXISTING_BRIEFS = 30
 _MAX_EXISTING_BRIEF_CHARS = 4800
 _MAX_EXISTING_METHOD_SCAN = 2000
+_MAX_DISPOSED_SCAN = 20
+_DISPOSITION_SCAN_STATUSES = frozenset({"retired", "invalidated"})
 _BRIEF_DESC_CHARS = 110
-_DEDUP_STATUSES = frozenset({"teacher", "candidate", "qualified", "active", "hold", "invalidated"})
-_BRIEF_STATUS_ORDER = ("teacher", "active", "qualified", "candidate", "hold", "invalidated")
+# 2026-12-11 知识治理：retired 与 invalidated 同为已知死知识，必须进入反思去重上下文，
+# 否则旧 episode 反思会重新生成已退休建议的同主题新候选（去重盲区）。
+_DEDUP_STATUSES = frozenset({"teacher", "candidate", "qualified", "active", "hold", "invalidated", "retired"})
+_BRIEF_STATUS_ORDER = ("teacher", "active", "qualified", "candidate", "hold", "invalidated", "retired")
 # Reserve prompt space for the most useful cards without letting any large status
 # bucket monopolize dedup context. Unused slots are redistributed below.
 _BRIEF_STATUS_QUOTAS = {
@@ -340,6 +344,7 @@ _BRIEF_STATUS_QUOTAS = {
     "candidate": 6,
     "hold": 3,
     "invalidated": 3,
+    "retired": 3,
 }
 _METHOD_DISCOVERY_LIMIT = 6
 _METHOD_DISCOVERY_QUERY_CHARS = 1200
@@ -368,6 +373,20 @@ def _existing_method_briefs(store: MethodStore) -> list[str]:
         if callable(inventory):
             snapshot = inventory(query="", limit=_MAX_EXISTING_METHOD_SCAN)
             cards = snapshot.get("records", []) if isinstance(snapshot, dict) else []
+            # 2026-12-11 知识治理：处置态卡（retired/invalidated）可能排在 updated_at
+            # 扫描窗口之外（总数超过 _MAX_EXISTING_METHOD_SCAN 时结构性不可达），
+            # 按 status 定向补扫，保证已知死知识始终进入去重上下文。生产契约：
+            # MethodStore.inventory(status=keyword-only) 见 methods/store.py:1509，status 过滤 :1533。
+            for disposition_status in sorted(_DISPOSITION_SCAN_STATUSES):
+                try:
+                    disposed = inventory(
+                        query="", limit=_MAX_DISPOSED_SCAN, status=disposition_status
+                    )
+                except Exception:  # noqa: BLE001 — 单态补扫失败不阻断反思
+                    continue
+                rows = disposed.get("records", []) if isinstance(disposed, dict) else []
+                if isinstance(rows, list):
+                    cards = cards + rows
         else:
             # Compatibility for small adapters/fakes that expose only list().
             cards = store.list(query="", limit=_MAX_EXISTING_METHOD_SCAN)
