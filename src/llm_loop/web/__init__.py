@@ -367,6 +367,10 @@ def _build_realtime_commit_sink(app: FastAPI):
             )
             store[key] = hq
             app.state.human_turn_queues = store  # 与请求侧单例同 key 同构造，后续复用
+            # V12-P0-529-B3：唯一队列实例绑定到 engine（已有不同实例即拒绝，fail-closed）。
+            from llm_loop.web.overload_handoff import bind_overload_handoff_queue
+
+            bind_overload_handoff_queue(engine, hq)
         evidences = tuple(getattr(record, "visual_evidence", ()) or ())
         item = hq.enqueue(
             str(record.session_id),
@@ -628,6 +632,20 @@ def main(*, workspace_root: str | None = None) -> None:
     _env_file = Path(legacy_env_snapshot().get("LFL_ENV_FILE") or Path.cwd() / ".env").expanduser().resolve()
     os.environ.setdefault("LFL_ENV_FILE", str(_env_file))
     load_env_file(_env_file)
+    # V12-B6：启动隔离闸——**任何写入 / engine 初始化之前**只读核验 source/runtime/config/
+    # data 一致性（无生产路径/链接混用；未知即拒绝）。C3 只授权了 manifest 写入；本闸覆盖
+    # record_process_start / write_runtime_manifest / build_engine 等全部写盘入口。
+    # 合法受管双根（显式 LFL_RUNTIME_ROOT / 受管部署记录绑定）不受影响；不新增平台。
+    from llm_loop.web.runtime_isolation import verify_startup_isolation
+
+    _isolation = verify_startup_isolation(cwd=Path.cwd(), env_file=_env_file)
+    if not _isolation["ok"]:
+        print(
+            f"❌ [web][STARTUP_ISOLATION_DENIED] {'; '.join(_isolation['reasons'])}",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+    logger.info("startup isolation verified: %s", _isolation["facts"])
     # P0(2026-09-30): llm_loop.* INFO 日志可见化——auth_gate_redirect 等诊断日志
     # 依赖 root logger,而 root 默认 WARNING 把 INFO 全吞(web.log 只有 uvicorn access
     # 行,事故定位缺 Host/scheme 线索数小时)。仅配 llm_loop 命名空间,第三方库不受影响。
@@ -639,16 +657,9 @@ def main(*, workspace_root: str | None = None) -> None:
         _diag_logger.addHandler(_handler)
     # P1 route attribution: 服务入口本身是 route 的权威事实；显式 LFL_ROUTE 仍优先。
     os.environ.setdefault("LFL_ROUTE", "web")
-    # EVO-20260811-f94e5306: 记录进程启动版本（一致性检测）
-    from llm_loop.introspection.proc_version import record_process_start
-
-    record_process_start("web")
-    _register_stack_dump_signal()
-    # R3（RUNTIME-SOT-WIRE）: 进程身份+配置指纹落盘（fail-open 不阻断启动）；
-    # /health 读回暴露——跨区污染秒级诊断。
-    from llm_loop.runtime.manifest import write_runtime_manifest
-
-    write_runtime_manifest("web")
+    # V12-B8 F1：以下**全部只读检查**（绑定/授权、config、target、第二写方）必须先于
+    # 任何持久写（manifest / proc_versions / audit 探测 / knowledge baseline）与 engine。
+    # 拒绝路径因此零持久副作用、零 engine（C5 缺口1「拒绝后写盘」的根因即此处顺序）。
     host = os.environ.get("WEB_HOST", "127.0.0.1").strip()
     # 2026-09-24 修正: 默认端口 8903（.env WEB_PORT=8903 固化，唯一区既定端口）——
     # 旧默认 8902 属已退役主区残留，环境未带 WEB_PORT 直启时会错绑。
@@ -668,6 +679,95 @@ def main(*, workspace_root: str | None = None) -> None:
         print(f"❌ {exc}", file=sys.stderr)
         raise SystemExit(2) from None
 
+    # V12-B6：engine 初始化前再核一次 config↔data 一致性（settings 解析出的 data_dir 必须
+    # 与 identity 解析一致；否则隔离实例会在 build_engine 时写错根）。仍为零副作用只读。
+    _isolation_settings = verify_startup_isolation(
+        cwd=Path.cwd(),
+        env_file=_env_file,
+        settings_data_dir=str(getattr(settings, "data_dir", "") or ""),
+    )
+    if not _isolation_settings["ok"]:
+        print(
+            f"❌ [web][STARTUP_ISOLATION_DENIED] {'; '.join(_isolation_settings['reasons'])}",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+
+    # V12-B8 F3：第二写方（DATA_DIR / LFL_DATA_DIR / 已解析配置 / 文件级覆盖）分裂或不可判定
+    # → 必须拒绝启动。该裁决由 C6 的 ``writer_root_gate`` 在下方
+    # ``write_runtime_manifest_checked`` 内执行（先于其任何生产数据副作用），并按实例身份
+    # 区分：受管绑定实例只进诊断（不误拦合法受管双根/升级入口、不静默重绑），其余实例一律
+    # 拒绝。本入口**不重复实现**第二套判定（避免策略漂移与误拦）；其 reasons 与授权拒绝
+    # 同路处置（下方非零退出、零 engine、零后续写）。
+    #
+    # ── 只读检查段结束；以下为**首个持久写** ──
+    # V12-B8 F2：manifest 授权 + 落盘（写时复授权 → 关 TOCTOU）。分类与 C4
+    # ``write_manifest_checked`` 同口径：
+    #   reasons 非空 = 授权拒绝 → 非零退出，零 engine、零后续写；
+    #   reasons 空且 path=None = 未落盘但无授权问题（观测事实缺失）→ R3 fail-open 继续；
+    #   OSError = 落盘 I/O 故障 → R3 fail-open 继续；
+    #   checked 入口缺失 / 契约不符 / 非 I/O 异常 = 无法判定写授权 → fail-closed 拒绝启动
+    #   （base manifest 无任何写授权，且 ps 不可用时 ``_existing_live_service_manifest``
+    #    fail-open 会覆盖存活持有者——未知即不得写、不得起）。
+    from llm_loop.runtime import manifest as _manifest_mod
+
+    _checked = getattr(_manifest_mod, "write_runtime_manifest_checked", None)
+    if _checked is None:
+        print(
+            "❌ [web][MANIFEST_WRITE_AUTHORITY_UNAVAILABLE] "
+            "llm_loop.runtime.manifest.write_runtime_manifest_checked 缺失："
+            "无法判定 manifest 写授权（拒绝启动，零写盘、零 engine）",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+    try:
+        _checked_result = _checked("web")
+    except OSError as exc:
+        logger.warning(
+            "[web][MANIFEST_WRITE_FAILED] 落盘 I/O 故障，按 R3 fail-open 继续：%s", exc
+        )
+        _checked_result = (None, [])
+    except Exception as exc:  # noqa: BLE001 — 非 I/O 异常（含授权判定内部错误）→ fail-closed
+        print(
+            f"❌ [web][MANIFEST_WRITE_UNEXPECTED] {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        raise SystemExit(2) from None
+    try:
+        _mf_path, _mf_reasons = _checked_result
+        if not isinstance(_mf_reasons, (list, tuple)):
+            raise TypeError(f"reasons 类型不符: {type(_mf_reasons).__name__}")
+    except (TypeError, ValueError) as exc:
+        print(
+            f"❌ [web][MANIFEST_WRITE_CONTRACT_MISMATCH] {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        raise SystemExit(2) from None
+    if _mf_reasons:
+        print(
+            f"❌ [web][MANIFEST_WRITE_DENIED] {'; '.join(str(r) for r in _mf_reasons)}",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+    # C6 结果对象的 ``failure`` = 授权之后的普通观测/落盘故障（R3 可观测 fail-open）：
+    # 必须打到诊断面，但不拒启动。写时授权翻转（TOCTOU）已走上面的 reasons 拒绝分支。
+    _mf_failure = getattr(_checked_result, "failure", None)
+    if _mf_failure:
+        logger.warning(
+            "[web][MANIFEST_WRITE_FAILED] 观测/落盘故障，按 R3 fail-open 继续：%s", _mf_failure
+        )
+    if _mf_path is None:
+        logger.warning(
+            "[web][MANIFEST_NOT_PERSISTED] 未落盘但无授权问题，按 R3 fail-open 继续"
+        )
+
+    # EVO-20260811-f94e5306: 记录进程启动版本（一致性检测）——置于 manifest 授权写之后，
+    # 保证任一授权拒绝路径零持久副作用（proc_versions.jsonl 亦不写）。
+    from llm_loop.introspection.proc_version import record_process_start
+
+    record_process_start("web")
+    _register_stack_dump_signal()
+
     engine = build_engine(settings) if workspace_root is None else build_engine(settings, workspace_root=workspace_root)
     app = build_app(settings=settings, engine=engine)
     # SPEC-20260923-queue-recovery：生产入口启动排队恢复巡检——"恢复后自动
@@ -679,6 +779,11 @@ def main(*, workspace_root: str | None = None) -> None:
     _data_dir = str(Path(str(getattr(settings, "data_dir", "./data"))).expanduser().resolve())
     _hq = _build_hq(engine, settings)
     app.state.human_turn_queues = {_data_dir: _hq}
+    # V12-P0-529-B3：生产入口把唯一队列实例绑定到 engine（D 侧
+    # engine.overload_handoff_queue；未绑定时 D 侧 fail-closed 不登记交接）。
+    from llm_loop.web.overload_handoff import bind_overload_handoff_queue
+
+    bind_overload_handoff_queue(engine, _hq)
     # R2（antidrift_impl 批1）: 收敛回执队列压力 probe 注入（fail-open：读失败→None
     # →回执段如实 unavailable(queue_read_failed)）；CLI/feishu 装配不经此处=不注入。
     def _interjection_pressure_probe(session_id: str):

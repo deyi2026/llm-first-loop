@@ -13,6 +13,7 @@ module 级辅助 _json_dumps_args 等留驻 tool_exec.py（REQ-REF-06 re-export 
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import time
 from collections.abc import Iterator
@@ -477,6 +478,15 @@ class ToolCycleService:
             _event_store = getattr(self._host, "_event_store", None)
             _wal_active = _event_store is not None and getattr(_event_store, "enabled", False)
             _assistant_decl_durable = (not _wal_active) or _assistant_event is not None
+        # L02.2（v1.2 §11.2）: 供应商以 length/max_tokens 结算的响应，其工具参数可能被
+        # 截断或未经验证——不派发、不执行（已执行工具不重做；副作用未知按 L03 HOLD）。
+        # 每个声明写一条 executed=false 的事实回执，保持"声明数 = 回执数"协议配对，
+        # 由模型在后续轮次重新完整声明。
+        if getattr(resp, "truncated", False):
+            self._capture_truncated_partial_source(sess, resp, _declared_calls, rounds)
+            self._block_truncated_calls(sess, _declared_calls, rounds)
+            self._reachability_finalize("provider_output_truncated")
+            return
         # Convergence observations never revoke ordinary tool authority.  Every concrete
         # provider declaration follows the normal WAL/execution path; there is no
         # convergence meta-router fence in front of the real tool.
@@ -1011,6 +1021,264 @@ class ToolCycleService:
                 f"accepted={len(accepted)}",
             )
         return len(accepted)
+
+    def _capture_truncated_partial_source(
+        self,
+        sess,
+        resp,
+        declared_calls,
+        rounds: int,
+        *,
+        scope: str = "tool_declarations",
+        reason: str = "provider_truncated_tool_declarations",
+        extra_payload: dict | None = None,
+        settlement: str = "provider_settled_length",
+        evidence_tool_drafts: list[dict] | None = None,
+    ) -> None:
+        """L02.2: 供应商以 length/max_tokens 结算的**轮中**响应，保存完整可用源并精确回读.
+
+        保存：原始可用文本、允许保存的推理部分、finish reason、partial SHA、工具声明草稿
+        （仅存证，永不派发）。随后**回读校验**（sha + 字节一致）并写一条 durable
+        ``llm.truncation_partial`` 事实。
+
+        P0（Owner 裁决 2026-12-05）：同一 durable 写入/回读/fail-closed 链路也承载
+        **已结算输出预算耗尽**（零正文零工具声明）——由 ``scope``/``reason``/``extra_payload``
+        区分，核心权威字段不被覆盖（调用方只能**追加**事实，不能改写既有判据）。
+
+        fail-closed：有可保存源却写不出 artifact、回读不一致/不可读、或 WAL 活跃时事件
+        写入失败 → 置宿主 ``_truncation_receipt_undurable``（不宣称成功、不再派发新请求）。
+        """
+
+        text_full = str(getattr(resp, "content", "") or "")
+        reasoning_full = str(getattr(resp, "reasoning_content", "") or "")
+        finish_reason = str(getattr(resp, "finish_reason", "") or "")
+        drafts = [
+            {
+                "id": str(getattr(tc, "id", "") or ""),
+                "name": str(getattr(tc, "name", "") or ""),
+                "arguments": getattr(tc, "arguments", None),
+            }
+            for tc, _pair_id in declared_calls
+        ]
+        # V12-D-04（D19）：流内错误路径的**证据草稿**——只进完整源 artifact 与事实字段，
+        # 永不进入历史声明、永不派发（declared_count 不含它们，接续侧对账不被污染）。
+        _evidence_drafts = [
+            dict(row) for row in (evidence_tool_drafts or []) if isinstance(row, dict)
+        ]
+        artifact_drafts = [*drafts, *_evidence_drafts]
+        partial_sha = hashlib.sha256(
+            (text_full + reasoning_full).encode("utf-8", "replace")
+        ).hexdigest()
+        has_source = bool(text_full or reasoning_full or drafts or _evidence_drafts)
+        source_store_configured = callable(
+            getattr(
+                getattr(self._host, "episode_store", None),
+                "capture_truncated_artifact",
+                None,
+            )
+        )
+
+        artifact_ref = ""
+        try:
+            artifact_ref = str(
+                self._host._capture_truncation_artifact(
+                    str(sess.session_id),
+                    reason=reason,
+                    round_no=int(rounds or 0),
+                    provider=str(getattr(resp, "provider", "") or ""),
+                    model=str(getattr(resp, "observed_model", "") or ""),
+                    text_full=text_full,
+                    reasoning_full=reasoning_full,
+                    partial_sha256=partial_sha,
+                    provider_replay=(
+                        resp.provider_replay
+                        if isinstance(getattr(resp, "provider_replay", None), dict)
+                        else None
+                    ),
+                    tool_call_drafts=artifact_drafts or None,
+                )
+                or ""
+            )
+        except Exception:  # noqa: BLE001 — 写不出完整源即未保存
+            logger.warning("轮中截断完整源写入失败", exc_info=True)
+            artifact_ref = ""
+
+        readback_verified = False
+        readback_status = "not_attempted"
+        if artifact_ref:
+            try:
+                store = getattr(self._host, "episode_store", None)
+                loader = getattr(store, "_load_truncated_artifact", None)
+                payload = loader(str(sess.session_id), artifact_ref) if callable(loader) else None
+                if isinstance(payload, dict):
+                    readback_sha = hashlib.sha256(
+                        (
+                            str(payload.get("text_full") or "")
+                            + str(payload.get("reasoning_full") or "")
+                        ).encode("utf-8", "replace")
+                    ).hexdigest()
+                    readback_verified = bool(
+                        readback_sha == partial_sha
+                        and str(payload.get("text_full") or "") == text_full
+                        and str(payload.get("reasoning_full") or "") == reasoning_full
+                        and str(payload.get("partial_sha256") or "") == partial_sha
+                    )
+                    readback_status = "verified" if readback_verified else "mismatch"
+                else:
+                    readback_status = "unreadable"
+            except Exception:  # noqa: BLE001 — 回读异常即不可验证
+                readback_status = "unreadable"
+
+        event = None
+        # V12-D9：截断事实必须绑定**原 generation / round / operation**（记录侧不再取
+        # "会话最新一条"）；缺失一律字面量 unknown，由接续侧 fail-closed 处理。
+        try:
+            from llm_loop.core.run_context import current_run_generation
+
+            _generation = str(current_run_generation.get() or "") or "unknown"
+        except Exception:  # noqa: BLE001 — 代次不可读即未知（接续侧拒绝）
+            _generation = "unknown"
+        try:
+            _turn_md = self._host._current_turn_metadata(sess)
+            _operation_id = str((_turn_md or {}).get("human_turn_queue_id") or "") or "unknown"
+        except Exception:  # noqa: BLE001 — 原 operation 不可读即未知（不伪造）
+            _operation_id = "unknown"
+        try:
+            event = self._host._event_append(
+                str(sess.session_id),
+                "llm.truncation_partial",
+                {
+                    # 调用方只能**追加**事实（extra_payload 在前），核心权威字段恒由本方法决定。
+                    **(dict(extra_payload) if isinstance(extra_payload, dict) else {}),
+                    "session_id": str(sess.session_id),
+                    "round": int(rounds or 0),
+                    "run_generation": _generation,
+                    "operation_id": _operation_id,
+                    "scope": scope,
+                    "provider": str(getattr(resp, "provider", "") or ""),
+                    "model": str(getattr(resp, "observed_model", "") or ""),
+                    "finish_reason": finish_reason,
+                    "partial_sha256": partial_sha,
+                    "text_chars": len(text_full),
+                    "reasoning_chars": len(reasoning_full),
+                    "declared_tool_names": [d["name"] for d in drafts],
+                    "declared_count": len(drafts),
+                    "executed": False,
+                    "artifact_ref": artifact_ref,
+                    "readback_status": readback_status,
+                    "readback_verified": readback_verified,
+                    "source_saved": bool(artifact_ref),
+                    "source_store": "configured" if source_store_configured else "unavailable",
+                    "settlement": settlement,
+                    "evidence_tool_draft_count": len(_evidence_drafts),
+                    "evidence_tool_draft_names": [
+                        str(row.get("name") or "") for row in _evidence_drafts
+                    ],
+                    "continuation": "unfinished_part_only",
+                },
+            )
+        except Exception:  # noqa: BLE001 — 事件写入异常按未可靠写入处理
+            event = None
+
+        _event_store = getattr(self._host, "_event_store", None)
+        _wal_active = _event_store is not None and getattr(_event_store, "enabled", False)
+        if source_store_configured:
+            # 已配置完整源存储：写不出或回读不一致 → 不得宣称已保存完整源（fail-closed）。
+            _undurable = bool(
+                (has_source and not artifact_ref)
+                or (artifact_ref and not readback_verified)
+                or (_wal_active and event is None)
+            )
+        else:
+            # 未配置完整源存储：源仍由会话行 + 声明/回执事实承载；如实记录 source_store=unavailable，
+            # 不把"可选存储缺失"升级为 run 终止条件；durable 事实写入失败仍 fail-closed。
+            _undurable = bool(_wal_active and event is None)
+        self._host._record_action(
+            "action.tool_loop",
+            "truncation_partial_source",
+            f"artifact={artifact_ref or '-'};readback={readback_status};"
+            f"finish={finish_reason or '-'};executed=0",
+        )
+        if _undurable:
+            self._host._record_action(
+                "action.tool_loop",
+                "truncation_source_not_durable",
+                f"has_source={int(has_source)};artifact={artifact_ref or '-'};"
+                f"readback={readback_status};event={int(event is not None)}",
+            )
+            self._host._truncation_receipt_undurable = True
+
+    def _block_truncated_calls(self, sess, declared_calls, rounds: int) -> None:
+        """L02.2: 截断响应的工具声明逐条写"未执行"事实回执（不派发、不重放）.
+
+        声明已先入历史（assistant tool_calls），此处为每个 pair_id 写一条 BLOCKED
+        回执，保证严格 FC 协议下"声明数 = 回执数"；不写 WAL 执行意图、不调用工具。
+
+        回执必须可靠落盘：WAL 活跃时事件写入失败、或会话保存失败 → 置宿主 fail-closed
+        标记，由引擎终止本 run（不宣称成功、不再派发新的 provider 请求）。
+        """
+        _event_store = getattr(self._host, "_event_store", None)
+        _wal_active = _event_store is not None and getattr(_event_store, "enabled", False)
+        _undurable: list[str] = []
+        for tc, pair_id in declared_calls:
+            msg = Message(
+                role="tool",
+                content=(
+                    "[协议回执] executed=false; reason_code=provider_output_truncated; "
+                    f"tool={tc.name}; 本轮供应商输出以 length/max_tokens 结算，"
+                    "工具参数可能不完整，未派发、未执行、无副作用；"
+                    "如仍需该动作请重新完整声明。"
+                ),
+                tool_call_id=pair_id,
+                tool_name=tc.name,
+                source=MessageSource.SYSTEM,
+                status=ToolResultStatus.BLOCKED,
+                metadata={
+                    "protocol_repair": {
+                        "reason_code": "provider_output_truncated",
+                        "executed": False,
+                        "round": rounds,
+                    }
+                },
+            )
+            sess.messages.append(msg)
+            _event = None
+            try:
+                _event = self._host._append_message_event(sess, msg)
+            except Exception:  # noqa: BLE001 — 写入异常按未可靠写入处理（fail-closed）
+                logger.warning("截断回执事件写入异常", exc_info=True)
+            if _wal_active and _event is None:
+                _undurable.append(pair_id)
+            self._host._record_action(
+                "action.tool_loop",
+                "provider_output_truncated",
+                f"{tc.name};pair={pair_id};executed=0",
+            )
+            record_tool_octet(
+                session_id=sess.session_id,
+                round_index=rounds,
+                tool_call_id=pair_id,
+                tool_name=tc.name,
+                args=tc.arguments if isinstance(tc.arguments, dict) else {},
+                status="blocked",
+                duration_ms=None,
+                result_content=None,
+                reason_code="provider_output_truncated",
+            )
+        _saved = True
+        try:
+            self._host.session.save(sess)
+        except Exception:  # noqa: BLE001 — 保存失败不再 fail-open：按未可靠写入处理
+            _saved = False
+            logger.warning("截断回执会话保存失败", exc_info=True)
+        if _undurable or not _saved:
+            # L02.2/L03：无法可靠写入证据不得宣称成功，也不得继续派发新的 provider 请求。
+            self._host._record_action(
+                "action.tool_loop",
+                "truncation_receipt_not_durable",
+                f"pairs={','.join(_undurable) or '-'};session_saved={int(_saved)}",
+            )
+            self._host._truncation_receipt_undurable = True
 
     def _synthesize_cancelled(self, sess, calls, *,
                               executed_ids: set[str], round_index: int) -> None:

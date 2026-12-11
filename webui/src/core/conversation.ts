@@ -22,6 +22,12 @@ import {
   cancelQueueItem,
   interjectQueueItem,
   claimNextQueued,
+  recheckContinuation,
+  type HandoffProjectionStatus,
+  type OverloadHandoffRow,
+  type ContinuationRow,
+  type ContinuationRecheckResponse,
+  type ExpiredObservationRow,
 } from "./chat";
 import { sessionStore } from "./stores";
 import { isAuthRequired, subscribeAuthRequired } from "./authSession";
@@ -58,6 +64,26 @@ interface ConversationState {
   streamStartedAt: number | null;
   /** 当前会话的 Human Turn 排队项（FIFO 序；后端 durable 事实的本地镜像） */
   queueItems: QueueItem[];
+  /**
+   * V12-D2-01：过载让出（overload handoff）只读投影。
+   * 状态语义：unknown=尚未成功读取；legacy=后端未提供该投影（旧响应）；
+   * unavailable=后端标注投影读取失败（不得当作「无交接项」）；available=可用。
+   */
+  overloadHandoffs: OverloadHandoffRow[];
+  overloadHandoffsStatus: HandoffProjectionStatus;
+  overloadHandoffsCount: number;
+  /**
+   * V12-D2-02：让出/截断接续（continuations）只读投影（B5）。
+   * 状态语义同 overloadHandoffs：unknown=尚未读取；legacy=后端未提供；
+   * unavailable=后端标注读取失败（不得当作「无接续项」）；available=可用。
+   */
+  continuations: ContinuationRow[];
+  continuationsStatus: HandoffProjectionStatus;
+  continuationsCount: number;
+  /** V12-D2-02：过期观察项（expired_observations）只读投影（B5）。 */
+  expiredObservations: ExpiredObservationRow[];
+  observationsStatus: HandoffProjectionStatus;
+  expiredObservationsCount: number;
 }
 
 const listeners = new Set<() => void>();
@@ -73,6 +99,15 @@ let state: ConversationState = {
   lastError: null,
   streamStartedAt: null,
   queueItems: [],
+  overloadHandoffs: [],
+  overloadHandoffsStatus: "unknown",
+  overloadHandoffsCount: 0,
+  continuations: [],
+  continuationsStatus: "unknown",
+  continuationsCount: 0,
+  expiredObservations: [],
+  observationsStatus: "unknown",
+  expiredObservationsCount: 0,
 };
 
 let abortCtrl: AbortController | null = null;
@@ -193,6 +228,16 @@ sessionStore.subscribe(() => {
       hasMoreHistory: false,
       loadedHistoryCount: 0,
       queueItems: [],
+      // 切会话不得把上一会话的交接事实留在新会话标题下（unknown ≠ 空列表）。
+      overloadHandoffs: [],
+      overloadHandoffsStatus: "unknown",
+      overloadHandoffsCount: 0,
+      continuations: [],
+      continuationsStatus: "unknown",
+      continuationsCount: 0,
+      expiredObservations: [],
+      observationsStatus: "unknown",
+      expiredObservationsCount: 0,
       lastError: null,
       activeRunGeneration: null,
       streaming: false,
@@ -1110,7 +1155,20 @@ sessionStore.subscribe(() => {
 });
 subscribeAuthRequired(() => {
   invalidateQueueRead();
-  if (isAuthRequired()) conversationStore.setState({ queueItems: [] });
+  if (isAuthRequired()) {
+    conversationStore.setState({
+      queueItems: [],
+      overloadHandoffs: [],
+      overloadHandoffsStatus: "unknown",
+      overloadHandoffsCount: 0,
+      continuations: [],
+      continuationsStatus: "unknown",
+      continuationsCount: 0,
+      expiredObservations: [],
+      observationsStatus: "unknown",
+      expiredObservationsCount: 0,
+    });
+  }
 });
 
 /** Refresh the current queue mirror; only explicit mutation callers force a new read. */
@@ -1124,7 +1182,19 @@ export function refreshQueue(sessionId: string, afterMutation = false): Promise<
     if (!resp || controller.signal.aborted || isAuthRequired() ||
         queueRead?.controller !== controller ||
         sessionStore.getState().currentSessionId !== sessionId) return;
-    conversationStore.setState({ queueItems: resp.items });
+    // 读失败（null）时保持上一份事实，不写入假空；交接投影状态由后端如实给出。
+    conversationStore.setState({
+      queueItems: resp.items,
+      overloadHandoffs: resp.handoffs,
+      overloadHandoffsStatus: resp.handoffStatus,
+      overloadHandoffsCount: resp.handoffCount,
+      continuations: resp.continuations,
+      continuationsStatus: resp.continuationStatus,
+      continuationsCount: resp.continuationCount,
+      expiredObservations: resp.expiredObservations,
+      observationsStatus: resp.observationStatus,
+      expiredObservationsCount: resp.expiredObservationCount,
+    });
   }).finally(() => {
     window.clearTimeout(timeout);
     if (queueRead?.controller === controller) queueRead = undefined;
@@ -1201,6 +1271,66 @@ export async function removeQueueTurn(
   const result = await cancelQueueItem(sessionId, queueId);
   await refreshQueue(sessionId, true);
   return { ok: result.ok, detail: result.detail };
+}
+
+/**
+ * V12-D2-03：接续项「重新申请」（B6 唯一幂等入口 POST /api/v1/chat/queue/continuation/recheck）。
+ * 只把终态 HOLD 的接续项交回后端 bounded tick 按同一权威事实重判；
+ * 不新建接续项、不签发凭据、不结算、不重放、不启动 run。幂等键 = handoff_id。
+ * detail 逐分支如实区分：已受理 / 幂等重复 / 404 / 409 / 503 / 鉴权 / 网络未知。
+ */
+function describeRecheck(r: ContinuationRecheckResponse): string {
+  if (r.accepted) {
+    const state = r.state || "未提供";
+    const parts = [
+      r.already_requested
+        ? `已受理（重复请求幂等：同一 handoff 只改同一行，不重复结算）· 受理≠已执行（真正重判在 bounded tick）· 权威状态 ${state}`
+        : `已受理：已交回后端按同一权威事实重判（未新建接续项、未签发凭据）· 受理≠已执行（真正重判在 bounded tick）· 权威状态 ${state}`,
+    ];
+    if (r.hold_reason) parts.push(`原因码 ${r.hold_reason}`);
+    if (r.recheck_at > 0) parts.push(`下次重判 ${new Date(r.recheck_at * 1000).toLocaleString()}`);
+    return parts.join(" · ");
+  }
+  if (r.status === 0) {
+    return r.detail || "网络连接失败，重新申请未送达；状态未知，请刷新核对。";
+  }
+  if (r.status === 404) {
+    return `后端未找到该接续项（404）· ${r.detail || "该会话下没有此接续项"}`;
+  }
+  if (r.status === 409) {
+    return [
+      "当前状态不可重新申请（409）",
+      `权威状态 ${r.state || "未提供"}`,
+      `原因码 ${r.reason_code || "未提供"}`,
+      r.detail || "仅终态 HOLD 可重判",
+    ].join(" · ");
+  }
+  if (r.status === 503) {
+    return `账本不可读或持久化不确定（503）：未受理、未改变任何状态${r.detail ? ` · ${r.detail}` : ""}`;
+  }
+  if (r.status === 401 || r.status === 403) {
+    return `鉴权未通过（${r.status}）：未受理${r.detail ? ` · ${r.detail}` : " · 请重新登录后核对"}`;
+  }
+  return `重新申请未受理（HTTP ${r.status}）· ${r.error || "未提供错误码"}${r.detail ? ` · ${r.detail}` : ""}`;
+}
+
+export async function reapplyContinuationTurn(
+  queueId: string,
+  handoffId: string
+): Promise<{ ok: boolean; status: number; accepted: boolean; detail: string }> {
+  const sessionId = sessionStore.getState().currentSessionId;
+  if (!sessionId) {
+    return { ok: false, status: 0, accepted: false, detail: "当前没有可操作的会话，未发送请求。" };
+  }
+  const result = await recheckContinuation(sessionId, queueId, handoffId);
+  // 受理与否都重新读权威队列：后端状态可能已变（recheck_at / hold_reason / 计数）。
+  await refreshQueue(sessionId, true);
+  return {
+    ok: result.ok,
+    status: result.status,
+    accepted: result.accepted,
+    detail: describeRecheck(result),
+  };
 }
 
 /**

@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import signal
 import threading
 import time
@@ -22,13 +23,44 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from llm_loop.core.external_execution import ExternalExecutionJournal
+from llm_loop.core.external_execution import (
+    EVENT_EXTERNAL_EXECUTION_LAUNCHED,
+    ExternalExecutionJournal,
+)
 from llm_loop.core.run_context import current_run_generation
 from llm_loop.timekeeping import system_local_now
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_MAX_CONCURRENT = 5
+
+# L03/L04 重启/断连四类对账（只读判据，不授予任何执行权）。
+_RECONCILE_OBSERVE = "still_running"
+_RECONCILE_SETTLE = "completed_trusted"
+_RECONCILE_CONTINUE = "not_executed"
+_RECONCILE_HOLD = "unknown"
+_DURABLE_JOB_ID = re.compile(r"job-[0-9a-f]{20}\Z")
+_RECONCILE_RECOVERY = {
+    _RECONCILE_OBSERVE: (
+        "原任务仍在本进程执行：按原 job_id 观察（job_output/wait）；"
+        "客户端或连接器超时不代表失败，不要重提。"
+    ),
+    _RECONCILE_SETTLE: "已有可信终态：按原 job_id 结算一次并进入下一阶段；不要重提、不要重放副作用。",
+    _RECONCILE_CONTINUE: (
+        "权威事件流中确无该 job 的 launch 事实（未执行）：由原授权方按原 operation 走受管入口接续；"
+        "本接口不提交、不重放。"
+    ),
+    _RECONCILE_HOLD: (
+        "结果未知：保持 HOLD，先按原 operation/job 对账（受管 Worker 是否仍持有、是否有可信终态）；"
+        "不得凭 PID/PGID/日志/超时接管、杀死、重启或重放。"
+    ),
+}
+_RECONCILE_NEXT_CHECK = {
+    _RECONCILE_OBSERVE: "按原 job_id 继续查询；进程终态≠业务验收。",
+    _RECONCILE_SETTLE: "无需再查；结算一次后进入下一阶段。",
+    _RECONCILE_CONTINUE: "接续前由受管入口复核授权、预算与原 operation 身份。",
+    _RECONCILE_HOLD: "下一次检查：权威回执或受管 Worker 状态；仍不可证明则保持 HOLD。",
+}
 
 
 class JobLimitExceeded(RuntimeError):  # noqa: N818 - public compatibility name
@@ -342,6 +374,165 @@ class JobRegistry:
             "output": [],
             "command": "",
         }
+
+    def reconcile(self, job_id: str, *, session_id: str = "") -> dict[str, object]:
+        """L03/L04 四类对账（纯只读）：按原 job_id 判定断连/重启后的真实状态。
+
+        分类：still_running（观察原任务）/ completed_trusted（结算一次）/
+        not_executed（受管接续，由原授权方决定）/ unknown（HOLD）。
+        本方法不写账本、不提交、不接管、不杀死、不重启、不重放；任何不可读、损坏或
+        不一致的事实一律 unknown。客户端/连接器超时不是失败事实，不参与判定。
+        """
+        job_id = str(job_id or "").strip()
+        owner = str(session_id or "")
+        result: dict[str, object] = {
+            "job_id": job_id,
+            "session_id": owner,
+            "origin_run_generation": "",
+            "current_run_generation": str(current_run_generation.get() or ""),
+            "origin_operation_id": "",
+            "workspace_root": "",
+            "executor": "",
+            "command_sha256": "",
+            "classification": _RECONCILE_HOLD,
+            "reason_code": "",
+            "observed_state": "none",
+            "exit_code": None,
+            "killed": False,
+            "cancel_requested": False,
+            "local_handle": False,
+            "durable": False,
+            "state_durable": False,
+            "auto_reclaim": False,
+            "may_observe": False,
+            "may_settle": False,
+            "may_continue": False,
+            "may_takeover": False,
+            "may_kill": False,
+            "may_restart": False,
+            "may_replay": False,
+            "settle_once_key": "",
+            "client_timeout_is_failure": False,
+            "recovery": "",
+            "next_check": "",
+        }
+
+        def finish(classification: str, reason_code: str) -> dict[str, object]:
+            result["classification"] = classification
+            result["reason_code"] = reason_code
+            result["recovery"] = _RECONCILE_RECOVERY[classification]
+            result["next_check"] = _RECONCILE_NEXT_CHECK[classification]
+            return result
+
+        def is_launch(event: Any) -> bool:
+            if str(getattr(event, "type", "")) != EVENT_EXTERNAL_EXECUTION_LAUNCHED:
+                return False
+            payload = dict(getattr(event, "payload", None) or {})
+            return str(payload.get("job_id") or "") == job_id
+
+        def authoritative_launches(store: Any) -> list[Any] | None:
+            """Fresh canonical read of this job's launch facts; None without an authoritative reader."""
+            matcher: Any = getattr(store, "read_matching", None)
+            if callable(matcher):
+                matched: Any = matcher(owner, is_launch)
+                return list(matched)
+            reader: Any = getattr(store, "read", None)
+            if callable(reader):
+                events: Any = reader(owner)
+                return [event for event in events if is_launch(event)]
+            return None
+
+        if not job_id:
+            return finish(_RECONCILE_HOLD, "job_id_required")
+
+        entry = self.get(job_id)
+        if entry is not None:
+            if owner and entry.session_id and entry.session_id != owner:
+                return finish(_RECONCILE_HOLD, "job_owner_mismatch")
+            with entry._lock:
+                done, killed, exit_code = entry.done, entry.killed, entry.exit_code
+                terminal_durable = entry.terminal_durable
+                cancel_durable = entry.cancel_durable
+            result.update(
+                session_id=entry.session_id,
+                origin_run_generation=entry.origin_run_generation,
+                origin_operation_id=entry.origin_operation_id,
+                workspace_root=entry.workspace_root,
+                executor=entry.executor,
+                command_sha256=hashlib.sha256(
+                    entry.command.encode("utf-8", "replace")
+                ).hexdigest(),
+                exit_code=exit_code,
+                killed=killed,
+                cancel_requested=bool(cancel_durable),
+                local_handle=True,
+                durable=entry.durable,
+            )
+            if done or killed:
+                observed = "killed" if killed else ("completed" if exit_code == 0 else "failed")
+                result.update(
+                    observed_state=observed,
+                    state_durable=bool(terminal_durable),
+                    may_settle=True,
+                    settle_once_key=job_id,
+                )
+                return finish(_RECONCILE_SETTLE, "local_terminal_observed")
+            result.update(observed_state="running", state_durable=entry.durable, may_observe=True)
+            return finish(_RECONCILE_OBSERVE, "local_handle_active")
+
+        if not owner:
+            return finish(_RECONCILE_HOLD, "session_required_for_durable_facts")
+        try:
+            durable = self._journal.state(owner, job_id)
+        except (OSError, ValueError, RuntimeError):
+            return finish(_RECONCILE_HOLD, "durable_read_failed")
+        if durable is not None:
+            result.update(
+                origin_run_generation=durable.origin_run_generation,
+                origin_operation_id=durable.origin_operation_id,
+                workspace_root=durable.workspace_root,
+                executor=durable.executor,
+                command_sha256=durable.command_sha256,
+                exit_code=durable.exit_code,
+                killed=durable.killed,
+                cancel_requested=durable.cancel_requested,
+                durable=True,
+                state_durable=True,
+            )
+            if durable.state == "running":
+                # 无本地句柄且无可信终态：PID/PGID/日志/超时都不构成接管或重放依据。
+                result["observed_state"] = "orphaned"
+                return finish(_RECONCILE_HOLD, "orphaned_without_trusted_terminal")
+            result["observed_state"] = durable.state
+            if int(getattr(durable, "terminal_seq", 0) or 0) > 0:
+                result.update(may_settle=True, settle_once_key=job_id)
+                return finish(_RECONCILE_SETTLE, "durable_terminal_recorded")
+            return finish(_RECONCILE_HOLD, "terminal_fact_without_sequence")
+
+        store = self._journal.event_store
+        try:
+            available = bool(self._journal.enabled and store is not None and store.exists(owner))
+        except (OSError, ValueError, RuntimeError):
+            return finish(_RECONCILE_HOLD, "durable_read_failed")
+        if not available:
+            return finish(_RECONCILE_HOLD, "no_durable_facts_for_owner")
+        if not _DURABLE_JOB_ID.fullmatch(job_id):
+            # 进程内序号 id 重启后可被复用，"读不到" 不能证明未执行。
+            return finish(_RECONCILE_HOLD, "non_durable_job_id_unverifiable")
+        try:
+            launches = authoritative_launches(store)
+            skipped = int(getattr(store, "last_read_skipped", 0) or 0)
+        except (OSError, ValueError, RuntimeError):
+            return finish(_RECONCILE_HOLD, "durable_read_failed")
+        if launches is None:
+            return finish(_RECONCILE_HOLD, "durable_read_failed")
+        if skipped > 0:
+            # 损坏行被跳过：不能把"读不到 launch"当成未执行。
+            return finish(_RECONCILE_HOLD, "durable_read_skipped_rows")
+        if launches:
+            return finish(_RECONCILE_HOLD, "durable_facts_inconsistent")
+        result["may_continue"] = True
+        return finish(_RECONCILE_CONTINUE, "no_launch_fact_in_owner_stream")
 
     def completion_event(self, job_id: str, *, session_id: str) -> threading.Event | None:
         """Local exit notification for an exact owned handle; never reattaches a PID."""

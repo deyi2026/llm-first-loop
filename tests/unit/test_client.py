@@ -27,7 +27,9 @@ def test_chat_stream_raises_on_sse_error_event():
     mock_resp = MagicMock()
     mock_resp.status_code = 200
     mock_resp.headers = {"content-type": "text/event-stream"}
-    mock_resp.iter_lines.return_value = iter(fake_lines)
+    # V12-D-04（D19）：零已投递 + 非明确永久 → client 内有界重试一次；每次尝试必须拿到
+    # **新的** SSE 行迭代器（单次 iter() 在第二次尝试时已耗尽，属测试桩缺陷）。
+    mock_resp.iter_lines.side_effect = lambda: iter(fake_lines)
 
     with patch.object(httpx.Client, "stream") as mock_stream:
         # MagicMock context manager

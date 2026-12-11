@@ -23,6 +23,7 @@ from llm_loop.llm.errors import (
     LLMError,
     classify_llm_error,
 )
+from llm_loop.llm.output_budget import OutputBudgetRequest  # L02.1 每请求预算事实
 from llm_loop.resources.provider_calls import foreground_task_provider_chat
 from llm_loop.resources.provider_settlement import (
     ProviderAttemptKind,
@@ -288,6 +289,16 @@ class FallbackService:
                         active_run_ingress_ref=str(active_run_ingress_ref or ""),
                         active_run_ingress_kind=str(active_run_ingress_kind or "none"),
                     )
+                    # L02.1: fallback 候选按其自身模型的物理窗口/投影密度解析每请求预算事实。
+                    if routing is not None:
+                        chat_kwargs["budget_request"] = OutputBudgetRequest(
+                            context_window=routing._current_context_limit(
+                                fallback_label, registry_snapshot=fallback_registry
+                            ),
+                            chars_per_token=routing._provider_chars_per_token(
+                                fallback_label, registry_snapshot=fallback_registry
+                            ),
+                        )
                 _site_index = int(site_index_offset) + provider_attempt_index
                 _attempt_id = self._reachability_begin_attempt(
                     kind="fallback",

@@ -38,6 +38,7 @@ _run_state().current_turn_ref（per-session 桶）
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
 import time
@@ -118,6 +119,214 @@ class RunFinalizer:
                 run_end_reason,
                 run_end_seq,
             )
+
+    def capture_final_answer_truncation(
+        self,
+        *,
+        sess: Any,
+        session_id: str,
+        resp: Any,
+        rounds: int,
+        model_used: str,
+        final_answer: str,
+    ) -> dict[str, Any]:
+        """V12-D9：最终答案以 length/max_tokens 结算时保全完整源并写权威 durable 事实.
+
+        只在**模型自己的最终答案**被供应商以 length/max_tokens 结算时写：完整源（原始
+        文本 + 允许保存的推理部分 + provider_replay）先落 artifact，再**精确回读**
+        （sha256 + 字节一致），随后写一条绑定**原 generation / round / operation** 的
+        durable ``llm.truncation_partial``（``executed=false``、无工具声明、仅存证）。
+
+        fail-closed：未知 generation、仍有工具声明、最终文本不是模型正文 → **不写事实**
+        （保持 HOLD）；完整源写不出 / 回读不一致 / WAL 活跃时事实未落盘 → 置宿主
+        ``_truncation_receipt_undurable``（不宣称已保存、不得写可接续交接）。
+        本方法不派发任何工具、不重放已结算副作用、不刷新任何预算。
+        """
+
+        out: dict[str, Any] = {
+            "status": "unknown",
+            "reason": "",
+            "fact_seq": None,
+            "run_generation": "unknown",
+            "operation_id": "unknown",
+            "round": int(rounds or 0),
+            "scope": "final_answer",
+            "partial_sha256": "",
+            "artifact_ref": "",
+            "finish_reason": "unknown",
+            "readback_status": "not_attempted",
+            "readback_verified": False,
+            "declared_count": 0,
+            "declared_tool_names": [],
+            "executed": False,
+            "source_saved": False,
+            "source_store": "unavailable",
+            "settlement": "provider_settled_length_final_answer",
+        }
+        if resp is None or not bool(getattr(resp, "truncated", False)):
+            out["status"] = "absent"
+            out["reason"] = "not_truncated"
+            return out
+        if getattr(resp, "tool_calls", None):
+            # 轮中截断（带工具声明）由 tool_cycle 拥有；此处不得写最终答案事实。
+            out["reason"] = "tool_declarations_present"
+            return out
+        text_full = str(final_answer or "")
+        if str(getattr(resp, "content", "") or "") != text_full:
+            # 程序改写/覆盖过的终答不是模型 partial：不得当作可接续的模型完整源。
+            out["reason"] = "final_answer_not_model_content"
+            return out
+        try:
+            generation = str(current_run_generation.get() or "")
+        except Exception:  # noqa: BLE001 — 代次不可读即未知
+            generation = ""
+        if not generation:
+            out["reason"] = "run_generation_unknown"
+            return out
+        out["run_generation"] = generation
+        try:
+            turn_md = self._host._current_turn_metadata(sess)
+            operation_id = str((turn_md or {}).get("human_turn_queue_id") or "") or "unknown"
+        except Exception:  # noqa: BLE001 — 原 operation 不可读即未知（不伪造）
+            operation_id = "unknown"
+        out["operation_id"] = operation_id
+
+        reasoning_full = str(getattr(resp, "reasoning_content", "") or "")
+        partial_sha = hashlib.sha256(
+            (text_full + reasoning_full).encode("utf-8", "replace")
+        ).hexdigest()
+        out["partial_sha256"] = partial_sha
+        out["finish_reason"] = str(getattr(resp, "finish_reason", "") or "") or "unknown"
+        has_source = bool(text_full or reasoning_full)
+        store = getattr(self._host, "episode_store", None)
+        source_store_configured = callable(getattr(store, "capture_truncated_artifact", None))
+        out["source_store"] = "configured" if source_store_configured else "unavailable"
+
+        artifact_ref = ""
+        try:
+            artifact_ref = str(
+                self._host._capture_truncation_artifact(
+                    str(session_id),
+                    reason="provider_truncated_final_answer",
+                    round_no=int(rounds or 0),
+                    provider=str(getattr(resp, "provider", "") or ""),
+                    model=str(model_used or ""),
+                    text_full=text_full,
+                    reasoning_full=reasoning_full,
+                    partial_sha256=partial_sha,
+                    provider_replay=(
+                        resp.provider_replay
+                        if isinstance(getattr(resp, "provider_replay", None), dict)
+                        else None
+                    ),
+                    tool_call_drafts=None,
+                )
+                or ""
+            )
+        except Exception:  # noqa: BLE001 — 写不出完整源即未保存
+            logger.warning("最终答案截断完整源写入失败", exc_info=True)
+            artifact_ref = ""
+        out["artifact_ref"] = artifact_ref
+        out["source_saved"] = bool(artifact_ref)
+
+        readback_verified = False
+        readback_status = "not_attempted"
+        if artifact_ref:
+            try:
+                loader = getattr(store, "_load_truncated_artifact", None)
+                payload = loader(str(session_id), artifact_ref) if callable(loader) else None
+                if isinstance(payload, dict):
+                    readback_sha = hashlib.sha256(
+                        (
+                            str(payload.get("text_full") or "")
+                            + str(payload.get("reasoning_full") or "")
+                        ).encode("utf-8", "replace")
+                    ).hexdigest()
+                    readback_verified = bool(
+                        readback_sha == partial_sha
+                        and str(payload.get("text_full") or "") == text_full
+                        and str(payload.get("reasoning_full") or "") == reasoning_full
+                        and str(payload.get("partial_sha256") or "") == partial_sha
+                    )
+                    readback_status = "verified" if readback_verified else "mismatch"
+                else:
+                    readback_status = "unreadable"
+            except Exception:  # noqa: BLE001 — 回读异常即不可验证
+                readback_status = "unreadable"
+        out["readback_status"] = readback_status
+        out["readback_verified"] = readback_verified
+
+        event = None
+        try:
+            event = self._host._event_append(
+                str(session_id),
+                "llm.truncation_partial",
+                {
+                    "session_id": str(session_id),
+                    "round": int(rounds or 0),
+                    "run_generation": generation,
+                    "operation_id": operation_id,
+                    "scope": "final_answer",
+                    "provider": str(getattr(resp, "provider", "") or ""),
+                    "model": str(model_used or ""),
+                    "finish_reason": out["finish_reason"],
+                    "partial_sha256": partial_sha,
+                    "text_chars": len(text_full),
+                    "reasoning_chars": len(reasoning_full),
+                    "declared_tool_names": [],
+                    "declared_count": 0,
+                    "executed": False,
+                    "artifact_ref": artifact_ref,
+                    "readback_status": readback_status,
+                    "readback_verified": readback_verified,
+                    "source_saved": bool(artifact_ref),
+                    "source_store": out["source_store"],
+                    "settlement": "provider_settled_length_final_answer",
+                    "continuation": "unfinished_part_only",
+                },
+            )
+        except Exception:  # noqa: BLE001 — 事件写入异常按未可靠写入处理
+            event = None
+
+        _event_store = getattr(self._host, "_event_store", None)
+        _wal_active = _event_store is not None and bool(getattr(_event_store, "enabled", False))
+        if source_store_configured:
+            _undurable = bool(
+                (has_source and not artifact_ref)
+                or (artifact_ref and not readback_verified)
+                or (_wal_active and event is None)
+            )
+        else:
+            # 未配置完整源存储：源仍由会话行承载；如实记录 source_store=unavailable，
+            # 不把可选存储缺失升级为 run 终止条件；durable 事实写入失败仍 fail-closed。
+            _undurable = bool(_wal_active and event is None)
+        if _undurable:
+            self._host._truncation_receipt_undurable = True
+            out["status"] = "unknown"
+            out["reason"] = "truncation_source_not_durable"
+        else:
+            out["status"] = "known"
+            out["fact_seq"] = int(getattr(event, "seq", 0) or 0) if event is not None else None
+        with contextlib.suppress(Exception):
+            self._host._record_action(
+                "action.run_finalize",
+                "final_answer_truncation_source",
+                f"artifact={artifact_ref or '-'};readback={readback_status};"
+                f"finish={out['finish_reason']};executed=0;generation={generation}",
+            )
+        if _undurable:
+            with contextlib.suppress(Exception):
+                self._host._record_action(
+                    "action.run_finalize",
+                    "truncation_source_not_durable",
+                    f"has_source={int(has_source)};artifact={artifact_ref or '-'};"
+                    f"readback={readback_status};event={int(event is not None)}",
+                )
+        try:
+            self._host._run_state().final_answer_truncation_capture = out
+        except Exception:  # noqa: BLE001 — 无活跃桶不影响已落盘事实
+            logger.debug("最终答案截断采集回执未写入 run 桶", exc_info=True)
+        return out
 
     def persist_and_settle(
         self,
@@ -260,26 +469,45 @@ class RunFinalizer:
                 (str(final_answer or "") + _reasoning_full).encode("utf-8", "replace")
             ).hexdigest()
             _artifact_ref = ""
+            _capture: Any = None
             try:
-                _artifact_ref = self._host._capture_truncation_artifact(
-                    session_id,
-                    reason="provider_truncated",
-                    round_no=rounds,
-                    provider=str(getattr(resp, "provider", "") or ""),
-                    model=model_used,
-                    text_full=str(final_answer or ""),
-                    reasoning_full=_reasoning_full,
-                    partial_sha256=_partial_sha,
-                    provider_replay=(
-                        resp.provider_replay if isinstance(resp.provider_replay, dict) else None
-                    ),
-                    tool_call_drafts=None,
+                _capture = getattr(
+                    self._host._run_state(), "final_answer_truncation_capture", None
                 )
-            except Exception:  # noqa: BLE001 — full assistant row remains durable fallback
-                logger.warning(
-                    "provider truncation exact artifact 写入失败；保留会话全文",
-                    exc_info=True,
-                )
+            except Exception:  # noqa: BLE001 — 无活跃桶即按未采集处理
+                _capture = None
+            if (
+                isinstance(_capture, dict)
+                and str(_capture.get("status") or "") == "known"
+                and str(_capture.get("partial_sha256") or "") == _partial_sha
+                and str(_capture.get("artifact_ref") or "")
+            ):
+                # V12-D9：run 末已保全完整源并写权威 durable 事实 → 复用同一 artifact，
+                # 不重复写源、不写第二条截断事实。
+                _artifact_ref = str(_capture.get("artifact_ref") or "")
+            else:
+                try:
+                    _artifact_ref = self._host._capture_truncation_artifact(
+                        session_id,
+                        reason="provider_truncated",
+                        round_no=rounds,
+                        provider=str(getattr(resp, "provider", "") or ""),
+                        model=model_used,
+                        text_full=str(final_answer or ""),
+                        reasoning_full=_reasoning_full,
+                        partial_sha256=_partial_sha,
+                        provider_replay=(
+                            resp.provider_replay
+                            if isinstance(resp.provider_replay, dict)
+                            else None
+                        ),
+                        tool_call_drafts=None,
+                    )
+                except Exception:  # noqa: BLE001 — full assistant row remains durable fallback
+                    logger.warning(
+                        "provider truncation exact artifact 写入失败；保留会话全文",
+                        exc_info=True,
+                    )
             _origin_metadata = {
                 **_origin_metadata,
                 "llm_interrupted": True,

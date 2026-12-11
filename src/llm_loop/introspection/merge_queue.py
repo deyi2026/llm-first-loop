@@ -1347,6 +1347,166 @@ class MergeQueueStore:
             )
             return entry
 
+    def refresh_baseline(
+        self,
+        lane_id: str,
+        *,
+        expected_version: int,
+        lane_record: dict | None = None,
+        expected_lane_version: int | None = None,
+        expected_owner: str = "",
+    ) -> dict:
+        """ready_for_confirm → queued（同 queue_id）：main 前进后的受管恢复入口。
+
+        身份来源硬约束：新 base 只取权威 main 探针；新 head/paths/verify_ref/lane_version
+        只取已登记 Lane 快照。调用方不得提供任何身份字段——queue 不单独改 base、
+        lane_version，也不伪造资格。历史预检与旧凭证保留为审计（last_preflight 保留、
+        旧 verify_ref 记入 verify_ref_invalidated），但退回 queued 后不再具备合并资格，
+        必须重新执行四条机检。探针未知时一律不改 base、不丢弃原预检。
+        """
+        with self._file_lock():
+            rows = self._read_rows()
+            idx = self._find_index(rows, lane_id)
+            entry = rows[idx]
+            self._assert_version(entry, expected_version)
+            status = str(entry.get("status") or "")
+            if status == "merging":
+                return {
+                    "ok": False, "reason_code": "entry_holds_slot", "entry": entry,
+                    "detail": "目标项正在 merging（持有全局合并槽），不得刷新基线。",
+                }
+            if status != "ready_for_confirm":
+                return {
+                    "ok": False, "reason_code": "not_ready_for_confirm", "entry": entry,
+                    "detail": f"当前 status={status}（仅 ready_for_confirm 可刷新基线）",
+                }
+            rec = lane_record if isinstance(lane_record, dict) else {}
+            if not rec or str(rec.get("lane_id") or "") != lane_id:
+                return {
+                    "ok": False, "reason_code": "lane_identity_conflict", "entry": entry,
+                    "detail": "缺少已登记 Lane 快照或 lane_id 不匹配；身份不得由调用方提供。",
+                }
+            if str(rec.get("status") or "") in _LANE_TERMINAL_STATUSES:
+                return {
+                    "ok": False, "reason_code": "lane_terminal", "entry": entry,
+                    "detail": "Lane 已终态，遗留队列项不能刷新基线。",
+                }
+            lane_version = rec.get("version")
+            if type(lane_version) is not int or lane_version < 1:
+                return {
+                    "ok": False, "reason_code": "lane_version_unavailable", "entry": entry,
+                    "detail": "已登记 Lane 快照缺有效版本号；按不可判定处理（fail-closed）。",
+                }
+            if expected_lane_version is not None and int(expected_lane_version) != lane_version:
+                return {
+                    "ok": False, "reason_code": "lane_version_conflict", "entry": entry,
+                    "lane_version": lane_version,
+                    "detail": (
+                        f"Lane 版本已变（expected={expected_lane_version} "
+                        f"current={lane_version}）；先在 Lane 侧确认后重试。"
+                    ),
+                }
+            owner = str(rec.get("owner_session_id") or "")
+            if expected_owner and owner != str(expected_owner).strip():
+                return {
+                    "ok": False, "reason_code": "lane_owner_conflict", "entry": entry,
+                    "lane_owner_session_id": owner,
+                    "detail": "Lane owner 与期望不一致；不得跨 owner 刷新基线。",
+                }
+            probe = self.probe_main_head_detail()
+            new_base = str(probe.get("head") or "")
+            if not new_base:
+                return {
+                    "ok": False, "reason_code": "main_head_unknown", "entry": entry,
+                    "probe": probe,
+                    "detail": (
+                        "无法探测当前 main；不改 base、不丢弃原预检，只返回原因与重试入口。"
+                    ),
+                }
+            lane_base = str(rec.get("base_main_sha") or "").strip()
+            if lane_base != new_base:
+                return {
+                    "ok": False, "reason_code": "lane_base_not_aligned", "entry": entry,
+                    "probe": probe, "lane_base_main_sha": lane_base,
+                    "detail": (
+                        "已登记 Lane 的 base 尚未对齐当前 main；先经受管 Lane 流程"
+                        "（lane_update）对齐 base/head 并取得匹配凭证，再刷新队列基线。"
+                        "queue 不单独改 base。"
+                    ),
+                }
+            new_head = str(rec.get("head_sha") or "").strip()
+            if not new_head:
+                return {
+                    "ok": False, "reason_code": "lane_head_missing", "entry": entry,
+                    "probe": probe,
+                    "detail": "已登记 Lane 快照缺 head_sha；无法绑定候选，按不可判定处理。",
+                }
+            old_base = str(entry.get("base_main_sha") or "").strip()
+            old_head = str(entry.get("head_sha") or "").strip()
+            if old_base == new_base and old_head == new_head:
+                return {
+                    "ok": True, "reason_code": "baseline_unchanged", "entry": entry,
+                    "probe": probe, "baseline_changed": False,
+                    "detail": "基线未变，无需刷新；队列项保持 ready_for_confirm（未重跑预检）。",
+                }
+            now = system_local_now().isoformat()
+            old_ref = str(entry.get("verify_ref") or "").strip()
+            new_ref = str(rec.get("verify_ref") or "").strip()
+            history = list(entry.get("baseline_refresh_history") or [])
+            history.append({
+                "ts": now, "old_base": old_base, "old_head": old_head,
+                "new_base": new_base, "new_head": new_head,
+                "old_verify_ref": old_ref, "new_verify_ref": new_ref,
+                "old_lane_version": entry.get("lane_version"),
+                "new_lane_version": lane_version,
+            })
+            entry["baseline_refresh_history"] = history
+            if old_ref:
+                entry["verify_ref_invalidated"] = {
+                    "ref": old_ref, "reason": "baseline_changed", "ts": now,
+                    "old_base": old_base, "old_head": old_head,
+                }
+            entry["base_main_sha"] = new_base
+            entry["head_sha"] = new_head
+            entry["verify_ref"] = new_ref
+            entry["paths"] = _normalize_paths(rec.get("paths") or entry.get("paths") or [])
+            entry["lane_version"] = lane_version
+            entry["status"] = "queued"
+            entry["stale"] = False
+            entry["stale_reasons"] = []
+            entry["stale_since_main"] = ""
+            entry["failure_reasons"] = []
+            entry["close_reason"] = ""
+            for _stale_key in (
+                "failure_class", "primary_check", "primary_reason",
+                "cascade_of", "evidence_hint", "next_retry_at",
+            ):
+                entry.pop(_stale_key, None)
+            entry["last_preflight_superseded"] = {
+                "ts": now, "reason": "baseline_refreshed",
+                "note": "历史预检仅供审计，不再具备合并资格；须重新执行四条机检。",
+            }
+            entry["version"] = self.version_of(entry) + 1
+            entry["updated_at"] = now
+            rows[idx] = entry
+            self._atomic_rewrite([json.dumps(r, ensure_ascii=False) for r in rows])
+            self._append_event({
+                "event": "queue.baseline_refreshed", "queue_id": entry.get("queue_id"),
+                "lane_id": lane_id, "ts": now, "old_base": old_base, "old_head": old_head,
+                "new_base": new_base, "new_head": new_head,
+                "invalidated_verify_ref": old_ref, "version": entry["version"],
+            })
+            return {
+                "ok": True, "reason_code": "baseline_refreshed", "entry": entry,
+                "probe": probe, "baseline_changed": True,
+                "invalidated_verify_ref": old_ref,
+                "next_action": (
+                    "lane_queue_submit（对已排队项重新执行四条机检）→ 通过后 "
+                    "lane_queue_confirm action=confirm"
+                ),
+                "detail": "已退回 queued（同 queue_id）；旧预检与旧凭证仅作历史引用。",
+            }
+
     def request_merge(self, lane_id: str, *, expected_version: int, slot_owner: str = "") -> dict:
         """人工确认合并入口：ready_for_confirm → merging（重新抢全局串行槽）。
 
@@ -1397,7 +1557,13 @@ class MergeQueueStore:
                 return {
                     "ok": False, "reason_code": "preflight_baseline_changed",
                     "entry": entry, "holder": None,
-                    "detail": "当前 main 与通过的预检基线不一致；刷新基线并重新预检。",
+                    "detail": (
+                        "当前 main 与通过的预检基线不一致；恢复入口: "
+                        "lane_queue_confirm action=refresh_baseline（先把 Lane 对齐到"
+                        "当前 main 并取得匹配凭证）→ lane_queue_submit 重新机检 → "
+                        "lane_queue_confirm action=confirm。"
+                    ),
+                    "next_action": "lane_queue_confirm action=refresh_baseline",
                 }
             if _read_lane_statuses(str(self._dir)).get(lane_id) in _LANE_TERMINAL_STATUSES:
                 return {

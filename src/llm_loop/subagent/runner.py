@@ -11,6 +11,7 @@ import contextvars
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -24,6 +25,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from llm_loop.core.injection_labels import InjectionLayer, origin_metadata
+from llm_loop.core.loop.engine_services import output_budget_recovery as _obr_mod
 from llm_loop.core.message import (
     Message,
     MessageSource,
@@ -38,6 +40,7 @@ from llm_loop.core.run_context import (
     child_wait_budget_used,
     current_model_fallback_allowed,
     current_model_label,
+    current_reasoning_effort,
     current_run_generation,
     current_session_id,
     current_tool_discovery_scope,
@@ -61,6 +64,7 @@ from llm_loop.llm.errors import (
     LLMProjectionError,
     classify_llm_error,
     is_overflow_error,
+    is_settled_output_budget_exhaustion,
 )
 from llm_loop.resources.contracts import ExecutionClass, ServicePriority
 from llm_loop.resources.provider_calls import ProviderCallCoordinator, subagent_provider_chat
@@ -141,6 +145,40 @@ _WIRE_NON_ASCII_CHARS_PER_TOKEN = 1.432
 # minority character (the merges happen where the two classes meet), so a
 # single-class wire is left exactly at its measured class ratio.
 _WIRE_CROSS_CLASS_SAVING_TOKENS = 0.198811
+# D21 (V12-D-06): the reviewer's existing strict read-only wire domain. The
+# Host verify issuer spawns its reviewer ``review_isolated=True`` with
+# ``required_tools=["read_file", "search_files"]`` (host_verify_issuer
+# ``_READ_ONLY_TOOLS``); the composition estimator applies to that domain and
+# to the tool-less reviewer wire only. Any other tool — including
+# ``search_archive``, which would enable the compaction path — keeps the
+# registry ratio.
+_REVIEWER_READ_ONLY_WIRE_TOOLS = frozenset({"read_file", "search_files"})
+
+
+def _wire_measured_texts(message: dict) -> list[str]:
+    """Every text volume ``dict_wire_chars`` charges for one wire item.
+
+    The wire budget compares ``sum(dict_wire_chars(m))`` (content + reasoning /
+    provider-replay reasoning_details + tool_calls name/arguments), so the
+    composition estimator MUST measure that same volume. A ratio derived from
+    ``content`` alone can be MORE permissive than the real wire whenever the
+    unmeasured payload is denser than the content (ASCII content with CJK
+    reasoning, or a tool-call turn whose volume lives entirely in
+    ``tool_calls``), which would under-charge tokens for exactly the
+    tool-bearing reviewer wires this estimator now prices.
+    """
+    texts = [str(message.get("content") or "")]
+    replay = message.get("_provider_replay")
+    replay_fields = replay.get("fields") if isinstance(replay, dict) else None
+    if isinstance(replay_fields, dict) and replay_fields.get("reasoning_details") is not None:
+        texts.append(json.dumps(replay_fields["reasoning_details"], ensure_ascii=False))
+    else:
+        texts.append(str(message.get("reasoning_content") or ""))
+    for tool_call in message.get("tool_calls") or []:
+        function = (tool_call or {}).get("function") or {}
+        texts.append(str(function.get("arguments") or ""))
+        texts.append(str(function.get("name") or ""))
+    return texts
 
 
 def _wire_chars_per_token(messages: list[dict], registry_ratio: float) -> float:
@@ -160,6 +198,9 @@ def _wire_chars_per_token(messages: list[dict], registry_ratio: float) -> float:
     keeps the registry's conservative rate, so a measurement can only ever
     correct an over-charge, never invent a discount. The cross-class saving
     is likewise a measured correction of the per-class sum.
+
+    The character mix is taken over the whole wire volume the budget charges
+    (see ``_wire_measured_texts``), never over ``content`` alone.
     """
     if registry_ratio <= 0:
         return registry_ratio
@@ -168,14 +209,12 @@ def _wire_chars_per_token(messages: list[dict], registry_ratio: float) -> float:
     for message in messages:
         if not isinstance(message, dict):
             continue
-        content = message.get("content")
-        if not isinstance(content, str):
-            continue
-        for ch in content:
-            if ord(ch) < 128:
-                ascii_chars += 1
-            else:
-                non_ascii_chars += 1
+        for text in _wire_measured_texts(message):
+            for ch in text:
+                if ord(ch) < 128:
+                    ascii_chars += 1
+                else:
+                    non_ascii_chars += 1
     total = ascii_chars + non_ascii_chars
     if total <= 0:
         return registry_ratio
@@ -3140,21 +3179,31 @@ class SubAgentRunner:
         return int(allowed * chars_per_token)
 
     def _is_reviewer_wire(self, sess: Session, tools: list[dict]) -> bool:
-        """True only for a reviewer-isolated, tool-less child wire.
+        """True only for a reviewer-isolated child wire inside the read-only domain.
 
-        EVO-20261023-fc5c34b9. Two independent conditions must hold:
-        the child handle was started with ``review_isolated=True`` (the
-        genuine reviewer never accepts a parent steer), and the wire carries
-        an empty tool scope. A normal subagent that happens to run without
-        tools keeps the registry ratio untouched.
+        EVO-20261023-fc5c34b9 + D21. Two independent conditions must hold: the
+        child handle was started with ``review_isolated=True`` (the genuine
+        reviewer never accepts a parent steer), and the wire's tool scope stays
+        inside the reviewer's existing strict read-only domain — empty, or only
+        ``read_file`` / ``search_files``. A normal subagent that happens to run
+        without tools keeps the registry ratio untouched, and any unparseable
+        or out-of-domain tool entry fails closed to the registry ratio: the
+        measured composition ratio is never widened beyond this domain.
         """
-        if tools:
-            return False
         handles = getattr(self, "_handles", None)
         if not isinstance(handles, dict):
             return False
         handle = handles.get(getattr(sess, "session_id", "") or "")
-        return bool(handle is not None and getattr(handle, "review_isolated", False))
+        if handle is None or not getattr(handle, "review_isolated", False):
+            return False
+        for tool in tools or []:
+            if not isinstance(tool, dict):
+                return False
+            function = tool.get("function")
+            name = function.get("name") if isinstance(function, dict) else None
+            if not isinstance(name, str) or name not in _REVIEWER_READ_ONLY_WIRE_TOOLS:
+                return False
+        return True
 
     def _bounded_child_wire(
         self,
@@ -3196,16 +3245,19 @@ class SubAgentRunner:
         if limits is None:
             return messages, ""
         context_window, provider_input_limit, chars_per_token = limits
-        # EVO-20261023-fc5c34b9: a reviewer-isolated child carries an empty
-        # tool scope and one huge frozen artifact (code/JSON diffs). The
-        # registry chars_per_token is a Chinese-mixed calibration and
+        registry_chars_per_token = chars_per_token
+        # EVO-20261023-fc5c34b9 + D21: a reviewer-isolated child carries one
+        # huge frozen artifact (code/JSON diffs) and, since the Host verify
+        # issuer, a strict read-only tool scope (read_file / search_files).
+        # The registry chars_per_token is a Chinese-mixed calibration and
         # overstates the token cost of ASCII-heavy material by ~5.8x, which
         # made the reviewer wire budget unsatisfiable for real code.
-        # For THIS child only, the ratio is derived from the actual message
-        # composition. The override is never more permissive than the
-        # registry ratio for non-ASCII content (non-ASCII keeps the registry
-        # ratio), so a CJK-heavy reviewer wire behaves exactly as before and
-        # the physical window (allowed_input_tokens) is unchanged.
+        # For THIS child only, the ratio is derived from the actual wire
+        # composition (see ``_is_reviewer_wire`` for the exact domain). Every
+        # class ratio stays floored at the registry ratio, so a measurement
+        # can only correct an over-charge; the physical window
+        # (allowed_input_tokens), the output reserve and the provider input
+        # limit are unchanged.
         #
         # The check is defensive: a compatible/legacy runner stand-in may not
         # implement the reviewer probe, and a missing probe must leave the
@@ -3241,6 +3293,11 @@ class SubAgentRunner:
                     tool_tokens = measured
             except Exception:  # noqa: BLE001 — remote tokenizer not mandatory
                 logging.getLogger(__name__).debug("child tool tokenizer unavailable", exc_info=True)
+        if tool_tokens is None and is_reviewer_wire and registry_chars_per_token > 0:
+            # The measured composition ratio prices the MESSAGE wire only. The
+            # tool schema keeps the registry's conservative rate, so the
+            # estimator can never shrink the schema reservation.
+            tool_tokens = math.ceil(tool_chars / registry_chars_per_token)
         reservation = reserve_history_after_tools(
             allowed_input_tokens=allowed_input_tokens,
             pre_tool_history_budget_chars=max(1, int(allowed_input_tokens * chars_per_token)),
@@ -3454,6 +3511,10 @@ class SubAgentRunner:
                           and active_task_budget() is None)
         archived_once: set[int] = set()
         convergence_reminder_sent = False  # EVO-20261108-b5fead21 ①: 只注入一次
+        # V12-D-03：已结算输出预算耗尽后的**有界改变 wire 自恢复**（Owner 授权默认 2 次）。
+        # 只降推理档位；不可证明变化即如实 failed（不原样重发），并给出父任务现有恢复入口。
+        budget_self_recoveries_used = 0
+        budget_recovery_effort: str | None = None
         while rounds < effective_rounds:
             if cancel_event is not None and cancel_event.is_set():
                 return SubAgentResult(
@@ -3466,6 +3527,9 @@ class SubAgentRunner:
                     tokens_out=tokens_out,
                 )
             rounds += 1
+            if budget_recovery_effort:
+                # V12-D-03：本 child run 已应用的降档在后续每轮保持（只作用于本 child run）。
+                current_reasoning_effort.set(budget_recovery_effort)
             if role_clients:
                 model_label, active_llm = role_clients[rounds - 1]
                 current_model_label.set(model_label)
@@ -3723,14 +3787,65 @@ class SubAgentRunner:
                     # received no LLMResponse. Never re-send this unchanged wire.
                     tokens_in += max(0, int(exc.prompt_tokens))
                     tokens_out += max(0, int(exc.completion_tokens))
+                    # P0（Owner 裁决 2026-12-05）：如实给出**每请求预算事实**与零工具副作用事实，
+                    # 父代理据此提高模型级预算/缩小任务，而不是原样重派同一 wire。
+                    _budget = getattr(exc, "output_budget", None)
+                    _budget_meta = (
+                        _budget.as_metadata()
+                        if _budget is not None and hasattr(_budget, "as_metadata")
+                        else {}
+                    )
+                    _budget_text = ""
+                    if _budget_meta.get("output_budget_tokens") is not None or _budget_meta.get(
+                        "output_budget_source"
+                    ):
+                        _budget_text = (
+                            f"本次请求输出预算={_budget_meta.get('output_budget_tokens')}"
+                            f"（来源 {_budget_meta.get('output_budget_source')}，"
+                            f"explicit={_budget_meta.get('output_budget_explicit')}）。"
+                        )
+                    _reasoning_chars = len(str(getattr(exc, "reasoning_content", "") or ""))
+                    # V12-D-03：已结算输出预算耗尽 → **有界改变 wire 自恢复**（只降推理档位）。
+                    # 可证明变化且未达上限才重试；否则如实 failed（绝不原样重发同一 wire）。
+                    if is_settled_output_budget_exhaustion(exc):
+                        _current_effort = None
+                        _effort_getter = getattr(active_llm, "effective_reasoning_effort", None)
+                        if callable(_effort_getter):
+                            try:
+                                _current_effort = _effort_getter()
+                            except Exception:  # noqa: BLE001 — 档位事实不可读即未知
+                                _current_effort = None
+                        _plan = _obr_mod.plan_wire_change(
+                            control=getattr(active_llm, "reasoning_control", ""),
+                            supported_efforts=getattr(active_llm, "reasoning_efforts", None),
+                            current_effort=_current_effort,
+                            effort_map=getattr(active_llm, "reasoning_effort_map", None),
+                        )
+                        if bool(_plan.get("changed")) and (
+                            budget_self_recoveries_used < _obr_mod.CHAIN_CONTINUATION_MAX
+                        ):
+                            budget_self_recoveries_used += 1
+                            budget_recovery_effort = str(_plan.get("target_effort") or "")
+                            current_reasoning_effort.set(budget_recovery_effort)
+                            continue
                     return SubAgentResult(
                         final_answer=(
                             "[状态: failure] 子代理模型未生成有效文本或工具动作；"
                             f"finish_reason={exc.finish_reason or 'unknown'}，"
                             f"已消耗输入 {exc.prompt_tokens} / 输出 {exc.completion_tokens} tokens"
                             "（其中推理消耗 "
-                            f"{exc.reasoning_tokens if exc.reasoning_tokens is not None else 'unknown'}）。"
-                            "请父代理据实际额度调整模型级输出预算或任务分工，不重复原样调用。"
+                            f"{exc.reasoning_tokens if exc.reasoning_tokens is not None else 'unknown'}"
+                            f"，已投递思考 {_reasoning_chars} 字符）。"
+                            f"{_budget_text}"
+                            "本轮零工具声明 → 未派发、未执行、无副作用需重放；"
+                            "子会话原始历史保持持久化。"
+                            f"已结算输出预算耗尽的有界自恢复已用 {budget_self_recoveries_used}/"
+                            f"{_obr_mod.CHAIN_CONTINUATION_MAX} 次；本次不可再证明 wire 变化，故不原样重发。"
+                            "父任务现有恢复入口：agent_followup（同会话保留上下文、每 child≤2 次）"
+                            "——续话时必须改变请求（降低推理强度/缩小任务分工/提高模型级输出预算），"
+                            "不得原样重派同一子任务。"
+                            "请父代理据实际额度提高该模型的模型级输出预算或缩小任务分工，"
+                            "不重复原样调用。"
                         ),
                         outcome="failed",
                         rounds=rounds,

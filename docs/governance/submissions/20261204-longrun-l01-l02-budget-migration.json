@@ -1,0 +1,77 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261204-longrun-l01-l02-budget-migration",
+  "summary": "D batch P0 L01/L02 (v1.2 design section 11.2; the V12-D-02 retention wording was superseded by the V12-D5/D6 implementation and is corrected here in V12-D13): in code, an ordinary foreground task with no explicitly configured round budget no longer hits the historical fixed 500-round hard stop (resolved round budget None, source historical_default; rounds are still counted, displayed and audited; no oversized integer is used), every explicit budget stays effective and is no longer clamped by the historical 500, and an invalid or unverifiable value keeps a finite bounded cap (invalid_fallback / unknown, fail-closed). The L01.2/L01.3 protections are implemented in code: round-level no-progress / repeated-failure / resource-pressure bounded protection, safe yield at a round boundary with durable handoff facts, and continuation that requires a verifiable claim credential, a new run generation, the same ingress channel, live budget verification, real deduction of already-used rounds and first-writer CAS. The production configuration migration is NOT executed in this lane: the two explicit 500 entries of the Mac production runtime (runtime.toml [llm] max_iterations and the .env LLM_MAX_ITERATIONS line) are unchanged, so production still resolves an explicit 500 (observed source runtime_toml); deployment migration is prepared as Option A (comment out only those two entries, keep every explicit new budget and all protections, never write 0) and is pending the final unified deployment. The single-call output budget is resolved from per-request facts (physical window, this request's input occupancy, declared explicit budgets): the non-explicit historical global default is no longer sent as a hard boundary, window exhaustion is blocked before transport (fail-closed, zero provider calls), and the resolved budget travels with each response instead of shared client state. Provider-truncated tool declarations stay undispatched with executed=false receipts, and a receipt that cannot be reliably persisted now stops the run instead of continuing.",
+  "components": [
+    {
+      "component_id": "longrun-round-budget-migration",
+      "paths": [
+        "src/llm_loop/config.py",
+        "src/llm_loop/core/loop/engine.py",
+        "src/llm_loop/core/loop/engine_services/runtime_params.py",
+        "src/llm_loop/core/runtime_params.py",
+        "src/llm_loop/factory.py",
+        "tests/unit/test_longrun_round_budget_migration.py",
+        "tests/unit/test_longrun_round_budget_retention.py",
+        "tests/unit/test_max_iterations_fix.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "Loop engine round budget (settings, runtime params, engine termination, subagent role budget)",
+      "disposition": "Code state (the V12-D-02 retention wording in this file was superseded by the implemented code and is corrected here in V12-D13; the V12-D-02 ruling and gap list remain in docs/governance/submissions/20261204-longrun-l01-l02-v12d02-receipt.md as the historical record): the single decision point core.runtime_params.resolve_settings_round_budget(settings) returns (cap | None, source). historical_default (no explicit env / runtime.toml configuration) -> None, i.e. no fixed total-round hard stop for ordinary foreground tasks, while rounds are still counted, displayed and audited and no oversized integer is used; explicit_env -> applied unchanged, and an explicit value above 500 is no longer clamped by the historical 500; invalid_fallback or unknown (an invalid explicit value, or a directly constructed Settings without a declared source) -> a finite cap stays in force (fail-closed, no silent removal). Settings.max_iterations keeps the field value 500 and max_iterations_source is an auditable fact, so role / evaluation / UI field reads do not regress; HARD_CAP_MAX_ITERATIONS=500 is narrowed to the AI dynamic-parameter whitelist cap plus the subagent / role default (src/llm_loop/subagent/runner.py: MAX_ITERATIONS = HARD_CAP_MAX_ITERATIONS; factory passes settings.max_iterations), and explicit role and DAG node budgets are unchanged; the engine reads _runtime_max_iterations() -> int | None and guards both the round warning and the max_iterations hard stop with is not None. L01.2/L01.3 are implemented in code: round-level no-progress / repeated-failure / resource-pressure bounded protection, safe yield at a round boundary with durable handoff facts, and continuation that requires a verifiable claim credential, a new run generation, the same ingress channel, live budget verification, real deduction of already-used rounds (effective = original cap - rounds_completed) and first-writer CAS, idempotent once per generation; subtask settlement is still required before a yield because no formal subtask handover mechanism exists. The L01.2/L01.3 files (round_progress_guard, run_yield_handoff, yield_continuation_claim, overload_exhausted_fact, runstate and their tests) are registered in lane-e5a581c8 and described in receipts D5/D6/D7/D8; the paths list above is the round-budget decision surface. Production configuration was NOT modified in this lane: the two explicit 500 entries of the Mac production runtime (runtime.toml [llm] max_iterations and the .env LLM_MAX_ITERATIONS line) are unchanged, so production still resolves an explicit 500 (observed source runtime_toml for web / feishu / wecom / learning); the deployment migration is prepared as Option A (comment out only those two entries, keep every explicit new budget and all protections, never write 0) and is pending the final unified deployment, not executed here.",
+      "evidence": [
+        "RED (V12-D6, before implementation): the restored committed migration test reported 2 failed / 15 passed; after the contract tightening and before the D5 attach specification was synchronized, 13 failed / 78 passed / 2 skipped.",
+        "GREEN (V12-D6): tests/unit/test_longrun_round_budget_migration.py 19 passed (including a deterministic engine-level run of 520 tool rounds with rounds > 500, no max_iterations terminal state and no false stop from the bounded protections), tests/unit/test_longrun_yield_continuation_gates.py 15 passed, tests/unit/test_longrun_round_progress_yield.py 33 passed, tests/unit/test_longrun_yield_engine_wiring.py 8 passed; targeted set (14 files) 182 passed, 2 skipped (the 2 skips are real B probes and are not counted as passes); ruff check on the 12 changed / added files passed.",
+        "Current worktree re-measured read-only (V12-D13, hermetic introspection, no test run): unset -> (None, historical_default) with Settings.max_iterations = 500; explicit 500 -> (500, explicit_env); explicit 2000 -> (2000, explicit_env); invalid 0 and non-integer -> (500, invalid_fallback) with a stderr warning; directly constructed Settings -> (500, unknown); HARD_CAP_MAX_ITERATIONS = 500; engine warning and hard stop both guarded by _budget is not None.",
+        "Effective configuration sources observed read-only (V12-D12): .env LLM_MAX_ITERATIONS=500 with the 2026-08-18 operator decision comment (explicit user setting, unchanged); runtime.toml [llm] max_iterations = 500 under a header stating the file is projected mechanically from canonical legacy effective state (generated, not operator-authored); the deployed release's own resolver reports value=500 source=runtime_toml for web / feishu / wecom / learning. No production configuration was modified and no service was restarted.",
+        "The V12-D13 correction of this file is documentation only: no code, test or configuration changed, and no regression was re-run for it."
+      ],
+      "verification_level": "Deterministic unit and engine-level regressions with zero real model calls; no full R9, independent review, merge, push, deployment or production configuration change performed in this lane. The V12-D13 correction of this file was verified by a JSON parse and by the repository commit security scan over the candidate increment.",
+      "model_evidence_veto_recovery_exit": "Explicit budgets (env, runtime.toml, CLI, adjust_strategy, role and DAG node budgets) remain authoritative and are no longer clamped by the historical 500; with no explicit budget there is no fixed total-round hard stop, while the bounded protections (no-progress / repeated failure / resource pressure), the context-pressure breaker, cancel, llm_error and nonconvergence exits stay in force; an invalid or unverifiable budget keeps a finite cap (fail-closed); continuation never consumes an old handoff without a verifiable claim credential and never refreshes an exhausted original budget.",
+      "rollback_route": "Revert this isolated change; no persisted schema, ledger or authority changes. The pending Option A configuration migration is separately reversible: restore the two backed-up configuration files, re-run the read-only resolver check, then restart through the managed entry."
+    },
+    {
+      "component_id": "longrun-output-budget-per-request",
+      "paths": [
+        "src/llm_loop/llm/output_budget.py",
+        "src/llm_loop/llm/client.py",
+        "src/llm_loop/core/loop/engine.py",
+        "src/llm_loop/core/loop/engine_services/fallback.py",
+        "src/llm_loop/core/loop/engine_services/recovery_controller.py",
+        "tests/unit/test_longrun_output_budget_resolution.py",
+        "tests/unit/test_longrun_output_budget_per_request.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "LLM client request assembly, per-request output budget and model client pool provenance",
+      "disposition": "resolve_output_budget now consumes per-request facts: explicit value with its source label, physical context window, this request's input occupancy (caller value or an estimate from the actual outgoing payload using the routed chars-per-token), and an optional cost cap (no output-token cost cap source exists in the repository, so none is invented). A non-explicit historical global default is not a budget source: the optional-field protocol omits max_tokens (model_default) and required-field protocols send the labeled conservative value; the ignored historical value is recorded as a fact. Window exhaustion (remaining <= 0) returns blocked_reason=context_window_exhausted and the client raises LLMProjectionError before transport, so zero provider requests are sent. Missing window facts are recorded as window_unverified instead of being guessed. The resolved budget is attached to the per-request LLMResponse; the shared client attribute last_output_budget is removed. Engine primary stream/chat paths, the fallback candidate path and the err1210 retry path pass the same per-request facts (routed context limit and chars-per-token).",
+      "evidence": [
+        "RED: tests/unit/test_longrun_output_budget_per_request.py failed at import (new per-request API absent) and the previous candidate tests codified the defects (global_default value still sent, context_exhausted returning value=1, shared last_output_budget).",
+        "GREEN: tests/unit/test_longrun_output_budget_resolution.py + tests/unit/test_longrun_output_budget_per_request.py = 32 passed, including window-exhaustion fail-closed with zero httpx stream calls, per-request budget on each response, engine wiring of budget_request, and historical-default non-application.",
+        "Targeted regression over the affected surface (client, model pool/roles, providers, budget, fallback, err1210, recovery, truncation, projection, schema capacity, engine, config, runtime params, factory, tool exec, journal; 134 files): 1703 passed, 4 skipped, 3 failed. The same 3 failures reproduce on the untouched candidate HEAD 67311caf7 with the same file set (1699 passed, 3 failed) and all 3 pass in isolation, so they are pre-existing order-dependent failures, not introduced here."
+      ],
+      "verification_level": "Deterministic unit and mocked-payload regressions; no real provider request was made. Verified model output capability and bounded probing are not implemented (no verified-capability source exists); cost caps are not applied because no source exists.",
+      "model_evidence_veto_recovery_exit": "Explicit model/provider/global budgets remain authoritative and are only reduced by the remaining physical window or an explicit cost cap; short router / learning / review role clients keep their own contracts; a blocked window stops the request instead of sending an out-of-bounds request.",
+      "rollback_route": "Revert this isolated change; request assembly returns to the previous explicit-value behaviour."
+    },
+    {
+      "component_id": "longrun-truncated-tool-gate",
+      "paths": [
+        "src/llm_loop/core/loop/engine_services/tool_cycle.py",
+        "src/llm_loop/core/loop/engine.py",
+        "tests/unit/test_longrun_truncated_tool_gate.py",
+        "tests/unit/test_longrun_truncation_persistence.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "Tool cycle dispatch, protocol repair receipts and truncation durability",
+      "disposition": "Provider length/max_tokens responses with tool declarations stay undispatched with one executed=false BLOCKED receipt per declaration (unchanged from the candidate). New: when the WAL is active and a receipt event cannot be appended, or the session save fails, the run records truncation_receipt_not_durable and stops fail-closed (no claim of success, no further provider dispatch) instead of continuing with a non-durable receipt. Repeated truncation keeps every declaration blocked with no duplicate side effects and declaration/receipt pairing intact. Full-source read-back of a truncated final answer is verified against the stored partial SHA.",
+      "evidence": [
+        "RED: tests/unit/test_longrun_truncation_persistence.py::test_non_durable_receipt_stops_run_without_further_dispatch failed with llm.calls == 2 (the run continued to a second provider request after a non-durable receipt).",
+        "GREEN: tests/unit/test_longrun_truncation_persistence.py + tests/unit/test_longrun_truncated_tool_gate.py + the L01/L02 files = 54 passed, covering repeated truncation (3 blocked declarations, zero executions, pairing), non-durable receipt fail-closed, and exact artifact read-back with recomputed SHA-256.",
+        "Automatic continuation across runs for truncated work is NOT implemented here; it belongs to the shared recovery contract and is listed as an interface need in the receipt."
+      ],
+      "verification_level": "Deterministic engine regressions with a scripted fake LLM and a real EpisodeStore; no real provider, no external side effects.",
+      "model_evidence_veto_recovery_exit": "A truncated declaration is never executed and never replayed automatically; only a later complete declaration can execute; unknown side effects and user cancel/revoke propagation are unchanged; a receipt that cannot be persisted stops the run.",
+      "rollback_route": "Revert this isolated change; truncated declarations and receipt durability return to the previous behaviour."
+    }
+  ],
+  "declarations": []
+}

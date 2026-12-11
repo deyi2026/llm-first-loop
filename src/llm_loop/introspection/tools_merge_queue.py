@@ -170,15 +170,30 @@ TOOL_LANE_QUEUE_CONFIRM_DEF: dict[str, Any] = {
     "name": "lane_queue_confirm",
     "description": (
         "人工处置队列项。action=confirm: ready_for_confirm → merging（抢全局串行槽）;"
-        "action=done: 登记已合并（merging → merged, 释放槽）; action=abort: 中止并释放槽。"
+        "action=done: 登记已合并（merging → merged, 释放槽）; action=abort: 中止并释放槽;"
+        "action=refresh_baseline: ready_for_confirm → queued（同 queue_id，main 前进后的"
+        "受管恢复入口；新 base 只取权威 main 探针，新 head/paths/verify_ref/lane_version "
+        "只取已登记 Lane 快照，必须给 expected_lane_version；旧预检与旧凭证仅作历史引用，"
+        "退回 queued 后须 lane_queue_submit 重新机检才可再 confirm）。"
         "硬约束: 必须给 expected_version 防覆盖他人更新; 本工具不执行 git 操作。"
     ),
     "parameters": {
         "type": "object",
         "properties": {
             "lane_id": {"type": "string"},
-            "action": {"type": "string", "enum": ["confirm", "done", "abort"]},
+            "action": {
+                "type": "string",
+                "enum": ["confirm", "done", "abort", "refresh_baseline"],
+            },
             "expected_version": {"type": "integer"},
+            "expected_lane_version": {
+                "type": "integer",
+                "description": "action=refresh_baseline 时必填（CAS 校验已登记 Lane 版本）",
+            },
+            "expected_owner": {
+                "type": "string",
+                "description": "action=refresh_baseline 可选：期望的 Lane owner_session_id",
+            },
             "merge_commit": {"type": "string", "description": "action=done 时登记"},
             "reason": {"type": "string", "description": "action=abort 时必填"},
             "slot_owner": {"type": "string"},
@@ -247,6 +262,150 @@ def _contract_same_key_hint_note(lanes: Any, lane: dict, lane_id: str) -> tuple[
     return hint, note
 
 
+def _duplicate_submit_receipt(
+    store: MergeQueueStore,
+    lane: dict,
+    lane_id: str,
+    existing: dict,
+    same_key_hint: list,
+    same_key_note: str,
+    tool: str,
+) -> ToolResult:
+    """已存在非终态队列项时的三态回执 + 待跑机检推进（R3.2 / §3.3）。
+
+    - ready_for_confirm：基线仍有效 → already_queued（幂等、明确未重跑预检）；
+      基线已过期/预检基线不再匹配 → action_required（指向 refresh_baseline）；
+      main 探针未知 → unknown（明确未知与重试入口，不误判为过期）。
+    - queued/preflight：基线当前且身份与已登记 Lane 快照一致 → 对同 queue_id
+      重新执行四条机检（不新增队列项）；否则给明确恢复入口，不静默无操作。
+    - merging：正在合并，幂等回执，不动账本。
+    """
+    status = str(existing.get("status") or "")
+    probe = store.probe_main_head_detail()
+    main_head = str(probe.get("head") or "")
+    base = str(existing.get("base_main_sha") or "").strip()
+    lf = existing.get("last_preflight") or {}
+
+    def _with_hints(payload: dict[str, Any]) -> dict[str, Any]:
+        if same_key_hint:
+            payload["contract_same_key_hint"] = same_key_hint
+            payload["contract_same_key_note"] = same_key_note
+        return payload
+
+    if not main_head:
+        payload = _with_hints({
+            "entry": existing,
+            "duplicate_state": "unknown",
+            "reason_code": "main_head_unknown",
+            "probe": probe,
+            "next_action": "修复仓库路径/Git 后重试 lane_queue_status / lane_queue_submit",
+            "note": "已在队列中；main 探针不可用，无法判定基线是否仍有效（未重复登记、未重跑预检）。",
+        })
+        return _fail(
+            json.dumps(payload, ensure_ascii=False, default=str), tool, "main_head_unknown"
+        )
+
+    baseline_current = bool(base) and base == main_head and not bool(existing.get("stale"))
+
+    if status == "ready_for_confirm":
+        preflight_ok = (
+            lf.get("verdict") == "pass" and str(lf.get("main_head") or "") == main_head
+        )
+        if baseline_current and preflight_ok:
+            payload = _with_hints({
+                "entry": existing,
+                "duplicate_state": "already_queued",
+                "note": "已在队列中, 未重复登记; 未重跑预检（幂等）。",
+            })
+            return _ok(payload, tool, f"[已在队列] lane={lane_id} status={status}（未重跑预检）")
+        payload = _with_hints({
+            "entry": existing,
+            "duplicate_state": "action_required",
+            "reason_code": "preflight_baseline_changed",
+            "next_action": (
+                "lane_queue_confirm action=refresh_baseline（先把 Lane 对齐到当前 main "
+                "并取得匹配凭证）→ lane_queue_submit 重新机检"
+            ),
+            "note": "基线已过期或预检基线不再匹配当前 main；未重复登记、未重跑预检。",
+        })
+        return _fail(
+            json.dumps(payload, ensure_ascii=False, default=str),
+            tool,
+            "preflight_baseline_changed",
+        )
+
+    if status in ("queued", "preflight"):
+        lane_head = str(lane.get("head_sha") or "").strip()
+        lane_base = str(lane.get("base_main_sha") or "").strip()
+        identity_ok = (
+            bool(lane_head)
+            and lane_head == str(existing.get("head_sha") or "").strip()
+            and lane_base == base
+            and _normalize_paths(lane.get("paths") or [])
+            == _normalize_paths(existing.get("paths") or [])
+        )
+        if baseline_current and identity_ok:
+            try:
+                version = int(existing.get("version") or 1)
+                if status == "queued":
+                    staged = store.request_preflight(lane_id, expected_version=version)
+                    if not staged.get("ok"):
+                        payload = _with_hints({
+                            "entry": staged.get("entry"),
+                            "holder": staged.get("holder"),
+                            "duplicate_state": "advanced_existing",
+                            "note": "已在队列中; 机检未开始。",
+                        })
+                        return _ok(
+                            payload, tool, f"[已排队, 机检未开始] {staged.get('reason_code')}"
+                        )
+                    version = int(staged["entry"]["version"])
+                result = store.run_preflight(lane_id, expected_version=version)
+            except MergeQueueVersionConflictError as exc:
+                return _fail(
+                    f"版本冲突（队列项已被并发修改）: {exc}；请先 lane_queue_status 重新读取",
+                    tool,
+                    "version_conflict",
+                )
+            except MergeQueueConstraintError as exc:
+                return _fail(str(exc), tool, "constraint_violation")
+            except OSError as exc:
+                return _fail(f"队列账本写入失败: {exc}", tool, "io_error")
+            codes = list(result.get("reason_codes") or [])
+            final_payload = _with_hints({
+                "enqueued": existing,
+                "preflight": result,
+                "duplicate_state": "advanced_existing",
+                "note": "已在队列中; 已对同 queue_id 重新执行四条机检（未新增队列项）。",
+            })
+            return _ok(
+                final_payload,
+                tool,
+                f"[机检 {result.get('verdict')}] lane={lane_id} status={result.get('status')}"
+                f" reason={','.join(codes) or 'none'}",
+            )
+        reason = "preflight_baseline_changed" if not baseline_current else "queue_identity_drift"
+        payload = _with_hints({
+            "entry": existing,
+            "duplicate_state": "action_required",
+            "reason_code": reason,
+            "next_action": (
+                "lane_queue_confirm action=abort（reason 必填）→ 重新 lane_queue_submit"
+                if reason == "queue_identity_drift"
+                else "先经受管 Lane 流程对齐 base/head 并取得匹配凭证，再重试"
+            ),
+            "note": "已在队列中；基线或身份与已登记 Lane 快照不一致，未重复登记、未重跑预检。",
+        })
+        return _fail(json.dumps(payload, ensure_ascii=False, default=str), tool, reason)
+
+    payload = _with_hints({
+        "entry": existing,
+        "duplicate_state": "already_queued",
+        "note": "已在队列中（正在合并）, 未重复登记; 未重跑预检。",
+    })
+    return _ok(payload, tool, f"[已在队列] lane={lane_id} status={status}（未重跑预检）")
+
+
 def run_lane_queue_submit(ctx: Any, host: Any, args: dict) -> ToolResult:
     tool = "lane_queue_submit"
     lane_id = str(args.get("lane_id") or "").strip()
@@ -312,14 +471,10 @@ def run_lane_queue_submit(ctx: Any, host: Any, args: dict) -> ToolResult:
         except Exception:  # noqa: BLE001
             existing = None
         if existing is not None:
-            dup_payload: dict[str, Any] = {"entry": existing, "note": "已在队列中, 未重复登记"}
-            if same_key_hint:
-                dup_payload["contract_same_key_hint"] = same_key_hint
-                dup_payload["contract_same_key_note"] = same_key_note
-            return _ok(
-                dup_payload,
-                tool,
-                f"[已在队列] lane={lane_id} status={existing.get('status')}",
+            # 已存在非终态队列项：必须给三态明确回执（already_queued / action_required /
+            # unknown），不得把「静默无操作」渲染成成功形状（R3.2）。
+            return _duplicate_submit_receipt(
+                store, lane, lane_id, existing, same_key_hint, same_key_note, tool
             )
         return _fail(str(exc), tool, "constraint_violation")
     except OSError as exc:
@@ -376,9 +531,16 @@ def run_lane_queue_status(ctx: Any, host: Any, args: dict) -> ToolResult:
     try:
         entries = store.list(include_terminal=bool(args.get("include_terminal")))
         holder = store.slot_holder()
-        main_head = str(args.get("main_head") or "").strip() or store.probe_main_head()
+        explicit_main = str(args.get("main_head") or "").strip()
+        probe: dict = {}
+        if explicit_main:
+            main_head = explicit_main
+        else:
+            probe = store.probe_main_head_detail()
+            main_head = str(probe.get("head") or "")
     except Exception as exc:  # noqa: BLE001
         return _fail(f"读取队列失败: {exc}", tool, "store_corruption")
+    main_head_unknown = not main_head
     rows = []
     for entry in entries:
         status = str(entry.get("status") or "")
@@ -392,8 +554,10 @@ def run_lane_queue_status(ctx: Any, host: Any, args: dict) -> ToolResult:
                 "base_main_sha": base,
                 "verify_ref": entry.get("verify_ref"),
                 "version": entry.get("version"),
-                "stale": bool(main_head)
-                and bool(base)
+                # 读侧不得 fail-open：探针未知时 stale 报 null（未知），不得报 false。
+                "stale": None
+                if main_head_unknown
+                else bool(base)
                 and base != main_head
                 and status in ("queued", "ready_for_confirm"),
             }
@@ -407,11 +571,22 @@ def run_lane_queue_status(ctx: Any, host: Any, args: dict) -> ToolResult:
         if stale_count
         else ""
     )
+    unknown_hint = (
+        " ⚠ main 探针未知: stale=null（不得当作 false）；检查仓库路径/Git 后重试。"
+        if main_head_unknown
+        else ""
+    )
     return _ok(
-        {"main_head": main_head, "slot_holder": holder, "entries": rows},
+        {
+            "main_head": main_head,
+            "main_head_unknown": main_head_unknown,
+            "main_head_probe": probe,
+            "slot_holder": holder,
+            "entries": rows,
+        },
         tool,
         f"[队列 {len(rows)} 项] main={main_head[:12] or '-'} "
-        f"slot={holder_lane or '空闲'}" + route_hint,
+        f"slot={holder_lane or '空闲'}" + route_hint + unknown_hint,
     )
 
 
@@ -493,9 +668,9 @@ def run_lane_queue_confirm(ctx: Any, host: Any, args: dict) -> ToolResult:
     tool = "lane_queue_confirm"
     lane_id = str(args.get("lane_id") or "").strip()
     action = str(args.get("action") or "").strip()
-    if not lane_id or action not in ("confirm", "done", "abort"):
+    if not lane_id or action not in ("confirm", "done", "abort", "refresh_baseline"):
         return _fail(
-            "lane_id 必填且 action ∈ confirm|done|abort", tool, "missing_param"
+            "lane_id 必填且 action ∈ confirm|done|abort|refresh_baseline", tool, "missing_param"
         )
     task = current_task_execution.get()
     try:
@@ -516,6 +691,52 @@ def run_lane_queue_confirm(ctx: Any, host: Any, args: dict) -> ToolResult:
     except (TypeError, ValueError):
         return _fail("expected_version 必填（防覆盖他人更新）", tool, "missing_param")
     try:
+        if action == "refresh_baseline":
+            # R3.1：ready_for_confirm → queued（同 queue_id）。新 base 只取权威 main 探针，
+            # 新 head/paths/verify_ref/lane_version 只取已登记 Lane 快照；调用方不得填身份。
+            raw_lane_version = args.get("expected_lane_version")
+            if raw_lane_version is None:
+                return _fail(
+                    "expected_lane_version 必填（refresh_baseline 需 CAS 校验已登记 Lane 版本）",
+                    tool,
+                    "missing_param",
+                )
+            try:
+                lane_version = int(raw_lane_version)
+            except (TypeError, ValueError):
+                return _fail("expected_lane_version 必须是整数", tool, "missing_param")
+            try:
+                lanes = (
+                    task.lanes
+                    if isinstance(task, ReviewContinuationExecution)
+                    else _lanes(host)
+                )
+            except LaneStoreConfigError as exc:
+                return _fail(f"lane store 配置非法: {exc}", tool, "invalid_config")
+            if lanes is None:
+                return _fail("audit_dir 未装配或账本不可用", tool, "store_unavailable")
+            try:
+                lane = lanes.get(lane_id)
+            except Exception as exc:  # noqa: BLE001 — 账本损坏按不可用处理
+                return _fail(f"读取 lane 失败: {exc}", tool, "store_corruption")
+            if lane is None:
+                return _fail(
+                    f"lane 不存在: {lane_id}（未登记不得刷新队列基线）", tool, "lane_not_found"
+                )
+            res = store.refresh_baseline(
+                lane_id,
+                expected_version=version,
+                lane_record=lane,
+                expected_lane_version=lane_version,
+                expected_owner=str(args.get("expected_owner") or ""),
+            )
+            if not res.get("ok"):
+                return _fail(
+                    json.dumps(res, ensure_ascii=False, default=str),
+                    tool,
+                    str(res.get("reason_code") or "refresh_baseline_refused"),
+                )
+            return _ok(res, tool, f"[已刷新基线] lane={lane_id} → {res.get('reason_code')}")
         if action == "confirm":
             res = store.request_merge(
                 lane_id,

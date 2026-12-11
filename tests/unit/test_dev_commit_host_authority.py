@@ -714,3 +714,105 @@ def test_r9_resume_rejects_corrupt_changed_blob(live_repo):
     finally:
         path.write_bytes(original)
         path.chmod(mode)
+
+
+# --- R5.1（2026-12-04 设计 v1.2 §3.5）：受保护路径 symlink 信任根 --------------
+def _r51_repo(tmp_path: Path) -> Path:
+    root = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(root)], check=True)
+    subprocess.run(["git", "-C", str(root), "config", "user.email", "t@t"], check=True)
+    subprocess.run(["git", "-C", str(root), "config", "user.name", "t"], check=True)
+    (root / "scripts").mkdir()
+    (root / "scripts" / "ci_gate.sh").write_text("echo gate")
+    (root / "a.txt").write_text("x")
+    return root
+
+
+def _r51_commit(root: Path, message: str) -> str:
+    subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(root), "commit", "-qm", message], check=True)
+    return subprocess.check_output(
+        ["git", "-C", str(root), "rev-parse", "HEAD"], text=True
+    ).strip()
+
+
+def _r51_tree(root: Path, commit: str) -> str:
+    return subprocess.check_output(
+        ["git", "-C", str(root), "rev-parse", commit + "^{tree}"], text=True
+    ).strip()
+
+
+def _r51_check(root: Path, *, base: str, candidate: str, recovery_paths):
+    host._verified_protected_tree_unchanged(
+        base=base, candidate=candidate,
+        git_cmd=["/usr/bin/git", "-C", str(root)],
+        env={"PATH": "/usr/bin:/bin", "HOME": "/var/empty"},
+        recovery_paths=recovery_paths,
+    )
+
+
+def test_r51_protected_path_new_symlink_is_denied(tmp_path):
+    """候选在受保护路径引入 120000 条目 → 独立错误码拒绝（应拦输入）。"""
+    root = _r51_repo(tmp_path)
+    base = _r51_commit(root, "base")
+    gate = root / "scripts" / "ci_gate.sh"
+    gate.unlink()
+    gate.symlink_to("/bin/sh")
+    candidate = _r51_tree(root, _r51_commit(root, "candidate-symlink"))
+    with pytest.raises(host.HostHoldError, match="host_git_protected_symlink_denied"):
+        _r51_check(root, base=base, candidate=candidate,
+                   recovery_paths=["scripts/ci_gate.sh"])
+
+
+def test_r51_regular_change_and_baseline_symlink_are_not_rejected(tmp_path):
+    """双向：常规 100644 变更放行；基线既有 symlink（未变）不被误拒。"""
+    root = _r51_repo(tmp_path)
+    base = _r51_commit(root, "base")
+    gate = root / "scripts" / "ci_gate.sh"
+    gate.write_text("echo gate2")
+    regular = _r51_tree(root, _r51_commit(root, "candidate-regular"))
+    _r51_check(root, base=base, candidate=regular, recovery_paths=["scripts/ci_gate.sh"])
+
+    gate.unlink()
+    gate.symlink_to("/bin/sh")
+    baseline = _r51_commit(root, "baseline-symlink")
+    baseline_tree = _r51_tree(root, baseline)
+    _r51_check(root, base=baseline, candidate=baseline_tree, recovery_paths=[])
+    _r51_check(root, base=baseline, candidate=baseline_tree, recovery_paths=None)
+
+
+def test_r51_mixed_subtree_change_keeps_unchanged_baseline_symlink(tmp_path):
+    """V12-C58 P1 回归：子树内改另一文件 + 保留基线既有 symlink → 不误拒。
+
+    修复前：verify_subtree 的 allow_symlink 只在整棵子树 OID 相同时豁免，
+    子树内其他文件（helper.sh）变更会连带把基线既有 symlink（ci_gate.sh 未变）
+    误拒为 host_git_protected_symlink_denied——与 R5.1 注释承诺的语义矛盾。
+    修复后：豁免细化到逐条目 blob OID 对照，历史 symlink 不被误拒。
+    """
+    root = _r51_repo(tmp_path)
+    _r51_commit(root, "base")
+    gate = root / "scripts" / "ci_gate.sh"
+    gate.unlink()
+    gate.symlink_to("/bin/sh")
+    baseline = _r51_commit(root, "baseline-symlink")
+    helper = root / "scripts" / "helper.sh"
+    helper.write_text("#!/bin/sh\ntrue\n")
+    mixed = _r51_tree(root, _r51_commit(root, "candidate-mixed"))
+    _r51_check(root, base=baseline, candidate=mixed,
+               recovery_paths=["scripts/helper.sh"])
+
+
+def test_r51_changed_baseline_symlink_is_still_denied(tmp_path):
+    """V12-C58 P1 回归：基线既有 symlink 被变更（指向另一目标）→ 仍拒绝。"""
+    root = _r51_repo(tmp_path)
+    _r51_commit(root, "base")
+    gate = root / "scripts" / "ci_gate.sh"
+    gate.unlink()
+    gate.symlink_to("/bin/sh")
+    baseline = _r51_commit(root, "baseline-symlink")
+    gate.unlink()
+    gate.symlink_to("/bin/ls")
+    changed_link = _r51_tree(root, _r51_commit(root, "candidate-changed-link"))
+    with pytest.raises(host.HostHoldError, match="host_git_protected_symlink_denied"):
+        _r51_check(root, base=baseline, candidate=changed_link,
+                   recovery_paths=["scripts/ci_gate.sh"])

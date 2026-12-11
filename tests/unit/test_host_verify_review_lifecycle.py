@@ -1,0 +1,403 @@
+"""R6 独审记录生命周期：TTL 与重启都不得消除独立审查义务。
+
+每个用例都走真实 HostVerifyAuthority 入口（start_review / start_local_validation /
+plan_local_validation / merge_review_start 工具回执），不锁死内部实现形状。
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from llm_loop.core.message import ToolResultStatus
+from llm_loop.core.run_context import current_session_id
+from llm_loop.introspection.host_verify_issuer import (
+    HostVerifyAuthority,
+    HostVerifyError,
+    MergeReviewStartTool,
+)
+from llm_loop.introspection.lane import LaneStore
+from llm_loop.tools.escalation import EscalationStore
+
+PARENT = "owner-session"
+REVIEWER = "glm/glm-5.3-flash"
+CHILD = "subagent-test-review"
+
+
+def git(repo: Path, *args: str) -> str:
+    return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+
+def review_answer(lane_id: str, base: str, head: str, *, verdict: str = "PASS") -> str:
+    payload = {
+        "gate": "merge", "verdict": verdict, "p0": 0, "p1": 0,
+        "lane_id": lane_id, "base_sha": base, "head_sha": head,
+    }
+    if verdict != "PASS":
+        payload["p0"] = 1
+        payload["findings"] = [{
+            "severity": "P0", "path": "README.md", "line": 1,
+            "summary": "blocking defect",
+            "evidence": "README.md:1 breaks the reviewed contract",
+        }]
+    return json.dumps(payload)
+
+
+class FakeRunner:
+    """Process-local runner double: terminal facts exist only while this object does."""
+
+    def __init__(self, *, terminal: dict | None = None, running: bool = False) -> None:
+        self.terminal = terminal
+        self.running = running
+        self.start_calls = 0
+        self.started: dict = {}
+
+    def start(self, **kwargs):
+        self.start_calls += 1
+        self.started = kwargs
+        return {"accepted": True, "child_id": CHILD, "model": REVIEWER}
+
+    def review_terminal_current(self, child_id, parent):
+        if child_id != CHILD or parent != PARENT:
+            return None
+        return self.terminal
+
+    def result_current(self, child_id, wait_seconds=0.0):
+        if child_id != CHILD:
+            return False, "child handle 不存在", {}
+        if self.running:
+            return True, "ok", {
+                "child_id": child_id, "parent_id": PARENT, "state": "running",
+                "local_active": True, "cancel_requested": False, "result": None,
+            }
+        if self.terminal is not None:
+            return True, "ok", {
+                "child_id": child_id, "parent_id": PARENT, "state": "completed",
+                "local_active": True, "cancel_requested": False, "result": None,
+            }
+        # A restarted process holds no handle and no trusted terminal.
+        return True, "ok", {
+            "child_id": child_id, "parent_id": PARENT, "state": "orphaned",
+            "local_active": False, "cancel_requested": False, "result": None,
+        }
+
+
+@pytest.fixture
+def candidate(tmp_path):
+    """A genuine low-risk documentation candidate that is local-validation eligible."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-b", "main")
+    git(repo, "config", "user.email", "test@example.org")
+    git(repo, "config", "user.name", "Test")
+    (repo / "a.txt").write_text("one\n", encoding="utf-8")
+    git(repo, "add", "a.txt")
+    git(repo, "commit", "-m", "base")
+    (repo / "README.md").write_text("Original documentation.\n", encoding="utf-8")
+    git(repo, "add", "README.md")
+    git(repo, "commit", "-m", "documentation base")
+    base = git(repo, "rev-parse", "HEAD")
+    worktree = tmp_path / "lane"
+    git(repo, "worktree", "add", "-b", "fix/host-verify-lifecycle", str(worktree), base)
+    (worktree / "README.md").write_text("Updated documentation.\n", encoding="utf-8")
+    git(worktree, "add", "README.md")
+    git(worktree, "commit", "-m", "documentation correction")
+    head = git(worktree, "rev-parse", "HEAD")
+    audit = tmp_path / "data" / "audit"
+    store = LaneStore(audit)
+    lane = store.create(
+        branch="fix/host-verify-lifecycle", worktree=str(worktree),
+        base_main_sha=base, goal_id="goal-test", paths=["README.md"],
+    )
+    store.update(lane.lane_id, expected_version=1, status="verifying", head_sha=head)
+    escalation = EscalationStore(audit / "escalation_requests.json")
+    tok = current_session_id.set(PARENT)
+    try:
+        yield {
+            "repo": repo, "worktree": worktree, "audit": audit, "lane_id": lane.lane_id,
+            "base": base, "head": head, "escalation": escalation,
+        }
+    finally:
+        current_session_id.reset(tok)
+
+
+def build_authority(candidate, runner):
+    return HostVerifyAuthority(
+        audit_dir=candidate["audit"], repo_root=candidate["repo"], runner=runner,
+        escalation_store=candidate["escalation"], reviewer_models_raw=REVIEWER,
+    )
+
+
+def answer_for(candidate, verdict: str = "PASS") -> str:
+    return review_answer(
+        candidate["lane_id"], candidate["base"], candidate["head"], verdict=verdict,
+    )
+
+
+def terminal_for(candidate, verdict: str = "PASS") -> dict:
+    return {"review_isolated": True, "final_answer": answer_for(candidate, verdict)}
+
+
+def expire(authority, child_id: str, seconds: int = 7200) -> None:
+    frozen = authority._reviews[child_id]
+    authority._reviews[child_id] = dataclasses.replace(frozen, created=frozen.created - seconds)
+
+
+def test_low_risk_candidate_without_obligation_still_validates(candidate):
+    """双向：原本合格的本地验证不受新判据影响。"""
+    runner = FakeRunner()
+    authority = build_authority(candidate, runner)
+    out = authority.start_local_validation(candidate["lane_id"])
+    assert out["local_validation_only"] is True
+    assert runner.start_calls == 0
+
+
+def test_restart_does_not_clear_independent_review_obligation(candidate):
+    """R6.2：进程重启清空进程内记录后，不得获得原本不具备的 local_validation 资格。"""
+    first = build_authority(candidate, FakeRunner())
+    started = first.start_review(candidate["lane_id"])
+    assert started["child_id"] == CHILD
+    restarted = build_authority(candidate, FakeRunner())
+    with pytest.raises(HostVerifyError, match="independent_review_obligation_unknown_after_restart"):
+        restarted.start_local_validation(candidate["lane_id"])
+
+
+def test_revise_verdict_never_downgrades_to_local_validation(candidate):
+    authority = build_authority(candidate, FakeRunner(terminal=terminal_for(candidate, "REVISE")))
+    authority.start_review(candidate["lane_id"])
+    with pytest.raises(HostVerifyError, match="independent_review_verdict_requires_rereview"):
+        authority.start_local_validation(candidate["lane_id"])
+
+
+def test_expired_revise_still_blocks_local_validation_and_survives_restart(candidate):
+    authority = build_authority(candidate, FakeRunner(terminal=terminal_for(candidate, "REVISE")))
+    out = authority.start_review(candidate["lane_id"])
+    expire(authority, out["child_id"])
+    with pytest.raises(HostVerifyError, match="independent_review_verdict_requires_rereview"):
+        authority.start_local_validation(candidate["lane_id"])
+    restarted = build_authority(candidate, FakeRunner())
+    with pytest.raises(HostVerifyError, match="independent_review_verdict_requires_rereview"):
+        restarted.start_local_validation(candidate["lane_id"])
+
+
+def test_expired_settled_pass_stays_trusted_reuse_and_never_local_validation(candidate):
+    """R6.4：已结清 PASS 的**证据**时钟不设上限（执行窗口与审批时钟独立）——
+    超时后仍按可信复用处理，绝不降级为 local_validation，也不得另起 Reviewer。
+
+    旧断言 ``independent_review_expired_rereview_required`` 与真实安全边界不符：
+    过期只作用于**未完成单元**（见下一用例）；已结清 PASS 的有效性由精确冻结身份
+    （lane/base/head/worktree/diff_sha256）绑定决定，不由时间决定。
+    """
+    runner = FakeRunner(terminal=terminal_for(candidate))
+    authority = build_authority(candidate, runner)
+    out = authority.start_review(candidate["lane_id"])
+    expire(authority, out["child_id"])
+    obligation = authority.plan_local_validation(candidate["lane_id"])["independent_review_obligation"]
+    assert obligation["state"] == "pass"
+    assert obligation["reason_code"] == "independent_review_pass_use_trusted_reuse"
+    with pytest.raises(HostVerifyError, match="independent_review_pass_use_trusted_reuse"):
+        authority.start_local_validation(candidate["lane_id"])
+    again = authority.start_review(candidate["lane_id"])
+    assert again["child_id"] == out["child_id"] and again.get("resumed_terminal") is True
+    assert runner.start_calls == 1, "可信复用不得另起 Reviewer"
+
+
+def test_expired_incomplete_unit_still_requires_rereview_not_local_validation(candidate):
+    """未完成单元已过执行窗口 → 必须重审；义务不因超时消失，也不得降级本地验证。"""
+    runner = FakeRunner()  # 无可信终态（orphaned）
+    authority = build_authority(candidate, runner)
+    out = authority.start_review(candidate["lane_id"])
+    expire(authority, out["child_id"])
+    obligation = authority.plan_local_validation(candidate["lane_id"])["independent_review_obligation"]
+    assert obligation["state"] == "expired"
+    assert obligation["reason_code"] == "independent_review_expired_rereview_required"
+    with pytest.raises(HostVerifyError, match="independent_review_expired_rereview_required"):
+        authority.start_local_validation(candidate["lane_id"])
+
+
+def test_disk_pass_row_without_trusted_terminal_is_not_evidence(candidate):
+    """磁盘上的 PASS 本身不是证明：重启后无真实 Host 终态 → 义务未知，禁止本地验证。"""
+    runner = FakeRunner(terminal=terminal_for(candidate))
+    authority = build_authority(candidate, runner)
+    authority.start_review(candidate["lane_id"])
+    restarted = build_authority(candidate, FakeRunner())
+    obligation = restarted.plan_local_validation(candidate["lane_id"])["independent_review_obligation"]
+    assert obligation["state"] == "unknown_after_restart"
+    with pytest.raises(HostVerifyError, match="independent_review_obligation_unknown_after_restart"):
+        restarted.start_local_validation(candidate["lane_id"])
+
+
+def test_policy_change_after_pass_does_not_reuse_durable_pass(candidate):
+    """当前 Reviewer 模型策略变更 → 持久 PASS 不得按可信复用，必须重审/按未知处理。"""
+    runner = FakeRunner(terminal=terminal_for(candidate))
+    authority = build_authority(candidate, runner)
+    authority.start_review(candidate["lane_id"])
+    other = HostVerifyAuthority(
+        audit_dir=candidate["audit"], repo_root=candidate["repo"],
+        runner=FakeRunner(terminal=terminal_for(candidate)),
+        escalation_store=candidate["escalation"], reviewer_models_raw="other/model",
+    )
+    obligation = other.plan_local_validation(candidate["lane_id"])["independent_review_obligation"]
+    assert obligation["state"] != "pass", "策略变更后不得复用旧 PASS"
+    with pytest.raises(HostVerifyError):
+        other.start_local_validation(candidate["lane_id"])
+
+
+def test_valid_pass_points_to_trusted_reuse_without_new_reviewer(candidate):
+    runner = FakeRunner(terminal=terminal_for(candidate))
+    authority = build_authority(candidate, runner)
+    first = authority.start_review(candidate["lane_id"])
+    assert first["child_id"] == CHILD and runner.start_calls == 1
+    with pytest.raises(HostVerifyError, match="independent_review_pass_use_trusted_reuse"):
+        authority.start_local_validation(candidate["lane_id"])
+    again = authority.start_review(candidate["lane_id"])
+    assert again.get("resumed_terminal") is True and again["child_id"] == first["child_id"]
+    assert runner.start_calls == 1
+
+
+def test_in_flight_review_keeps_must_settle_and_dedupes_reviewer(candidate):
+    runner = FakeRunner(running=True)
+    authority = build_authority(candidate, runner)
+    first = authority.start_review(candidate["lane_id"])
+    with pytest.raises(HostVerifyError, match="existing_independent_review_must_settle"):
+        authority.start_local_validation(candidate["lane_id"])
+    again = authority.start_review(candidate["lane_id"])
+    assert again.get("resumed_running") is True and again["child_id"] == first["child_id"]
+    assert runner.start_calls == 1
+
+
+def test_failed_review_without_terminal_is_unavailable_not_local_validation(candidate):
+    """R6.1：原审查确证失败且无可信终态 → unavailable，必须重审，不得降级为本地验证。"""
+
+    class FailedRunner(FakeRunner):
+        def result_current(self, child_id, wait_seconds=0.0):
+            if child_id != CHILD:
+                return False, "child handle 不存在", {}
+            return True, "ok", {
+                "child_id": child_id, "parent_id": PARENT, "state": "failed",
+                "local_active": False, "cancel_requested": False, "result": None,
+            }
+
+    authority = build_authority(candidate, FailedRunner())
+    authority.start_review(candidate["lane_id"])
+    with pytest.raises(HostVerifyError, match="independent_review_unavailable_rereview_required"):
+        authority.start_local_validation(candidate["lane_id"])
+    obligation = authority.plan_local_validation(candidate["lane_id"])["independent_review_obligation"]
+    assert obligation["state"] == "unavailable"
+    assert obligation["child_id"] == CHILD and obligation["recovery"]
+    # 恢复入口仍是既有正式路径：重开独立审查，不经本地验证。
+    restarted = build_authority(candidate, FakeRunner(running=True))
+    assert restarted.start_review(candidate["lane_id"])["child_id"] == CHILD
+
+
+def test_concurrent_start_review_launches_single_reviewer(candidate):
+    """R6.3：同一冻结候选的并发请求只启动一次 Reviewer；冲突方按真实原因拒绝。"""
+    import threading
+
+    runner = FakeRunner(running=True)
+    entered = threading.Event()
+    release = threading.Event()
+    original_start = runner.start
+
+    def slow_start(**kwargs):
+        entered.set()
+        assert release.wait(10), "首个 Reviewer 启动未在预算内放行"
+        return original_start(**kwargs)
+
+    runner.start = slow_start
+    authority = build_authority(candidate, runner)
+    outcomes: list[tuple[str, object]] = []
+
+    def launch() -> None:
+        # 新线程不继承 ContextVar；显式绑定同一 parent 身份。
+        current_session_id.set(PARENT)
+        try:
+            outcomes.append(("ok", authority.start_review(candidate["lane_id"])))
+        except HostVerifyError as exc:
+            outcomes.append(("error", str(exc)))
+
+    first = threading.Thread(target=launch)
+    first.start()
+    assert entered.wait(10), "首个请求未进入 Reviewer 启动"
+    second = threading.Thread(target=launch)
+    second.start()
+    second.join(10)
+    release.set()
+    first.join(10)
+    assert not first.is_alive() and not second.is_alive()
+    assert runner.start_calls == 1
+    assert sorted(kind for kind, _ in outcomes) == ["error", "ok"]
+    assert next(payload for kind, payload in outcomes if kind == "ok")["child_id"] == CHILD
+    assert next(payload for kind, payload in outcomes if kind == "error") == (
+        "review_start_in_progress_same_candidate"
+    )
+    # 冲突方不得另起 Reviewer；冲突结束后按原 child 接续观察。
+    again = authority.start_review(candidate["lane_id"])
+    assert again.get("resumed_running") is True and again["child_id"] == CHILD
+    assert runner.start_calls == 1
+
+
+def test_corrupt_obligation_ledger_fails_closed(candidate):
+    build_authority(candidate, FakeRunner())
+    ledger = candidate["audit"] / "review_obligations.jsonl"
+    assert ledger.exists()
+    ledger.write_text('{"child_id": "torn"\n', encoding="utf-8")
+    restarted = build_authority(candidate, FakeRunner())
+    with pytest.raises(HostVerifyError, match="independent_review_obligation_unknown_after_restart"):
+        restarted.start_local_validation(candidate["lane_id"])
+
+
+def test_issued_independent_receipt_without_obligation_row_is_unknown(candidate):
+    """账本缺失时，已签发的独立审查凭证仍不得被本地验证替换。"""
+    runner = FakeRunner(terminal=terminal_for(candidate))
+    authority = build_authority(candidate, runner)
+    out = authority.start_review(candidate["lane_id"])
+    rec = authority.request(lane_id=candidate["lane_id"], child_id=out["child_id"], scope="merge")
+    approved, reason = candidate["escalation"].decide(
+        rec["id"], "approved", decided_by="web:session:12345678",
+        channel="web_session", expected_sha256=rec["command_sha256"],
+        issue_verify=lambda row: authority.issue(row, approver="web:session:12345678"),
+    )
+    assert reason == "" and approved is not None
+    (candidate["audit"] / "review_obligations.jsonl").unlink()
+    restarted = build_authority(candidate, FakeRunner())
+    with pytest.raises(HostVerifyError, match="independent_review_obligation_unknown_after_restart"):
+        restarted.start_local_validation(candidate["lane_id"])
+
+
+def test_plan_projects_obligation_state_reason_and_recovery(candidate):
+    """UI 接线事实：状态、reason_code、原 child 与恢复入口可只读投影。"""
+    authority = build_authority(candidate, FakeRunner(terminal=terminal_for(candidate, "REVISE")))
+    authority.start_review(candidate["lane_id"])
+    plan = authority.plan_local_validation(candidate["lane_id"])
+    obligation = plan["independent_review_obligation"]
+    assert obligation["state"] == "revise_or_fail"
+    assert obligation["reason_code"] == "independent_review_verdict_requires_rereview"
+    assert obligation["child_id"] == CHILD
+    assert obligation["recovery"]
+    result = MergeReviewStartTool(authority).execute(
+        action="validate", lane_id=candidate["lane_id"],
+    )
+    assert result.status == ToolResultStatus.FAILURE
+    assert "independent_review_verdict_requires_rereview" in result.content
+
+
+def test_new_candidate_head_has_no_inherited_obligation(candidate):
+    """义务按精确候选绑定：head 变化仍是既有恢复路径，不得误判为同一候选。"""
+    authority = build_authority(candidate, FakeRunner(terminal=terminal_for(candidate, "REVISE")))
+    authority.start_review(candidate["lane_id"])
+    worktree = candidate["worktree"]
+    (worktree / "README.md").write_text("Updated documentation again.\n", encoding="utf-8")
+    git(worktree, "add", "README.md")
+    git(worktree, "commit", "-m", "second correction")
+    head = git(worktree, "rev-parse", "HEAD")
+    lane = LaneStore(candidate["audit"]).get(candidate["lane_id"])
+    LaneStore(candidate["audit"]).update(
+        candidate["lane_id"], expected_version=lane["version"], head_sha=head,
+    )
+    out = authority.start_local_validation(candidate["lane_id"])
+    assert out["local_validation_only"] is True

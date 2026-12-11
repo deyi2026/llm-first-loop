@@ -14,7 +14,9 @@ from typing import TYPE_CHECKING, Any, cast
 
 from llm_loop.core.loop.err1210 import Err1210RecoveryResult, is_err1210, snapshot_offending_payload
 from llm_loop.core.session import Session
+from llm_loop.llm.client import LLMClient
 from llm_loop.llm.errors import LLMError
+from llm_loop.llm.output_budget import OutputBudgetRequest  # L02.1 每请求预算事实
 from llm_loop.resources.provider_calls import (
     foreground_task_provider_chat,
     foreground_task_provider_stream,
@@ -203,6 +205,19 @@ class RecoveryController:
         kwargs: dict[str, Any] = {"messages": messages, "tools": tools_param, "timeout_s": timeout_s}
         if chat_model_arg:
             kwargs["model"] = chat_model_arg
+        # L02.1: 重试沿用同源每请求预算事实（与首请求同一物理窗口/投影密度），
+        # 避免重试路径丢失窗口收敛而发出越界请求。
+        # 独审 batch0 P1（2026-12-11）：与 engine._budget_request_kwargs 同源
+        # isinstance(LLMClient) 闸——非 LLMClient（自定义/测试桩）不注入该 kwarg，
+        # 否则 duck-typed client 的 chat_stream(**kwargs) 对 budget_request 抛
+        # TypeError，err1210 重试退化为 run 终止。
+        _routing = getattr(self._host, "_routing", None)
+        if _routing is not None and isinstance(llm_client, LLMClient):
+            _budget_label = model_label or chat_model_arg or getattr(llm_client, "model", "")
+            kwargs["budget_request"] = OutputBudgetRequest(
+                context_window=_routing._current_context_limit(_budget_label),
+                chars_per_token=_routing._provider_chars_per_token(_budget_label),
+            )
         stream_fn = getattr(llm_client, "chat_stream", None)
         try:
             _attempt_id = self._reachability_begin_attempt(

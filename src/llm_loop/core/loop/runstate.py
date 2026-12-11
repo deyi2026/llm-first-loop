@@ -105,6 +105,12 @@ class _RunState:
     # provider, model, source, partial_sha256}.  It is rebuilt from durable storage
     # at run ingress and reset every run.
     interruption_resume: dict[str, Any] | None = None
+    # V12-C51（分批独审 batch0 P1）：截断回执未能可靠落盘的 fail-closed 标记。
+    # 原为 engine 实例属性，长生命周期 engine 下会跨 run、跨会话残留（上一 run 的
+    # WAL 写失败会让后续 run 与并行会话误判 fail-closed 终态）。改为 per-session 桶
+    # 字段 + run 入口归零后：同一 run 内真实失败仍 fail-closed，后续/并行 run 互不
+    # 污染。读写桥接见 LoopEngine._truncation_receipt_undurable。
+    truncation_receipt_undurable: bool = False
     # T5(GPT 复审 P0 串台修复): turn 身份与预算归因入 per-session 桶
     # （此前是 Engine 实例全局 self._current_turn_ref/_last_budget_info——
     #   同一 Engine 服务多 session（Web/飞书/Headless）时并发 run 互相覆盖）
@@ -145,6 +151,31 @@ class _RunState:
     vitals_tokens_in: int = 0
     vitals_tokens_out: int = 0
     vitals_started_monotonic: float = 0.0
+    # ── V12-D（L01/L02/L03/D9）：D 批实际落在**本桶**的 run 级事实 ──
+    # 真相容器是 per-session 桶（``engine._run_state()`` 返回本类）：engine 的
+    # ``_reset_run_buckets`` 与各 engine_services 直接读写下列字段。下方 ``RunState``
+    # 的同名字段是 B5-W1 冻结字段面的镜像声明（该对象当前未实例化），**不得**据此
+    # 推断本桶没有这些字段——类型面必须与真实写入容器一致（V12-D10 Pyright 事实修正）。
+    # V12-529-D4：权威过载耗尽事实幂等标记 + 原请求（durable human ingress）事件序号。
+    overload_exhausted_fact_recorded: bool = False
+    active_run_ingress_event_seq: int | None = None
+    # L01.2/L01.3：轮级机械进展账本、让出幂等标记、接续事实、人类输入通道凭据事实。
+    round_progress_ledger: dict | None = None
+    round_progress_receipts: int = 0
+    yield_handoff_recorded: bool = False
+    yield_continuation: dict | None = None
+    run_ingress_facts: dict | None = None
+    # L01.3 接续轮次预算：set=True 表示本 run 是接续 run，预算为**原预算扣除已用轮次**后的
+    # 剩余量（不可被 adjust_strategy 刷新）；set=True 且值为 None 表示原预算不设固定硬停。
+    continuation_round_budget_set: bool = False
+    continuation_round_budget: int | None = None
+    # V12-D-03：接续 run 承接"已结算输出预算耗尽"交接时的有界请求变化事实（每 run 归零）。
+    # pending=True 表示本 run 必须在首个请求前给出可证明的 wire 变化（否则退避）；
+    # recovery_effort 为已应用的降档目标（只作用于本 run，不跨 run 泄漏、不改模型/预算/权限）。
+    output_budget_recovery_pending: bool = False
+    output_budget_recovery_effort: str | None = None
+    # V12-D9：最终答案截断的权威事实采集回执（run_finalizer 写入；每 run 归零）。
+    final_answer_truncation_capture: dict | None = None
 
 
 @dataclass
@@ -178,12 +209,31 @@ class RunState:
         }
     )
     context_warning_injected: bool = False
+    # ── L01.2/L01.3（v1.2 §11.2）: 轮级机械进展账本与让出/接续事实 ──
+    # 账本每 run 独立（run 入口重置）；只承载机械计数，不具语义解释权。
+    round_progress_ledger: dict | None = None
+    # 本 run 已产出的工具回执"新证据"单调计数（events.py 回执提交漏斗维护；每 run 归零）。
+    round_progress_receipts: int = 0
+    # 本 run 是否已写让出交接事实（幂等标记；每 run 归零）。
+    yield_handoff_recorded: bool = False
+    # 新 generation 接续事实（attach_pending_yield 成功后写入；供 UI/审计只读消费）。
+    yield_continuation: dict | None = None
+    # 本 run 的人类输入通道凭据事实（channel/entry/delegated；无凭据为 None）。
+    run_ingress_facts: dict | None = None
+    # L01.3 接续轮次预算：set=True 表示本 run 是接续 run，预算为**原预算扣除已用轮次**后的
+    # 剩余量（不可被 adjust_strategy 刷新）；set=True 且值为 None 表示原预算不设固定硬停。
+    continuation_round_budget_set: bool = False
+    continuation_round_budget: int | None = None
     # ── 工具循环（ToolCycle authority 面；W1-01 即真绑定——list 可变对象同源）──
     tool_trace: list[dict] = field(default_factory=list)
     # ── 收尾产出（RunFinalizer authority 面，W4-01 接管）──
     final_answer: str = ""
     verification_note: str | None = None
     truncation_noted: bool = False
+    # V12-D9：最终答案截断的权威事实采集回执（run 末、写 durable ``llm.truncation_partial``
+    # 之前由 RunFinalizer 采集；``_persist_turn`` 复用同一 artifact，不重复写完整源/事实）。
+    # 每 run 归零（见 engine._reset_run_buckets）。
+    final_answer_truncation_capture: dict | None = None
     resp: Any = None  # M20 THK-04: 最终回答轮思考链来源（异常/停滞路径 None）
     # ── KPI 观测（_KpiMixin 消费面，W5-02 评估裁决时接管）──
     run_started_at: float = 0.0

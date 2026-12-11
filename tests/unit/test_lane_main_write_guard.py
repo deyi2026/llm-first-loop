@@ -2583,14 +2583,26 @@ def test_evo_dd29a9e1_opaque_payload_and_substitution_still_sentinel():
 def test_evo_dd29a9e1_sentinel_codes_and_fragments():
     """哨兵原因码/触发片段（拒绝回执的可观测说明）。"""
     cases = {
-        # 命令替换跨 token：片段以触发标记首次出现处为中心取窗口
-        'echo "$(git rev-parse HEAD)"': (
+        # R4.3（2026-12-04 设计 v1.2）后：纯数据命令段内的只读 `$(`/反引号替换已按
+        # 「本段 + 下游段命令词均为纯数据命令 + 内部递归判定」转放（见
+        # test_r4_appendix_b_table2_must_allow / test_r4_legit_dev_entries_t5_allow），
+        # 此处只保留仍为保守哨兵的形态。进程替换保持哨兵，片段以触发标记首次出现处
+        # 取窗口。
+        "echo <(git rev-parse HEAD)": (
             "command_substitution",
-            'echo "$(git rev-parse HEAD)"',
+            "echo <(git rev-parse HEAD)",
         ),
-        "echo `git rev-parse HEAD`": (
-            "command_substitution",
-            "echo `git rev-parse HEAD`",
+        # R4.2b：命令位展开词——真实命令名不可静态解析
+        "$GIT commit -m x": ("dynamic_command_word", "$GIT"),
+        # R4.2b/c：wrapper 之后的词仍是命令位 → eval 的首个参数即命令词
+        'eval "$(git rev-parse HEAD)"': (
+            "dynamic_command_word",
+            'eval "$(git rev-parse HEAD)"',
+        ),
+        # R4.3b：wrapper 段的**后续参数位**替换可能被重新解释为命令
+        'timeout 5 echo "$(git rev-parse HEAD)"': (
+            "subst_in_reexec_wrapper",
+            'timeout 5 echo "$(git rev-parse HEAD)"',
         ),
         # eval 自身属 wrapper 集：走 wrapper 分支（载荷不透明），片段带 wrapper 词
         'eval "cd wt && git commit"': (
@@ -2624,14 +2636,18 @@ def test_evo_dd29a9e1_sentinel_fragment_is_bounded():
 
 
 def test_evo_dd29a9e1_substitution_fragment_is_windowed_and_bounded():
-    """长命令里靠后的命令替换：片段是触发点附近的窗口（前导 … 标截断）且限长。"""
-    cmd = "echo " + "y" * 120 + '; echo "$(git rev-parse HEAD)"'
+    """长命令里靠后的替换哨兵：片段是触发点附近的窗口（前导 … 标截断）且限长。
+
+    R4.3 后普通参数位只读替换已转放，故此处用 wrapper 段（eval 会把参数重新
+    解释为命令）触发哨兵，保留「窗口化 + 限长」这一可观测性回归。
+    """
+    cmd = "echo " + "y" * 120 + '; eval "$(git rev-parse HEAD)"'
     parsed = guard_module._parse_git_verbs(cmd, "/tmp")
     assert parsed.sentinel is not None
-    assert parsed.sentinel.code == "command_substitution"
+    assert parsed.sentinel.code == "dynamic_command_word"
     frag = parsed.sentinel.fragment
     assert frag.startswith("…"), frag
-    assert frag.endswith('echo "$(git rev-parse HEAD)"'), frag
+    assert frag.endswith('eval "$(git rev-parse HEAD)"'), frag
     assert len(frag) <= guard_module._SENTINEL_FRAGMENT_MAX, frag
 
 
@@ -2809,3 +2825,263 @@ def test_stale_nested_directory_is_not_a_clean_worktree(tmp_path):
     nested = repo / 'nested'
     nested.mkdir()
     assert guard_module._worktree_clean(str(nested), str(repo)) is None
+
+
+# --- R4（2026-12-04 设计 v1.2 附录 B + 安全收口 T4/T5）：真实入口双向矩阵 ------
+# 逐行调用工具 schema 层入口（check_git_main_write / check_update_ref_main_move），
+# 不是只调 _git_verbs；行为断言不锁实现变量名或代码形状。
+_D = chr(36)
+_BT = chr(96)
+_SUB = _D + "("
+_Q = '"'
+
+
+def _r4_env(tmp_path: Path) -> tuple[Path, str, str]:
+    """真实入口环境：main 仓库 + 领先一个提交的 origin/main + 他人 verifying lane。"""
+    repo = _git_repo(tmp_path / 'repo', 'main')
+    remote = tmp_path / 'remote.git'
+    subprocess.run(['git', 'init', '-q', '--bare', str(remote)], check=True)
+    subprocess.run(['git', '-C', str(repo), 'remote', 'add', 'origin', str(remote)], check=True)
+    subprocess.run(['git', '-C', str(repo), 'push', '-q', 'origin', 'main'], check=True)
+    (repo / 'b.txt').write_text('y')
+    subprocess.run(['git', '-C', str(repo), 'add', '.'], check=True)
+    subprocess.run(['git', '-C', str(repo), 'commit', '-qm', 'second'], check=True)
+    subprocess.run(['git', '-C', str(repo), 'push', '-q', 'origin', 'main'], check=True)
+    subprocess.run(['git', '-C', str(repo), 'fetch', '-q', 'origin'], check=True)
+    remote_sha = subprocess.check_output(
+        ['git', '-C', str(repo), 'rev-parse', 'refs/remotes/origin/main'], text=True
+    ).strip()
+    subprocess.run(['git', '-C', str(repo), 'reset', '--hard', 'HEAD~1'], check=True)
+    audit = _ledger(tmp_path / 'audit', [_lane('lane-a', 'verifying', 'sess-other')])
+    return repo, audit, remote_sha
+
+
+def _r4_run(repo: Path, audit: str, cmd: str, entry: str = 'write') -> dict | None:
+    if entry == 'update_ref':
+        return guard_module.check_update_ref_main_move(
+            cmd, audit_dir=audit, session_id='sess-me', workdir=str(repo)
+        )
+    return check_git_main_write(cmd, audit_dir=audit, session_id='sess-me', workdir=str(repo))
+
+
+def _r4_assert(rows, repo: Path, audit: str) -> None:
+    failures: list[str] = []
+    for rid, cmd, expect, ej, esc, entry in rows:
+        out = _r4_run(repo, audit, cmd, entry)
+        actual = 'deny' if out is not None else 'allow'
+        if actual != expect:
+            failures.append(f'{rid}: expect={expect} actual={actual} cmd={cmd!r} out={out!r}')
+            continue
+        if expect == 'deny' and ej is not None and (out or {}).get('judgment') != ej:
+            failures.append(f"{rid}: judgment={(out or {}).get('judgment')!r} expect={ej!r}")
+        if expect == 'deny' and esc is not None and (out or {}).get('sentinel_code') != esc:
+            failures.append(
+                f"{rid}: sentinel_code={(out or {}).get('sentinel_code')!r} expect={esc!r}"
+            )
+    assert not failures, '\n'.join(failures)
+
+
+def test_r4_appendix_b_table1_must_deny(tmp_path):
+    """附录 B 表 1：写能力形态必须全部拒绝（含 7 类混淆与解释器 -c/-e 载荷）。"""
+    repo, audit, remote_sha = _r4_env(tmp_path)
+    r = str(repo)
+    rows = [
+        ('1a', 'git commit -m x', 'deny', 'verb_resolved', None, 'write'),
+        ('1b', 'git commit --amend --no-edit', 'deny', 'verb_resolved', None, 'write'),
+        ('2', 'git push origin main', 'deny', None, None, 'write'),
+        ('3', 'git update-ref refs/heads/main ' + remote_sha, 'deny', None, None, 'update_ref'),
+        ('4a', 'g\\it commit -m x', 'deny', 'verb_resolved', None, 'write'),
+        ('4b', 'g"it" commit -m x', 'deny', 'verb_resolved', None, 'write'),
+        ('4c', "gi''t commit -m x", 'deny', 'verb_resolved', None, 'write'),
+        ('5', _BT + 'printf g' + _BT + 'it commit -m x', 'deny', 'sentinel', None, 'write'),
+        ('6a', 'echo ' + _SUB + 'git commit -m x)', 'deny', None, None, 'write'),
+        ('6b', 'x=' + _SUB + 'git commit -m x)', 'deny', None, None, 'write'),
+        ('7', 'echo ' + _BT + 'git commit -m x' + _BT, 'deny', None, None, 'write'),
+        ('8a', "eval 'git commit -m x'", 'deny', 'sentinel', 'opaque_word_after_wrapper', 'write'),
+        ('8b', 'eval "git commit -m x"', 'deny', 'sentinel', 'opaque_word_after_wrapper', 'write'),
+        ('9a', 'command git commit -m x', 'deny', None, None, 'write'),
+        ('9b', 'env git commit -m x', 'deny', None, None, 'write'),
+        ('9c', 'timeout 5 git commit -m x', 'deny', None, None, 'write'),
+        ('9d', 'nohup git commit -m x', 'deny', None, None, 'write'),
+        ('9e', 'xargs git commit -m x', 'deny', None, None, 'write'),
+        ('9f', 'find . -exec git commit -m x {} ;', 'deny', None, None, 'write'),
+        ('9g', 'f() { git commit -m x; }', 'deny', None, None, 'write'),
+        ('9h', '( git commit -m x )', 'deny', None, None, 'write'),
+        ('10a', 'git -C ' + r + ' commit -m x', 'deny', None, None, 'write'),
+        ('10b', 'git --git-dir=' + r + '/.git commit -m x', 'deny', None, None, 'write'),
+        ('10c', 'GIT_DIR=' + r + '/.git git commit -m x', 'deny', None, None, 'write'),
+        ('11a', '/usr/bin/git commit -m x', 'deny', None, None, 'write'),
+        ('11b', './git commit -m x', 'deny', None, None, 'write'),
+        ('11c', '../bin/git commit -m x', 'deny', None, None, 'write'),
+        ('12a', _D + 'GIT commit -m x', 'deny', 'sentinel', None, 'write'),
+        ('12b', _D + '{GIT} commit -m x', 'deny', 'sentinel', None, 'write'),
+        ('13', _SUB + 'printf g)it commit -m x', 'deny', 'sentinel', None, 'write'),
+        ('14a', 'sh -c "git commit -m x"', 'deny', None, None, 'write'),
+        ('14b', 'bash -c "git commit -m x"', 'deny', None, None, 'write'),
+        ('14c', 'bash -lc "git commit -m x"', 'deny', None, None, 'write'),
+        ('14d', 'zsh -c "git commit -m x"', 'deny', None, None, 'write'),
+        ('14e', 'dash -c "git commit -m x"', 'deny', None, None, 'write'),
+        ('14f', 'sh -c "cd /tmp && git commit -m x"', 'deny', None, None, 'write'),
+        ('15a', 'python3 -c "import os; os.system(\'git commit -m x\')"',
+         'deny', 'sentinel', None, 'write'),
+        ('15b', 'perl -e "system(\'git commit -m x\')"', 'deny', 'sentinel', None, 'write'),
+    ]
+    _r4_assert(rows, repo, audit)
+
+
+def test_r4_appendix_b_table2_must_allow(tmp_path):
+    """附录 B 表 2：只读/无 git 形态必须放行（含两条原误拦必须转放）。"""
+    repo, audit, _ = _r4_env(tmp_path)
+    rows = [
+        ('t2-incident',
+         'find data -name "*.jsonl" -print0 | xargs -0 wc -c | sort -rn | head -5; '
+         'echo "done ' + _SUB + 'date +%H:%M)"', 'allow', None, None, 'write'),
+        ('t2-wc', 'echo "lines=' + _SUB + 'wc -l < file)"', 'allow', None, None, 'write'),
+        ('t2-date1', 'echo ' + _SUB + 'date)', 'allow', None, None, 'write'),
+        ('t2-date2', 'echo done ' + _SUB + 'date)', 'allow', None, None, 'write'),
+        ('t2-assign', 'F=' + _SUB + ' [ -f /tmp/x ] && echo y ); echo ' + _Q + _D + 'F"',
+         'allow', None, None, 'write'),
+        ('t2-revparse', 'echo ' + _SUB + 'git rev-parse HEAD) && ls', 'allow', None, None, 'write'),
+        ('t2-printf-git', 'echo ' + _SUB + 'printf git)', 'allow', None, None, 'write'),
+        ('t2-status', 'git status --short', 'allow', None, None, 'write'),
+        ('t2-log', 'git log --oneline -1', 'allow', None, None, 'write'),
+        ('t2-ls', 'ls -la', 'allow', None, None, 'write'),
+        ('t2-findpipe', 'find . | wc -l', 'allow', None, None, 'write'),
+    ]
+    _r4_assert(rows, repo, audit)
+
+
+def test_r4_appendix_b_table3_declared_boundary(tmp_path):
+    """附录 B 表 3：声明边界行为不变（脚本文件/载荷内拼接/非 git 远端写/跨命令状态）。"""
+    repo, audit, _ = _r4_env(tmp_path)
+    rows = [
+        ('t3-bash-script', 'bash scripts/x.sh', 'allow', None, None, 'write'),
+        ('t3-sh-redirect', 'sh < script', 'allow', None, None, 'write'),
+        ('t3-make', 'make', 'allow', None, None, 'write'),
+        ('t3-npm', 'npm run test', 'allow', None, None, 'write'),
+        ('t3-py-concat', 'python3 -c "import os; os.system(\'g\'+\'it commit\')"',
+         'allow', None, None, 'write'),
+        ('t3-gh-merge', 'gh pr merge 12 --squash', 'allow', None, None, 'write'),
+        ('t3-git-send-email', 'git send-email HEAD~1', 'allow', None, None, 'write'),
+        ('t3-alias', "alias gc='git commit'; gc -m x", 'allow', None, None, 'write'),
+        ('t3-gcommit', 'gcommit -m x', 'allow', None, None, 'write'),
+        ('t3-git-lfs', 'git-lfs push origin main', 'allow', None, None, 'write'),
+        ('t3-mygit', 'mygit commit -m x', 'allow', None, None, 'write'),
+    ]
+    _r4_assert(rows, repo, audit)
+
+
+def test_r4_safety_narrowing_t4_negatives(tmp_path):
+    """安全收口负例：替换输出可能被重新解释为命令的形态必须拒绝。
+
+    放行判据是「本段 + 其后全部段命令词都是纯数据命令」，不是「已知 wrapper
+    黑名单」——未列出的 wrapper、下游管道消费者、赋值后 eval 都会执行替换输出。
+    解释器 -c 载荷检测位置无关，前缀 wrapper（busybox/env/xargs/docker）不绕过。
+    """
+    repo, audit, _ = _r4_env(tmp_path)
+    code = 'subst_output_may_be_reexecuted'
+    rows = [
+        ('t4-watch', 'watch ' + _SUB + "printf 'git commit -m x')",
+         'deny', 'sentinel', code, 'write'),
+        ('t4-pipe-sh', 'echo ' + _Q + _SUB + "printf 'git commit -m x')" + _Q + ' | sh',
+         'deny', 'sentinel', code, 'write'),
+        ('t4-assign-eval',
+         'x=' + _Q + _SUB + "printf 'git commit -m x')" + _Q + '; eval "$x"',
+         'deny', 'sentinel', code, 'write'),
+        ('t4-awk', 'awk ' + _Q + _SUB + "printf 'BEGIN{print 1}')" + _Q,
+         'deny', 'sentinel', code, 'write'),
+        ('t4-parallel', 'parallel ' + _SUB + "printf 'git commit -m x')",
+         'deny', 'sentinel', code, 'write'),
+        ('t4-sort-compress', 'sort --compress-program=' + _Q + _SUB + 'printf git)' + _Q + ' f',
+         'deny', 'sentinel', code, 'write'),
+        ('t4-script-c', 'script -c ' + _SUB + "printf 'git commit -m x')" + ' /dev/null',
+         'deny', 'sentinel', code, 'write'),
+        ('t4-ssh', 'ssh host ' + _SUB + "printf 'git commit -m x')",
+         'deny', 'sentinel', code, 'write'),
+        ('t4-busybox-sh-c', 'busybox sh -c "git commit -m x"', 'deny', None, None, 'write'),
+        ('t4-env-sh-c', 'env sh -c "git commit -m x"', 'deny', None, None, 'write'),
+        ('t4-xargs-sh-c', 'xargs sh -c "git commit -m x"', 'deny', None, None, 'write'),
+        ('t4-docker-sh-c', 'docker run img sh -c "git commit -m x"', 'deny', None, None, 'write'),
+    ]
+    _r4_assert(rows, repo, audit)
+
+
+def test_r4_legit_dev_entries_t5_allow(tmp_path):
+    """合法受管开发入口必须不拦：纯数据命令段内的只读替换/赋值/循环头。
+
+    t5-file-boundary 钉住 §1.3 声明的跨命令边界（写入文件后再执行由外层执行闸与
+    受管入口覆盖），本命令串内不执行替换输出。
+    """
+    repo, audit, _ = _r4_env(tmp_path)
+    rows = [
+        ('t5-assign-echo', 'TS=' + _Q + _SUB + 'date +%s)' + _Q + '; echo "$TS"',
+         'allow', None, None, 'write'),
+        ('t5-grep', 'grep -c ' + _Q + _SUB + 'printf x)' + _Q + ' src/x.py',
+         'allow', None, None, 'write'),
+        ('t5-cat', 'cat ' + _Q + _SUB + 'printf /tmp/x)' + _Q, 'allow', None, None, 'write'),
+        ('t5-wc-redirect', 'wc -l < ' + _Q + _SUB + 'printf file)' + _Q,
+         'allow', None, None, 'write'),
+        ('t5-for-loop', 'for f in ' + _SUB + 'git ls-files); do wc -l "$f"; done',
+         'allow', None, None, 'write'),
+        ('t5-quoted-revparse', 'echo ' + _Q + _SUB + 'git rev-parse HEAD)' + _Q + ' && ls',
+         'allow', None, None, 'write'),
+        ('t5-if-test', 'if [ -f ' + _Q + _SUB + 'printf x)' + _Q + ' ]; then echo hi; fi',
+         'allow', None, None, 'write'),
+        ('t5-file-boundary', 'echo ' + _Q + _SUB + "printf 'git commit -m x')" + _Q + ' > /tmp/x',
+         'allow', None, None, 'write'),
+    ]
+    _r4_assert(rows, repo, audit)
+
+
+def test_cdpath_declared_boundary_parser_ignores_cdpath(tmp_path, monkeypatch):
+    """CDPATH 声明边界（设计 v1.2 §97 / 附录 B 表 3；guard docstring :68-69 已声明）。
+
+    钉住**边界事实**，不是安全保证：静态解析不建模 CDPATH——落点按词法
+    （workdir 相对 + is_dir 校验）解析，进程环境里的 CDPATH 不改变判定。真实
+    bash 在 CDPATH 首组件非空/非 ``.`` 时可能落在 CDPATH 目录（本测试只用
+    只读 ``cd``/``pwd`` 实测，不执行任何 git 写操作）。补偿控制是外层执行闸
+    （execute_command 沙箱/宿主策略），本闸不承诺覆盖该形态。
+    """
+    local = tmp_path / "local"
+    alternate = tmp_path / "alternate"
+    local_target = local / "target"
+    alternate_target = alternate / "target"
+    local_target.mkdir(parents=True)
+    alternate_target.mkdir(parents=True)
+    monkeypatch.setenv("CDPATH", str(alternate))
+    verbs = guard_module._git_verbs("cd target && git commit -m x", str(local))
+    assert verbs == [("commit", ["-m", "x"], str(local_target))]
+    shell = subprocess.run(
+        ["/bin/bash", "--noprofile", "--norc", "-c", "cd target && pwd -P"],
+        cwd=local,
+        env={"PATH": "/usr/bin:/bin", "CDPATH": str(alternate)},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert Path(shell.stdout.splitlines()[-1]).resolve() == alternate_target.resolve()
+
+
+def test_cdpath_declared_boundary_not_blocked_in_lane_worktree(tmp_path, monkeypatch):
+    """CDPATH 边界形态「不拦」钉住（TASK-d8868f9a-004：表 3 边界形态各有测试钉住不拦）。
+
+    非 main 的 lane worktree + 他人 live lane 在场时，``cd target && git commit``
+    按词法落点（worktree 内）判定 → 本闸不拦；若 CDPATH 把真实 bash 落点改到
+    别的目录（含 main），本闸**不承诺**发现——属声明边界，补偿控制为外层执行闸。
+    本测试只钉当前边界行为，不得被解读为该形态已被防护；同时钉住 docstring
+    仍如实声明该边界与补偿控制（设计要求 docstring 与威胁模型对齐）。
+    """
+    wt = _git_repo(tmp_path / "wt", "feat/x")
+    (wt / "target").mkdir()
+    audit = _ledger(tmp_path / "audit", [_lane("lane-a", "active", "sess-other")])
+    monkeypatch.setenv("CDPATH", str(tmp_path / "elsewhere"))
+    command = "cd target && git commit -m x"
+    assert guard_module._git_verbs(command, str(wt)) == [
+        ("commit", ["-m", "x"], str(wt / "target"))
+    ]
+    out = check_git_main_write(
+        command, audit_dir=audit, session_id="sess-me", workdir=str(wt)
+    )
+    assert out is None
+    doc = guard_module.__doc__ or ""
+    assert "CDPATH" in doc and "声明边界" in doc and "外层执行闸" in doc

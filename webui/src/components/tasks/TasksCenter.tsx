@@ -11,6 +11,7 @@ import {
   subscribeCoordinationBoard,
 } from "../../core/coordinationBoard";
 import { GoalProgress } from "./GoalProgress";
+import { useGoalFocus } from "../../core/goalFocus";
 import { GoalPlanner } from "./GoalPlanner";
 import { isAuthRequired } from "../../core/authSession";
 import { CoordinationAction, CoordinationCases, type CoordinationTarget } from "../sidebar/CoordinationAction";
@@ -162,6 +163,9 @@ export function TasksCenter({ onNavigate }: { onNavigate?: () => void } = {}) {
   const [detail, setDetail] = useState<DetailView>("lanes");
   const [helpLimit, setHelpLimit] = useState(PAGE_SIZE);
   const [target, setTarget] = useState<CoordinationTarget | null>(null);
+  // V12-D2-04（UI-01）：接续行跳转请求 → 切到目标子视图（详情由 GoalProgress 按 id 读取）。
+  // V12-C55：消费身份 "tasks-center"——模块级持久消费记录，remount 不重放（见 core/goalFocus.ts）。
+  useGoalFocus("tasks-center", ()=>{setDetail("goals");setFilter("all");setHelpLimit(PAGE_SIZE);setTarget(null);});
   const currentId = useCurrentSessionId();
   const sessions = useSessions();
 

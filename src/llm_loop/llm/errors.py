@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import re
+from typing import Any
 
 
 class LLMError(Exception):
@@ -43,6 +44,18 @@ class LLMStreamInterruptedError(LLMNetworkError):
 
 class LLMHTTPError(LLMError):
     """非 2xx 响应（含 400 协议错误）."""
+
+    # V12-D10：client 在**真实整响应级过载拒绝**上动态附加的耗尽事实
+    # （见 client._note_overload_exhaustion；engine 侧一律 getattr 读取）。
+    # 此处只做**类型声明**、不设类级默认值：运行期未附加时 hasattr/getattr 的缺省行为
+    # 逐字不变（不得把"未附加"变成 None/False 而改变 fail-closed 判定）。
+    overload_attempts: int | None
+    overload_abort_reason: str | None
+    overload_exhausted: bool | None
+    overload_facts: dict[str, Any] | None
+    # V12-D-05（D20）：拒绝形态（http_overload / stream_error_zero_delivered）；
+    # 同为动态附加的类型声明、无类级默认值（未附加时 hasattr/getattr 缺省行为不变）。
+    rejection_kind: str | None
 
     def __init__(
         self,
@@ -89,6 +102,14 @@ class LLMStreamProviderError(LLMHTTPError):
         body: str = "",
         provider: str = "",
         partial_chars: int = 0,
+        partial_content: str = "",
+        partial_reasoning: str = "",
+        tool_call_drafts: list[dict[str, Any]] | None = None,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        reasoning_tokens: int | None = None,
+        observed_model: str = "",
+        provider_replay: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(
             message,
@@ -97,7 +118,51 @@ class LLMStreamProviderError(LLMHTTPError):
             provider=provider,
             provider_code=provider_code,
         )
-        self.partial_chars = max(0, int(partial_chars))
+        # V12-D-04（D19）：流内错误必须携带**已发生**的真实事实（不伪造、不丢弃）——
+        # 已投递正文/思考全文、工具声明草稿（仅存证，永不派发）、已结算用量、实际响应模型。
+        self.partial_content = str(partial_content or "")
+        self.partial_reasoning = str(partial_reasoning or "")
+        self.tool_call_drafts: tuple[dict[str, Any], ...] = tuple(
+            dict(row) for row in (tool_call_drafts or []) if isinstance(row, dict)
+        )
+        self.prompt_tokens = max(0, int(prompt_tokens or 0))
+        self.completion_tokens = max(0, int(completion_tokens or 0))
+        self.reasoning_tokens = reasoning_tokens
+        self.observed_model = str(observed_model or "")
+        self.provider_replay = provider_replay if isinstance(provider_replay, dict) else None
+        # 已投递字符数：显式值与已保存全文取较大者（两路同源事实，不互相覆盖）。
+        self.partial_chars = max(
+            0, int(partial_chars or 0), len(self.partial_content) + len(self.partial_reasoning)
+        )
+
+    @property
+    def delivered_output(self) -> bool:
+        """错误事件前是否已有任何已投递输出（正文/思考/工具 delta）。"""
+
+        return bool(self.partial_content or self.partial_reasoning or self.tool_call_drafts)
+
+
+# 明确永久错误语义（鉴权/配额/请求错误）：不得盲目重试、不得宣称可接续。
+# 未知业务码保持 unknown —— 不猜测含义、不硬编码 provider 私有码（如 "722 (1000)"）。
+_PERMANENT_ERROR_KINDS = frozenset(
+    {"client_error", "account_billing", "period_quota", "model_permission"}
+)
+
+
+def is_explicitly_permanent_error(exc: BaseException) -> bool:
+    """分类为明确鉴权/配额/请求错误（不盲目重试、不写可接续交接）.
+
+    只消费 ``classify_llm_error``（本模块下方定义）的既有分类事实，不另立判据；
+    分类为 unknown / 网络 / 限流 / 服务错误一律返回 False（未知保持未知）。
+    """
+
+    if not isinstance(exc, LLMError):
+        return False
+    try:
+        kind = str(classify_llm_error(exc).kind or "")
+    except Exception:  # noqa: BLE001 — 分类异常即不得判定为永久
+        return False
+    return kind in _PERMANENT_ERROR_KINDS
 
 
 class LLMProtocolError(LLMError):
@@ -145,7 +210,12 @@ class LLMProjectionError(LLMProtocolError):
 
 
 class LLMEmptyResponseError(LLMError):
-    """Terminal response contained no visible text/tool call; preserve transport facts."""
+    """Terminal response contained no visible text/tool call; preserve transport facts.
+
+    P0（Owner 裁决 2026-12-05）：已结算的输出预算耗尽必须**随异常保留全部真实事实**——
+    已投递思考全文、每请求预算事实、attempt 边界与实际请求模型。调用方据此把该异常纳入
+    权威接续契约；本类不伪造 partial、不声明任何工具、不重放副作用。
+    """
 
     def __init__(
         self,
@@ -157,6 +227,12 @@ class LLMEmptyResponseError(LLMError):
         completion_tokens: int = 0,
         reasoning_tokens: int | None = None,
         provider_truncated: bool = False,
+        reasoning_content: str = "",
+        content: str = "",
+        observed_model: str = "",
+        output_budget: Any = None,
+        empty_retries_used: int = 0,
+        provider_replay: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message, provider=provider)
         self.finish_reason = str(finish_reason or "")
@@ -164,6 +240,39 @@ class LLMEmptyResponseError(LLMError):
         self.completion_tokens = int(completion_tokens or 0)
         self.reasoning_tokens = reasoning_tokens
         self.provider_truncated = bool(provider_truncated)
+        # 已投递事实（真实已发生，不伪造）：思考全文 / 正文（恒空）/ 实际请求模型。
+        self.reasoning_content = str(reasoning_content or "")
+        self.content = str(content or "")
+        self.observed_model = str(observed_model or "")
+        # 每请求预算事实（OutputBudget 或 None）：不是共享 client 状态。
+        self.output_budget = output_budget
+        self.empty_retries_used = int(empty_retries_used or 0)
+        self.provider_replay = provider_replay if isinstance(provider_replay, dict) else None
+
+
+# 已结算的输出预算收口判据（provider 明确以输出上限结束本次响应）。
+_OUTPUT_BUDGET_STOP_REASONS = frozenset({"length", "max_tokens"})
+
+
+def is_settled_output_budget_exhaustion(exc: BaseException) -> bool:
+    """已结算的输出预算耗尽：provider 以 length/max_tokens 收口、零正文零工具、用量已结算.
+
+    只认**真实事实**：异常类型 + provider 收口原因 + 已结算用量（completion 或 reasoning
+    tokens > 0）。任一不满足即返回 False，调用方保持既有控制流（不扩大改动面）。
+    """
+
+    if not isinstance(exc, LLMEmptyResponseError):
+        return False
+    if exc.finish_reason.strip().lower() not in _OUTPUT_BUDGET_STOP_REASONS:
+        return False
+    if exc.content:
+        return False
+    if int(exc.completion_tokens or 0) > 0:
+        return True
+    try:
+        return int(exc.reasoning_tokens or 0) > 0
+    except (TypeError, ValueError):
+        return False
 
 
 # R4: provider 返回的上下文溢出错误模式（如实反馈让 AI 决策，不自动重试）
@@ -419,6 +528,53 @@ def is_glm_busy_http_rejection(exc: BaseException) -> bool:
         return False
     provider = str(getattr(exc, "provider", "") or "").lower()
     return provider in _GLM_FAMILY_PROVIDERS
+
+
+# V12-P0-529-D: 通用过载/限流整响应级拒绝（可证实输出前）可恢复判定。
+# 真实缺陷（只读证据）: 2026-12-04 18:22 MiniMax-M4 第 47 轮 HTTP 529 整响应
+# 拒绝后零原模型重试，直接 llm_error/run_incomplete（event_logs/edb5895a-…/
+# 2.jsonl seq 4130-4137）；既有原地有界重试仅覆盖 GLM 族 429+1305
+# （is_glm_busy_http_rejection）。本谓词把同一有界骨架扩到 429/503/529 的
+# 整响应级拒绝，并 fail-closed 排除永久配额/鉴权/请求错误/模型权限。
+_RECOVERABLE_OVERLOAD_STATUS = (429, 503, 529)
+_GLM_PERMANENT_BUSINESS_CODES = (
+    *_GLM_PERIOD_QUOTA_CODES,
+    *_GLM_MODEL_PERMISSION_CODES,
+    *_GLM_ACCOUNT_BILLING_CODES,
+)
+
+
+def is_recoverable_overload_http_rejection(exc: BaseException) -> bool:
+    """整响应级 HTTP 429/503/529 拒绝是否可原地有界重试（必然先于任何输出）.
+
+    可重试的唯一依据是「输出前拒绝」这一传输事实：该异常由 client 的
+    _raise_for_status 在响应头检查时抛出，早于任何 content/reasoning/tool
+    delta，因此同模型同 payload 重发不重放工具、不重复展示。流内 2xx error
+    事件（LLMStreamProviderError，部分输出已产生）与非 LLMHTTPError 一律不重试。
+
+    永久性拒绝 fail-closed 不重试：配额/欠费（is_quota_error 与 _QUOTA_PATTERNS
+    全量匹配——is_quota_error 仅对 403 匹配全量模式、429 只认 access_terminated，
+    重试判定对三种状态统一从严，宁可少重试也不重放不可恢复的计费拒绝）、
+    GLM 族周期配额 1310 / 模型权限 1311 / 账户欠费 1113。鉴权（401/403）与
+    请求错误（4xx）不在状态集合内，天然排除。
+    """
+    if not isinstance(exc, LLMHTTPError) or isinstance(exc, LLMStreamProviderError):
+        return False
+    try:
+        status = int(getattr(exc, "status_code", 0) or 0)
+    except (TypeError, ValueError):
+        return False
+    if status not in _RECOVERABLE_OVERLOAD_STATUS:
+        return False
+    if is_quota_error(exc):
+        return False
+    provider = str(getattr(exc, "provider", "") or "").lower()
+    if provider in _GLM_FAMILY_PROVIDERS and (
+        _error_code_facts(exc) in _GLM_PERMANENT_BUSINESS_CODES
+    ):
+        return False
+    haystack = f"{getattr(exc, 'body', '') or ''}\n{exc}".lower()
+    return not any(p in haystack for p in _QUOTA_PATTERNS)
 
 
 def classify_llm_error(exc: LLMError) -> LLMErrorSemantics:

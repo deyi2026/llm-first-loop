@@ -1,7 +1,9 @@
 """GLM1305-20261124: GLM 族 HTTP 429/1305「模型繁忙」有界原地重试回归.
 
 不变量:
-- 仅 GLM 族 + HTTP 429 + 业务码 1305 的整响应级显式拒绝触发原地重试;
+- 整响应级输出前拒绝触发原地重试（V12-P0-529-D 起判定谓词为
+  errors.is_recoverable_overload_http_rejection：429/503/529，永久配额/鉴权/
+  请求错误/模型权限 fail-closed 排除；本文件保留 GLM 1305 专项断言）;
 - 同模型同 payload（wire 请求一致），默认最多 2 次额外尝试（可配 0 禁用）;
 - 退避+jitter，尊重 Retry-After：等待将越过 10s 上限或剩余总预算时不早发;
 - 跨尝试 monotonic 总截止（per-attempt 流 deadline 不覆盖 _raise_for_status
@@ -10,9 +12,10 @@
 - 等待中 Stop/取消 → 立即放弃，保留真实错误与既有执行进度;
 - 混合失败共享总尝试上限（1 + max(retry_disconnect, overload_retry_max)）;
 - 流内 2xx error 事件（LLMStreamProviderError，部分输出已产生）绝不重试;
-- 其他 provider 同码 / GLM 非 1305 均不被劫持;
+- 分类不被劫持：其他 provider 同码 / GLM 非 1305 仍按通用 429 限流语义分类;
 - busy 进度事实以重试序号计数（1/2、2/2），不与全局 attempt 混同（预审②修复）。
-探测合同（单次物理请求/档位真实性）见 test_provider_probe_wire_effort.py。
+探测合同（单次物理请求/档位真实性）见 test_provider_probe_wire_effort.py；
+529/503/通用 429 的协议级回归见 test_longrun_overload_recovery.py。
 """
 import json
 from threading import Event
@@ -127,16 +130,33 @@ _SUCCESS_LINES = [
 ]
 
 
-def _client(**overrides) -> LLMClient:
-    kwargs = dict(
+def _client(
+    *,
+    timeout_s: float = 10.0,
+    provider: str = "glm",
+    overload_retry_max: int | None = None,
+) -> LLMClient:
+    """固定 fake 端点的 GLM client；只显式暴露本文件实际覆盖的三项.
+
+    ``overload_retry_max`` 缺省时**不传**该 kwarg（与既有调用逐字一致：未覆盖即走
+    LLMClient 自身默认）；其余参数一律走 LLMClient 默认，不经 ``**kwargs`` 泛化。
+    """
+    if overload_retry_max is None:
+        return LLMClient(
+            api_key="k",
+            base_url="https://fake.local/v1",
+            model="m",
+            timeout_s=timeout_s,
+            provider=provider,
+        )
+    return LLMClient(
         api_key="k",
         base_url="https://fake.local/v1",
         model="m",
-        timeout_s=10.0,
-        provider="glm",
+        timeout_s=timeout_s,
+        provider=provider,
+        overload_retry_max=overload_retry_max,
     )
-    kwargs.update(overrides)
-    return LLMClient(**kwargs)
 
 
 def _drain(client: LLMClient):
@@ -367,31 +387,40 @@ def test_instream_busy_with_partial_output_is_never_retried():
     assert stream.call_count == 1  # 部分输出已投递：绝不原地重放
 
 
-def test_non_glm_provider_same_code_is_not_hijacked():
+def test_non_glm_provider_same_code_classification_is_not_hijacked():
+    """V12-P0-529-D 契约变更：非 GLM 族 429 现按限流可等待恢复（此前零重试）。
+
+    保留的原不变量是**分类不被劫持**：非 GLM 族同码仍按通用 429 限流语义，
+    不得被判成 GLM 的 provider_busy。
+    """
     clock = _FakeClock()
     with mock.patch("httpx.Client") as client_cls, mock.patch(
         "llm_loop.llm.client.time", clock
     ):
         stream = client_cls.return_value.stream
-        stream.side_effect = [_BusyResponse()]
+        stream.side_effect = [_BusyResponse() for _ in range(4)]
         with pytest.raises(LLMHTTPError) as exc_info:
             _drain(_client(provider="minimax"))
-    assert stream.call_count == 1
+    assert stream.call_count == 3  # 1 + 2 次有界重试（总尝试上限）
     # 分类不被劫持：非 GLM 族同码仍按通用 429 限流语义
     assert classify_llm_error(exc_info.value).kind == "rate_limit"
 
 
 @pytest.mark.parametrize("code", [None, "1302"])
-def test_glm_429_without_1305_code_is_not_retried_in_place(code):
+def test_glm_429_without_1305_code_is_recovered_and_keeps_rate_limit_semantics(code):
+    """V12-P0-529-D 契约变更：GLM 429 无码/1302（限流）现为可等待恢复。
+
+    保留的原不变量是**分类不被劫持**：不得被判成 1305 的 provider_busy。
+    """
     clock = _FakeClock()
     with mock.patch("httpx.Client") as client_cls, mock.patch(
         "llm_loop.llm.client.time", clock
     ):
         stream = client_cls.return_value.stream
-        stream.side_effect = [_BusyResponse(code=code)]
+        stream.side_effect = [_BusyResponse(code=code) for _ in range(4)]
         with pytest.raises(LLMHTTPError) as exc_info:
             _drain(_client())
-    assert stream.call_count == 1  # 仅 1305 有原地重试；1302/无码走既有反馈路径
+    assert stream.call_count == 3  # 限流属瞬时等待可恢复，有界重试
     semantics = classify_llm_error(exc_info.value)
     assert semantics.kind == "rate_limit"
     if code == "1302":

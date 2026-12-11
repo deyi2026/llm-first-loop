@@ -133,6 +133,19 @@ class QueueCancelRequest(BaseModel):
     queue_id: str = Field(description="要取消的排队项 ID")
 
 
+class ContinuationRecheckRequest(BaseModel):
+    """接续项重新申请（POST /api/v1/chat/queue/continuation/recheck body）.
+
+    幂等键 = ``handoff_id``（同一 handoff 重复请求不产生第二条接续、不重复结算）；
+    仅把**终态 HOLD** 的接续项交回 bounded tick 按同一权威事实重判，不签发凭据、
+    不重放、不启动 run、不绕过任何闸。
+    """
+
+    session_id: str = Field(description="目标会话 ID")
+    queue_id: str = Field(description="接续项 ID")
+    handoff_id: str = Field(min_length=1, description="接续项绑定的权威 handoff 标识（幂等键）")
+
+
 class QueueInterjectRequest(BaseModel):
     """立即插入（POST /api/v1/chat/queue/interject body）."""
 
@@ -653,3 +666,185 @@ class HumanFileEditRequest(BaseModel):
     expected_snapshot_ref: str = Field(pattern=r"^artifact://v1/[0-9a-f]{32}$")
     content: str = Field(max_length=1_048_576)
     file_contract_version: Literal[1] = 1
+
+
+# ── V12-C21 UI-13：GET /api/v1/runtime/budget 只读投影响应契约 ──
+# 权威事实来自 D 侧既有只读函数（overload_exhausted_fact.resolve_round_budget /
+# LLMClient 声明层 / resolver sources）；web 侧不重算预算、不含凭据、不提供写入口。
+# 三态约定：``unknown`` = 事实不可读/不可判定；``None`` = 该层已声明为空（未声明）；
+# 具体值 = 已声明事实。两者不得互相冒充。
+
+
+class RuntimeBudgetMigration(BaseModel):
+    """轮次预算「旧默认迁移 vs 显式限制」区分事实（由 D 语义来源派生）.
+
+    只陈述本进程生效的来源事实；**不声称**生产配置迁移状态（Option A 仍 pending）。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    state: str
+    historical_default: bool
+    explicit_limit: bool
+    fail_closed: bool
+    runtime_override: bool
+    continuation_deducted: bool
+    unknown: bool
+
+
+class RuntimeBudgetConfigSource(BaseModel):
+    """配置来源层（resolver ``sources``），与语义来源层**分列**显示."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    LLM_MAX_ITERATIONS: str
+    LLM_MAX_TOKENS: str
+    state: str
+
+
+class RuntimeBudgetPerRun(BaseModel):
+    """每 run 轮次事实：本 settings 层端点不投影（如实标注，不以 0 冒充）."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    rounds_used: Literal["not_projected"]
+    rounds_remaining: Literal["not_projected"]
+    reason: str
+
+
+class RuntimeBudgetRoundBudget(BaseModel):
+    """UI-13 轮次预算只读投影（13b：无 Owner 授权 Web 写面）."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["known", "no_fixed_limit", "unknown"]
+    effective_round_budget: int | None | Literal["unknown"]
+    source: str
+    runtime_override: bool | Literal["unknown"]
+    fixed_hard_stop: bool | Literal["unknown"]
+    migration: RuntimeBudgetMigration
+    config_source: RuntimeBudgetConfigSource
+    per_run: RuntimeBudgetPerRun
+
+
+class RuntimeBudgetRegistryDeclared(BaseModel):
+    """注册表声明值：``None`` = 该层未声明（走 model→provider→global 继承链）."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    state: str
+    model_ref: str
+    model_max_tokens: int | None | Literal["unknown"]
+    provider_max_tokens: int | None | Literal["unknown"]
+
+
+class RuntimeBudgetDeclaredFacts(BaseModel):
+    """D15 权威声明层事实（declared_output_budget_facts 原样透传；web 不推导）。
+
+    state=unknown 表示至少一个声明输入不可读；此时各字段一律 unknown，
+    不得用 None（=该层已声明为空）冒充。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    state: Literal["observed", "unknown"]
+    authority: str
+    model_max_tokens: int | None | Literal["unknown"]
+    provider_max_tokens: int | None | Literal["unknown"]
+    global_max_tokens: int | None | Literal["unknown"]
+    global_explicit: bool | Literal["unknown"]
+    declared_max_tokens: int | None | Literal["unknown"]
+    declared_source: str
+    explicit: bool | Literal["unknown"]
+    historical_default_value: int | None | Literal["unknown"]
+    invalid_inputs: list[str] | Literal["unknown"]
+
+
+class RuntimeBudgetDeclaredOutput(BaseModel):
+    """单次输出预算**声明层**（配置声明；不含每请求解析结果）.
+
+    ``client_max_tokens_source`` 为 ``None`` 时表示 client 未带来源标签
+    （client.py 注释：调用方直接构造时显式给定）；``unknown`` 表示事实不可读。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    scope: str
+    model: str | None
+    client_max_tokens: int | None | Literal["unknown"]
+    client_max_tokens_source: str | None
+    wire_protocol: str | None
+    protocol_field_required: bool | Literal["unknown"]
+    registry: RuntimeBudgetRegistryDeclared
+    declared_facts: RuntimeBudgetDeclaredFacts
+
+
+class RuntimeBudgetActualRequestParse(BaseModel):
+    """单次输出预算**实际请求解析层**（每请求事实；本端点不重算、不冒充）."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    observed: bool
+    state: str
+    reason: str
+    carrier: list[str]
+    fields_when_observed: list[str]
+
+
+class RuntimeBudgetContext(BaseModel):
+    """物理窗口事实：声明层窗口 + 每请求占用（未持久化 → unknown）."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    declared_context_window: int | None | Literal["unknown"]
+    per_request_input_tokens: Literal["unknown"]
+    per_request_remaining: Literal["unknown"]
+    window_unverified: Literal["unknown"]
+
+
+class RuntimeBudgetCostCap(BaseModel):
+    """费用上限：仓库无事实源 → 不虚构."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    state: Literal["no_fact_source"]
+    tokens: Literal["unknown"]
+
+
+class RuntimeBudgetOutputBudget(BaseModel):
+    """单次输出预算只读投影：声明层与实际请求解析层分列."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    declared: RuntimeBudgetDeclaredOutput
+    actual_request_parse: RuntimeBudgetActualRequestParse
+    context: RuntimeBudgetContext
+    blocked: Literal["unknown"]
+    cost_cap: RuntimeBudgetCostCap
+    unknown: bool
+
+
+class RuntimeBudgetWriteControls(BaseModel):
+    """本端点不提供任何写入口（如实声明事实，不冒充安全保证）."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    provided_by_this_endpoint: Literal[False]
+    adjust: Literal["not_provided"]
+    save: Literal["not_provided"]
+    cancel: Literal["not_provided"]
+    restore_default: Literal["not_provided"]
+    provider_model_max_tokens_write_surface: str
+    round_budget_write_surface: str
+
+
+class RuntimeBudgetProjection(BaseModel):
+    """``GET /api/v1/runtime/budget`` 响应契约（V12-C21 UI-13 后端只读投影）."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    read_only: Literal[True]
+    observed_at: str
+    round_budget: RuntimeBudgetRoundBudget
+    output_budget: RuntimeBudgetOutputBudget
+    write_controls: RuntimeBudgetWriteControls

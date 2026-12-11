@@ -27,6 +27,7 @@ import {
   type ProviderModelConfigInput,
 } from "../../core/api";
 import { notifyModelCatalogChanged } from "../../core/chat";
+import { BudgetProjectionPanel } from "./BudgetProjectionPanel";
 
 /** 错误码 → 可操作文案（§6.1.4/§7.7）：服务端 detail 优先，码兜底。 */
 function errorLabel(code?: string, raw?: string): string {
@@ -1467,6 +1468,7 @@ export function ProviderManager({ onCatalogChanged }: { onCatalogChanged?: () =>
           );
         })}
       </div>
+      <BudgetProjectionPanel />
       <details className="v2-provider-extra-tools" onToggle={(event) => setShowExtraTools(event.currentTarget.open)}>
         <summary>本地运行时与视频工具</summary>
         {showExtraTools ? (

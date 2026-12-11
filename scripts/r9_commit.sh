@@ -42,13 +42,19 @@ if [[ "${1:-}" == --receipt-status ]]; then
   candidate_tree="$(git rev-parse --verify "$candidate^{tree}")"
   candidate_base="$(git rev-parse --verify "$candidate^1")"
   common_dir="$(git rev-parse --path-format=absolute --git-common-dir)"
-  /usr/bin/python3 -I -S - "$common_dir" "$candidate" "$candidate_tree" "$candidate_base" <<'R9_STATUS_PY'
-import hashlib, json, os, stat, sys
+  repo_top="$(git rev-parse --show-toplevel)"
+  git_bin="$(command -v git)"
+  /usr/bin/python3 -I -S - "$common_dir" "$candidate" "$candidate_tree" "$candidate_base" "$repo_top" "$git_bin" <<'R9_STATUS_PY'
+import hashlib, json, os, re, stat, subprocess, sys
 from pathlib import Path
-common, candidate, tree, base = sys.argv[1:]
-root = Path(common) / "r9_receipts" / candidate
+common, candidate, tree, base, repo_top, git_bin = sys.argv[1:]
+receipts = Path(common) / "r9_receipts"
+root = receipts / candidate
 result = {"candidate_sha": candidate, "authority": "local_observation_only",
           "live_authorization": False, "status": "not_found"}
+HEX40 = re.compile(r"[0-9a-f]{40}\Z")
+ROOT_LIMIT = 256
+ATTEMPT_LIMIT = 64
 def safe_chunks(path, limit):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
@@ -61,26 +67,55 @@ def safe_chunks(path, limit):
             if total > limit:
                 raise ValueError("receipt too large")
             yield chunk
-if root.is_dir() and not root.is_symlink() and not root.parent.is_symlink():
-    for index, attempt in enumerate(root.glob("attempt-*")):
-        if index >= 64:
-            result["status"] = "lookup_limit_reached"
-            break
+def git_value(spec):
+    """Authoritative object lookup; any failure means 'unverifiable' (fail-closed)."""
+    try:
+        done = subprocess.run([git_bin, "-C", repo_top, "rev-parse", "--verify", "--quiet", spec],
+                              capture_output=True, text=True, timeout=15)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ""
+    return done.stdout.strip() if done.returncode == 0 else ""
+def probe_object_matches(probe):
+    """The archive's probe identity must be a real commit with exactly this tree and parent."""
+    if not isinstance(probe, str) or not HEX40.fullmatch(probe):
+        return False
+    try:
+        kind = subprocess.run([git_bin, "-C", repo_top, "cat-file", "-t", probe],
+                              capture_output=True, text=True, timeout=15)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    if kind.returncode != 0 or kind.stdout.strip() != "commit":
+        return False
+    return git_value(probe + "^{tree}") == tree and git_value(probe + "^1") == base
+def complete(row):
+    return (isinstance(row, dict) and row.get("schema") == 1
+            and row.get("authority") == "local_observation_only"
+            and row.get("candidate_tree") == tree and row.get("base_sha") == base
+            and row.get("gate_finished") is True
+            and all(type(row.get(k)) is int and row[k] == 0 for k in
+                    ("gate_exit_code", "log_exit_code", "wrapper_exit_code")))
+def log_digest(attempt):
+    digest = hashlib.sha256()
+    for chunk in safe_chunks(attempt / "gate.log", 64 * 1024 * 1024):
+        digest.update(chunk)
+    return digest.hexdigest()
+def attempts(directory):
+    for index, attempt in enumerate(directory.glob("attempt-*")):
+        if index >= ATTEMPT_LIMIT:
+            yield None
+            return
         if attempt.is_symlink() or not attempt.is_dir():
             continue
+        yield attempt
+if root.is_dir() and not root.is_symlink() and not receipts.is_symlink():
+    for attempt in attempts(root):
+        if attempt is None:
+            result["status"] = "lookup_limit_reached"
+            break
         try:
             row = json.loads(b"".join(safe_chunks(attempt / "receipt.json", 65536)))
-            if (not isinstance(row, dict) or row.get("schema") != 1
-                    or row.get("authority") != "local_observation_only"
-                    or row.get("candidate_sha") != candidate or row.get("candidate_tree") != tree
-                    or row.get("base_sha") != base or row.get("gate_finished") is not True
-                    or any(type(row.get(k)) is not int or row[k] != 0 for k in
-                           ("gate_exit_code", "log_exit_code", "wrapper_exit_code"))):
-                continue
-            digest = hashlib.sha256()
-            for chunk in safe_chunks(attempt / "gate.log", 64 * 1024 * 1024):
-                digest.update(chunk)
-            if digest.hexdigest() != row.get("log_sha256"):
+            if (not complete(row) or row.get("candidate_sha") != candidate
+                    or log_digest(attempt) != row.get("log_sha256")):
                 continue
             result.update(status="recorded_complete", log_sha256=row["log_sha256"],
                           receipt_path=str(attempt / "receipt.json"))
@@ -89,6 +124,43 @@ if root.is_dir() and not root.is_symlink() and not root.parent.is_symlink():
             continue
     if result["status"] == "not_found":
         result["status"] = "no_matching_complete_evidence"
+# R5.3: read-only discovery of an unpublished candidate's complete green gate.
+# Identity = exact (base, tree) + a verifiable probe commit object + intact log digest.
+# Discovery is local observation only: it never grants resume/merge/release rights,
+# and a self-reported digest or directory name alone is never trusted.
+if (result["status"] in ("not_found", "no_matching_complete_evidence")
+        and receipts.is_dir() and not receipts.is_symlink()):
+    try:
+        probe_roots = sorted(receipts.iterdir(), key=lambda item: item.name)
+    except OSError:
+        probe_roots = []
+        result["status"] = "lookup_unavailable"
+    for root_index, probe_root in enumerate(probe_roots):
+        if root_index >= ROOT_LIMIT:
+            result["status"] = "lookup_limit_reached"
+            break
+        if probe_root.is_symlink() or not probe_root.is_dir() or not HEX40.fullmatch(probe_root.name):
+            continue
+        for attempt in attempts(probe_root):
+            if attempt is None:
+                result["status"] = "lookup_limit_reached"
+                break
+            try:
+                row = json.loads(b"".join(safe_chunks(attempt / "receipt.json", 65536)))
+                if (not complete(row) or row.get("candidate_sha") is not None
+                        or row.get("probe_sha") != probe_root.name
+                        or not probe_object_matches(row.get("probe_sha"))
+                        or log_digest(attempt) != row.get("log_sha256")):
+                    continue
+                result.update(status="recorded_unpublished", published=False,
+                              probe_sha=row["probe_sha"], log_sha256=row["log_sha256"],
+                              receipt_path=str(attempt / "receipt.json"),
+                              candidate_tree=tree, base_sha=base)
+                break
+            except (OSError, ValueError, TypeError):
+                continue
+        if result["status"] in ("recorded_unpublished", "lookup_limit_reached"):
+            break
 print(json.dumps(result, sort_keys=True))
 R9_STATUS_PY
   exit $?

@@ -313,14 +313,602 @@ export async function uploadFileBase64(
 
 // ── Human Turn 排队（生成中 cmd/ctrl+Enter 插话；后端 durable 事实）──
 
+// ── V12-D2-01：过载让出（overload handoff）只读投影 ─────────────────────────
+// 契约来源（只读核验，B lane-82888688 未提交工作树）：
+//   GET /api/v1/chat/queue 顶层恰 7 键：items/count/queued/claimed +
+//   overload_handoffs/overload_handoffs_count/overload_handoffs_available
+//   （src/llm_loop/web/routes.py:2376-2406）
+//   行字段与 unknown 语义：src/llm_loop/web/overload_handoff.py:1366-1483、:176
+// 旧响应隔离：后端没有 schema/version 字段，只能以 overload_handoffs_available
+//   键是否存在判定；available=false 表示投影读取失败（后端把行置 []），
+//   前端不得把它当成「无交接项」。
+// 缺失值一律保留后端字面量 "unknown"，不改写为 0/空串。
+export type HandoffProjectionStatus = "unknown" | "legacy" | "unavailable" | "available";
+export type HandoffUnknown = "unknown";
+
+export interface OverloadHandoffResultState {
+  last_receipt: Record<string, unknown>;
+  unsettled: unknown[];
+  pending_receipt_recovery: unknown[];
+  run_end: Record<string, unknown>;
+  settled_count: number | HandoffUnknown;
+  tool_receipts_status: string;
+}
+
+export interface OverloadHandoffRow {
+  handoff_id: string;
+  queue_id: string;
+  session_id: string;
+  state: string;
+  reason_code: string;
+  recovery_condition: string;
+  chain_id: string;
+  attempt: number;
+  start_attempts: number;
+  recorded_at: number;
+  next_at: number;
+  recheck_at: number;
+  /** 0 = 无自动恢复时间（终态 HOLD，需人工处置）。 */
+  next_recovery_at: number;
+  wait_remaining_s: number;
+  promoted_at: number;
+  claimed_at: number;
+  terminal_at: number;
+  run_generation: string;
+  original_operation: Record<string, unknown>;
+  previous_queue_id: string;
+  goal_id: string;
+  task_id: string;
+  goal_task_source: string;
+  budget: Record<string, unknown> | null;
+  budget_status: string;
+  task_budget_status: string;
+  rounds: Record<string, unknown>;
+  permission: Record<string, unknown>;
+  permission_status: string;
+  ingress: Record<string, unknown>;
+  authorization_kind: string;
+  // ── V12-B6（D8 §4.2）：过载账本条目只作观测/绑定；唯一可派发项是接续项 ──
+  /** 键缺失 = 旧响应（未提供观测态事实）。 */
+  observation_facts_present: boolean;
+  observation_only: boolean;
+  dispatchable: boolean;
+  bound_handoff_seq: number | HandoffUnknown;
+  bound_idempotency_key: string;
+  observed_at: number;
+  unified_continuation: string;
+  last_settlement: Record<string, unknown>;
+  unsettled: unknown[];
+  model: string;
+  model_source: string;
+  session_model_override: unknown;
+  override_strict: boolean;
+  fallback_receipt: Record<string, unknown> | null;
+  status_code: number | HandoffUnknown;
+  provider_code: string;
+  abort_reason: string;
+  fact_source: string;
+  fact_schema: string;
+  fact_seq: number | null;
+  provider_attempts: number | HandoffUnknown;
+  overload_retries_used: number | HandoffUnknown;
+  overload_retry_max: number | HandoffUnknown;
+  attempt_cap: number | HandoffUnknown;
+  retry_after_s: number | null;
+  retry_after_status: string;
+  retry_after_usable: boolean;
+  retry_after_malformed: boolean;
+  wait_s: number;
+  unfinished_round: number | null;
+  rounds_used: number | HandoffUnknown;
+  not_recoverable_reasons: string[];
+  observation_baseline_seq: number | null;
+  run_end: Record<string, unknown>;
+  diagnostics: Record<string, unknown>;
+  result_state: OverloadHandoffResultState;
+  unknown_fields: string[];
+}
+
+const HANDOFF_UNKNOWN: HandoffUnknown = "unknown";
+
+function handoffString(value: unknown, fallback = ""): string {
+  return typeof value === "string" ? value : fallback;
+}
+function handoffNumber(value: unknown, fallback = 0): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+function handoffNumberOrUnknown(value: unknown): number | HandoffUnknown {
+  return typeof value === "number" && Number.isFinite(value) ? value : HANDOFF_UNKNOWN;
+}
+function handoffNullableNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+function handoffRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+function handoffNullableRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+function handoffArray(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : [];
+}
+function handoffStringArray(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((x): x is string => typeof x === "string") : [];
+}
+
+/** 归一化一行交接事实；无法寻址（缺 queue_id/session_id）时返回 null，不展示半真事实。 */
+export function normalizeHandoffRow(raw: unknown): OverloadHandoffRow | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const queueId = handoffString(r.queue_id);
+  const sessionId = handoffString(r.session_id);
+  if (!queueId || !sessionId) return null;
+  const resultState = handoffRecord(r.result_state);
+  return {
+    handoff_id: handoffString(r.handoff_id),
+    queue_id: queueId,
+    session_id: sessionId,
+    state: handoffString(r.state),
+    reason_code: handoffString(r.reason_code),
+    recovery_condition: handoffString(r.recovery_condition),
+    chain_id: handoffString(r.chain_id),
+    attempt: handoffNumber(r.attempt),
+    start_attempts: handoffNumber(r.start_attempts),
+    recorded_at: handoffNumber(r.recorded_at),
+    next_at: handoffNumber(r.next_at),
+    recheck_at: handoffNumber(r.recheck_at),
+    next_recovery_at: handoffNumber(r.next_recovery_at),
+    wait_remaining_s: handoffNumber(r.wait_remaining_s),
+    promoted_at: handoffNumber(r.promoted_at),
+    claimed_at: handoffNumber(r.claimed_at),
+    terminal_at: handoffNumber(r.terminal_at),
+    run_generation: handoffString(r.run_generation),
+    original_operation: handoffRecord(r.original_operation),
+    previous_queue_id: handoffString(r.previous_queue_id),
+    goal_id: handoffString(r.goal_id),
+    task_id: handoffString(r.task_id),
+    goal_task_source: handoffString(r.goal_task_source),
+    budget: handoffNullableRecord(r.budget),
+    budget_status: handoffString(r.budget_status, HANDOFF_UNKNOWN),
+    task_budget_status: handoffString(r.task_budget_status, HANDOFF_UNKNOWN),
+    rounds: handoffRecord(r.rounds),
+    permission: handoffRecord(r.permission),
+    permission_status: handoffString(r.permission_status, HANDOFF_UNKNOWN),
+    ingress: handoffRecord(r.ingress),
+    authorization_kind: handoffString(r.authorization_kind),
+    observation_facts_present: "observation_only" in r || "dispatchable" in r,
+    observation_only: r.observation_only === true,
+    dispatchable: r.dispatchable === true,
+    bound_handoff_seq: handoffNumberOrUnknown(r.bound_handoff_seq),
+    bound_idempotency_key: handoffString(r.bound_idempotency_key),
+    observed_at: handoffNumber(r.observed_at),
+    unified_continuation: handoffString(r.unified_continuation),
+    last_settlement: handoffRecord(r.last_settlement),
+    unsettled: handoffArray(r.unsettled),
+    model: handoffString(r.model),
+    model_source: handoffString(r.model_source),
+    session_model_override: r.session_model_override ?? null,
+    override_strict: r.override_strict === true,
+    fallback_receipt: handoffNullableRecord(r.fallback_receipt),
+    status_code: handoffNumberOrUnknown(r.status_code),
+    provider_code: handoffString(r.provider_code, HANDOFF_UNKNOWN),
+    abort_reason: handoffString(r.abort_reason, HANDOFF_UNKNOWN),
+    fact_source: handoffString(r.fact_source),
+    fact_schema: handoffString(r.fact_schema),
+    fact_seq: handoffNullableNumber(r.fact_seq),
+    provider_attempts: handoffNumberOrUnknown(r.provider_attempts),
+    overload_retries_used: handoffNumberOrUnknown(r.overload_retries_used),
+    overload_retry_max: handoffNumberOrUnknown(r.overload_retry_max),
+    attempt_cap: handoffNumberOrUnknown(r.attempt_cap),
+    retry_after_s: handoffNullableNumber(r.retry_after_s),
+    retry_after_status: handoffString(r.retry_after_status, HANDOFF_UNKNOWN),
+    retry_after_usable: r.retry_after_usable === true,
+    retry_after_malformed: r.retry_after_malformed === true,
+    wait_s: handoffNumber(r.wait_s),
+    unfinished_round: handoffNullableNumber(r.unfinished_round),
+    rounds_used: handoffNumberOrUnknown(r.rounds_used),
+    not_recoverable_reasons: handoffStringArray(r.not_recoverable_reasons),
+    observation_baseline_seq: handoffNullableNumber(r.observation_baseline_seq),
+    run_end: handoffRecord(r.run_end),
+    diagnostics: handoffRecord(r.diagnostics),
+    result_state: {
+      last_receipt: handoffRecord(resultState.last_receipt),
+      unsettled: handoffArray(resultState.unsettled),
+      pending_receipt_recovery: handoffArray(resultState.pending_receipt_recovery),
+      run_end: handoffRecord(resultState.run_end),
+      settled_count: handoffNumberOrUnknown(resultState.settled_count),
+      tool_receipts_status: handoffString(resultState.tool_receipts_status, HANDOFF_UNKNOWN),
+    },
+    unknown_fields: handoffStringArray(r.unknown_fields),
+  };
+}
+
+/** 顶层投影归一化：区分 legacy（后端未提供）/ unavailable（读取失败）/ available（可用）。 */
+export function normalizeHandoffProjection(data: Record<string, unknown>): {
+  handoffStatus: HandoffProjectionStatus;
+  handoffs: OverloadHandoffRow[];
+  handoffCount: number;
+} {
+  if (!("overload_handoffs_available" in data)) {
+    return { handoffStatus: "legacy", handoffs: [], handoffCount: 0 };
+  }
+  const available = data.overload_handoffs_available === true;
+  const rawRows = data.overload_handoffs;
+  if (!available || !Array.isArray(rawRows)) {
+    // 读取失败或形状畸形：fail-closed，绝不以空列表冒充「无交接项」。
+    return { handoffStatus: "unavailable", handoffs: [], handoffCount: 0 };
+  }
+  const rows = rawRows
+    .map(normalizeHandoffRow)
+    .filter((row): row is OverloadHandoffRow => row !== null);
+  const count =
+    typeof data.overload_handoffs_count === "number" && Number.isFinite(data.overload_handoffs_count)
+      ? data.overload_handoffs_count
+      : rows.length;
+  return { handoffStatus: "available", handoffs: rows, handoffCount: count };
+}
+
+/**
+ * 实际模型只来自权威事实：替补回执 `to`（实际派发模型）→ run 终态 `model_used`。
+ * 两者都缺即 null —— 绝不以请求模型（row.model，来源 model_source=overload.exhausted:request.model）
+ * 冒充实际模型。契约：fallback.py:394-398 fallback_receipt={from,to,reason}；run.end payload.model_used。
+ */
+export function actualModelOfOverloadRow(
+  row: OverloadHandoffRow
+): { model: string; source: string } | null {
+  const receipt = row.fallback_receipt;
+  if (receipt) {
+    const to = receipt.to;
+    if (typeof to === "string" && to) {
+      return { model: to, source: "替补回执 fallback_receipt.to" };
+    }
+  }
+  const used = row.run_end.model_used ?? row.result_state.run_end.model_used;
+  if (typeof used === "string" && used) {
+    return { model: used, source: "run 终态 model_used" };
+  }
+  return null;
+}
+
+// ── V12-D2-02：让出/截断接续与过期观察项（V12-B5 新增投影）──────────────────
+// 契约来源（只读核验，B 未提交工作树 + D7 回执 §4）：
+//   GET /api/v1/chat/queue 新增 continuations/continuations_count/continuations_available
+//   与 expired_observations/expired_observations_count/expired_observations_available
+//   （src/llm_loop/web/routes.py:2416-2476）
+//   接续行字段：src/llm_loop/web/yield_continuation.py:689-761（continuation_view）
+//   过期观察行字段：routes.py:2426-2456（origin=overload_direct_observation + status=expired）
+//   取消闸：cancel_with_item 只允许 queued|handoff_pending（human_turn_queue.py:899-919）；
+//   expired 终态不可取消（后端 409）⇒ 前端不渲染取消按钮。
+//   接续投影不含模型事实（model/model_policy 未投影）⇒ 不以请求模型冒充实际模型。
+
+export interface ContinuationResultState {
+  last_receipt: Record<string, unknown>;
+  unsettled: unknown[];
+  pending_receipt_recovery: unknown[];
+  settled_refs: unknown[];
+  stream_last_seq: number | HandoffUnknown;
+  run_error: string;
+}
+
+/** V12-B6 接续凭据（claim）事实：签发/撤销/消费均为后端权威标记。 */
+export interface ContinuationClaim {
+  issued: boolean;
+  claim_id: string;
+  revoked: boolean;
+  consumed: boolean;
+}
+
+/**
+ * V12-B6 `recovery` 块（yield_continuation.py:1133-1157）。
+ * `cancel_available` / `reapply_available` 只在后端显式给 true 时为 true（fail-closed）。
+ */
+export interface ContinuationRecovery {
+  state: string;
+  final_hold: boolean;
+  reason_code: string;
+  recovery_condition: string;
+  terminal_at: number;
+  run_error: string;
+  attached: boolean | HandoffUnknown;
+  attached_continuation_seq: number | HandoffUnknown;
+  claim: ContinuationClaim;
+  cancel_available: boolean;
+  reapply_available: boolean;
+  reapply_endpoint: string;
+  reapply_request_count: number;
+}
+
+/** 跳转目标：available=true 表示后端已核验存在；"unknown"=未核验（不放假链接）。 */
+export interface ContinuationJumpTarget {
+  available: boolean | HandoffUnknown;
+  target: string;
+  reason: string;
+}
+
+export interface ContinuationJumpTargets {
+  session: ContinuationJumpTarget;
+  goal: ContinuationJumpTarget;
+}
+
+export interface ContinuationRow {
+  handoff_id: string;
+  queue_id: string;
+  session_id: string;
+  kind: string;
+  state: string;
+  reason_code: string;
+  recovery_condition: string;
+  /** 终态 HOLD：不再自动重查，需人工处置。 */
+  final_hold: boolean;
+  handoff_seq: number | HandoffUnknown;
+  origin_run_generation: string;
+  ingress_channel: string;
+  reason_codes: string[];
+  rounds_completed: number | HandoffUnknown;
+  remaining_budget: number | HandoffUnknown;
+  round_budget: Record<string, unknown>;
+  round_budget_status: string;
+  task_budget: Record<string, unknown>;
+  task_budget_status: string;
+  goal_id: string;
+  task_id: string;
+  obligations: Record<string, unknown>;
+  recorded_at: number;
+  next_at: number;
+  recheck_at: number;
+  /** 0 = 无自动恢复时间（终态 HOLD，需人工处置）。 */
+  next_recovery_at: number;
+  wait_remaining_s: number;
+  promoted_at: number;
+  claimed_at: number;
+  claimed_by: string;
+  terminal_at: number;
+  start_attempts: number;
+  cancelled_by: string;
+  payload_sha256: string;
+  // ── V12-B6 新增事实；键缺失 = 旧响应（null），字面量 "unknown" = 后端标注未知 ──
+  /** 模型策略原样透传（yield_continuation.py:1071）。 */
+  model_policy: Record<string, unknown> | null;
+  model_policy_status: string | null;
+  requested_model: string | null;
+  session_model_override: unknown;
+  override_strict: unknown;
+  /** 权威实际模型（接续事实 dispatch_model → 该代次 run.end.model_used）；绝不取 requested_model。 */
+  actual_model: string | null;
+  actual_model_source: string | null;
+  original_task: Record<string, unknown> | null;
+  receipts: Record<string, unknown> | null;
+  budget: Record<string, unknown> | null;
+  recovery: ContinuationRecovery | null;
+  jump_targets: ContinuationJumpTargets | null;
+  result_state: ContinuationResultState;
+  unknown_fields: string[];
+}
+
+function handoffNullableString(value: unknown): string | null {
+  return typeof value === "string" ? value : null;
+}
+/** 只有后端显式布尔才取值；其余（含缺失/字面量 unknown）一律 unknown，不猜测。 */
+function handoffBoolOrUnknown(value: unknown): boolean | HandoffUnknown {
+  return typeof value === "boolean" ? value : HANDOFF_UNKNOWN;
+}
+
+function normalizeContinuationRecovery(raw: unknown): ContinuationRecovery | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const claim = handoffRecord(r.claim);
+  return {
+    state: handoffString(r.state),
+    final_hold: r.final_hold === true,
+    reason_code: handoffString(r.reason_code),
+    recovery_condition: handoffString(r.recovery_condition),
+    terminal_at: handoffNumber(r.terminal_at),
+    run_error: handoffString(r.run_error),
+    attached: handoffBoolOrUnknown(r.attached),
+    attached_continuation_seq: handoffNumberOrUnknown(r.attached_continuation_seq),
+    claim: {
+      issued: claim.issued === true,
+      claim_id: handoffString(claim.claim_id),
+      revoked: claim.revoked === true,
+      consumed: claim.consumed === true,
+    },
+    cancel_available: r.cancel_available === true,
+    reapply_available: r.reapply_available === true,
+    reapply_endpoint: handoffString(r.reapply_endpoint),
+    reapply_request_count: handoffNumber(r.reapply_request_count),
+  };
+}
+
+function normalizeJumpTarget(raw: unknown): ContinuationJumpTarget {
+  const r = handoffRecord(raw);
+  return {
+    available: handoffBoolOrUnknown(r.available),
+    target: handoffString(r.target),
+    reason: handoffString(r.reason),
+  };
+}
+
+function normalizeContinuationJumpTargets(raw: unknown): ContinuationJumpTargets | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  return {
+    session: normalizeJumpTarget(r.session),
+    goal: normalizeJumpTarget(r.goal),
+  };
+}
+
+/** 归一化一行接续事实；无法寻址（缺 queue_id/session_id）时返回 null，不展示半真事实。 */
+export function normalizeContinuationRow(raw: unknown): ContinuationRow | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const queueId = handoffString(r.queue_id);
+  const sessionId = handoffString(r.session_id);
+  if (!queueId || !sessionId) return null;
+  const resultState = handoffRecord(r.result_state);
+  return {
+    handoff_id: handoffString(r.handoff_id),
+    queue_id: queueId,
+    session_id: sessionId,
+    kind: handoffString(r.kind),
+    state: handoffString(r.state),
+    reason_code: handoffString(r.reason_code),
+    recovery_condition: handoffString(r.recovery_condition),
+    final_hold: r.final_hold === true,
+    handoff_seq: handoffNumberOrUnknown(r.handoff_seq),
+    origin_run_generation: handoffString(r.origin_run_generation),
+    ingress_channel: handoffString(r.ingress_channel),
+    reason_codes: handoffStringArray(r.reason_codes),
+    rounds_completed: handoffNumberOrUnknown(r.rounds_completed),
+    remaining_budget: handoffNumberOrUnknown(r.remaining_budget),
+    round_budget: handoffRecord(r.round_budget),
+    round_budget_status: handoffString(r.round_budget_status, HANDOFF_UNKNOWN),
+    task_budget: handoffRecord(r.task_budget),
+    task_budget_status: handoffString(r.task_budget_status, HANDOFF_UNKNOWN),
+    goal_id: handoffString(r.goal_id, HANDOFF_UNKNOWN),
+    task_id: handoffString(r.task_id, HANDOFF_UNKNOWN),
+    obligations: handoffRecord(r.obligations),
+    recorded_at: handoffNumber(r.recorded_at),
+    next_at: handoffNumber(r.next_at),
+    recheck_at: handoffNumber(r.recheck_at),
+    next_recovery_at: handoffNumber(r.next_recovery_at),
+    wait_remaining_s: handoffNumber(r.wait_remaining_s),
+    promoted_at: handoffNumber(r.promoted_at),
+    claimed_at: handoffNumber(r.claimed_at),
+    claimed_by: handoffString(r.claimed_by),
+    terminal_at: handoffNumber(r.terminal_at),
+    start_attempts: handoffNumber(r.start_attempts),
+    cancelled_by: handoffString(r.cancelled_by),
+    payload_sha256: handoffString(r.payload_sha256),
+    model_policy: handoffNullableRecord(r.model_policy),
+    model_policy_status: handoffNullableString(r.model_policy_status),
+    requested_model: handoffNullableString(r.requested_model),
+    session_model_override: r.session_model_override ?? null,
+    override_strict: r.override_strict ?? null,
+    actual_model: handoffNullableString(r.actual_model),
+    actual_model_source: handoffNullableString(r.actual_model_source),
+    original_task: handoffNullableRecord(r.original_task),
+    receipts: handoffNullableRecord(r.receipts),
+    budget: handoffNullableRecord(r.budget),
+    recovery: normalizeContinuationRecovery(r.recovery),
+    jump_targets: normalizeContinuationJumpTargets(r.jump_targets),
+    result_state: {
+      last_receipt: handoffRecord(resultState.last_receipt),
+      unsettled: handoffArray(resultState.unsettled),
+      pending_receipt_recovery: handoffArray(resultState.pending_receipt_recovery),
+      settled_refs: handoffArray(resultState.settled_refs),
+      stream_last_seq: handoffNumberOrUnknown(resultState.stream_last_seq),
+      run_error: handoffString(resultState.run_error),
+    },
+    unknown_fields: handoffStringArray(r.unknown_fields),
+  };
+}
+
+/** 接续投影归一化：legacy（后端未提供）/ unavailable（读取失败）/ available（可用）。 */
+export function normalizeContinuationProjection(data: Record<string, unknown>): {
+  continuationStatus: HandoffProjectionStatus;
+  continuations: ContinuationRow[];
+  continuationCount: number;
+} {
+  if (!("continuations_available" in data)) {
+    return { continuationStatus: "legacy", continuations: [], continuationCount: 0 };
+  }
+  const available = data.continuations_available === true;
+  const rawRows = data.continuations;
+  if (!available || !Array.isArray(rawRows)) {
+    return { continuationStatus: "unavailable", continuations: [], continuationCount: 0 };
+  }
+  const rows = rawRows
+    .map(normalizeContinuationRow)
+    .filter((row): row is ContinuationRow => row !== null);
+  const count =
+    typeof data.continuations_count === "number" && Number.isFinite(data.continuations_count)
+      ? data.continuations_count
+      : rows.length;
+  return { continuationStatus: "available", continuations: rows, continuationCount: count };
+}
+
+export interface ExpiredObservationRow {
+  queue_id: string;
+  session_id: string;
+  state: string;
+  reason_code: string;
+  recovery_condition: string;
+  baseline_seq: number | null;
+  recorded_at: number;
+  terminal_at: number;
+  /** 观察项记录的请求模型；后端未提供时为 null（该投影无实际模型事实）。 */
+  model: string | null;
+}
+
+/** 归一化一行过期观察项；无法寻址时返回 null。 */
+export function normalizeExpiredObservationRow(raw: unknown): ExpiredObservationRow | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const queueId = handoffString(r.queue_id);
+  const sessionId = handoffString(r.session_id);
+  if (!queueId || !sessionId) return null;
+  return {
+    queue_id: queueId,
+    session_id: sessionId,
+    state: handoffString(r.state),
+    reason_code: handoffString(r.reason_code),
+    recovery_condition: handoffString(r.recovery_condition),
+    baseline_seq: handoffNullableNumber(r.baseline_seq),
+    recorded_at: handoffNumber(r.recorded_at),
+    terminal_at: handoffNumber(r.terminal_at),
+    model: typeof r.model === "string" && r.model ? r.model : null,
+  };
+}
+
+/** 过期观察项投影归一化：legacy / unavailable / available。 */
+export function normalizeExpiredObservationProjection(data: Record<string, unknown>): {
+  observationStatus: HandoffProjectionStatus;
+  expiredObservations: ExpiredObservationRow[];
+  expiredObservationCount: number;
+} {
+  if (!("expired_observations_available" in data)) {
+    return { observationStatus: "legacy", expiredObservations: [], expiredObservationCount: 0 };
+  }
+  const available = data.expired_observations_available === true;
+  const rawRows = data.expired_observations;
+  if (!available || !Array.isArray(rawRows)) {
+    return { observationStatus: "unavailable", expiredObservations: [], expiredObservationCount: 0 };
+  }
+  const rows = rawRows
+    .map(normalizeExpiredObservationRow)
+    .filter((row): row is ExpiredObservationRow => row !== null);
+  const count =
+    typeof data.expired_observations_count === "number" &&
+    Number.isFinite(data.expired_observations_count)
+      ? data.expired_observations_count
+      : rows.length;
+  return { observationStatus: "available", expiredObservations: rows, expiredObservationCount: count };
+}
+
 export interface QueueListResponse {
   items: QueueItem[];
   count: number;
   queued: number;
   claimed: number;
+  /** 过载让出投影状态；legacy=旧响应未提供，unavailable=读取失败，available=可用。 */
+  handoffStatus: HandoffProjectionStatus;
+  handoffs: OverloadHandoffRow[];
+  handoffCount: number;
+  /** 让出/截断接续投影状态（V12-B5）。 */
+  continuationStatus: HandoffProjectionStatus;
+  continuations: ContinuationRow[];
+  continuationCount: number;
+  /** 过期观察项投影状态（V12-B5）。 */
+  observationStatus: HandoffProjectionStatus;
+  expiredObservations: ExpiredObservationRow[];
+  expiredObservationCount: number;
 }
 
-/** 队列状态列表（FIFO 序；仅活跃项 queued/claimed） */
+/** 队列状态列表（FIFO 序；仅活跃项 queued/claimed）+ 过载让出只读投影 */
 export async function fetchQueueList(sessionId: string, signal?: AbortSignal): Promise<QueueListResponse | null> {
   if (isAuthRequired()) return null;
   try {
@@ -328,13 +916,16 @@ export async function fetchQueueList(sessionId: string, signal?: AbortSignal): P
     if (signal?.aborted) return null;
     reportUnauthorized(resp.status);
     if (!resp.ok) return null;
-    const data = (await resp.json().catch(() => ({}))) as Partial<QueueListResponse>;
+    const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
     if (signal?.aborted || !Array.isArray(data.items)) return null;
     return {
       items: data.items as QueueItem[],
       count: typeof data.count === "number" ? data.count : 0,
       queued: typeof data.queued === "number" ? data.queued : 0,
       claimed: typeof data.claimed === "number" ? data.claimed : 0,
+      ...normalizeHandoffProjection(data),
+      ...normalizeContinuationProjection(data),
+      ...normalizeExpiredObservationProjection(data),
     };
   } catch {
     return null;
@@ -415,6 +1006,90 @@ export async function cancelQueueItem(
       status: 0,
       error: "network",
       detail: "网络连接失败，未能撤回排队消息。",
+    };
+  }
+}
+
+/**
+ * V12-B6 接续项「重新申请」的唯一幂等入口（routes.py:2567-2651）。
+ * 语义（后端权威）：只把**终态 HOLD** 的接续项交回既有 bounded tick 按同一权威事实重判；
+ * 不新建接续项、不签发凭据、不结算、不重放、不启动 run。幂等键 = `handoff_id`。
+ * 状态码：202 已受理（真正执行在 bounded tick）/ 404 不存在 / 409 状态冲突 /
+ * 503 账本不可读或持久化不确定（未受理、未改变任何状态）/ 401·403 路由级鉴权。
+ */
+export const CONTINUATION_RECHECK_ENDPOINT = "/api/v1/chat/queue/continuation/recheck";
+
+export interface ContinuationRecheckResponse {
+  ok: boolean;
+  status: number;
+  /** 只有 2xx 且后端显式 accepted=true 才为 true；其余一律未受理。 */
+  accepted: boolean;
+  already_requested: boolean;
+  queue_id: string;
+  handoff_id: string;
+  state: string;
+  hold_reason: string;
+  recheck_at: number;
+  error: string;
+  reason_code: string;
+  detail: string;
+}
+
+/** 重新申请（幂等键 = handoff_id）；缺任一权威标识即不发请求（不发送注定非法的请求）。 */
+export async function recheckContinuation(
+  sessionId: string,
+  queueId: string,
+  handoffId: string
+): Promise<ContinuationRecheckResponse> {
+  const base: ContinuationRecheckResponse = {
+    ok: false,
+    status: 0,
+    accepted: false,
+    already_requested: false,
+    queue_id: queueId,
+    handoff_id: handoffId,
+    state: "",
+    hold_reason: "",
+    recheck_at: 0,
+    error: "",
+    reason_code: "",
+    detail: "",
+  };
+  if (!sessionId || !queueId || !handoffId) {
+    return {
+      ...base,
+      error: "invalid_request",
+      detail: "缺少会话/队列/交接标识，未发送重新申请请求。",
+    };
+  }
+  try {
+    const resp = await fetch(CONTINUATION_RECHECK_ENDPOINT, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: sessionId, queue_id: queueId, handoff_id: handoffId }),
+    });
+    reportUnauthorized(resp.status);
+    const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+    return {
+      ...base,
+      ok: resp.ok,
+      status: resp.status,
+      accepted: resp.ok && data.accepted === true,
+      already_requested: data.already_requested === true,
+      queue_id: handoffString(data.queue_id, queueId),
+      handoff_id: handoffString(data.handoff_id, handoffId),
+      state: handoffString(data.state),
+      hold_reason: handoffString(data.hold_reason),
+      recheck_at: handoffNumber(data.recheck_at),
+      error: handoffString(data.error),
+      reason_code: handoffString(data.reason_code),
+      detail: handoffString(data.detail),
+    };
+  } catch {
+    return {
+      ...base,
+      error: "network",
+      detail: "网络连接失败，重新申请未送达；状态未知，请刷新核对。",
     };
   }
 }
