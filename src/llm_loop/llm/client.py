@@ -394,7 +394,13 @@ def _note_stream_error_exhaustion(
 
     不新增重试层、不换模型、不伪造 partial source；``overload_exhausted`` 仍由
     ``_note_overload_exhaustion`` 按 abort_reason 判定（``cancelled`` → 非耗尽）。
+
+    V12-C72（独审 batch1 P1 修复）：已取消 run 的零投递流内错误必须按上述契约
+    标注**非耗尽**——生命周期取消权威（``_overload_retry_cancelled``）优先于
+    调用点固定的 ``abort_reason``；未取消时保持原值不变（非取消场景零行为变化）。
     """
+    if _overload_retry_cancelled():
+        abort_reason = "cancelled"
     if not isinstance(exc, LLMStreamProviderError):
         return False
     if bool(getattr(exc, "delivered_output", False)) or bool(output_seen):
