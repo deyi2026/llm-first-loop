@@ -1,0 +1,42 @@
+{
+  "gate": "knowledge_flush",
+  "task": "定期知识资产入库（每周）",
+  "effect_id": "schedule:sched-50432bfc:7",
+  "execution_no": "7/13",
+  "repo": "~/Project/llm-first-loop-mirror",
+  "branch_context": "主检出 detached（detached from 5fdd21080，任务开始时 HEAD=7054d7383=PR#171 merge）；本地 main=c18d92794（含 7054d7383，且领先 origin/main 21 提交未 push）",
+  "status": "flush_committed_off_main",
+  "final_disposition": {
+    "batch_branch": "knowledge-flush-r7（含 6c5fcf7e9 批次提交 + 回执提交，基点 7054d7383 为本地 main 与 origin/main 的共同祖先）",
+    "why_not_on_main": "提交时主检出 detached，两提交悬空；随后发现 main 分支已被 worktree .worktrees/merge-lane-1873e282-merge 占用、main 推进走 lane 合并闸通道（guard 明示防 main 直写竞争），不绕闸手动 rebase；故以稳定分支引用保全内容（先例：knowledge/batches-20261129 锚点分支模式）",
+    "increment_verified": "diff main..6c5fcf7e9（data/methods+experiences+docs/receipts+card-audit）= 418 文件纯新增 14356 行（323 方法卡 + 94 经验卡 + 1 card-audit），9 件 docs/receipts 与 main 已有内容相同无差异；main 上知识资产底数 data/methods 2296 文件、experiences 1003 文件",
+    "pending_step": "knowledge-flush-r7 领先 main 2 提交，待 rebase/cherry-pick 进 main（下期执行优先核查 main..knowledge-flush-r7 并处理，或由 lane 合并流程带入）；进 main 前批次不会随 publish 进入 release"
+  },
+  "batch": {
+    "data_methods_new": 323,
+    "experiences_new": 94,
+    "docs_audit": 10,
+    "docs_detail": "docs/receipts/ 9 件（20261127 daily118 链 4 + 20261129 daily124 链 5）+ docs/governance/card-audit/2026-12-03.md 1 件；其中 9 件 receipts 此前已被其他会话在 main 入库（内容相同）",
+    "verified": "git show --name-only HEAD 路径分布 data=323/experiences=94/docs=10；src|tests|.tmp|.local|.ctp|.strata 命中 0"
+  },
+  "desensitization": {
+    "trigger": "scripts/git_security_scan.sh --staged 命中本地用户目录绝对路径正则规则（批次内 4 文件 5 处；一次性 grep 全量定位，未逐个暴露）",
+    "files": [
+      "data/methods/recover-single-lost-param-from-named-command-receipt-over-snapshot-pagin-cd4d7002038a/METHOD.md（1 处）",
+      "data/methods/admission-gated-command-run-verbatim-standalone-9ffd75920b0a/pool.jsonl（2 处）",
+      "experiences/EXPERIENCE-20261203-agent-沙箱内无法在登记-lane-worktree-提交-git-index-属共享仓库-gi.md（1 处）",
+      "experiences/EXPERIENCE-20261127-镜像环境-create-goal-账本写入-eperm-goal-task-lane-原生登记链路被.md（1 处）"
+    ],
+    "action": "本机用户目录绝对路径前缀 → ~/（仓库既有惯例，r6 同口径）",
+    "verified": "重跑扫描通过：431 个暂存文件无敏感/错误内容；回执文件自身两处字面路径示例亦触发扫描拦截，改写措辞后通过"
+  },
+  "guard_behavior_note": "20:53 与 21:05 两次含 rev-parse/rev-list/branch --contains 的只读多命令链被 lane_main_write_guard 误拦（报「命令含 git commit 目标 main」+3 条他人 live lane：lane-1f538c5a/lane-b3fd94f7/lane-1992b090）；20:59 与 21:03 两次 pathspec commit（知识资产、回执）均被放行并成功。guard 分类器对多命令链的保守误判模式如实记录；未尝试绕过任何拦截。",
+  "r6_pending_flush_settlement": "r6 暂存的 222 文件批次中途丢失暂存（成因未查），本次以未跟踪形式全量重新 add 并提交，r6 pending_flush 事项闭合。",
+  "excluded_from_commit": {
+    "reason": "在途代码与他人 staged 变更不属于知识资产批次（沿用 r4/r6 口径，未用 git add -A）",
+    "paths_summary": "他人 staged 代码：src/ 4 文件 + tests/ 1 删除 + docs/governance/submissions/1 删除；未暂存代码：lane_main_write_guard.py/execute_command.py/test_lane_main_write_guard.py；未跟踪在途：scripts/verify_evo_20261126_gate.py、src/llm_loop/introspection/session_wake.py、tests/unit/test_session_wake.py、ctp/ 3 项；临时目录未被 ignore 未 add：.ctp-scratch/ .local/ .tmp/ .strata/ .probe_sbx_root.tmp"
+  },
+  "external_side_effects": "无（仅本地 git commit/branch；未 push、未发布、未动 main ref、未动主检出 HEAD）",
+  "precheck": "执行前核对：无 r7 已有提交/回执（git log --grep 与事件流均无 sched-50432bfc:7 动作记录），动作未重复执行",
+  "recorded_at": "2026-12-03T21:10+0800"
+}
