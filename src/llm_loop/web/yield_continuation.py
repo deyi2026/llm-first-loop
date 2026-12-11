@@ -1233,6 +1233,13 @@ def continuation_view(
             reason_code = RC_WAITING
         else:
             reason_code = HumanTurnQueue._safe_run_reason(item) or state
+        # V12-C74（独审 pair14 P1 修复）：终态 HOLD（reason_code ∈ FINAL_HOLD_REASONS）
+        # 不再自动重查、需人工处置——投影不得渲染过期的 next_recovery_at（=登记时刻
+        # next_at，前端会显示"下次恢复：<过去时间>（约 0s 后）"）。与
+        # overload_handoff_view 的 observation_only 分支（wake_at=0.0）同口径：
+        # 终态 HOLD 行 wake_at=0.0（无自动恢复时间）。
+        if reason_code in FINAL_HOLD_REASONS or hold_reason in FINAL_HOLD_REASONS:
+            wake_at = 0.0
         raw_settlement = facts.get("tool_settlement")
         settlement: dict[str, Any] = raw_settlement if isinstance(raw_settlement, dict) else {}
         row_session_id = str(item.get("session_id") or "")
