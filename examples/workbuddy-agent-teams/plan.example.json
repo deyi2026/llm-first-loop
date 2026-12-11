@@ -1,0 +1,48 @@
+{
+  "team": "feature-x",
+  "base_branch": "main",
+  "mode": "worktree",
+  "wt_dir": ".wbteam",
+  "integration_branch": "integration/feature-x",
+  "ci_command": "make ci-all",
+  "ci_command_template": "make ci-{scope}",
+  "ci_each_merge": false,
+  "shared": ["docs/adr/"],
+  "members": [
+    {
+      "name": "architect",
+      "scope": "spec",
+      "owns": ["docs/spec/"],
+      "branch": "team/feature-x/architect",
+      "task": "产出接口/契约 spec（docs/spec/api.md），并给出错误码与数据结构定义",
+      "acceptance": [
+        "docs/spec/api.md 覆盖所有对外接口、错误码、数据结构",
+        "make ci-spec 通过"
+      ],
+      "tasks": ["对齐需求与边界", "写接口 spec", "自检契约自洽性", "交 lead 审批"]
+    },
+    {
+      "name": "impl-a",
+      "scope": "a",
+      "owns": ["src/a/"],
+      "branch": "team/feature-x/impl-a",
+      "task": "按 spec 实现 A 模块（src/a/），不含对外文档",
+      "acceptance": [
+        "make ci-a 通过",
+        "src/a/ 下不出现 spec 之外的对外接口"
+      ],
+      "tasks": ["读 spec", "实现核心路径", "补单测", "跑校验", "报告"]
+    },
+    {
+      "name": "impl-b",
+      "scope": "b",
+      "owns": ["src/b/"],
+      "branch": "team/feature-x/impl-b",
+      "task": "按 spec 实现 B 模块（src/b/），不含对外文档",
+      "acceptance": [
+        "make ci-b 通过"
+      ],
+      "tasks": ["读 spec", "实现核心路径", "补单测", "跑校验", "报告"]
+    }
+  ]
+}
