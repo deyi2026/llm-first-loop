@@ -104,8 +104,18 @@ export const zh = {
 export const queueZh = {
   queueBarTitle: (n: number) => `已排队 ${n} 条消息，当前任务结束后按序发送`,
   queueCount: (n: number) => `${n} 条排队消息`,
-  queueItemSending: "发送中",
+  // Owner 2026-12-12 03:08 缺陷修正：claimed 是「已被当前 run 领取、正在执行」，
+  // 不是「发送中」——误标会把持续执行误读成消息投递中。
+  queueItemSending: "已领取执行中",
   queueLockedSuffix: " · 已交给当前任务，无法撤回",
+  queueServed: "已生效",
+  systemNoticeTitle: "系统通知",
+  systemNoticeHint:
+    "系统通知由后端程序产生（审批接续/任务派工/恢复重排等），不属于人类消息：不可立即插入，也不会被逐条投递给模型；已合并入 main 的审批接续会按真实执行回执自动标记已生效。",
+  systemNoticeInsertDisabled: "系统通知不可立即插入（仅人类消息可插入；由后端按原事实接续）",
+  systemNoticeSettle: "标记已生效",
+  systemNoticeSettling: "对账中…",
+  systemNoticeServedNote: "已按真实执行回执机械对账并生效；审计保留",
   queueWithdraw: "撤回编辑",
   queueEdit: "编辑",
   queueRemove: "删除",

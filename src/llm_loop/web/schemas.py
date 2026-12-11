@@ -133,6 +133,20 @@ class QueueCancelRequest(BaseModel):
     queue_id: str = Field(description="要取消的排队项 ID")
 
 
+class NotificationSettleRequest(BaseModel):
+    """系统通知「已生效」（POST /api/v1/chat/queue/notification/settle body）.
+
+    Owner 2026-12-12 03:08 P0（TASK-e45cd68b-008）：仅对 escalation_resume 类 queued
+    通知，按真实执行回执机械对账（request approved + verify_receipts scope=merge PASS
+    + lane head 可达 main，全在服务端账本/git 机械核验）后落 served 终态；不签发凭据、
+    不启动 run、不重放、不消费一次性令牌、不删除任何事实（审计保留）。幂等键 =
+    queue_id + origin_operation_id。
+    """
+
+    session_id: str = Field(description="目标会话 ID")
+    queue_id: str = Field(description="要结算的系统通知 ID")
+
+
 class ContinuationRecheckRequest(BaseModel):
     """接续项重新申请（POST /api/v1/chat/queue/continuation/recheck body）.
 

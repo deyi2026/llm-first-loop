@@ -1122,6 +1122,73 @@ export async function recheckContinuation(
 }
 
 export const CONTINUATION_SETTLE_ENDPOINT = "/api/v1/chat/queue/continuation/settle";
+export const NOTIFICATION_SETTLE_ENDPOINT = "/api/v1/chat/queue/notification/settle";
+
+export interface NotificationSettleResponse {
+  ok: boolean;
+  status: number;
+  /** 只有 2xx 且后端显式 served=true 才为 true；其余一律未生效（零写入）。 */
+  served: boolean;
+  already_served: boolean;
+  queue_id: string;
+  request_id: string;
+  state: string;
+  served_receipt_id: string;
+  served_at: number;
+  error: string;
+  reason_code: string;
+  detail: string;
+}
+
+/** 系统通知（escalation_resume）「已生效」的机械对账响应解析。 */
+export async function settleNotification(
+  sessionId: string,
+  queueId: string
+): Promise<NotificationSettleResponse> {
+  const base: NotificationSettleResponse = {
+    ok: false,
+    status: 0,
+    served: false,
+    already_served: false,
+    queue_id: queueId,
+    request_id: "",
+    state: "",
+    served_receipt_id: "",
+    served_at: 0,
+    error: "",
+    reason_code: "",
+    detail: "",
+  };
+  if (!sessionId || !queueId) {
+    return { ...base, error: "invalid_request", detail: "缺少会话/队列 ID，未发送生效请求。" };
+  }
+  try {
+    const resp = await fetch(NOTIFICATION_SETTLE_ENDPOINT, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: sessionId, queue_id: queueId }),
+    });
+    reportUnauthorized(resp.status);
+    const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+    return {
+      ...base,
+      ok: resp.ok,
+      status: resp.status,
+      served: resp.ok && data.served === true,
+      already_served: data.already_served === true,
+      queue_id: handoffString(data.queue_id, queueId),
+      request_id: handoffString(data.request_id),
+      state: handoffString(data.state),
+      served_receipt_id: handoffString(data.served_receipt_id),
+      served_at: handoffNumber(data.served_at),
+      error: handoffString(data.error),
+      reason_code: handoffString(data.reason_code),
+      detail: handoffString(data.detail),
+    };
+  } catch {
+    return { ...base, error: "network", detail: "网络连接失败，生效请求未送达；状态未知，请刷新核对。" };
+  }
+}
 
 export interface ContinuationSettleResponse {
   ok: boolean;

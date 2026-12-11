@@ -72,6 +72,59 @@ _CONTINUATION_STALE_SCAN_MAX = 5
 _CONTINUATION_STALE_RECHECK_S = 3600.0
 
 
+def reconcile_served_escalation_resumes(
+    hq: HumanTurnQueue,
+    *,
+    audit_dir: Any,
+    repo_root: str,
+    max_items: int = 8,
+) -> int:
+    """审批接续通知「已生效」机械对账（Owner 2026-12-12 03:08 P0，TASK-e45cd68b-008）。
+
+    对 queued 的 escalation_resume 逐条按真实执行回执机械对账（judge 在
+    ``escalation.verify_receipt_served_fact``：request approved + verify_receipts
+    scope=merge PASS + lane head 可达 main）：全部成立 → 直接落 served 终态（退出
+    待发队列，不等 FIFO 队首、不等模型逐条消费）。账本不可读/签名不可核/未合并 →
+    保持 queued（HOLD 语义：不误取消、不误生效）；已生效幂等不重复处置。有界：
+    单次至多 max_items 条，剩余由下一 tick 收敛（不漏不重）。
+    """
+    from llm_loop.tools.escalation import verify_receipt_served_fact
+    from llm_loop.web.human_turn_queue import ESCALATION_RESUME_ORIGIN
+
+    if not repo_root:
+        return 0
+    settled = 0
+    for it in hq.snapshot_items():
+        if settled >= max_items:
+            break
+        if it.get("origin") != ESCALATION_RESUME_ORIGIN or it.get("status") != "queued":
+            continue
+        rid = str(it.get("origin_operation_id") or "")
+        if not rid:
+            continue
+        fact = verify_receipt_served_fact(rid, audit_dir=str(audit_dir), repo_root=repo_root)
+        if fact.get("verdict") != "served":
+            # held/unreadable：保持 queued，不误处置（HOLD 语义与领取闸一致）。
+            continue
+        receipt = hq.settle_escalation_resume_served(
+            str(it.get("queue_id") or ""),
+            expected_request_id=rid,
+            receipt_id=str(fact.get("receipt_id") or ""),
+            served_evidence=str(fact.get("evidence") or ""),
+            served_by="tick_reconciliation",
+            now=time.time(),
+        )
+        if receipt.get("applied"):
+            settled += 1
+            logger.info(
+                "escalation resume served: qid=%s rid=%s receipt=%s",
+                str(it.get("queue_id") or ""),
+                rid[:24],
+                str(fact.get("receipt_id") or "")[:64],
+            )
+    return settled
+
+
 def recovery_requeue(
     hq: HumanTurnQueue,
     *,
@@ -338,6 +391,12 @@ class QueueServerFallback:
         self._establish_direct_handoffs(settings)
         self._reconcile_continuation_claims()
         self._settle_approval_resumes(settings)
+        # Owner 2026-12-12 03:08 P0（TASK-e45cd68b-008）：审批接续通知「已生效」机械
+        # 对账——已合并的唤醒提示立即退出待发队列，不等队首让位、不等模型逐条消费。
+        try:
+            self._reconcile_served_escalation_resumes(settings)
+        except Exception:  # noqa: BLE001 — 单次对账失败不退出循环，下一 tick 重试
+            logger.exception("escalation resume served reconciliation held")
         # Reuse this bounded tick; no new planner loop or model call.
         from llm_loop.web.plan_dispatch import settle_pending_plans
         try:
@@ -405,6 +464,21 @@ class QueueServerFallback:
             result = resume_enqueue_once(store, self._hq, rec, audit_dir=str(audit_dir))
             if result == "enqueued":
                 self.poke_session(str(rec.get("session_id") or ""))  # 仅首投唤醒
+
+    # Owner 2026-12-12 03:08 P0（TASK-e45cd68b-008）：已生效对账每 tick 有界上限
+    #（防大批量时单 tick 放大；剩余条目下一 tick 继续收敛，不漏不重）。
+    _ESCALATION_SERVE_MAX_PER_TICK = 8
+
+    def _reconcile_served_escalation_resumes(self, settings: Any) -> int:
+        """审批接续通知「已生效」机械对账（复用同一 bounded tick，无新循环/账本）。"""
+        from pathlib import Path
+
+        return reconcile_served_escalation_resumes(
+            self._hq,
+            audit_dir=Path(str(getattr(settings, "data_dir", "./data"))) / "audit",
+            repo_root=str(self._current_workspace_scope() or ""),
+            max_items=self._ESCALATION_SERVE_MAX_PER_TICK,
+        )
 
     def _settle_ci_waits(self, settings: Any) -> None:
         # Disabled role or absent token revokes future automatic continuation.

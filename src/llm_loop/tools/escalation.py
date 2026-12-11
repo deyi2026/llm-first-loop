@@ -2332,6 +2332,116 @@ def approval_resume_active(rec: dict, *, now_epoch: float | None = None,
     return expires is not None and expires.timestamp() > now
 
 
+def verify_receipt_served_fact(request_id: str, *, audit_dir: str, repo_root: str) -> dict:
+    """审批接续通知「已生效」的机械事实判定（Owner 2026-12-12 03:08 P0，TASK-e45cd68b-008）。
+
+    只认真实执行事实链，任一环不可核验即 held/unreadable（不猜测、不把「读不到」当
+    「已失效」）：
+
+    request_id → escalation_requests 记录（kind=verify_receipt、approved、签名可核、
+    host_request 字段完整）→ verify_receipts 账本行（scope=merge/local_merge、
+    result=pass、evidence 后缀精确匹配该 request 与 approver、reviewer/scope 一致）
+    → lane head 已可达 main（``git merge-base --is-ancestor``，物理合并完成的机械证明）。
+
+    与 ``approval_resume_active`` 的分工：后者判定「唤醒提示是否仍是活凭据」（含
+    consumed_at/TTL/Goal 归属，任一变化即拒绝领取）；本方法判定「底数工作是否已被真实
+    执行并合并」——回执在此是**执行证据**而非活凭据，故不做 TTL/消费态检查（TTL 过期
+    不改变「已合并」事实），但 approved/签名/回执匹配任一不成立即不判 served。
+    未合并（head 不可达 main）→ held：唤醒提示仍有效，保持 queued 交给既有领取闸。
+
+    返回 {"verdict": "served"|"held"|"unreadable", "reason": str, "receipt_id": str,
+          "evidence": str, "head_sha": str}。
+    """
+    out = {"verdict": "held", "reason": "", "receipt_id": "", "evidence": "", "head_sha": ""}
+    rid = str(request_id or "")
+    if not rid or not audit_dir or not repo_root:
+        out["reason"] = "missing_request_id_or_paths"
+        return out
+    from pathlib import Path as _Path
+
+    store = EscalationStore(str(_Path(audit_dir) / "escalation_requests.json"))
+    try:
+        rec = store.get(rid)
+    except Exception:  # noqa: BLE001 — 账本损坏/暂不可读按 unreadable（HOLD）处理
+        out["verdict"] = "unreadable"
+        out["reason"] = "escalation_ledger_unreadable"
+        return out
+    if rec is None:
+        if not (_Path(audit_dir) / "escalation_requests.json").exists():
+            out["verdict"] = "unreadable"
+            out["reason"] = "escalation_ledger_missing"
+            return out
+        out["reason"] = "request_unknown"
+        return out
+    if rec.get("_sig_unverified"):
+        out["verdict"] = "unreadable"
+        out["reason"] = "signature_unverified"
+        return out
+    if rec.get("request_kind", "command") != "verify_receipt":
+        out["reason"] = "request_kind_not_verify_receipt"
+        return out
+    if rec.get("status") != "approved":
+        out["reason"] = "request_not_approved"
+        return out
+    request = rec.get("host_request") or {}
+    ref = str(rec.get("verify_receipt_id") or "")
+    if not ref or not isinstance(request, dict):
+        out["reason"] = "request_binding_incomplete"
+        return out
+    if not all(request.get(k) for k in (
+        "host_lane_id", "host_base_sha", "host_head_sha",
+    )):
+        out["reason"] = "host_request_incomplete"
+        return out
+    from llm_loop.introspection.merge_queue import load_receipts
+
+    try:
+        receipts = load_receipts(_Path(audit_dir) / "verify_receipts.jsonl")
+    except Exception:  # noqa: BLE001 — 回执账本不可读按 unreadable（HOLD）处理
+        out["verdict"] = "unreadable"
+        out["reason"] = "receipts_ledger_unreadable"
+        return out
+    row = receipts.get(ref) or {}
+    evidence = str(row.get("evidence") or "")
+    suffix = f":{request['host_review_sha256']}:request:{rid}:approver:{rec.get('decided_by')}"
+    if (not evidence.startswith(("host-review:", "host-code-review-reuse:", "host-local-validation:"))
+            or not evidence.endswith(suffix)
+            or row.get("reviewer") != request.get("host_reviewer_model")
+            or str(row.get("scope") or "") != str(request.get("host_scope") or "")):
+        out["reason"] = "receipt_identity_mismatch"
+        return out
+    if str(row.get("result") or "").strip().lower() != "pass":
+        out["reason"] = "receipt_not_pass"
+        return out
+    if str(row.get("scope") or "") not in ("merge", "local_merge"):
+        out["reason"] = "receipt_scope_not_merge"
+        return out
+    head_sha = str(row.get("head_sha") or request.get("host_head_sha") or "")
+    if not head_sha:
+        out["reason"] = "receipt_head_missing"
+        return out
+    import subprocess as _subprocess
+
+    try:
+        proc = _subprocess.run(
+            ["git", "-C", str(repo_root), "merge-base", "--is-ancestor", head_sha, "main"],
+            capture_output=True, timeout=10, check=False,
+        )
+    except (OSError, _subprocess.TimeoutExpired):
+        out["verdict"] = "unreadable"
+        out["reason"] = "git_probe_unavailable"
+        return out
+    if proc.returncode != 0:
+        out["reason"] = "lane_head_not_reachable_from_main"
+        return out
+    out["verdict"] = "served"
+    out["reason"] = "receipt_pass_and_merged"
+    out["receipt_id"] = ref
+    out["evidence"] = f"receipt:{ref}:head:{head_sha[:12]}:merged_into_main"
+    out["head_sha"] = head_sha
+    return out
+
+
 def resume_enqueue_once(store: EscalationStore, queue: Any, rec: dict, *, audit_dir: str) -> str:
     """单一可信审批唤醒 helper（routes 与 recovery tick 共用同一实现）。
 

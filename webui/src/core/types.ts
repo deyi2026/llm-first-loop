@@ -232,5 +232,9 @@ export interface QueueItem {
   attachment_facts: AttachmentFact[];
   status: "queued" | "claimed" | "interject_pending" | "interject_received";
   created_at: number;
+  /** 系统来源（Owner 2026-12-12 03:08 P0）：非空 = 系统通知，单独聚合展示、不可插入。 */
+  origin?: string;
+  /** 系统来源的权威操作号（escalation_resume 即审批请求 ID）。 */
+  origin_operation_id?: string;
   [key: string]: unknown;
 }
