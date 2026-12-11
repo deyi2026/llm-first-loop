@@ -9,12 +9,17 @@ import { useEffect, useRef, useState } from "react";
 import {
   interjectQueueTurn,
   reapplyContinuationTurn,
+  settleContinuationTurn,
   refreshQueue,
   removeQueueTurn,
   useConversation,
   withdrawQueueTurn,
 } from "../../core/conversation";
-import { CONTINUATION_RECHECK_ENDPOINT, actualModelOfOverloadRow } from "../../core/chat";
+import {
+  CONTINUATION_RECHECK_ENDPOINT,
+  CONTINUATION_SETTLE_ENDPOINT,
+  actualModelOfOverloadRow,
+} from "../../core/chat";
 import type { ContinuationJumpTarget, ContinuationRow, OverloadHandoffRow } from "../../core/chat";
 import { goalFocusStore } from "../../core/goalFocus";
 import { mainViewStore, useCurrentSessionId } from "../../core/stores";
@@ -360,6 +365,52 @@ function reapplyGate(row: ContinuationRow): { ok: boolean; reason: string } {
 }
 
 /**
+ * 已承接结清闸（V13-D2）：只有后端显式 settle_available=true 且入口与已核验端点一致
+ * 且幂等键与 goal 绑定齐备才渲染按钮。承接代次取点击瞬间 active run（组件内再核）。
+ */
+function settleGate(row: ContinuationRow): { ok: boolean; reason: string } {
+  const r = row.recovery;
+  if (!r) {
+    return {
+      ok: false,
+      reason: "已承接结清：后端未提供接续入口与恢复事实（旧响应）；不渲染入口按钮。",
+    };
+  }
+  if (!r.settle_available) {
+    return {
+      ok: false,
+      reason: `已承接结清：后端判定当前不可结清（状态 ${
+        r.state || "未提供"
+      }；仅终态 HOLD 且无未结算面可记为由新 run 承接）；不渲染入口按钮。`,
+    };
+  }
+  if (r.settle_endpoint !== CONTINUATION_SETTLE_ENDPOINT) {
+    return {
+      ok: false,
+      reason: `已承接结清：后端声明的入口 ${
+        r.settle_endpoint || "未提供"
+      } 与前端已核验入口 ${CONTINUATION_SETTLE_ENDPOINT} 不一致；不发送请求。`,
+    };
+  }
+  if (!row.handoff_id) {
+    return {
+      ok: false,
+      reason: "已承接结清：缺少权威 handoff_id（幂等键），无法构造合法请求；不发送请求。",
+    };
+  }
+  if (!row.goal_id || row.goal_id === "unknown") {
+    return {
+      ok: false,
+      reason: "已承接结清：接续项未绑定可核验的目标（goal_id 未知），不得凭空结清；不发送请求。",
+    };
+  }
+  return {
+    ok: true,
+    reason: `把未完成语义记为由当前 run 承接（absorbed 终态；后端机械核验无未结算面/代次/目标绑定，任一不满足即拒绝零写入；审计保留）`,
+  };
+}
+
+/**
  * 观测态事实是否被投影：归一化行看 `observation_facts_present`；
  * 直接注入 store 的原始行按键存在性判定（两条路径都不得把「未提供」当成「非观测态」）。
  */
@@ -393,6 +444,7 @@ export function ChatQueue() {
   const [feedback, setFeedback] = useState("");
   const [cancelling, setCancelling] = useState<string | null>(null);
   const [reapplying, setReapplying] = useState<string | null>(null);
+  const [settling, setSettling] = useState<string | null>(null);
   const acting = useRef(false);
   const items = conv.queueItems;
   const handoffs = conv.overloadHandoffs ?? [];
@@ -489,6 +541,20 @@ export function ChatQueue() {
     } finally {
       acting.current = false;
       setReapplying(null);
+    }
+  };
+  const settleContinuation = async (row: ContinuationRow) => {
+    // 重复点击不产生重复副作用：一次在途只发一个 POST（幂等键 = handoff_id，
+    // 后端 already_absorbed 幂等；承接代次/goal 绑定由后端六道机械前置再核）。
+    if (acting.current) return;
+    acting.current = true;
+    setSettling(row.queue_id);
+    try {
+      const result = await settleContinuationTurn(row.queue_id, row.handoff_id, row.goal_id);
+      setFeedback(result.detail);
+    } finally {
+      acting.current = false;
+      setSettling(null);
     }
   };
 
@@ -827,6 +893,7 @@ export function ChatQueue() {
           {continuations.map((row) => {
             const cancellable = cancelGate(row);
             const reapply = reapplyGate(row);
+            const settle = settleGate(row);
             const goalJump = goalJumpGate(row);
             return (
               <article
@@ -911,6 +978,18 @@ export function ChatQueue() {
                       {reapplying === row.queue_id ? "申请中…" : "重新申请（交回后端重判）"}
                     </button>
                   ) : null}
+                  {settle.ok ? (
+                    <button
+                      type="button"
+                      className="v2-btn ghost"
+                      data-testid="chat-queue-continuation-settle"
+                      disabled={settling === row.queue_id}
+                      title={settle.reason}
+                      onClick={() => void settleContinuation(row)}
+                    >
+                      {settling === row.queue_id ? "结清中…" : "已承接结清（absorbed）"}
+                    </button>
+                  ) : null}
                   {goalJump.ok ? (
                     <button
                       type="button"
@@ -931,6 +1010,22 @@ export function ChatQueue() {
                     ? `继续/重新申请：${reapply.reason}`
                     : reapply.reason}
                 </div>
+                {row.recovery?.absorbed?.absorbed ? (
+                  <div data-testid="chat-queue-continuation-absorbed">
+                    已承接结清：承接代次 {row.recovery.absorbed.by_run_generation || "未提供"}
+                    {" · "}目标 {row.recovery.absorbed.goal_id || "未提供"}
+                    {row.recovery.absorbed.at > 0
+                      ? ` · 结清于 ${fmtEpochSeconds(row.recovery.absorbed.at)}`
+                      : ""}
+                    {row.recovery.absorbed.evidence ? ` · 证据 ${row.recovery.absorbed.evidence}` : ""}
+                    {" · 审计保留，不重放、不启动、不重算预算"}
+                  </div>
+                ) : null}
+                {settle.ok ? (
+                  <div data-testid="chat-queue-continuation-settle-note">
+                    已承接结清：{settle.reason}
+                  </div>
+                ) : null}
               </article>
             );
           })}

@@ -23,10 +23,12 @@ import {
   interjectQueueItem,
   claimNextQueued,
   recheckContinuation,
+  settleContinuation,
   type HandoffProjectionStatus,
   type OverloadHandoffRow,
   type ContinuationRow,
   type ContinuationRecheckResponse,
+  type ContinuationSettleResponse,
   type ExpiredObservationRow,
 } from "./chat";
 import { sessionStore } from "./stores";
@@ -1330,6 +1332,80 @@ export async function reapplyContinuationTurn(
     status: result.status,
     accepted: result.accepted,
     detail: describeRecheck(result),
+  };
+}
+
+function describeSettle(r: ContinuationSettleResponse): string {
+  if (r.absorbed) {
+    const parts = [
+      r.already_absorbed
+        ? "已结清（重复请求幂等：同一 handoff 只认同一次承接，不改绑）"
+        : "已结清：终态 HOLD 接续项已记为由新 run 承接（absorbed 终态）",
+      `权威状态 ${r.state || "未提供"}`,
+      r.absorbed_by_run_generation ? `承接代次 ${r.absorbed_by_run_generation}` : "",
+    ].filter(Boolean);
+    return parts.join(" · ") + " · 审计保留，不重放、不启动、不重算预算";
+  }
+  if (r.status === 0) {
+    return r.detail || "网络连接失败，结清未送达；状态未知，请刷新核对。";
+  }
+  if (r.status === 404) {
+    return `后端未找到该接续项（404）· ${r.detail || "该会话下没有此接续项"}`;
+  }
+  if (r.status === 409) {
+    return [
+      "当前状态不可结清（409）：机械前置不满足，零写入",
+      `权威状态 ${r.state || "未提供"}`,
+      `原因码 ${r.reason_code || "未提供"}`,
+      r.detail || "仅终态 HOLD 且无未结算面、目标绑定一致可结清",
+    ].join(" · ");
+  }
+  if (r.status === 503) {
+    return `账本不可读或持久化不确定（503）：未受理、未改变任何状态${r.detail ? ` · ${r.detail}` : ""}`;
+  }
+  if (r.status === 401 || r.status === 403) {
+    return `鉴权未通过（${r.status}）：未受理${r.detail ? ` · ${r.detail}` : " · 请重新登录后核对"}`;
+  }
+  return `结清未受理（HTTP ${r.status}）· ${r.error || "未提供错误码"}${r.detail ? ` · ${r.detail}` : ""}`;
+}
+
+/**
+ * 已承接结清：承接代次 = 点击瞬间 active run（与 steerAllQueued 同口径；无 live run
+ * 即拒绝发送——不猜承接方）；goal 绑定由调用方从投影 row 顶层 goal_id 传入，后端
+ * 六道机械前置再核（任一不满足即 409 零写入）。
+ */
+export async function settleContinuationTurn(
+  queueId: string,
+  handoffId: string,
+  absorbedGoalId: string
+): Promise<{ ok: boolean; status: number; absorbed: boolean; detail: string }> {
+  const sessionId = sessionStore.getState().currentSessionId;
+  if (!sessionId) {
+    return { ok: false, status: 0, absorbed: false, detail: "当前没有可操作的会话，未发送请求。" };
+  }
+  const runGeneration = conversationStore.getState().activeRunGeneration;
+  if (!runGeneration) {
+    return {
+      ok: false,
+      status: 0,
+      absorbed: false,
+      detail: "当前没有可指认的承接 run（active run 未就绪）；不猜承接方，未发送请求。",
+    };
+  }
+  const result = await settleContinuation(
+    sessionId,
+    queueId,
+    handoffId,
+    runGeneration,
+    absorbedGoalId
+  );
+  // 结清与否都重新读权威队列：absorbed 终态/错误详情都以后端权威状态为准。
+  await refreshQueue(sessionId, true);
+  return {
+    ok: result.ok,
+    status: result.status,
+    absorbed: result.absorbed,
+    detail: describeSettle(result),
   };
 }
 

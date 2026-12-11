@@ -146,6 +146,33 @@ class ContinuationRecheckRequest(BaseModel):
     handoff_id: str = Field(min_length=1, description="接续项绑定的权威 handoff 标识（幂等键）")
 
 
+class ContinuationSettleRequest(BaseModel):
+    """接续项「已承接结清」（POST /api/v1/chat/queue/continuation/settle body）.
+
+    人工授权后把**终态 HOLD** 且无未结算面的接续项记为由新 run 承接（absorbed 终态）：
+    不签发凭据、不启动 run、不重放、不重算预算、不删除任何事实（审计保留）。
+    机械前置（fail-closed，任一不满足即 409 拒绝零写入）在账本层核验：终态 HOLD、
+    handoff_id/facts_sha 精确匹配、无未结算面、承接代次 ≠ 原代次、goal 绑定一致。
+    """
+
+    session_id: str = Field(description="目标会话 ID")
+    queue_id: str = Field(description="接续项 ID")
+    handoff_id: str = Field(min_length=1, description="接续项绑定的权威 handoff 标识（幂等键）")
+    absorbed_by_run_generation: str = Field(
+        min_length=1,
+        description="承接未完成工作的新 run 代次（必须 ≠ 原 run 代次）",
+    )
+    absorbed_goal_id: str = Field(
+        min_length=1,
+        description="承接 run 绑定的 goal ID（必须与接续项 facts.goal_id 一致）",
+    )
+    absorbed_evidence: str = Field(
+        default="",
+        max_length=512,
+        description="人工核验证据摘要（可选；如 goal frontier 快照摘要）",
+    )
+
+
 class QueueInterjectRequest(BaseModel):
     """立即插入（POST /api/v1/chat/queue/interject body）."""
 

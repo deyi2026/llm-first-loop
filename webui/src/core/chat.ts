@@ -620,6 +620,18 @@ export interface ContinuationRecovery {
   reapply_available: boolean;
   reapply_endpoint: string;
   reapply_request_count: number;
+  /** V13-D2 已承接结清：终态 HOLD 可经 settle 端点记为 absorbed 终态（人工授权）。 */
+  settle_available: boolean;
+  settle_endpoint: string;
+  absorbed: ContinuationAbsorbed;
+}
+
+export interface ContinuationAbsorbed {
+  absorbed: boolean;
+  by_run_generation: string;
+  goal_id: string;
+  at: number;
+  evidence: string;
 }
 
 /** 跳转目标：available=true 表示后端已核验存在；"unknown"=未核验（不放假链接）。 */
@@ -720,6 +732,21 @@ function normalizeContinuationRecovery(raw: unknown): ContinuationRecovery | nul
     reapply_available: r.reapply_available === true,
     reapply_endpoint: handoffString(r.reapply_endpoint),
     reapply_request_count: handoffNumber(r.reapply_request_count),
+    // V13-D2 已承接结清：与 reapply 同判（终态 HOLD），端点一致才可点；absorbed 终态如实展示。
+    settle_available: r.settle_available === true,
+    settle_endpoint: handoffString(r.settle_endpoint),
+    absorbed: normalizeContinuationAbsorbed(r.absorbed),
+  };
+}
+
+function normalizeContinuationAbsorbed(raw: unknown): ContinuationAbsorbed {
+  const r = handoffRecord(raw);
+  return {
+    absorbed: r.absorbed === true,
+    by_run_generation: handoffString(r.by_run_generation),
+    goal_id: handoffString(r.goal_id),
+    at: handoffNumber(r.at),
+    evidence: handoffString(r.evidence),
   };
 }
 
@@ -1090,6 +1117,95 @@ export async function recheckContinuation(
       ...base,
       error: "network",
       detail: "网络连接失败，重新申请未送达；状态未知，请刷新核对。",
+    };
+  }
+}
+
+export const CONTINUATION_SETTLE_ENDPOINT = "/api/v1/chat/queue/continuation/settle";
+
+export interface ContinuationSettleResponse {
+  ok: boolean;
+  status: number;
+  /** 只有 2xx 且后端显式 absorbed=true 才为 true；其余一律未结清。 */
+  absorbed: boolean;
+  already_absorbed: boolean;
+  queue_id: string;
+  handoff_id: string;
+  state: string;
+  absorbed_by_run_generation: string;
+  absorbed_at: number;
+  error: string;
+  reason_code: string;
+  detail: string;
+}
+
+/**
+ * 已承接结清（幂等键 = handoff_id）：把终态 HOLD 且无未结算面的接续项记为由新 run
+ * 承接（absorbed 终态）。承接代次取点击瞬间的 active run（与 steerAllQueued 同口径）；
+ * goal 绑定取投影 row 顶层 goal_id（后端六道机械前置再核，任一不满足即 409 零写入）。
+ */
+export async function settleContinuation(
+  sessionId: string,
+  queueId: string,
+  handoffId: string,
+  absorbedByRunGeneration: string,
+  absorbedGoalId: string
+): Promise<ContinuationSettleResponse> {
+  const base: ContinuationSettleResponse = {
+    ok: false,
+    status: 0,
+    absorbed: false,
+    already_absorbed: false,
+    queue_id: queueId,
+    handoff_id: handoffId,
+    state: "",
+    absorbed_by_run_generation: "",
+    absorbed_at: 0,
+    error: "",
+    reason_code: "",
+    detail: "",
+  };
+  if (!sessionId || !queueId || !handoffId || !absorbedByRunGeneration || !absorbedGoalId) {
+    return {
+      ...base,
+      error: "invalid_request",
+      detail: "缺少会话/队列/交接/承接代次/目标绑定，未发送结清请求。",
+    };
+  }
+  try {
+    const resp = await fetch(CONTINUATION_SETTLE_ENDPOINT, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        session_id: sessionId,
+        queue_id: queueId,
+        handoff_id: handoffId,
+        absorbed_by_run_generation: absorbedByRunGeneration,
+        absorbed_goal_id: absorbedGoalId,
+      }),
+    });
+    reportUnauthorized(resp.status);
+    const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+    return {
+      ...base,
+      ok: resp.ok,
+      status: resp.status,
+      absorbed: resp.ok && data.absorbed === true,
+      already_absorbed: data.already_absorbed === true,
+      queue_id: handoffString(data.queue_id, queueId),
+      handoff_id: handoffString(data.handoff_id, handoffId),
+      state: handoffString(data.state),
+      absorbed_by_run_generation: handoffString(data.absorbed_by_run_generation),
+      absorbed_at: handoffNumber(data.absorbed_at),
+      error: handoffString(data.error),
+      reason_code: handoffString(data.reason_code),
+      detail: handoffString(data.detail),
+    };
+  } catch {
+    return {
+      ...base,
+      error: "network",
+      detail: "网络连接失败，结清未送达；状态未知，请刷新核对。",
     };
   }
 }
