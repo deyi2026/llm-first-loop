@@ -1,0 +1,70 @@
+{
+  "gate": "merge",
+  "rule": "RULE-AI-34",
+  "verdict": "PASS",
+  "reviewed_at": "2026-11-27",
+  "goal_id": "GOAL-20261126-7aa7ee3e",
+  "evolution": "EVO-20261125-120c7dd9（本合并只含第 1 项：合并审查员模型取自运营者配置；另含主筹移交的 RULE-AI-28 审查员候选热更新接线。任务书重写、frozen_commits、review_no_verdict、unverified 未实施，未登记 evolution_complete）",
+  "lane_id": "lane-0072effa",
+  "pull_request": 143,
+  "branch": "fix/merge-reviewer-operator-model-and-contract",
+  "based_on_main": "279c8ce6bd2f8c63692129b7b680a80946e036b1",
+  "head_sha": "981145504ffb30c88ea23a76b76be797973a82a7",
+  "main_sha_after": "fb6f6b8f7b9b9f4aa22d12bbd3c8af46c580b938",
+  "merged_at": "2026-11-27T03:55:30+08:00",
+  "main_sha_verification": "gh pr view 143：state=MERGED，mergeCommit=fb6f6b8f7b9b9f4aa22d12bbd3c8af46c580b938，headRefOid=981145504ffb30c88ea23a76b76be797973a82a7；git ls-remote origin refs/heads/main=fb6f6b8f7b9b9f4aa22d12bbd3c8af46c580b938；git rev-parse fb6f6b8f7^{tree} 与 981145504^{tree} 同为 88d80df409ab0e072e7a27ad49276e43a5bd4c00；git diff --stat 981145504 fb6f6b8f7 为空（合并后 main 的树与受审候选逐字节一致）",
+  "merge_mode": "merge_commit（受保护 main：gh pr merge 143 --merge --match-head-commit 981145504…；父提交 279c8ce6b + 981145504）",
+  "conflicts_resolved": [],
+  "commits": [
+    "6fee0b759 fix(r9): Reviewer 接线——RULE-AI-28 审查员候选热更新 + 合并审查员取运营者配置",
+    "981145504 docs(r9): A.5 架构提交清单 + RULE-AI-28 代码闸与 R9 全量门禁回执（lane-0072effa）"
+  ],
+  "changed_files": [
+    "src/llm_loop/factory.py",
+    "src/llm_loop/introspection/host_verify_issuer.py",
+    "src/llm_loop/introspection/providers_registry_reload.py",
+    "src/llm_loop/llm/model_roles.py",
+    "src/llm_loop/tools/review_host_admission.py",
+    "tests/unit/test_host_verify_issuer.py",
+    "tests/unit/test_model_roles.py",
+    "tests/unit/test_reviewer_policy_hot_refresh.py",
+    "docs/governance/receipts/full-test-gate-evo-120c7dd9-reviewer-hot-refresh-20261127.json",
+    "docs/governance/submissions/20261127-reviewer-policy-hot-refresh.json"
+  ],
+  "merge_queue": {
+    "queue_id": "mq-6a2dabc4",
+    "verify_ref": "lane-0072effa:279c8ce6",
+    "s0": "4/4 pass（base_main_current、merge_tree_clean、paths_disjoint、verify_covers_base）",
+    "enqueued_at": "2026-11-27T03:53:23+08:00",
+    "confirm_at": "2026-11-27T03:55:19+08:00",
+    "done_at": "2026-11-27T03:56:01+08:00",
+    "lane_autoclose": "merged（lane version 7，close_reason=queue.merged 自动收口）"
+  },
+  "reviewer": {
+    "primary": "Host merge_review_start 子代理 subagent_6d07191c0a25（glm/glm-5.3-flash；工具仅 read_file/search_files；review_isolated；5 轮）",
+    "primary_verdict": "PASS p0=0 p1=0（base=279c8ce6 / head=981145504）",
+    "review_sha256": "6bb8689b0d6305b097e36bbcee9d2144edffe41b195044249a28f819d58726c0",
+    "earlier_review_same_head": "subagent_c50c130c4553（glm/glm-5.3-flash）PASS p0=0 p1=0。其签发申请 ESC-20261127-903c8034 在人工 2026-11-27T03:43:03+08:00 批准时，因审查冻结记录已超过 3600s TTL 而 Host 签发失败（review_not_host_owned_or_expired），未产生任何凭证；由上述新审查与新申请替代",
+    "rule28_code_gate": "review_admission(kind=full_test) PASS：subagent_497638ba8f0f（candidate_sha256=3db9faea…）",
+    "rule28_full_test": "原版完整 R9 exit 0：job-e620cecd04144495bc0f（并行集 17208 passed / 206 skipped / 3 xfailed；serial_signal 8 passed；serial_perf 6 passed；ruff/pyright PASS）；回执 docs/governance/receipts/full-test-gate-evo-120c7dd9-reviewer-hot-refresh-20261127.json",
+    "rule28_push_gate": "review_admission(kind=git_push) PASS：subagent_6873938fb44b"
+  },
+  "host_verify": {
+    "verify_ref": "lane-0072effa:279c8ce6",
+    "request_id": "ESC-20261127-cd1da8fa",
+    "request_created_at": "2026-11-27T03:52:32+08:00",
+    "issued_at": "2026-11-27T03:52:45+08:00",
+    "approved_by": "web:session:1f3baf56",
+    "receipt_record": "data/audit/verify_receipts.jsonl：receipt_id=lane-0072effa:279c8ce6，result=pass，reviewer=glm/glm-5.3-flash，ttl_s=86400"
+  },
+  "ci": {
+    "pr_head_981145504": "全绿且 mergeStateStatus=CLEAN：门禁（10m54s）、安全扫描、privacy-gate、部署 env 泄漏门禁（D4）、A.5 架构提交审查、Linux 用户级安装验收×2、managed-premerge-evidence",
+    "main_after_merge_fb6f6b8f7": "CI run 45887239302（event=push）conclusion=success：门禁、安全扫描、Linux 安装验收×2、D4、managed-premerge-evidence 全部 success，nightly×2 skipped；2026-11-27T04:06:13+08:00 完成"
+  },
+  "post_merge_main_smoke": "未在本地另跑测试：合并提交的树与已过本地完整 R9、PR CI、合并审查的候选树逐字节相同（见 main_sha_verification），且 main 上的 CI 已全绿。本地主检出的工作树/暂存区停在旧树，本次未改动。",
+  "branch_disposition": "保留：远端分支 fix/merge-reviewer-operator-model-and-contract 与 lane 工作树 .worktrees/merge-reviewer-contract-20261126 均未删除；lane 账本已落终态 merged。",
+  "local_sync": "git fetch origin main 后，以 git update-ref 把本地 refs/heads/main 从 279c8ce6 指到 fb6f6b8f7（reflog：sync local main to origin/main (PR #143 merged)）；只动指针，未动主检出的工作树与暂存区。",
+  "findings": [],
+  "not_effective_yet": "运行中的 web 进程仍是旧版本：merge_review_start 的审查员模型仍取父会话当前模型。需统一部署重启后按 RULE-AI-35 做活体验证，才可称生效。",
+  "goal_status": "Goal 保持 active：EVO-20261125-120c7dd9 只落地第 1 项，任务书重写/frozen_commits/review_no_verdict/unverified 未实施，部署后的端到端复核未做。"
+}
