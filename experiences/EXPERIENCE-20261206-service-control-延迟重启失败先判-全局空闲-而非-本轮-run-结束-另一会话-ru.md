@@ -1,0 +1,14 @@
+---
+title: service_control 延迟重启失败先判「全局空闲」而非「本轮 run 结束」：另一会话 run lock 会确定性阻塞 waiting_for_idle
+scenario: "2026-12-06 B42/B44：我在 run 内发 service_control(update, web)（gen491），回执 deferred_effect=requester_run_end，我据此断言「本轮 run 结束即触发 worker 物理重启」。实际动作 svc-e285267f8ab046ae936922e4ab57d8f4 于 13:50:16 创建、14:07:35 failed，detail=\"target still busy after 900s: confirmed_busy: active run locks: 1\"。同期 C 会话 13:53:41 启动官方 review_admission(kind=full_test)，其审查子代理持 run lock 贯穿整个等待窗口。"
+root_cause: 调用方误把「requester_run_end」当作唯一条件，忽略 Phase2 的全局空闲门（任何 session 的 run lock 都会 confirmed_busy）；900s 空闲超时短于一次合法 full_test 审查（约 1500s），故「延迟重启 + 另一会话长审查」会确定性失败。
+solution: "判定顺序与正确模式：(1) 先读代码语义：run_action_worker 有两阶段——Phase1 waiting_for_requester_exit 只看 {requester_session_id}.run.lock（_requester_run_active），Phase2 waiting_for_idle 调 _target_idle_state(target=web) 要求 data/sessions 下**任何** session 的 run lock 都未被 flock 独占（active_run_locks 用 LOCK_SH|LOCK_NB 实测，文件存在≠活动）。(2) 用 detail 反推阶段：超时串为 f\"{timeout_detail} after {timeout_s:.0f}s: {probe_detail}\"，Phase1 的 timeout_detail=\"requester run still active\" 且会填 next_step=requester_exit_timeout；本次 detail 是 \"target still busy\"、next_step=\"\" → 证明 Phase1 已正确放行（不是程序误判请求者已结束），失败在 Phase2 全局空闲门。(3) 结论归类：安全门禁正确（非程序缺陷、非缺事件接续——Phase1→Phase2 即接续，等待期还有 override 合法出口，超时后由模型重发 restart）。阻塞源是另一会话的合法在飞 run lock。(4) 正确调用模式：发延迟重启前先实测全局空闲（flock 探测 data/sessions 全部分区，含 subagent_*.run.lock），有长时官方审查/R9 在飞就不要指望 run 结束触发；要么等其结束再发，要么按回执走 override(gate=waiting_for_idle) 附 E1/E2/E3 证据，要么在无锁的独立官方入口重发 restart（ChatGPT 14:19 的 svc-85fcc130… 即此路径，17s 成功）。(5) 排期卫生：自己登记的唤醒（schedule）若已无必要须 cancel，否则唤醒起的 run 自身也持锁，会阻塞后续延迟重启。"
+evidence: "工具回执：service_control(status) 两动作（svc-e285267f… failed/created 13:50:16.922722/updated 14:07:35.731088/worker_pid 31298/next_step \"\"；svc-85fcc130… succeeded 14:19:34→14:19:51/pid 49547/head 00cc1a00346d/gen491/confirmed_ok）；代码实读 src/llm_loop/runtime/service_control.py：177-180 常量（_REQUESTER_EXIT_TIMEOUT_S=_IDLE_TIMEOUT_S=900.0）、4082-4086 web 分支 active_run_locks、4117-4122 _requester_run_active、4356-4465 _wait_for（4438-4463 超时 detail 构造、4442 仅 Phase1 填 next_step）、4885-4919 两阶段；src/llm_loop/resources/foreground.py:10-39 flock 语义；event_stream(workspace) 13:53:41 session=1ab6939c review_admission start；只读 flock 探测 14:26 held=3（1ab6939c / 228d5cb8 / edb5895a）；service_control(status,view=targets) web alive pid=49547 gen491 restart_required=false。"
+tags: [service_control, deferred_restart, waiting_for_idle, run_lock, gate_diagnosis, caller_behavior]
+source: {}
+status: active
+record_kind: lesson
+verification_state: verified
+created_at: "2026-12-06T14:28:14.753614+08:00"
+updated_at: "2026-12-06T14:28:14.753614+08:00"
+---
