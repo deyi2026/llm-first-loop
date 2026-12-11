@@ -1,0 +1,11 @@
+29d28
+< import contextlib
+36a36
+> from typing import Any
+208c208
+<         with contextlib.suppress(Exception):  # 错误体读取失败仅降级摘要，不影响状态回报
+---
+>         try:
+209a210,211
+>         except Exception:  # noqa: BLE001
+>             pass

@@ -202,6 +202,18 @@ work/*/out/*.log
 reports/LFL-vs-Anthropic-Subagent-20261031.pdf
 reports/qualification-r4/mech-all-sample.json
 
+# --- 主仓库脏文件治理 2026-12-11（Owner 批准）：过程物/临时根精确忽略；逐目录核实为非源码/非运行配置/非证据，保留在盘不删除 ---
+# 历史会话一次性脚本与诊断现场（结论已入 data/methods、reports、docs/governance）
+/.scratch/
+/.local/
+/.tmp/
+/.ctp-scratch/
+# Strata 工具环境（bin/env.sh/lab 等，含本机环境配置，防误提交）
+/.strata/
+# CTP 实验现场（board/registry 生成物+探针脚本；正式回执已入 ctp/receipts/）
+# 与下方 L3 v1 证据 scoped 再包含共存（治理 cherry-pick 2026-12-11 并集）：/* 总忽略 + 后置放行，
+# 规则顺序后者胜——必须用 /* 而非目录级 /ctp/probe/，否则再包含被整目录规则压掉
+/ctp/probe/*
 # L3 v1 实测证据存证（2026-11-30 第三轮审查 P1 修复：scoped 再包含，同 data/*、/artifacts/* 先例——
 # 放行父目录后裸名 `runs/` 规则不再约束其兄弟子目录，故须先整体恢复 runs 子树忽略，
 # 再仅放行 l3_v1/l3_v1_native 两个证据目录；其余 runs/ 子目录维持不入库惯例）
@@ -209,3 +221,5 @@ reports/qualification-r4/mech-all-sample.json
 ctp/probe/runs/*
 !ctp/probe/runs/l3_v1/
 !ctp/probe/runs/l3_v1_native/
+# lane 任务租约请求快照（含本机路径，受控不入公开 git；治理回执 2026-12-11 记录定性）
+/lane-lease-request-*.json
