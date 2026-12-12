@@ -216,7 +216,7 @@ class RecoveryController:
             _budget_label = model_label or chat_model_arg or getattr(llm_client, "model", "")
             kwargs["budget_request"] = OutputBudgetRequest(
                 context_window=_routing._current_context_limit(_budget_label),
-                chars_per_token=_routing._provider_chars_per_token(_budget_label),
+                chars_per_token=_routing._effective_chars_per_token(_budget_label),
             )
         stream_fn = getattr(llm_client, "chat_stream", None)
         try:

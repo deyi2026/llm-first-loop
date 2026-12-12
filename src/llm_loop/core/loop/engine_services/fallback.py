@@ -295,7 +295,7 @@ class FallbackService:
                             context_window=routing._current_context_limit(
                                 fallback_label, registry_snapshot=fallback_registry
                             ),
-                            chars_per_token=routing._provider_chars_per_token(
+                            chars_per_token=routing._effective_chars_per_token(
                                 fallback_label, registry_snapshot=fallback_registry
                             ),
                         )
