@@ -3887,152 +3887,39 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
             self._record_action(
                 "action.llm_decide", "llm_response", self._tool_cycle._resp_summary(resp)
             )
-            # M52: 聚合本轮 token 用量（含 fallback 成功响应；0 = provider 未提供）
-            tokens_in += resp.prompt_tokens
-            tokens_out += resp.completion_tokens
-            # R2（antidrift_impl 批1）: vitals 桶侧机械镜像（真相源=上方局部累加；
-            # 回执组装点只读桶，不经局部变量——B5-W1 接管前局部即真相源）
-            _vitals_bucket.vitals_rounds = rounds
-            _vitals_bucket.vitals_tokens_in = tokens_in
-            _vitals_bucket.vitals_tokens_out = tokens_out
-            tokens_cache_hit += resp.prompt_cache_hit_tokens
-            if resp.reasoning_content:
-                reasoning_effective = True
-            if resp.reasoning_tokens is not None:
-                reasoning_tokens = (reasoning_tokens or 0) + resp.reasoning_tokens
-            llm_ms_total += _llm_round_ms
-            self._kpi_accumulate_llm(planned_label, _llm_round_ms)
-            _cache_state = self._run_state()
-            _current_prefix_fp = _cache_state.cache_gate_stable_fp
-            _previous_prefix_fp = _cache_state.last_cache_window_stable_fp
-            _previous_prefix_model = _cache_state.last_cache_window_model
-            _prefix_change_reason = ""
-            if _cache_state.last_cache_window is not None:
-                if _previous_prefix_model and _previous_prefix_model != model_used:
-                    _prefix_change_reason = "model_changed"
-                elif _previous_prefix_fp and _previous_prefix_fp != _current_prefix_fp:
-                    _prefix_change_reason = "stable_prefix_changed"
-            if _prefix_change_reason:
-                _cache_state.cache_prefix_epoch += 1
-            # DSH 借鉴(2026-08-17): 本轮响应 usage 明细落盘（fail-open）——命中/miss
-            # token 逐轮可审计，命中率实时可算（不依赖 CSV 账单/流式 M58 盲区）。
-            try:
-                _req_usage_available = bool(resp.prompt_tokens)
-                _cache_miss_tokens = max(0, resp.prompt_tokens - resp.prompt_cache_hit_tokens)
-                _cache_hit_rate = (
-                    resp.prompt_cache_hit_tokens / resp.prompt_tokens
-                    if _req_usage_available
-                    else None
-                )
-                _context_window = int(_response_context_limit) if _response_context_limit else None
-                _context_headroom = (
-                    _context_window - int(resp.prompt_tokens) - _response_max_output_tokens
-                    if _context_window is not None and _req_usage_available
-                    else None
-                )
-                _context_used_ratio = (
-                    (int(resp.prompt_tokens) + _response_max_output_tokens) / _context_window
-                    if _context_window and _req_usage_available
-                    else None
-                )
-                # P0-2 B3 (GAP-REQ-2): settlement join keys via module-level
-                # helper (zero added branch complexity in this function).
-                _provider_call_join_id, _provider_attempt_join_id = (
-                    _settlement_join_ids_for_usage(
-                        _provider_call, _provider_call_coordinator
-                    )
-                )
-                _request_usage_payload = {
-                    "round": rounds,
-                    "model": model_used or getattr(self.settings, "llm_model", ""),
-                    # P1-B: prompt-neutral routing authority facts. Per-call selection is
-                    # deliberately labelled ephemeral and never implies session persistence.
-                    "effective_model_this_run": (
-                        model_used or getattr(self.settings, "llm_model", "")
-                    ),
-                    "model_source": _model_route_source,
-                    "model_authority": _model_route_authority,
-                    "tokens_in": resp.prompt_tokens,
-                    "tokens_out": resp.completion_tokens,
-                    "reasoning_effective": bool(resp.reasoning_content),
-                    "reasoning_tokens": resp.reasoning_tokens,
-                    "cache_hit": resp.prompt_cache_hit_tokens,
-                    "cache_miss": _cache_miss_tokens,
-                    "cache_read_tokens": resp.prompt_cache_hit_tokens,
-                    "uncached_prompt_tokens": (
-                        _cache_miss_tokens if _req_usage_available else None
-                    ),
-                    "cache_hit_rate": _cache_hit_rate,
-                    "context_window": _context_window,
-                    "output_reserve_tokens": _response_max_output_tokens,
-                    "context_headroom_tokens": _context_headroom,
-                    "context_used_ratio": _context_used_ratio,
-                    "stable_prefix_fp": _current_prefix_fp,
-                    "prefix_changed": bool(_prefix_change_reason),
-                    "prefix_change_reason": _prefix_change_reason,
-                    "cache_prefix_epoch": _cache_state.cache_prefix_epoch,
-                    "compaction_epoch": _cache_state.compact_event_seq,
-                    "runtime_pid": os.getpid(),
-                    "provider_call_id": _provider_call_join_id,
-                    "provider_attempt_id": _provider_attempt_join_id,
-                    "usage_available": _req_usage_available,
-                    "timing": cap.timing(total_ms=_llm_round_ms),
-                }
-                _cache_state.last_request_usage = dict(_request_usage_payload)
-                self._event_append(session_id, "request.usage", _request_usage_payload)
-            except Exception:  # noqa: BLE001 — usage 明细失败 fail-open（不影响主循环）
-                logger.debug("request.usage 事件写入失败（fail-open）")
-
-            # 2026-08-24 缓存窗口镜像（cache.window 事件）: 把服务端 cached_tokens
-            # （前缀命中 token 数）映射回提交载荷的消息级窗口——缓存覆盖到哪条消息、
-            # 哪些是新增（miss 区）。供 architecture_status 观察 + 信息补充决策
-            # （引用缓存区内信息零额外 prefill; 新增信息尾部追加保持命中; 中插/压缩断前缀）。
-            try:
-                from llm_loop.core.cache_window import describe_cache_window
-
-                _win = describe_cache_window(
-                    messages,
-                    resp.prompt_cache_hit_tokens,
-                    resp.prompt_tokens,
-                    # EVO-20260824: 缓存边界换算与估算同源（provider 级 chars_per_token）
-                    chars_per_token=_response_chars_per_token,
-                )
-                _cache_state.last_cache_window = _win
-                _cache_state.last_cache_window_model = model_used or getattr(
-                    self.settings, "llm_model", ""
-                )
-                _cache_state.last_cache_window_turn_ref = _cache_state.current_turn_ref
-                _cache_state.last_cache_window_stable_fp = _cache_state.cache_gate_stable_fp
-                self._event_append(
-                    session_id,
-                    "cache.window",
-                    {
-                        "round": rounds,
-                        "model": model_used or getattr(self.settings, "llm_model", ""),
-                        "cached_tokens": _win.cached_tokens,
-                        "prompt_tokens": _win.prompt_tokens,
-                        "hit_ratio": round(_win.hit_ratio, 4),
-                        "cache_read_tokens": _win.cached_tokens,
-                        "uncached_prompt_tokens": max(0, _win.prompt_tokens - _win.cached_tokens)
-                        if _win.prompt_tokens > 0
-                        else None,
-                        "boundary_chars": _win.boundary_chars,
-                        "boundary_msg_index": _win.boundary_msg_index,
-                        "boundary_mapping": "estimated_message_chars",
-                        "boundary_exact": bool(getattr(_win, "boundary_exact", False)),
-                        "stable_prefix_fp": _current_prefix_fp,
-                        "prefix_changed": bool(_prefix_change_reason),
-                        "prefix_change_reason": _prefix_change_reason,
-                        "cache_prefix_epoch": _cache_state.cache_prefix_epoch,
-                        "compaction_epoch": _cache_state.compact_event_seq,
-                        "runtime_pid": os.getpid(),
-                        "cached_msgs": _win.cached_msgs,
-                        "new_msgs": _win.new_msgs,
-                        "summary": _win.summary(),
-                    },
-                )
-            except Exception:  # noqa: BLE001 — 窗口镜像失败 fail-open（不影响主循环）
-                logger.debug("cache.window 事件写入失败（fail-open）")
+            # M52: 聚合本轮 token 用量（含 fallback 成功响应；0 = provider 未提供）。
+            # 2026-12-12 复杂度抽取（Owner 方案(i)）：usage 统计与 request.usage/cache.window
+            # 落盘原样外提为 _record_round_usage_facts（纯统计+fail-open 落盘，无控制流出口），
+            # 语义/顺序/审计面零变化——主循环复杂度降低，pyright 复杂度债解除。
+            (
+                tokens_in,
+                tokens_out,
+                tokens_cache_hit,
+                reasoning_effective,
+                reasoning_tokens,
+                llm_ms_total,
+            ) = self._record_round_usage_facts(
+                resp,
+                rounds=rounds,
+                llm_round_ms=_llm_round_ms,
+                planned_label=planned_label,
+                model_used=model_used,
+                session_id=session_id,
+                messages=messages,
+                response_context_limit=_response_context_limit,
+                response_max_output_tokens=_response_max_output_tokens,
+                response_chars_per_token=_response_chars_per_token,
+                model_route_source=_model_route_source,
+                model_route_authority=_model_route_authority,
+                provider_call=_provider_call,
+                provider_call_coordinator=_provider_call_coordinator,
+                cap=cap,
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+                tokens_cache_hit=tokens_cache_hit,
+                reasoning_tokens=reasoning_tokens,
+                llm_ms_total=llm_ms_total,
+            )
 
             # 无工具调用 → 最终回答 → 真诚回答阶段
             if not resp.tool_calls:
@@ -4333,6 +4220,192 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
             reasoning_tokens=reasoning_tokens,
             cancel_reason=_cancel_reason, fallback_receipt=_fallback_receipt,
             run_end_reason=_run_end_reason,
+        )
+
+    def _record_round_usage_facts(
+        self,
+        resp: Any,
+        *,
+        rounds: int,
+        llm_round_ms: float,
+        planned_label: Any,
+        model_used: Any,
+        session_id: str,
+        messages: Any,
+        response_context_limit: Any,
+        response_max_output_tokens: int,
+        response_chars_per_token: Any,
+        model_route_source: str,
+        model_route_authority: str,
+        provider_call: Any,
+        provider_call_coordinator: Any,
+        cap: Any,
+        tokens_in: int,
+        tokens_out: int,
+        tokens_cache_hit: int,
+        reasoning_tokens: int | None,
+        llm_ms_total: float,
+    ) -> tuple[int, int, int, bool, int | None, float]:
+        """M52 usage 聚合 + request.usage / cache.window 落盘（原内联块原样外提）.
+
+        2026-12-12 复杂度抽取（Owner 方案(i)）：纯统计与 fail-open 落盘，无控制流出口；
+        语义/顺序/审计面与原内联块逐字节等价。返回更新后的 run 级累加器
+        (tokens_in, tokens_out, tokens_cache_hit, reasoning_effective, reasoning_tokens,
+        llm_ms_total)；vitals 桶/last_request_usage/last_cache_window 状态写保持原位。
+        """
+        # M52: 聚合本轮 token 用量（含 fallback 成功响应；0 = provider 未提供）
+        tokens_in += resp.prompt_tokens
+        tokens_out += resp.completion_tokens
+        # R2（antidrift_impl 批1）: vitals 桶侧机械镜像（真相源=上方局部累加；
+        # 回执组装点只读桶，不经局部变量——B5-W1 接管前局部即真相源）
+        _vitals_bucket = self._run_state()
+        _vitals_bucket.vitals_rounds = rounds
+        _vitals_bucket.vitals_tokens_in = tokens_in
+        _vitals_bucket.vitals_tokens_out = tokens_out
+        tokens_cache_hit += resp.prompt_cache_hit_tokens
+        reasoning_effective = False
+        if resp.reasoning_content:
+            reasoning_effective = True
+        if resp.reasoning_tokens is not None:
+            reasoning_tokens = (reasoning_tokens or 0) + resp.reasoning_tokens
+        llm_ms_total += llm_round_ms
+        self._kpi_accumulate_llm(planned_label, llm_round_ms)
+        _cache_state = self._run_state()
+        _current_prefix_fp = _cache_state.cache_gate_stable_fp
+        _previous_prefix_fp = _cache_state.last_cache_window_stable_fp
+        _previous_prefix_model = _cache_state.last_cache_window_model
+        _prefix_change_reason = ""
+        if _cache_state.last_cache_window is not None:
+            if _previous_prefix_model and _previous_prefix_model != model_used:
+                _prefix_change_reason = "model_changed"
+            elif _previous_prefix_fp and _previous_prefix_fp != _current_prefix_fp:
+                _prefix_change_reason = "stable_prefix_changed"
+        if _prefix_change_reason:
+            _cache_state.cache_prefix_epoch += 1
+        # DSH 借鉴(2026-08-17): 本轮响应 usage 明细落盘（fail-open）——命中/miss
+        # token 逐轮可审计，命中率实时可算（不依赖 CSV 账单/流式 M58 盲区）。
+        try:
+            _req_usage_available = bool(resp.prompt_tokens)
+            _cache_miss_tokens = max(0, resp.prompt_tokens - resp.prompt_cache_hit_tokens)
+            _cache_hit_rate = (
+                resp.prompt_cache_hit_tokens / resp.prompt_tokens
+                if _req_usage_available
+                else None
+            )
+            _context_window = int(response_context_limit) if response_context_limit else None
+            _context_headroom = (
+                _context_window - int(resp.prompt_tokens) - response_max_output_tokens
+                if _context_window is not None and _req_usage_available
+                else None
+            )
+            _context_used_ratio = (
+                (int(resp.prompt_tokens) + response_max_output_tokens) / _context_window
+                if _context_window and _req_usage_available
+                else None
+            )
+            # P0-2 B3 (GAP-REQ-2): settlement join keys via module-level
+            # helper (zero added branch complexity in this function).
+            _provider_call_join_id, _provider_attempt_join_id = _settlement_join_ids_for_usage(
+                provider_call, provider_call_coordinator
+            )
+            _request_usage_payload = {
+                "round": rounds,
+                "model": model_used or getattr(self.settings, "llm_model", ""),
+                # P1-B: prompt-neutral routing authority facts. Per-call selection is
+                # deliberately labelled ephemeral and never implies session persistence.
+                "effective_model_this_run": (
+                    model_used or getattr(self.settings, "llm_model", "")
+                ),
+                "model_source": model_route_source,
+                "model_authority": model_route_authority,
+                "tokens_in": resp.prompt_tokens,
+                "tokens_out": resp.completion_tokens,
+                "reasoning_effective": bool(resp.reasoning_content),
+                "reasoning_tokens": resp.reasoning_tokens,
+                "cache_hit": resp.prompt_cache_hit_tokens,
+                "cache_miss": _cache_miss_tokens,
+                "cache_read_tokens": resp.prompt_cache_hit_tokens,
+                "uncached_prompt_tokens": (
+                    _cache_miss_tokens if _req_usage_available else None
+                ),
+                "cache_hit_rate": _cache_hit_rate,
+                "context_window": _context_window,
+                "output_reserve_tokens": response_max_output_tokens,
+                "context_headroom_tokens": _context_headroom,
+                "context_used_ratio": _context_used_ratio,
+                "stable_prefix_fp": _current_prefix_fp,
+                "prefix_changed": bool(_prefix_change_reason),
+                "prefix_change_reason": _prefix_change_reason,
+                "cache_prefix_epoch": _cache_state.cache_prefix_epoch,
+                "compaction_epoch": _cache_state.compact_event_seq,
+                "runtime_pid": os.getpid(),
+                "provider_call_id": _provider_call_join_id,
+                "provider_attempt_id": _provider_attempt_join_id,
+                "usage_available": _req_usage_available,
+                "timing": cap.timing(total_ms=llm_round_ms),
+            }
+            _cache_state.last_request_usage = dict(_request_usage_payload)
+            self._event_append(session_id, "request.usage", _request_usage_payload)
+        except Exception:  # noqa: BLE001 — usage 明细失败 fail-open（不影响主循环）
+            logger.debug("request.usage 事件写入失败（fail-open）")
+
+        # 2026-08-24 缓存窗口镜像（cache.window 事件）: 把服务端 cached_tokens
+        # （前缀命中 token 数）映射回提交载荷的消息级窗口——缓存覆盖到哪条消息、
+        # 哪些是新增（miss 区）。供 architecture_status 观察 + 信息补充决策
+        # （引用缓存区内信息零额外 prefill; 新增信息尾部追加保持命中; 中插/压缩断前缀）。
+        try:
+            from llm_loop.core.cache_window import describe_cache_window
+
+            _win = describe_cache_window(
+                messages,
+                resp.prompt_cache_hit_tokens,
+                resp.prompt_tokens,
+                # EVO-20260824: 缓存边界换算与估算同源（provider 级 chars_per_token）
+                chars_per_token=response_chars_per_token,
+            )
+            _cache_state.last_cache_window = _win
+            _cache_state.last_cache_window_model = model_used or getattr(
+                self.settings, "llm_model", ""
+            )
+            _cache_state.last_cache_window_turn_ref = _cache_state.current_turn_ref
+            _cache_state.last_cache_window_stable_fp = _cache_state.cache_gate_stable_fp
+            self._event_append(
+                session_id,
+                "cache.window",
+                {
+                    "round": rounds,
+                    "model": model_used or getattr(self.settings, "llm_model", ""),
+                    "cached_tokens": _win.cached_tokens,
+                    "prompt_tokens": _win.prompt_tokens,
+                    "hit_ratio": round(_win.hit_ratio, 4),
+                    "cache_read_tokens": _win.cached_tokens,
+                    "uncached_prompt_tokens": max(0, _win.prompt_tokens - _win.cached_tokens)
+                    if _win.prompt_tokens > 0
+                    else None,
+                    "boundary_chars": _win.boundary_chars,
+                    "boundary_msg_index": _win.boundary_msg_index,
+                    "boundary_mapping": "estimated_message_chars",
+                    "boundary_exact": bool(getattr(_win, "boundary_exact", False)),
+                    "stable_prefix_fp": _current_prefix_fp,
+                    "prefix_changed": bool(_prefix_change_reason),
+                    "prefix_change_reason": _prefix_change_reason,
+                    "cache_prefix_epoch": _cache_state.cache_prefix_epoch,
+                    "compaction_epoch": _cache_state.compact_event_seq,
+                    "runtime_pid": os.getpid(),
+                    "cached_msgs": _win.cached_msgs,
+                    "new_msgs": _win.new_msgs,
+                    "summary": _win.summary(),
+                },
+            )
+        except Exception:  # noqa: BLE001 — 窗口镜像失败 fail-open（不影响主循环）
+            logger.debug("cache.window 事件写入失败（fail-open）")
+        return (
+            tokens_in,
+            tokens_out,
+            tokens_cache_hit,
+            reasoning_effective,
+            reasoning_tokens,
+            llm_ms_total,
         )
 
     def _project_request_tools(
