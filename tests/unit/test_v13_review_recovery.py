@@ -448,3 +448,29 @@ def test_identity_failure_propagates_unchanged(recovery) -> None:
     lanes.update(row["lane_id"], expected_version=row["version"], status="active")
     with pytest.raises(TaskExecutionError):
         call("review_admission", {"action": "status", "child_id": "child-1"})
+
+
+def test_global_registry_leak_does_not_bypass_missing_authority(
+    tmp_path: Path, worktree: Path, monkeypatch
+) -> None:
+    """并行回归（run4 实证）：gw 上先跑的测试建立 HostReviewAdmission 全局单例后，
+    「host 未装配审查授权」的 fail-closed 场景不得被全局探针误判为
+    r9_env_not_applicable——审查权威必须来自 host 装配（缺失即 unavailable）。"""
+    host = _Host(tmp_path / "audit")
+    # 模拟泄漏：确保全局 registry 单例存在（与 xdist 同 worker 先跑测试等效）。
+    try:
+        from llm_loop.tools.review_host_admission import HostReviewAdmission
+
+        HostReviewAdmission.current()
+    except Exception:  # noqa: BLE001 — 单例不可得也不影响本回归（host 仍无授权）
+        pass
+    lane_id, version = _pin(worktree, host)
+
+    result = run_lane_merge_request(
+        None, host, {"lane_id": lane_id, "expected_version": version}
+    )
+
+    assert result.status is ToolResultStatus.FAILURE
+    assert "r9_env_unavailable" in result.content
+    assert "r9_env_not_applicable" not in result.content
+    assert LaneStore(host.audit_dir).get(lane_id)["status"] == "active"
