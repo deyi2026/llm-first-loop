@@ -154,6 +154,9 @@ def _run_analyzer_in_own_group(
     SIGTERM→等待回收→SIGKILL 兜底；正常退出与同机其他 job 的进程组互不影响。
 
     Owner 01:47/01:50 缺口补齐（R9 实证）：
+    - **POSIX-only**（179a6631707c P2-4）：os.getpgid/killpg/SIGTERM handler 均为
+      POSIX 面——本仓库部署面（macOS/Linux）恒 POSIX；非 POSIX 宿主本脚本此前
+      的 fork/exec 假设同样不成立，此处不做降级分支（不扩大范围）。
     - **PGID 预捕获**：``os.getpgid(proc.pid)`` 在 leader 退出后即失效（ProcessLookupError），
       因此 Popen 后立即捕获并验证组归属（start_new_session ⇒ pgid == proc.pid）；
       验证不成立时退化为仅单杀 leader（绝不误杀他人组）。

@@ -129,8 +129,11 @@ REASON_TRUNCATION_SETTLED = "truncation_settled"
 # R9 patch cf8c73a674e2 P1：RC_PENDING_TOOL_DECLARATIONS 移出本集——其恢复条件是
 # 「先结算后自动重查」（与 RC_SIDE_EFFECTS_UNSETTLED 同族：journal recover 收口后由
 # bounded tick 重判），归入终态集造成「文案承诺自动重查、行为永不重查」的自相矛盾。
-# R9 patch cf8c73a674e2 P2-4：RC_ROUND_BUDGET_UNKNOWN 加入本集——其文案明确
-# 「不得凭空刷新预算，需人工核验后处置」（人工语义），此前每 ~300s 无限重查且无升级信号。
+# R9 patch cf8c73a674e2 P2-4 + 179a6631707c P2-3（同类 twin 一并闭合）：文案为
+# 「人工核验/处置」语义的原因码必须归入本集（RC_ROUND_BUDGET_UNKNOWN /
+# RC_TASK_BUDGET_UNKNOWN / RC_CANCEL_FACTS_UNAVAILABLE），否则 bounded tick 每
+# ~300s 无限重查且无升级信号——文案与行为背离。RC_TASK_BUDGET_REVOKED 双列系
+# 历史冗余，frozenset 去重无害（179a6631707c P2-2 hygiene，保留一处）。
 FINAL_HOLD_REASONS = frozenset(
     {
         RC_HANDOFF_CHANGED,
@@ -142,13 +145,14 @@ FINAL_HOLD_REASONS = frozenset(
         RC_INGRESS,
         RC_ROUND_BUDGET_UNKNOWN,
         RC_ROUND_BUDGET_EXHAUSTED,
+        RC_TASK_BUDGET_UNKNOWN,
         RC_TASK_BUDGET_REVOKED,
         RC_ALREADY_CONTINUED,
         RC_SUPERSEDED_BY_INGRESS,
         RC_NO_HANDOFF,
         RC_CLAIM_INGRESS_MISMATCH,
         RC_RUN_CANCELLED,
-        RC_TASK_BUDGET_REVOKED,
+        RC_CANCEL_FACTS_UNAVAILABLE,
         RC_MODEL_POLICY_UNKNOWN,
         RC_TRUNCATION_FACTS_NOT_AUTHORITATIVE,
         RC_OVERLOAD_FACTS_NOT_AUTHORITATIVE,
@@ -1618,7 +1622,9 @@ def continuation_view(
         }
         row["unknown_fields"] = sorted(key for key, value in row.items() if value == UNKNOWN)
         out.append(row)
-    # ③ 落缓存：下一次同指纹 + TTL 内请求毫秒级复用（事件追加 → 指纹变 → 重建）。
+    # ③ 落缓存：下一次同指纹请求毫秒级复用（事件追加 → 指纹变 → 重建）。
+    # R9 patch 179a6631707c P1：写入路径存深拷贝——重建返回的 out 与缓存内结构
+    # 必须解除别名（调用方 mutate 返回值不得污染缓存，与命中路径 deepcopy 对称）。
     if merged_scan and fingerprint is not None and cache_key:
         with _CONTINUATION_VIEW_CACHE_LOCK:
             # R9 patch ad05a27990d7 P2-2 最小修复：写缓存时惰性逐出——过期（TTL 外）
@@ -1636,7 +1642,7 @@ def continuation_view(
                 if ts - cached_ts >= _CONTINUATION_VIEW_CACHE_TTL_S
             ]:
                 _CONTINUATION_VIEW_CACHE.pop(stale_key, None)
-            _CONTINUATION_VIEW_CACHE[cache_key] = (fingerprint, ts, out)
+            _CONTINUATION_VIEW_CACHE[cache_key] = (fingerprint, ts, copy.deepcopy(out))
     return out
 
 

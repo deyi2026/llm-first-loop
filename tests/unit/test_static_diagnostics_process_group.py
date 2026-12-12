@@ -20,7 +20,10 @@ import pytest
 
 from scripts.check_static_diagnostics import _run_analyzer_in_own_group
 
-_PROBE_TITLE = "lfl-pgroup-probe"
+# R9 patch 179a6631707c P2-5：探针 title 绑定当前 pytest worker 进程 PID——
+# xdist 多 worker 并发时各 worker 的 node 孙互不交叉匹配（否则一个用例的存活
+# node 会被另一 worker 的「零残留」断言误判为孤儿 → flaky）。
+_PROBE_TITLE = f"lfl-pgroup-probe-{os.getpid()}"
 
 
 def _node_available() -> bool:
