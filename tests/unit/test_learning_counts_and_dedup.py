@@ -136,10 +136,7 @@ def test_reflection_briefs_reserve_status_coverage_and_obey_character_budget() -
             assert query == ""
             self.inventory_calls += 1
             self.inventory_status_calls.append(status)
-            if status:
-                rows = [c for c in cards if c["status"] == status]
-            else:
-                rows = cards
+            rows = [c for c in cards if c["status"] == status] if status else cards
             return {"records": rows[:limit], "counts": {}}
 
         def list(self, query: str = "", limit: int = 20):

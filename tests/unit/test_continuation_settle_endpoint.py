@@ -24,7 +24,7 @@ from fastapi.testclient import TestClient
 
 from llm_loop.event_log.store import EventStore
 from llm_loop.web import yield_continuation as yc
-from llm_loop.web.human_turn_queue import HumanTurnQueue, handoff_facts_sha256
+from llm_loop.web.human_turn_queue import HumanTurnQueue
 
 SID = "sess-yield-endpoint"
 GEN_ORIGIN = "gen-origin-ep"
