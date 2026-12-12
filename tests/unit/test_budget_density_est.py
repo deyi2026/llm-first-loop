@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 
 import pytest
 
@@ -141,11 +142,27 @@ def test_fallback_budget_request_gated_on_llmclient():
     """独审 R9 P1 回归：fallback 对非 LLMClient（duck-typed 桩）不注入 budget_request.
 
     注入会令 chat_stream(**kwargs) 对 budget_request 抛 TypeError，fallback 候选
-    被误报为不可达（与 engine/recovery_controller 同源闸语义）。
+    被误报为不可达（与 engine/recovery_controller 同源闸语义）。同时机器断言
+    LLMClient 导入与 recovery 同源闸存在（防 patch 外符号漂移——R9 审查员在
+    patch-only 视图无法核到的两个绑定事实）。
     """
+    import inspect
+    from pathlib import Path
+
     from llm_loop.core.loop.engine_services.fallback import FallbackService
 
-    src = __import__("inspect").getsource(FallbackService)
-    assert "isinstance(client, LLMClient)" in src, (
+    fb_src = inspect.getsource(FallbackService)
+    assert "isinstance(client, LLMClient)" in fb_src, (
         "fallback budget_request 注入必须带 isinstance(LLMClient) 闸"
+    )
+    fb_file = Path(inspect.getsourcefile(FallbackService))
+    fb_text = fb_file.read_text(encoding="utf-8")
+    assert re.search(
+        r"from llm_loop\.llm\.client import[^\n]*\bLLMClient\b", fb_text
+    ), "fallback.py 必须导入 LLMClient（isinstance 闸的符号前提）"
+    rc_file = (
+        fb_file.parent / "recovery_controller.py"
+    ).read_text(encoding="utf-8")
+    assert "isinstance(llm_client, LLMClient)" in rc_file, (
+        "recovery_controller err1210 重试预算注入必须有同源闸"
     )
