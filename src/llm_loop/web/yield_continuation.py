@@ -33,6 +33,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
+import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -1202,6 +1204,53 @@ def bind_overload_observations(
     return out
 
 
+# ── Owner 2026-12-12 14:15（队列接口实测 8s）：continuation_view 一次扫描 + 结果缓存 ──
+# 根因（实测+代码核）：GET /api/v1/chat/queue → continuation_view 对每条接续项各做一次
+# scan_yield_facts 全量事件流 fresh 读（本会话 43 段 ×10MB ≈ 830MB / 156,972 行），
+# 单请求 7-9s，WebUI 3s 轮询放大为持续负载。修复两层：
+# ① 循环外一次扫描，attached/run_end 事实建映射 O(1) 查（N 次全扫 → 1 次）；
+# ② 按（事件流各段 size/mtime_ns 指纹, 队列接续项摘要）缓存整个投影——事件流
+#    append-only，stat 全段是 O(段数) 微秒级；指纹未变且 2s TTL 内直接复用（毫秒级），
+#    事件追加 → 指纹变化 → 一次重建（不漏新事实）。指纹探测失败 → 不缓存走原路径
+#    （fail-open，正确性优先）。session_id=None（全量投影）不参与合并/缓存（保留逐条
+#    路径，行为等价——逐条路径按各自 session 的事件流扫描，无法合并为单会话扫描）。
+_CONTINUATION_VIEW_CACHE: dict[str, tuple[tuple, float, list[dict[str, Any]]]] = {}
+_CONTINUATION_VIEW_CACHE_TTL_S = 2.0
+# R9 patch ad05a27990d7 P2-2：缓存条目上限（每条目是单会话全量投影行；长跑 web 进程
+# 跨会话累积需有界——写缓存时惰性逐出过期条目，超限按最旧逐出）。
+_CONTINUATION_VIEW_CACHE_MAX_ENTRIES = 64
+_CONTINUATION_VIEW_CACHE_LOCK = threading.Lock()
+
+
+def _continuation_view_fingerprint(event_store: Any, hq: Any) -> tuple | None:
+    """事件流 + 队列接续项的联合变更指纹；任一探测失败即 None（调用方不缓存）。"""
+    try:
+        directory = getattr(event_store, "_dir", None)
+        if directory is None:
+            # 事件流目录不可探测 → 无法察觉事件追加 → 必须不缓存（正确性优先）。
+            return None
+        total_size = 0
+        last_mtime_ns = 0
+        count = 0
+        with os.scandir(str(directory)) as entries:
+            for entry in entries:
+                if not entry.name.endswith(".jsonl"):
+                    continue
+                stat = entry.stat(follow_symlinks=False)
+                total_size += stat.st_size
+                if stat.st_mtime_ns > last_mtime_ns:
+                    last_mtime_ns = stat.st_mtime_ns
+                count += 1
+        events_fp = (count, total_size, last_mtime_ns)
+        continuation_items = hq.continuation_items()
+        hq_fp = hashlib.sha256(
+            json.dumps(continuation_items, ensure_ascii=False, sort_keys=True).encode()
+        ).hexdigest()
+        return (events_fp, hq_fp)
+    except Exception:  # noqa: BLE001 — 指纹不可得即不缓存（正确性优先）
+        return None
+
+
 def continuation_view(
     hq: Any,
     *,
@@ -1220,6 +1269,40 @@ def continuation_view(
     from llm_loop.web.human_turn_queue import HumanTurnQueue
 
     ts = float(now) if now is not None else time.time()
+    # ① 结果缓存（指纹未变且 TTL 内毫秒级复用；探测失败不缓存走原路径）。
+    cache_key = str(session_id) if session_id else ""
+    fingerprint = _continuation_view_fingerprint(event_store, hq) if cache_key else None
+    if fingerprint is not None:
+        with _CONTINUATION_VIEW_CACHE_LOCK:
+            cached = _CONTINUATION_VIEW_CACHE.get(cache_key)
+        if (
+            cached is not None
+            and cached[0] == fingerprint
+            and ts - cached[1] < _CONTINUATION_VIEW_CACHE_TTL_S
+        ):
+            return cached[2]
+    # ② 一次扫描：attached/run_end 事实建映射，循环内 O(1) 查（替代每条一次全量扫）。
+    #    仅 session_id 显式给定时合并（逐条路径按各自 session 扫描，无法合并）。
+    merged_scan = session_id is not None
+    scan: dict[str, Any] = {"status": "unknown", "reason": ""}
+    attached_by_seq: dict[str, dict[str, Any]] = {}
+    run_end_by_gen: dict[str, str] = {}
+    scan_known = False
+    if merged_scan:
+        scan = scan_yield_facts(event_store, session_id)
+        scan_known = scan.get("status") == "known"
+        if scan_known:
+            for row in scan.get("continuations") or []:
+                key = str(row["payload"].get("handoff_seq") or "")
+                if key and key not in attached_by_seq:
+                    payload = dict(row["payload"])
+                    payload["continuation_seq"] = int(row["seq"])
+                    attached_by_seq[key] = {"status": "known", "reason": "", "payload": payload}
+            for row in reversed(scan.get("run_ends") or []):
+                gen = str(row["payload"].get("run_generation") or "")
+                model = str(row["payload"].get("model_used") or "")
+                if gen and model and gen not in run_end_by_gen:
+                    run_end_by_gen[gen] = model
     out: list[dict[str, Any]] = []
     for item in hq.continuation_items():
         if session_id is not None and str(item.get("session_id") or "") != str(session_id):
@@ -1272,7 +1355,20 @@ def continuation_view(
         task_budget: dict[str, Any] = (
             raw_task_budget if isinstance(raw_task_budget, dict) else {}
         )
-        attached = _attached_continuation(event_store, row_session_id, row_handoff_seq)
+        if not merged_scan:
+            attached = _attached_continuation(event_store, row_session_id, row_handoff_seq)
+        elif not scan_known:
+            attached = {
+                "status": "unknown",
+                "reason": str(scan.get("reason") or ""),
+                "payload": {},
+            }
+        else:
+            attached = attached_by_seq.get(str(row_handoff_seq or "")) or {
+                "status": "known",
+                "reason": "not_attached",
+                "payload": {},
+            }
         raw_attached_payload = attached.get("payload")
         attached_payload: dict[str, Any] = (
             raw_attached_payload if isinstance(raw_attached_payload, dict) else {}
@@ -1285,11 +1381,15 @@ def continuation_view(
         actual_model = str(attached_payload.get("dispatch_model") or "")
         actual_model_source = "continuation_event" if actual_model else ""
         if not actual_model:
-            run_end_model = _run_end_model_for_generation(
-                event_store,
-                row_session_id,
-                str(attached_payload.get("new_run_generation") or ""),
-            )
+            new_gen = str(attached_payload.get("new_run_generation") or "")
+            if merged_scan:
+                run_end_model = run_end_by_gen.get(new_gen, "") if scan_known else ""
+            elif new_gen:
+                run_end_model = _run_end_model_for_generation(
+                    event_store, row_session_id, new_gen
+                )
+            else:
+                run_end_model = ""
             if run_end_model:
                 actual_model = run_end_model
                 actual_model_source = "run_end"
@@ -1475,6 +1575,25 @@ def continuation_view(
         }
         row["unknown_fields"] = sorted(key for key, value in row.items() if value == UNKNOWN)
         out.append(row)
+    # ③ 落缓存：下一次同指纹 + TTL 内请求毫秒级复用（事件追加 → 指纹变 → 重建）。
+    if merged_scan and fingerprint is not None and cache_key:
+        with _CONTINUATION_VIEW_CACHE_LOCK:
+            # R9 patch ad05a27990d7 P2-2 最小修复：写缓存时惰性逐出——过期（TTL 外）
+            # 条目即删，条目超上限按最旧逐出；否则长跑 web 进程的缓存随会话数无界增长
+            #（每条目是全量投影行）。逐出只影响缓存命中，不影响正确性（未命中走重建）。
+            if len(_CONTINUATION_VIEW_CACHE) >= _CONTINUATION_VIEW_CACHE_MAX_ENTRIES:
+                for stale_key in sorted(
+                    _CONTINUATION_VIEW_CACHE,
+                    key=lambda k: _CONTINUATION_VIEW_CACHE[k][1],
+                )[: len(_CONTINUATION_VIEW_CACHE) + 1 - _CONTINUATION_VIEW_CACHE_MAX_ENTRIES]:
+                    _CONTINUATION_VIEW_CACHE.pop(stale_key, None)
+            for stale_key in [
+                k
+                for k, (_, cached_ts, _) in _CONTINUATION_VIEW_CACHE.items()
+                if ts - cached_ts >= _CONTINUATION_VIEW_CACHE_TTL_S
+            ]:
+                _CONTINUATION_VIEW_CACHE.pop(stale_key, None)
+            _CONTINUATION_VIEW_CACHE[cache_key] = (fingerprint, ts, out)
     return out
 
 
