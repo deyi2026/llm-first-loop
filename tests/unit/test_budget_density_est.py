@@ -123,9 +123,7 @@ def test_effective_chars_per_token_wired_into_routing():
     host.llm_pool = None
     service = RoutingService.__new__(RoutingService)
     service._host = host
-    service._projection_density_tracker = _tracker_with_persisted_applied(
-        type("TP", (), {"__truediv__": lambda self, _: None})()  # 占位；真实路径见下
-    ) if False else ProjectionDensityTracker(store_path=None)
+    service._projection_density_tracker = ProjectionDensityTracker(store_path=None)
     for _ in range(10):
         service._projection_density_tracker.observe(
             "glm", "glm-5.3-flash", "openai",
@@ -137,3 +135,17 @@ def test_effective_chars_per_token_wired_into_routing():
     assert static == 0.6
     assert eff == pytest.approx(0.75)  # density applied（步进爬升首轮），非静态 0.6
     assert eff > static
+
+
+def test_fallback_budget_request_gated_on_llmclient():
+    """独审 R9 P1 回归：fallback 对非 LLMClient（duck-typed 桩）不注入 budget_request.
+
+    注入会令 chat_stream(**kwargs) 对 budget_request 抛 TypeError，fallback 候选
+    被误报为不可达（与 engine/recovery_controller 同源闸语义）。
+    """
+    from llm_loop.core.loop.engine_services.fallback import FallbackService
+
+    src = __import__("inspect").getsource(FallbackService)
+    assert "isinstance(client, LLMClient)" in src, (
+        "fallback budget_request 注入必须带 isinstance(LLMClient) 闸"
+    )
