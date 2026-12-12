@@ -367,7 +367,7 @@ def blocking_review_obligations(
     ]
 
 
-def _witness_facts(source: dict, *, source_rid: str, audit_dir: Path) -> dict:
+def _witness_facts(source: _ForeignRecord, *, source_rid: str, audit_dir: Path) -> dict:
     """来源卡 + Lane 账本 + 实时 git 事实 → 信封必须逐项相等的绑定（任一不符即拒绝）。"""
     from llm_loop.introspection.lane import LaneStore
 
@@ -1150,7 +1150,7 @@ class EscalationStore:
         return (_public(result) if result is not None else None), reason
 
     # ── 跨进程 verify-receipt 审批：Web 可信发起新卡（见证桥）──────────────────
-    def _witness_source(self, source_rid: str) -> dict:
+    def _witness_source(self, source_rid: str) -> _ForeignRecord:
         """来源卡必须是**他进程签名**的 pending verify_receipt 申请（否则走既有流程）。"""
         source = next(
             (r for r in self._load() if isinstance(r, dict) and r.get("id") == source_rid), None,

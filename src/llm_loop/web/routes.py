@@ -2708,7 +2708,8 @@ def continuation_settle(payload: ContinuationSettleRequest, request: Request) ->
                 "detail": "该会话下没有此接续项",
             },
         )
-    facts = target.get("handoff") if isinstance(target.get("handoff"), dict) else {}
+    _handoff_raw = target.get("handoff")
+    facts = _handoff_raw if isinstance(_handoff_raw, dict) else {}
     receipt = hq.settle_continuation_absorbed(
         payload.queue_id,
         expected_handoff_id=payload.handoff_id,

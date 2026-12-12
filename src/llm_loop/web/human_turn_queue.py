@@ -2118,17 +2118,12 @@ class HumanTurnQueue:
                         "status": it.get("status"),
                     }
                 # 机械前置：无未结算面（不得掩盖未完成工作）。
-                unfinished = (
-                    facts.get("unfinished") if isinstance(facts.get("unfinished"), dict) else {}
-                )
-                obligations = (
-                    facts.get("obligations") if isinstance(facts.get("obligations"), dict) else {}
-                )
-                settlement = (
-                    facts.get("tool_settlement")
-                    if isinstance(facts.get("tool_settlement"), dict)
-                    else {}
-                )
+                _unfinished_raw = facts.get("unfinished")
+                unfinished = _unfinished_raw if isinstance(_unfinished_raw, dict) else {}
+                _obligations_raw = facts.get("obligations")
+                obligations = _obligations_raw if isinstance(_obligations_raw, dict) else {}
+                _settlement_raw = facts.get("tool_settlement")
+                settlement = _settlement_raw if isinstance(_settlement_raw, dict) else {}
                 if (
                     int(unfinished.get("pending_tool_declarations") or 0) != 0
                     or int(obligations.get("outstanding") or 0) != 0
