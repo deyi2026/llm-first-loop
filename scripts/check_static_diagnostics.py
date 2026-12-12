@@ -284,6 +284,9 @@ def run_analyzer(
         if tool == "pyright":
             raise AnalyzerWallclockExceededError(tool, analyzer_timeout) from exc
         raise
+    # communicate() 正常返回后 Popen 已 wait，returncode 恒非 None；类型层兜底 -1
+    #（pyright 定向补证 2026-12-13：int|None 传参收敛，修改文件 pyright 零红）。
+    returncode = returncode if returncode is not None else -1
     completed = subprocess.CompletedProcess(argv, returncode, stdout, stderr)
     if completed.returncode not in (0, 1):
         raise RuntimeError(f"{tool} runner crashed (exit={completed.returncode}): {completed.stderr[-300:]}")
