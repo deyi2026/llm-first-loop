@@ -52,6 +52,7 @@ from llm_loop.llm.errors import (
     LLMError,
     LLMHTTPError,
     LLMNetworkError,
+    LLMOutputBudgetBlockedError,
     LLMProjectionError,
     LLMStreamInterruptedError,
     LLMStreamProviderError,
@@ -2239,10 +2240,32 @@ class LLMClient:
             request=budget_request, messages=messages, tools=tools
         )
         if _output_budget.blocked_reason:
-            raise LLMProjectionError(
+            # L02.1（P0 2026-12-12）: 预算边界事实单独归因——不再混入
+            # LLMProjectionError（结构违规类型）。engine 据类型分流：预算 blocked
+            # 不重建、不终止为 projection_invalid。估算事实原样携带供审计对账。
+            _budget_est_input: int | None = None
+            if budget_request is not None:
+                _budget_est_input = (
+                    budget_request.input_tokens
+                    if budget_request.input_tokens is not None
+                    else estimate_input_tokens(
+                        messages, tools, chars_per_token=budget_request.chars_per_token
+                    )
+                )
+            raise LLMOutputBudgetBlockedError(
                 "output budget blocked before transport: " + _output_budget.blocked_reason,
-                violations=[_output_budget.blocked_reason],
+                blocked_reason=_output_budget.blocked_reason,
                 provider=self.provider,
+                budget_facts={
+                    **_output_budget.as_metadata(),
+                    "context_window": (
+                        budget_request.context_window if budget_request is not None else None
+                    ),
+                    "estimated_input_tokens": _budget_est_input,
+                    "chars_per_token": (
+                        budget_request.chars_per_token if budget_request is not None else None
+                    ),
+                },
             )
         # EVO-20261007-519eeb93: 外层 while 仅由空响应重试路径 continue 驱动（≤1 次），
         # 其余路径（正常返回/异常上抛）与原实现语义完全一致。
