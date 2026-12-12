@@ -150,8 +150,10 @@ def _run_analyzer_in_own_group(
 
     Owner 22:34 P0 实证修复：原 ``subprocess.run(timeout=...)`` 超时只收割直接
     子进程（python 包装器），pyright 的 node 后代变 PPID1 孤儿。修复后分析器
-    （start_new_session=True）自成进程组，任何非正常退出路径都对本组
-    SIGTERM→等待回收→SIGKILL 兜底；正常退出与同机其他 job 的进程组互不影响。
+    （start_new_session=True）自成进程组。收割覆盖：①超时；②Python 可见异常/
+    取消（KeyboardInterrupt、run 级停止——except BaseException）；③父收到
+    SIGTERM/SIGHUP/SIGQUIT（临时 handler 先收割再按默认处置终止）；④正常返回
+    但组内残留（防御探测）。SIGKILL 及其他不可捕获/未列信号不承诺（显式边界）。
 
     Owner 01:47/01:50 缺口补齐（R9 实证）：
     - **POSIX-only**（179a6631707c P2-4）：os.getpgid/killpg/SIGTERM handler 均为
@@ -187,18 +189,36 @@ def _run_analyzer_in_own_group(
 
     import signal as _signal
 
-    previous_sigterm = None
+    # R9 增量审查 1e3cecc5825d F1/F2：可捕获致命信号对称覆盖——SIGTERM 之外，
+    # SIGHUP（tmux/SSH 会话挂断）与 SIGQUIT 默认终止同样孤儿化分析器组（分析器
+    # 已脱离前台组收不到挂断传播）。统一 handler：先收割本组，再按默认处置自我
+    # 终止（SIG_DFL + 自投递）。SIGKILL 不可捕获（显式不承诺）。装卸包 ValueError
+    # 守卫——非主线程调用时降级不装（收割仍由 except 路径覆盖，不 crash）。
+    _fatal_signals = (_signal.SIGTERM, _signal.SIGHUP, _signal.SIGQUIT)
+    previous_handlers: dict[int, object] = {}
     if pgid is not None:
-        previous_sigterm = _signal.getsignal(_signal.SIGTERM)
+        for sig in _fatal_signals:
+            try:
+                previous_handlers[sig] = _signal.getsignal(sig)
+            except ValueError:
+                previous_handlers = {}
+                break
 
         def _harvest_then_die(signum, frame):  # noqa: ANN001
-            # 父被 SIGTERM：先精确收割本分析器组，再按默认行为自我终止（不留孤儿）。
+            # 父收到可捕获致命信号：先精确收割本分析器组，再按该信号默认行为自我终止。
             with contextlib.suppress(Exception):
                 _terminate_group(pgid)
-            _signal.signal(_signal.SIGTERM, _signal.SIG_DFL)
-            os.kill(os.getpid(), _signal.SIGTERM)
+            _signal.signal(signum, _signal.SIG_DFL)
+            os.kill(os.getpid(), signum)
 
-        _signal.signal(_signal.SIGTERM, _harvest_then_die)
+        if previous_handlers:
+            for sig in _fatal_signals:
+                try:
+                    _signal.signal(sig, _harvest_then_die)
+                except ValueError:
+                    # 非主线程：无法装卸 handler——降级（except 路径仍覆盖收割）。
+                    previous_handlers = {}
+                    break
 
     try:
         stdout, stderr = proc.communicate(timeout=timeout_s)
@@ -218,9 +238,9 @@ def _run_analyzer_in_own_group(
             proc.wait(timeout=30)
         raise
     finally:
-        if previous_sigterm is not None:
+        for sig, prev in previous_handlers.items():
             with contextlib.suppress(Exception):
-                _signal.signal(_signal.SIGTERM, previous_sigterm)
+                _signal.signal(sig, prev)  # type: ignore[arg-type]
     if pgid is not None and not _wait_group_gone(pgid, timeout_s=1.0):
         # Owner 01:47：wait 返回只证明 leader 退出——组内忽略 SIGTERM 的后代仍可能
         # 存活（正常返回路径的防御性收割；探测一次 1s 窗，正常情况组已空零等待）。

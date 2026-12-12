@@ -221,3 +221,58 @@ def test_leader_exit_defensive_harvest_residual_descendant(
     while _probe_pids() and time.monotonic() < deadline:
         time.sleep(0.2)
     assert not _probe_pids(), "leader 已退出但 node 孙残留 = 孤儿（缺口③未闭合）"
+
+
+def test_parent_sighup_harvests_analyzer_group_no_orphan(
+    tmp_path: Path,
+) -> None:
+    """R9 增量审查 1e3cecc5825d F1 回归：父被 SIGHUP（tmux/SSH 挂断）也必须收割.
+
+    与 test_parent_sigterm_* 同构，信号换 SIGHUP——修复前 SIGHUP 默认终止父进程
+    且不跑 handler/except（分析器脱离前台组收不到挂断传播）→ node 孙孤儿。
+    """
+    if not _node_available():
+        pytest.skip("node 不可用：本用例验证真实 Python→Node 链")
+    repo_root = Path(__file__).resolve().parents[2]
+    runner = tmp_path / "parent_sighup_runner.py"
+    inner = (
+        "import subprocess, time; "
+        f"subprocess.Popen(['node', '-e', {_NODE_CODE_LITERAL!r}], "
+        "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+        "time.sleep(300)"
+    )
+    runner.write_text(
+        "\n".join(
+            [
+                "import os, signal, sys, threading, time",
+                f"sys.path.insert(0, {str(repo_root)!r})",
+                "import scripts.check_static_diagnostics as csd",
+                f"argv = ['python3', '-c', {inner!r}]",
+                "def shoot():",
+                "    time.sleep(2)",
+                "    os.kill(os.getpid(), signal.SIGHUP)",
+                "threading.Thread(target=shoot, daemon=True).start()",
+                "csd._run_analyzer_in_own_group(",
+                f"    argv, cwd={str(tmp_path)!r}, env=dict(os.environ), timeout_s=60,",
+                ")",
+                "print('NOT-REACHED')",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    proc = subprocess.Popen(
+        ["python3", str(runner)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    try:
+        code = proc.wait(timeout=60)
+        assert code == -1, f"父应按默认 SIGHUP 终止，实得 {code}"
+    finally:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            proc.kill()
+    deadline = time.monotonic() + 15
+    while _probe_pids() and time.monotonic() < deadline:
+        time.sleep(0.2)
+    assert not _probe_pids(), "父 SIGHUP 后分析器组残留 = 孤儿（F1 未闭合）"
