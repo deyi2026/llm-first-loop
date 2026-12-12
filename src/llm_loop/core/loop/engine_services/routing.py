@@ -318,7 +318,7 @@ class RoutingService:
         context_limit = self._current_context_limit(
             model_used, registry_snapshot=metadata_registry
         )
-        chars_per_token = self._provider_chars_per_token(
+        chars_per_token = self._effective_chars_per_token(
             model_used, registry_snapshot=metadata_registry
         )
         return _RouteDecision(
@@ -564,6 +564,31 @@ class RoutingService:
         if provider_cpt is not None and provider_cpt > 0:
             return provider_cpt
         return _CHARS_PER_TOKEN_EST
+
+    def _effective_chars_per_token(
+        self,
+        model_label: str,
+        *,
+        registry_snapshot: ProviderRegistry | None = None,
+    ) -> float:
+        """P0（Owner 2026-12-12）: 预算估算用密度校准后的 chars/token.
+
+        ``_provider_chars_per_token`` 只反映静态配置/全局 0.6——对实测 ~2.4-2.9
+        chars/token 的混合载荷（projection_density.json 多 surface、数万样本）系统性
+        高估 2.7-4.5 倍，导致真实远小于物理窗口的会话被 ``context_window_exhausted``
+        误阻断（原会话 4d443578 2026-12-12 12:45 实例：1,003,129 估算 tokens vs 1M 窗口，
+        真实 ~370K）。密度 tracker（EVO-20261104-305716fa E4）从真实 provider usage
+        持续校准：有样本用 applied（下收紧即时、上放松步进），无样本/样本不足回落
+        configured 值——对新 surface 的 fail-closed 保守语义不变。
+        """
+        configured = self._provider_chars_per_token(
+            model_label, registry_snapshot=registry_snapshot
+        )
+        return self._projection_density_decision(
+            model_label,
+            fallback_chars_per_token=configured,
+            registry_snapshot=registry_snapshot,
+        ).chars_per_token
 
     def _resolve_history_budget(
         self,

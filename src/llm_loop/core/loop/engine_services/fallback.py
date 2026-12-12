@@ -290,12 +290,17 @@ class FallbackService:
                         active_run_ingress_kind=str(active_run_ingress_kind or "none"),
                     )
                     # L02.1: fallback 候选按其自身模型的物理窗口/投影密度解析每请求预算事实。
-                    if routing is not None:
+                    # 独审 R9 P1（2026-12-12）：与 engine._budget_request_kwargs /
+                    # recovery_controller 同源 isinstance(LLMClient) 闸——非 LLMClient
+                    # （自定义/测试桩）不注入该 kwarg，否则 duck-typed client 的
+                    # chat_stream(**kwargs) 对 budget_request 抛 TypeError，fallback
+                    # 候选退化为误报不可达。
+                    if routing is not None and isinstance(client, LLMClient):
                         chat_kwargs["budget_request"] = OutputBudgetRequest(
                             context_window=routing._current_context_limit(
                                 fallback_label, registry_snapshot=fallback_registry
                             ),
-                            chars_per_token=routing._provider_chars_per_token(
+                            chars_per_token=routing._effective_chars_per_token(
                                 fallback_label, registry_snapshot=fallback_registry
                             ),
                         )
