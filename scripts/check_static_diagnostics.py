@@ -146,12 +146,22 @@ def _terminate_group(pgid: int) -> None:
 def _run_analyzer_in_own_group(
     argv: list[str], *, cwd: Path, env: dict[str, str], timeout_s: int
 ) -> tuple[int | None, str, str]:
-    """独立进程组运行分析器；超时/异常/取消时精确收割全部后代并等待回收.
+    """独立进程组运行分析器；超时/异常/取消/父被终止时精确收割全部后代并等待回收.
 
     Owner 22:34 P0 实证修复：原 ``subprocess.run(timeout=...)`` 超时只收割直接
     子进程（python 包装器），pyright 的 node 后代变 PPID1 孤儿。修复后分析器
     （start_new_session=True）自成进程组，任何非正常退出路径都对本组
     SIGTERM→等待回收→SIGKILL 兜底；正常退出与同机其他 job 的进程组互不影响。
+
+    Owner 01:47/01:50 缺口补齐（R9 实证）：
+    - **PGID 预捕获**：``os.getpgid(proc.pid)`` 在 leader 退出后即失效（ProcessLookupError），
+      因此 Popen 后立即捕获并验证组归属（start_new_session ⇒ pgid == proc.pid）；
+      验证不成立时退化为仅单杀 leader（绝不误杀他人组）。
+    - **父被 SIGTERM/终止**：默认 SIGTERM 直接终止 Python、不跑 except，分析器组照旧
+      孤儿化。分析器运行期间装临时 SIGTERM handler（先收割本组再按默认行为自我终止），
+      finally 恢复原 handler；SIGKILL 不可捕获（不承诺，Owner 明知）。
+    - **正常路径组残留**：``proc.wait`` 只证明 leader 退出；忽略 SIGTERM 的 node 后代
+      仍可能在组内。正常返回前探测组空，残留即收割（防御性；正常情况组已空零等待）。
     """
     proc = subprocess.Popen(
         argv,
@@ -162,21 +172,56 @@ def _run_analyzer_in_own_group(
         text=True,
         start_new_session=True,
     )
+    # Owner 01:47：PGID 必须在 leader 存活时捕获——leader 退出后 getpgid 失效。
+    try:
+        pgid: int | None = os.getpgid(proc.pid)
+    except ProcessLookupError:
+        pgid = None
+    if pgid is not None and pgid != proc.pid:
+        # start_new_session 下组长恒为 leader 本身；不成立说明会话创建异常——
+        # 禁止对该 PGID 整组收割（防误杀未知同组进程），退化为仅单杀 leader。
+        pgid = None
+
+    import signal as _signal
+
+    previous_sigterm = None
+    if pgid is not None:
+        previous_sigterm = _signal.getsignal(_signal.SIGTERM)
+
+        def _harvest_then_die(signum, frame):  # noqa: ANN001
+            # 父被 SIGTERM：先精确收割本分析器组，再按默认行为自我终止（不留孤儿）。
+            with contextlib.suppress(Exception):
+                _terminate_group(pgid)
+            _signal.signal(_signal.SIGTERM, _signal.SIG_DFL)
+            os.kill(os.getpid(), _signal.SIGTERM)
+
+        _signal.signal(_signal.SIGTERM, _harvest_then_die)
+
     try:
         stdout, stderr = proc.communicate(timeout=timeout_s)
     except subprocess.TimeoutExpired:
-        _terminate_group(os.getpgid(proc.pid))
+        if pgid is not None:
+            _terminate_group(pgid)
         proc.kill()
         proc.wait(timeout=30)
         raise
     except BaseException:
         # 取消/中断（KeyboardInterrupt、run 级停止）同样不留孤儿。
-        with contextlib.suppress(Exception):
-            _terminate_group(os.getpgid(proc.pid))
+        if pgid is not None:
+            with contextlib.suppress(Exception):
+                _terminate_group(pgid)
         with contextlib.suppress(Exception):
             proc.kill()
             proc.wait(timeout=30)
         raise
+    finally:
+        if previous_sigterm is not None:
+            with contextlib.suppress(Exception):
+                _signal.signal(_signal.SIGTERM, previous_sigterm)
+    if pgid is not None and not _wait_group_gone(pgid, timeout_s=1.0):
+        # Owner 01:47：wait 返回只证明 leader 退出——组内忽略 SIGTERM 的后代仍可能
+        # 存活（正常返回路径的防御性收割；探测一次 1s 窗，正常情况组已空零等待）。
+        _terminate_group(pgid)
     return proc.returncode, stdout, stderr
 
 

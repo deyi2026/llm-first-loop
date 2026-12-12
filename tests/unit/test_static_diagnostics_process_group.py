@@ -130,3 +130,91 @@ def test_cancel_path_harvests_and_propagates(tmp_path: Path, monkeypatch) -> Non
     while _probe_pids() and time.monotonic() < deadline:
         time.sleep(0.2)
     assert not _probe_pids(), "取消路径残留 node 孙 = 孤儿"
+
+
+_NODE_CODE_LITERAL = f'process.title="{_PROBE_TITLE}"; setInterval(()=>{{}}, 1000)'
+
+
+def test_parent_sigterm_harvests_analyzer_group_no_orphan(
+    tmp_path: Path,
+) -> None:
+    """Owner 01:47 缺口①②（RED/GREEN）：父进程被 SIGTERM 时必须先收割分析器组.
+
+    真实三进程链：pytest → 「父」子进程（装 helper 的临时 SIGTERM handler 并运行
+    分析器）→ python 包装器 → node 孙。外部 2s 后对父发 SIGTERM——默认 SIGTERM
+    不跑 except（旧实现 node 孙孤儿化）；修复后 handler 先收割本组再按默认行为
+    自我终止。断言：父以 SIGTERM 终止（returncode=-15）且父/孙零残留。
+    """
+    if not _node_available():
+        pytest.skip("node 不可用：本用例验证真实 Python→Node 链")
+    repo_root = Path(__file__).resolve().parents[2]
+    runner = tmp_path / "parent_sigterm_runner.py"
+    inner = (
+        "import subprocess, time; "
+        f"subprocess.Popen(['node', '-e', {_NODE_CODE_LITERAL!r}]); "
+        "time.sleep(300)"
+    )
+    runner.write_text(
+        "\n".join(
+            [
+                "import os, signal, sys, threading, time",
+                f"sys.path.insert(0, {str(repo_root)!r})",
+                "import scripts.check_static_diagnostics as csd",
+                f"argv = ['python3', '-c', {inner!r}]",
+                "def shoot():",
+                "    time.sleep(2)",
+                "    os.kill(os.getpid(), signal.SIGTERM)",
+                "threading.Thread(target=shoot, daemon=True).start()",
+                "csd._run_analyzer_in_own_group(",
+                f"    argv, cwd={str(tmp_path)!r}, env=dict(os.environ), timeout_s=60,",
+                ")",
+                "print('NOT-REACHED')",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    proc = subprocess.Popen(
+        ["python3", str(runner)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    try:
+        code = proc.wait(timeout=60)
+        assert code == -15, f"父应按默认 SIGTERM 终止，实得 {code}"
+    finally:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            proc.kill()
+    deadline = time.monotonic() + 15
+    while _probe_pids() and time.monotonic() < deadline:
+        time.sleep(0.2)
+    assert not _probe_pids(), "父 SIGTERM 后分析器组残留 = 孤儿（缺口①未闭合）"
+
+
+def test_leader_exit_defensive_harvest_residual_descendant(
+    tmp_path: Path,
+) -> None:
+    """Owner 01:47 缺口③（RED/GREEN）：leader 正常退出但后代残留 → 正常路径防御收割.
+
+    分析器命令：python leader spawn 后台 node 孙后立即退出——旧实现 communicate
+    正常返回即认为结束（node 孙孤儿存活）；修复后正常路径探测组残留并收割。
+    """
+    if not _node_available():
+        pytest.skip("node 不可用：本用例验证真实 Python→Node 链")
+    inner = (
+        "import subprocess; "
+        f"subprocess.Popen(['node', '-e', {_NODE_CODE_LITERAL!r}], "
+        "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+        "print('ok')"
+    )
+    code, out, err = _run_analyzer_in_own_group(
+        ["python3", "-c", inner],
+        cwd=tmp_path,
+        env=dict(os.environ),
+        timeout_s=30,
+    )
+    assert code == 0 and "ok" in out
+    deadline = time.monotonic() + 15
+    while _probe_pids() and time.monotonic() < deadline:
+        time.sleep(0.2)
+    assert not _probe_pids(), "leader 已退出但 node 孙残留 = 孤儿（缺口③未闭合）"
