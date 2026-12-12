@@ -14,6 +14,7 @@ from llm_loop.introspection.tools_lane import (
     run_lane_open,
     run_lane_update,
 )
+from llm_loop.tools.review_host_admission import HostReviewAdmission
 from llm_loop.tools.task_execution import TaskExecutionError
 
 
@@ -26,15 +27,25 @@ def _git(cwd: Path, *args: str) -> str:
 
 @pytest.fixture()
 def worktree(tmp_path: Path) -> Path:
-    wt = tmp_path / "wt"
-    wt.mkdir()
-    _git(wt, "init", "-q")
-    _git(wt, "config", "user.email", "t@example.com")
-    _git(wt, "config", "user.name", "t")
-    (wt / "a.txt").write_text("x", encoding="utf-8")
-    _git(wt, "add", "a.txt")
-    _git(wt, "commit", "-q", "-m", "init")
-    return wt
+    # R9 并行负载回归修复（ci_gate run4 官方红：test_missing_r9_authority_is_fail_closed
+    # 在 gw3 上拿到 r9_env_not_applicable 而非 r9_env_unavailable）：factory 装配路径
+    # （factory._configure_review_admission）会向模块级单例 set_authority(实例) 且无恢复，
+    # 同 xdist worker 先跑的装配类测试会污染本文件「missing authority」预置。本 fixture
+    # 显式 save→None→restore，保证测试语义不依赖执行顺序。
+    saved_authority = HostReviewAdmission.current()
+    HostReviewAdmission.set_authority(None)
+    try:
+        wt = tmp_path / "wt"
+        wt.mkdir()
+        _git(wt, "init", "-q")
+        _git(wt, "config", "user.email", "t@example.com")
+        _git(wt, "config", "user.name", "t")
+        (wt / "a.txt").write_text("x", encoding="utf-8")
+        _git(wt, "add", "a.txt")
+        _git(wt, "commit", "-q", "-m", "init")
+        yield wt
+    finally:
+        HostReviewAdmission.set_authority(saved_authority)
 
 
 class _Admission:
