@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -105,6 +106,80 @@ def analyzer_cache_dir() -> Any:
             shutil.rmtree(path, ignore_errors=True)
 
 
+def _wait_group_gone(pgid: int, timeout_s: float = 10.0) -> bool:
+    """轮询进程组直到全部成员被内核回收（True）或超时（False）。
+
+    R9 实证（2026-12-12，Owner 22:33 宿主核）：pyright 的 node 后代以 PPID1 孤儿
+    存活（3×~300% CPU / 7.4GiB RSS），抢 CPU 反过来打爆后续 run 的 pyright 墙钟。
+    收割必须「等待回收」——只发信号不确认会留下新的孤儿窗口。
+    """
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            os.killpg(pgid, 0)  # 组内仍有成员（信号 0 仅探测）
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return True  # 组仍存在但已不可 signal（init 收割中）；不再等待
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+
+
+def _terminate_group(pgid: int) -> None:
+    """SIGTERM → 等待回收 → SIGKILL 兜底（只作用于本分析器的独立进程组）。"""
+    import signal
+
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        return
+    if _wait_group_gone(pgid, timeout_s=10.0):
+        return
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        return
+    _wait_group_gone(pgid, timeout_s=10.0)
+
+
+def _run_analyzer_in_own_group(
+    argv: list[str], *, cwd: Path, env: dict[str, str], timeout_s: int
+) -> tuple[int | None, str, str]:
+    """独立进程组运行分析器；超时/异常/取消时精确收割全部后代并等待回收.
+
+    Owner 22:34 P0 实证修复：原 ``subprocess.run(timeout=...)`` 超时只收割直接
+    子进程（python 包装器），pyright 的 node 后代变 PPID1 孤儿。修复后分析器
+    （start_new_session=True）自成进程组，任何非正常退出路径都对本组
+    SIGTERM→等待回收→SIGKILL 兜底；正常退出与同机其他 job 的进程组互不影响。
+    """
+    proc = subprocess.Popen(
+        argv,
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        _terminate_group(os.getpgid(proc.pid))
+        proc.kill()
+        proc.wait(timeout=30)
+        raise
+    except BaseException:
+        # 取消/中断（KeyboardInterrupt、run 级停止）同样不留孤儿。
+        with contextlib.suppress(Exception):
+            _terminate_group(os.getpgid(proc.pid))
+        with contextlib.suppress(Exception):
+            proc.kill()
+            proc.wait(timeout=30)
+        raise
+    return proc.returncode, stdout, stderr
+
+
 class AnalyzerWallclockExceededError(Exception):
     """Pyright full-tree run exceeded its wall-clock budget (advisory, non-blocking).
 
@@ -151,15 +226,17 @@ def run_analyzer(
     # hosted runners; Ruff's timeout is unchanged.
     analyzer_timeout = 900 if tool == "pyright" else 240
     try:
-        completed = subprocess.run(
-            argv, cwd=root, env=env, capture_output=True, text=True, timeout=analyzer_timeout
+        returncode, stdout, stderr = _run_analyzer_in_own_group(
+            argv, cwd=root, env=env, timeout_s=analyzer_timeout
         )
     except subprocess.TimeoutExpired as exc:
         # D6: pyright 墙钟超限 → advisory（本 run 无诊断数据，ledger 沿用）；
         # ruff 超时维持硬失败（TimeoutExpired 直通顶层 fail-closed exit 2）。
+        # 收割语义见 _run_analyzer_in_own_group（R9 孤儿实证 2026-12-12）。
         if tool == "pyright":
             raise AnalyzerWallclockExceededError(tool, analyzer_timeout) from exc
         raise
+    completed = subprocess.CompletedProcess(argv, returncode, stdout, stderr)
     if completed.returncode not in (0, 1):
         raise RuntimeError(f"{tool} runner crashed (exit={completed.returncode}): {completed.stderr[-300:]}")
     try:

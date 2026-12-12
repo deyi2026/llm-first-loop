@@ -146,8 +146,20 @@ def test_r9_env_unavailable_keeps_active_without_cas_side_effects(tmp_path: Path
     _assert_untouched(host, lane_id, version, before)
 
 
-def test_missing_r9_authority_is_fail_closed(tmp_path: Path, worktree: Path) -> None:
+def test_missing_r9_authority_is_fail_closed(tmp_path: Path, worktree: Path, monkeypatch) -> None:
     host = _Host(tmp_path / "audit")
+    # R9 run4 实证（ci_gate fa1557bd run4）：HostReviewAdmission.current() 的进程级
+    # 单例可能被同 xdist worker 先跑的测试装配，令本测试拿到已装配实例且探针返回
+    # None → r9_env_not_applicable（与串行绿相悖的负载红）。本测试的意图是「R9 装配
+    # 不可用即 fail-closed」，显式固定该前提（current() 抛异常 = 装配不可用路径）。
+    from llm_loop.tools import review_host_admission as _rha
+
+    def _unavailable_current(cls):
+        raise RuntimeError("authority assembly unavailable (test premise)")
+
+    monkeypatch.setattr(
+        _rha.HostReviewAdmission, "current", classmethod(_unavailable_current)
+    )
     lane_id, version = _pin(worktree, host)
 
     result = run_lane_merge_request(
