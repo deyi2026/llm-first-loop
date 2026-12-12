@@ -1216,6 +1216,9 @@ def bind_overload_observations(
 #    路径，行为等价——逐条路径按各自 session 的事件流扫描，无法合并为单会话扫描）。
 _CONTINUATION_VIEW_CACHE: dict[str, tuple[tuple, float, list[dict[str, Any]]]] = {}
 _CONTINUATION_VIEW_CACHE_TTL_S = 2.0
+# R9 patch ad05a27990d7 P2-2：缓存条目上限（每条目是单会话全量投影行；长跑 web 进程
+# 跨会话累积需有界——写缓存时惰性逐出过期条目，超限按最旧逐出）。
+_CONTINUATION_VIEW_CACHE_MAX_ENTRIES = 64
 _CONTINUATION_VIEW_CACHE_LOCK = threading.Lock()
 
 
@@ -1575,6 +1578,21 @@ def continuation_view(
     # ③ 落缓存：下一次同指纹 + TTL 内请求毫秒级复用（事件追加 → 指纹变 → 重建）。
     if merged_scan and fingerprint is not None and cache_key:
         with _CONTINUATION_VIEW_CACHE_LOCK:
+            # R9 patch ad05a27990d7 P2-2 最小修复：写缓存时惰性逐出——过期（TTL 外）
+            # 条目即删，条目超上限按最旧逐出；否则长跑 web 进程的缓存随会话数无界增长
+            #（每条目是全量投影行）。逐出只影响缓存命中，不影响正确性（未命中走重建）。
+            if len(_CONTINUATION_VIEW_CACHE) >= _CONTINUATION_VIEW_CACHE_MAX_ENTRIES:
+                for stale_key in sorted(
+                    _CONTINUATION_VIEW_CACHE,
+                    key=lambda k: _CONTINUATION_VIEW_CACHE[k][1],
+                )[: len(_CONTINUATION_VIEW_CACHE) + 1 - _CONTINUATION_VIEW_CACHE_MAX_ENTRIES]:
+                    _CONTINUATION_VIEW_CACHE.pop(stale_key, None)
+            for stale_key in [
+                k
+                for k, (_, cached_ts, _) in _CONTINUATION_VIEW_CACHE.items()
+                if ts - cached_ts >= _CONTINUATION_VIEW_CACHE_TTL_S
+            ]:
+                _CONTINUATION_VIEW_CACHE.pop(stale_key, None)
             _CONTINUATION_VIEW_CACHE[cache_key] = (fingerprint, ts, out)
     return out
 

@@ -3917,6 +3917,7 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
                 tokens_in=tokens_in,
                 tokens_out=tokens_out,
                 tokens_cache_hit=tokens_cache_hit,
+                reasoning_effective=reasoning_effective,
                 reasoning_tokens=reasoning_tokens,
                 llm_ms_total=llm_ms_total,
             )
@@ -4243,6 +4244,7 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
         tokens_in: int,
         tokens_out: int,
         tokens_cache_hit: int,
+        reasoning_effective: bool,
         reasoning_tokens: int | None,
         llm_ms_total: float,
     ) -> tuple[int, int, int, bool, int | None, float]:
@@ -4252,6 +4254,9 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
         语义/顺序/审计面与原内联块逐字节等价。返回更新后的 run 级累加器
         (tokens_in, tokens_out, tokens_cache_hit, reasoning_effective, reasoning_tokens,
         llm_ms_total)；vitals 桶/last_request_usage/last_cache_window 状态写保持原位。
+        ``reasoning_effective`` 是 run 级单调闩（R9 patch ad05a27990d7 P1 修复）：由调用点
+        传入当前值，本函数只做「本轮有 reasoning_content → 置 True」的单调更新，绝不
+        在函数内重置——否则 run 级「曾开启 reasoning」事实会被逐轮抹掉。
         """
         # M52: 聚合本轮 token 用量（含 fallback 成功响应；0 = provider 未提供）
         tokens_in += resp.prompt_tokens
@@ -4263,7 +4268,6 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
         _vitals_bucket.vitals_tokens_in = tokens_in
         _vitals_bucket.vitals_tokens_out = tokens_out
         tokens_cache_hit += resp.prompt_cache_hit_tokens
-        reasoning_effective = False
         if resp.reasoning_content:
             reasoning_effective = True
         if resp.reasoning_tokens is not None:
