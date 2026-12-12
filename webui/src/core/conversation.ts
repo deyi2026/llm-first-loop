@@ -24,11 +24,13 @@ import {
   claimNextQueued,
   recheckContinuation,
   settleContinuation,
+  settleNotification,
   type HandoffProjectionStatus,
   type OverloadHandoffRow,
   type ContinuationRow,
   type ContinuationRecheckResponse,
   type ContinuationSettleResponse,
+  type NotificationSettleResponse,
   type ExpiredObservationRow,
 } from "./chat";
 import { sessionStore } from "./stores";
@@ -1406,6 +1408,62 @@ export async function settleContinuationTurn(
     status: result.status,
     absorbed: result.absorbed,
     detail: describeSettle(result),
+  };
+}
+
+function describeNotificationSettle(r: NotificationSettleResponse): string {
+  if (r.served) {
+    const parts = [
+      r.already_served
+        ? "已生效（重复请求幂等：同一通知只认一次结算，不重复处置）"
+        : "已生效：按真实执行回执机械对账通过，通知已退出待发队列（served 终态）",
+      `权威状态 ${r.state || "未提供"}`,
+      r.served_receipt_id ? `回执 ${r.served_receipt_id}` : "",
+    ].filter(Boolean);
+    return parts.join(" · ") + " · 审计保留，不重放、不消费令牌、不动未执行审批";
+  }
+  if (r.status === 0) {
+    return r.detail || "网络连接失败，生效请求未送达；状态未知，请刷新核对。";
+  }
+  if (r.status === 404) {
+    return `后端未找到该系统通知（404）· ${r.detail || "该会话下没有此通知"}`;
+  }
+  if (r.status === 409) {
+    return [
+      "当前不可标记已生效（409）：机械前置不满足，零写入",
+      `原因码 ${r.reason_code || "未提供"}`,
+      r.detail || "仅 request 已批准且回执 PASS 且 lane 已合并入 main 才可生效",
+    ].join(" · ");
+  }
+  if (r.status === 503) {
+    return `账本/git 暂不可读（503）：未受理、未改变任何状态${r.detail ? ` · ${r.detail}` : ""}`;
+  }
+  if (r.status === 401 || r.status === 403) {
+    return `鉴权未通过（${r.status}）：未受理${r.detail ? ` · ${r.detail}` : " · 请重新登录后核对"}`;
+  }
+  return `生效请求未受理（HTTP ${r.status}）· ${r.error || "未提供错误码"}${r.detail ? ` · ${r.detail}` : ""}`;
+}
+
+/**
+ * 系统通知「已生效」（Owner 2026-12-12 03:08 P0）：仅 escalation_resume 类 queued 通知；
+ * 机械对账全在服务端账本/git（request approved + receipt PASS + lane 已合并入 main），
+ * 任一不满足即 409 零写入并透出原因码。幂等键 = queue_id + request_id。
+ */
+export async function settleNotificationTurn(
+  queueId: string
+): Promise<{ ok: boolean; status: number; served: boolean; detail: string }> {
+  const sessionId = sessionStore.getState().currentSessionId;
+  if (!sessionId) {
+    return { ok: false, status: 0, served: false, detail: "当前没有可操作的会话，未发送请求。" };
+  }
+  const result = await settleNotification(sessionId, queueId);
+  // 生效与否都重新读权威队列：served 终态/错误详情都以后端权威状态为准。
+  await refreshQueue(sessionId, true);
+  return {
+    ok: result.ok,
+    status: result.status,
+    served: result.served,
+    detail: describeNotificationSettle(result),
   };
 }
 

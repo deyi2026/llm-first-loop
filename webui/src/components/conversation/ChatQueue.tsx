@@ -4,12 +4,16 @@
 // 编辑（撤回并回填草稿）/ 删除（纯移除）/ 立即插入（live-run 真插话，仅运行中可用）；
 // 已被领取（claimed）或插话流转中的行按钮禁用并显示状态。
 // 活跃项存在时 3s 轮询收敛（多标签互操作：另一标签领取/取消也可见）。
+// Owner 2026-12-12 03:08 P0：系统来源（origin 非空）与人类消息分流——系统通知
+// 单独简要聚合（来源+请求号+状态，不展示长 JSON），不提供插入按钮；普通消息
+// 三件套保持真实可用。claimed 显示「已领取执行中」而非「发送中」。
 
 import { useEffect, useRef, useState } from "react";
 import {
   interjectQueueTurn,
   reapplyContinuationTurn,
   settleContinuationTurn,
+  settleNotificationTurn,
   refreshQueue,
   removeQueueTurn,
   useConversation,
@@ -447,6 +451,10 @@ export function ChatQueue() {
   const [settling, setSettling] = useState<string | null>(null);
   const acting = useRef(false);
   const items = conv.queueItems;
+  // Owner 2026-12-12 03:08 P0：系统来源（origin 非空）与人类消息分流展示——
+  // 系统通知单独简要聚合（不长 JSON、不提供插入按钮），普通消息机制原样保留。
+  const systemItems = items.filter((it) => Boolean(it.origin));
+  const humanItems = items.filter((it) => !it.origin);
   const handoffs = conv.overloadHandoffs ?? [];
   const handoffStatus = conv.overloadHandoffsStatus ?? "unknown";
   const handoffCount = conv.overloadHandoffsCount ?? handoffs.length;
@@ -503,7 +511,34 @@ export function ChatQueue() {
     if (status === "claimed") return zh.queueItemSending;
     if (status === "interject_pending") return zh.queueInterjectPending;
     if (status === "interject_received") return zh.queueInterjectReceived;
+    if (status === "served") return zh.queueServed;
     return "";
+  };
+  // 系统通知来源的简要标签（不展示原始 JSON 正文，只给来源+请求号+状态）。
+  const systemOriginLabel = (origin: string | undefined) => {
+    switch (origin) {
+      case "escalation_resume":
+        return "审批接续";
+      case "task_center_plan":
+        return "任务计划";
+      case "task_center_plan_followup":
+        return "任务跟进";
+      case "task_center_coordination":
+        return "任务协同";
+      case "coordinator_light":
+      case "coordinator_light_resume":
+        return "协调派工";
+      case "barrier_window":
+      case "recovery_requeue":
+        return "恢复重排";
+      case OVERLOAD_HANDOFF_ORIGIN:
+      case "overload_direct_observation":
+        return "过载接续";
+      case "yield_continuation":
+        return "系统接续";
+      default:
+        return origin || "系统";
+    }
   };
   const act = async (
     fn: (queueId: string) => Promise<{ ok: boolean; detail?: string }>,
@@ -551,6 +586,20 @@ export function ChatQueue() {
     setSettling(row.queue_id);
     try {
       const result = await settleContinuationTurn(row.queue_id, row.handoff_id, row.goal_id);
+      setFeedback(result.detail);
+    } finally {
+      acting.current = false;
+      setSettling(null);
+    }
+  };
+  // Owner 2026-12-12 03:08 P0：系统通知「标记已生效」——后端按真实执行回执机械对账，
+  // 任一前置不满足即 409 零写入并把原因透出到反馈行（不给静默失败）。
+  const settleNotice = async (queueId: string) => {
+    if (acting.current) return;
+    acting.current = true;
+    setSettling(queueId);
+    try {
+      const result = await settleNotificationTurn(queueId);
       setFeedback(result.detail);
     } finally {
       acting.current = false;
@@ -642,23 +691,15 @@ export function ChatQueue() {
         <span>{zh.queueBarTitle(queuedCount)}</span>
         <span className="v2-chat-queue-caret">{expanded ? "▴" : "▾"}</span>
       </button>}
-      {items.length > 0 && expanded && (
+      {humanItems.length > 0 && expanded && (
         <ul className="v2-chat-queue-list" data-testid="chat-queue-list">
-          {items.map((it, idx) => {
+          {humanItems.map((it, idx) => {
             const locked = it.status !== "queued";
-            // 已被后端提升为 queued 的过载让出交接项：不是人类排队消息，
-            // 不可撤回编辑（会把系统接续正文回填进输入框），也不可立即插入。
-            const isHandoffOrigin = it.origin === OVERLOAD_HANDOFF_ORIGIN;
             return (
               <li key={it.queue_id} className={`v2-chat-queue-item ${it.status}`}>
                 <span className="v2-chat-queue-pos">
                   {it.status === "claimed" ? "▶" : `#${idx + 1}`}
                 </span>
-                {isHandoffOrigin ? (
-                  <span className="v2-chat-queue-status" data-testid="chat-queue-origin">
-                    系统接续项 · 过载让出
-                  </span>
-                ) : null}
                 <span className="v2-chat-queue-body">
                   {it.attachment_facts?.length ? (
                     <span className="v2-chat-queue-files">
@@ -686,8 +727,7 @@ export function ChatQueue() {
                   <button
                     type="button"
                     className="v2-btn ghost"
-                    disabled={locked || isHandoffOrigin}
-                    title={isHandoffOrigin ? "系统接续项不可撤回编辑（正文不是人类消息）" : undefined}
+                    disabled={locked}
                     onClick={() => void act(withdrawQueueTurn, it.queue_id, zh.queueWithdrawn)}
                     data-testid="chat-queue-edit"
                   >
@@ -697,7 +737,6 @@ export function ChatQueue() {
                     type="button"
                     className="v2-btn ghost"
                     disabled={locked}
-                    title={isHandoffOrigin ? "取消该接续项（人工处置；后端 DELETE /api/v1/chat/queue）" : undefined}
                     onClick={() => void act(removeQueueTurn, it.queue_id, zh.queueRemoved)}
                     data-testid="chat-queue-remove"
                   >
@@ -706,8 +745,8 @@ export function ChatQueue() {
                   <button
                     type="button"
                     className="v2-btn ghost"
-                    disabled={locked || !canInterject || isHandoffOrigin}
-                    title={isHandoffOrigin ? "系统接续项不可立即插入（由后端按原事实接续）" : interjectTitle}
+                    disabled={locked || !canInterject}
+                    title={interjectTitle}
                     onClick={() => void act(interjectQueueTurn, it.queue_id)}
                     data-testid="chat-queue-interject"
                   >
@@ -718,6 +757,63 @@ export function ChatQueue() {
             );
           })}
         </ul>
+      )}
+      {systemItems.length > 0 && expanded && (
+        <div className="v2-chat-queue-system" data-testid="chat-queue-system-notices">
+          <div className="v2-chat-queue-handoff-head">
+            <strong>{zh.systemNoticeTitle} · {systemItems.length}</strong>
+          </div>
+          <div
+            className="v2-chat-queue-text"
+            data-testid="chat-queue-system-notices-hint"
+          >
+            {zh.systemNoticeHint}
+          </div>
+          <ul className="v2-chat-queue-list">
+            {systemItems.map((it) => {
+              const locked = it.status !== "queued";
+              const isResume = it.origin === "escalation_resume";
+              return (
+                <li key={it.queue_id} className={`v2-chat-queue-item system ${it.status}`}>
+                  <span
+                    className="v2-chat-queue-status"
+                    data-testid="chat-queue-system-status"
+                    title={zh.systemNoticeInsertDisabled}
+                  >
+                    {systemOriginLabel(it.origin)}
+                    {" · "}
+                    {it.origin_operation_id || "无请求 ID"}
+                    {" · "}
+                    {statusLabel(it.status) || (it.status === "queued" ? "等待发送" : it.status)}
+                  </span>
+                  <span className="v2-chat-queue-actions">
+                    {isResume && !locked ? (
+                      <button
+                        type="button"
+                        className="v2-btn ghost"
+                        disabled={settling === it.queue_id}
+                        onClick={() => void settleNotice(it.queue_id)}
+                        data-testid="chat-queue-system-settle"
+                      >
+                        {settling === it.queue_id ? zh.systemNoticeSettling : zh.systemNoticeSettle}
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="v2-btn ghost"
+                      disabled={locked}
+                      title="取消该系统通知（人工处置；后端 DELETE /api/v1/chat/queue）"
+                      onClick={() => void act(removeQueueTurn, it.queue_id, zh.queueRemoved)}
+                      data-testid="chat-queue-system-remove"
+                    >
+                      {zh.queueRemove}
+                    </button>
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
       )}
       {needsProjectionVisibility ? (
         <section

@@ -80,6 +80,7 @@ from .schemas import (
     FeedbackRequest,
     HistoryPreviewRef,
     MessageItem,
+    NotificationSettleRequest,
     QueueCancelRequest,
     QueueDispatchRequest,
     QueueEnqueueRequest,
@@ -2752,6 +2753,147 @@ def continuation_settle(payload: ContinuationSettleRequest, request: Request) ->
             "state": str(item.get("status") or ""),
             "absorbed_by_run_generation": str(item.get("absorbed_by_run_generation") or ""),
             "absorbed_at": float(item.get("absorbed_at") or 0),
+            "item": item,
+        },
+    )
+
+
+@router.post("/api/v1/chat/queue/notification/settle", status_code=202)
+def notification_settle(payload: NotificationSettleRequest, request: Request) -> Response:
+    """系统通知「已生效」的最小幂等入口（Owner 2026-12-12 03:08 P0，TASK-e45cd68b-008）.
+
+    语义（不新建调度层、不绕过授权、不产生未知副作用）：
+    - 仅对 origin=escalation_resume 且 status=queued 的通知，按真实执行回执机械对账
+      （服务端权威源：escalation.verify_receipt_served_fact——request approved、
+      verify_receipts scope=merge PASS 且身份精确匹配、lane head 可达 main）后落
+      served 终态（账本层 ``settle_escalation_resume_served`` CAS，fail-closed）；
+    - 不签发凭据、不启动 run、不重放、不消费一次性令牌、不删除任何事实（审计保留，
+      未执行审批一律不动）；
+    - 幂等键 = queue_id + origin_operation_id；同一通知重复请求只触达同一行
+      （already_served=True），绝不重复结算；
+    - 响应回原 ``queue_id`` 与权威状态；202 = 已生效（账本层原子 CAS 后即终态），
+      409 = 状态冲突/机械前置不满足（零写入，reason_code 透出给 UI 显示禁用原因），
+      404 = 不存在，503 = 账本/git 暂不可读（未受理、未改变任何状态）。
+      403 保留给路由级鉴权（require_api_key）。
+    """
+
+    engine = _engine_from(request)
+    hq = _human_turn_queue(request)
+    repo_root = str(getattr(engine, "workspace_root", "") or "")
+    from llm_loop.tools.escalation import verify_receipt_served_fact
+    from llm_loop.web.human_turn_queue import ESCALATION_RESUME_ORIGIN
+
+    try:
+        items = hq.snapshot_items()
+    except Exception:  # noqa: BLE001 — 账本不可读即未知（不得以 200/202 冒充生效）
+        logger.warning("notification settle 账本不可读", exc_info=True)
+        return UTF8JSONResponse(
+            status_code=503,
+            content={
+                "error": "notification_settle_unavailable",
+                "detail": "队列账本暂不可读；未受理、未改变任何状态",
+            },
+        )
+    target = next(
+        (
+            it
+            for it in items
+            if str(it.get("queue_id") or "") == payload.queue_id
+            and str(it.get("session_id") or "") == payload.session_id
+            and it.get("origin") == ESCALATION_RESUME_ORIGIN
+        ),
+        None,
+    )
+    if target is None:
+        return UTF8JSONResponse(
+            status_code=404,
+            content={
+                "error": "notification_not_found",
+                "detail": "该会话下没有此系统通知（或其来源类型不支持该入口）",
+            },
+        )
+    rid = str(target.get("origin_operation_id") or "")
+    if not rid:
+        return UTF8JSONResponse(
+            status_code=409,
+            content={
+                "error": "notification_settle_conflict",
+                "reason_code": "escalation_resume_served_identity_changed",
+                "queue_id": payload.queue_id,
+                "detail": "该通知未携带可核验的请求 ID，不得凭空生效",
+            },
+        )
+    settings = getattr(engine, "settings", None)
+    audit_dir = str(
+        Path(str(getattr(settings, "data_dir", "./data") or "./data")) / "audit"
+    )
+    fact = verify_receipt_served_fact(rid, audit_dir=audit_dir, repo_root=repo_root)
+    if fact.get("verdict") == "unreadable":
+        return UTF8JSONResponse(
+            status_code=503,
+            content={
+                "error": "notification_settle_unavailable",
+                "reason_code": str(fact.get("reason") or ""),
+                "queue_id": payload.queue_id,
+                "detail": "审批/回执账本或 git 暂不可读；未受理、未改变任何状态",
+            },
+        )
+    if fact.get("verdict") != "served":
+        return UTF8JSONResponse(
+            status_code=409,
+            content={
+                "error": "notification_settle_conflict",
+                "reason_code": str(fact.get("reason") or "receipt_not_proven"),
+                "queue_id": payload.queue_id,
+                "detail": "机械前置不满足（未批准/回执不匹配/尚未合并入 main）；零写入",
+            },
+        )
+    receipt = hq.settle_escalation_resume_served(
+        payload.queue_id,
+        expected_request_id=rid,
+        receipt_id=str(fact.get("receipt_id") or ""),
+        served_evidence=str(fact.get("evidence") or ""),
+        served_by="user",
+        now=time.time(),
+    )
+    if not receipt.get("applied"):
+        reason = str(receipt.get("reason_code") or "")
+        if reason in (
+            "escalation_resume_served_persist_uncertain",
+            "escalation_resume_served_not_committed",
+        ):
+            status_code = 503
+            error = "notification_settle_unavailable"
+        elif reason == "escalation_resume_served_missing":
+            return UTF8JSONResponse(
+                status_code=404,
+                content={"error": "notification_not_found", "detail": "系统通知不存在"},
+            )
+        else:
+            status_code = 409
+            error = "notification_settle_conflict"
+        return UTF8JSONResponse(
+            status_code=status_code,
+            content={
+                "error": error,
+                "reason_code": reason,
+                "queue_id": payload.queue_id,
+                "state": str((receipt.get("item") or {}).get("status") or target.get("status") or ""),
+                "detail": str(receipt.get("detail") or "")[:300],
+            },
+        )
+    item = receipt.get("item") or {}
+    return UTF8JSONResponse(
+        status_code=202,
+        content={
+            "ok": True,
+            "served": True,
+            "queue_id": payload.queue_id,
+            "request_id": rid,
+            "already_served": bool(receipt.get("already_served")),
+            "state": str(item.get("status") or ""),
+            "served_at": float(item.get("served_at") or 0),
+            "served_receipt_id": str(item.get("served_receipt_id") or ""),
             "item": item,
         },
     )

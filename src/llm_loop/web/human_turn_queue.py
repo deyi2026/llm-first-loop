@@ -121,6 +121,21 @@ RC_CONTINUATION_ABSORB_UNSETTLED = "yield_continuation_absorb_unsettled"
 RC_CONTINUATION_ABSORB_GOAL_MISMATCH = "yield_continuation_absorb_goal_mismatch"
 RC_CONTINUATION_ABSORB_INVALID = "yield_continuation_absorb_invalid"
 
+# ── Owner 2026-12-12 03:08 指令（TASK-e45cd68b-008）：审批接续通知的「已生效」机械终态 ──
+# 背景（Owner 03:07 实测）：9 条 escalation_resume 的底数工作（verify 回执批准 + lane
+# 合并入 main）早已完成，但通知停在 queued——队首被长 Run claimed 阻塞时 server-fallback
+# 无法领取（FIFO 不越过队首），旧机制只能等队首让位后逐条模型消费。本组常量支撑受管
+# 「已生效」终态：机械判据在 escalation.verify_receipt_served_fact（request approved +
+# receipt scope=merge PASS + lane head 可达 main），本文件只做账本内 CAS 写入。
+# 语义与 absorbed 同构：fail-closed 零写入、幂等、persist 不确定如实回执、审计全保留、
+# 不重放、不消费一次性令牌、不删除未执行审批。
+ESCALATION_RESUME_SERVED_STATUS = "served"
+RC_ESCALATION_SERVED_NOT_ELIGIBLE = "escalation_resume_served_not_eligible"
+RC_ESCALATION_SERVED_MISSING = "escalation_resume_served_missing"
+RC_ESCALATION_SERVED_IDENTITY = "escalation_resume_served_identity_changed"
+RC_ESCALATION_SERVED_PERSIST_UNCERTAIN = "escalation_resume_served_persist_uncertain"
+RC_ESCALATION_SERVED_NOT_COMMITTED = "escalation_resume_served_not_committed"
+
 # ── V12-B6：过载旧账本条目只作观测/绑定（可派发权威唯一 = run.yield_handoff 接续项）──
 # 观测标记写入后条目永不可领取、不可提升；已 queued/claimed 的旧条目被降级回非活跃。
 RC_HANDOFF_OBSERVATION_ONLY = "overload_handoff_observation_only"
@@ -2177,6 +2192,101 @@ class HumanTurnQueue:
                     }
                 return {"applied": True, "item": self._public(it)}
             return {"applied": False, "reason_code": RC_CONTINUATION_MISSING}
+
+    def settle_escalation_resume_served(
+        self,
+        queue_id: str,
+        *,
+        expected_request_id: str,
+        receipt_id: str,
+        served_evidence: str,
+        served_by: str = "reconciliation",
+        now: float,
+    ) -> dict[str, Any]:
+        """审批接续通知「已生效」的唯一账本动作（Owner 2026-12-12 03:08 P0，TASK-e45cd68b-008）。
+
+        前置（fail-closed，任一不满足零写入）：origin=escalation_resume、status=queued
+        （claimed/终态不结）、origin_operation_id == expected_request_id（同一条权威事实）、
+        receipt_id 非空。机械判据（request approved + receipt scope=merge/local_merge
+        PASS + lane head 可达 main）由调用方在锁外经 ``verify_receipt_served_fact`` 完成，
+        本方法只做锁内身份 CAS 与落账——与 settle_continuation_absorbed 同构。
+
+        语义：不签发凭据、不启动 run、不重放、不消费一次性令牌、不删除任何事实（审计
+        保留）；status → "served"（终态：退出 list_active 待发队列），写 served_at/
+        served_by/served_receipt_id/served_evidence，保留 origin/origin_operation_id 等
+        历史审计字段；hold_reason 如存在则清除（已收敛，不再需要 HOLD 标注）。
+        幂等：已 served 且同一 request+receipt → applied=True + already_served=True；
+        不同 receipt/身份一律拒绝（不覆盖、不改绑）。持久化失败 → 内存回滚 + 如实标注。
+        """
+        rid = str(expected_request_id or "")
+        ref = str(receipt_id or "")
+        if not rid or not ref:
+            return {
+                "applied": False,
+                "reason_code": RC_ESCALATION_SERVED_NOT_ELIGIBLE,
+                "detail": "expected_request_id/receipt_id missing",
+            }
+        with self._exclusive_locked():
+            for it in self._items:
+                if it.get("queue_id") != queue_id or it.get("origin") != ESCALATION_RESUME_ORIGIN:
+                    continue
+                if str(it.get("origin_operation_id") or "") != rid:
+                    return {
+                        "applied": False,
+                        "reason_code": RC_ESCALATION_SERVED_IDENTITY,
+                        "status": it.get("status"),
+                    }
+                if it.get("status") == ESCALATION_RESUME_SERVED_STATUS:
+                    if str(it.get("served_receipt_id") or "") == ref:
+                        return {
+                            "applied": True,
+                            "item": self._public(it),
+                            "already_served": True,
+                        }
+                    return {
+                        "applied": False,
+                        "reason_code": RC_ESCALATION_SERVED_NOT_ELIGIBLE,
+                        "detail": "already_served_by_other_receipt",
+                        "status": it.get("status"),
+                    }
+                if it.get("status") != "queued":
+                    return {
+                        "applied": False,
+                        "reason_code": RC_ESCALATION_SERVED_NOT_ELIGIBLE,
+                        "status": it.get("status"),
+                    }
+                keys = (
+                    "status", "served_at", "served_by",
+                    "served_receipt_id", "served_evidence",
+                )
+                before = {k: it.get(k) for k in keys}
+                it["status"] = ESCALATION_RESUME_SERVED_STATUS
+                it["served_at"] = float(now)
+                it["served_by"] = str(served_by or "reconciliation")[:64]
+                it["served_receipt_id"] = ref[:128]
+                it["served_evidence"] = str(served_evidence or "")[:512]
+                it.pop("hold_reason", None)
+                try:
+                    self._save()
+                except QueuePersistError as exc:
+                    for key, value in before.items():
+                        if value is None:
+                            it.pop(key, None)
+                        else:
+                            it[key] = value
+                    uncertain = exc.stage == "commit_outcome_uncertain"
+                    return {
+                        "applied": False,
+                        "reason_code": (
+                            RC_ESCALATION_SERVED_PERSIST_UNCERTAIN
+                            if uncertain
+                            else RC_ESCALATION_SERVED_NOT_COMMITTED
+                        ),
+                        "persist_uncertain": uncertain,
+                        "detail": str(exc),
+                    }
+                return {"applied": True, "item": self._public(it)}
+            return {"applied": False, "reason_code": RC_ESCALATION_SERVED_MISSING}
 
     # ── V12-B6：接续凭据的账本锚定（签发事实可撤销/可核销）与人工重新申请 ──
 

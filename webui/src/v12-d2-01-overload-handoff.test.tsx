@@ -416,13 +416,16 @@ describe("V12-D2-01 过载让出交接投影：ChatQueue 真实展示与操作",
       overloadHandoffsStatus: "available",
     });
     render(<ChatQueue />);
-    const edit = screen.getByTestId("chat-queue-edit") as HTMLButtonElement;
-    const interject = screen.getByTestId("chat-queue-interject") as HTMLButtonElement;
-    const remove = screen.getByTestId("chat-queue-remove") as HTMLButtonElement;
-    expect(edit.disabled).toBe(true);
-    expect(interject.disabled).toBe(true);
+    // Owner 2026-12-12 03:08 P0：系统来源项移入「系统通知」聚合块——不提供编辑/
+    // 立即插入按钮（而非仅禁用），只保留受管取消与来源简标（不展示长 JSON）。
+    expect(screen.queryByTestId("chat-queue-edit")).toBeNull();
+    expect(screen.queryByTestId("chat-queue-interject")).toBeNull();
+    expect(screen.queryByTestId("chat-queue-list")).toBeNull(); // 人类消息列表为空
+    const remove = screen.getByTestId("chat-queue-system-remove") as HTMLButtonElement;
     expect(remove.disabled).toBe(false);
-    expect(screen.getByTestId("chat-queue-origin")).toHaveTextContent("过载让出");
+    const status = screen.getByTestId("chat-queue-system-status");
+    expect(status).toHaveTextContent("过载接续");
+    expect(screen.getByTestId("chat-queue-system-notices")).toBeDefined();
   });
 
   it("只有交接项（无 items）时不新增 3s 轮询；存在 items 时保持既有 3s 轮询", () => {
