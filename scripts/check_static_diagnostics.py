@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -123,6 +124,50 @@ class AnalyzerWallclockExceededError(Exception):
         super().__init__(f"{tool} wallclock exceeded {timeout_s}s")
 
 
+def _reap_owned_group(proc: subprocess.Popen[str]) -> None:
+    """精确收割自己启动的进程组：SIGTERM → 等待回收 → 残存 SIGKILL → 再等待。
+
+    R9 CPU 孤儿治理（Owner 2026-12-12 22:34 实证）：subprocess.run(timeout) 超时只
+    收割 Python 包装器，node 后代（pyright --outputjson）以 PPID=1 孤儿存活并继续
+    消耗 CPU/内存（实测 3 个残留合计 299% CPU / 7.4GiB RSS，且多轮门禁的 pyright
+    并发互相拖慢、全部超过墙钟预算）。组内收割只覆盖本命令的后代——并行其他
+    job 的进程组不受影响；组已消失（正常退出/已被收）则忽略。
+    """
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    try:
+        proc.wait(timeout=10)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    with contextlib.suppress(subprocess.TimeoutExpired, ProcessLookupError):
+        proc.wait(timeout=10)
+
+
+def _run_owned_group(
+    argv: list[str], *, cwd: Path, env: dict[str, str], timeout_s: float,
+) -> subprocess.CompletedProcess[str]:
+    """在独立会话组中运行外部命令；超时/取消/异常时收割自己的全部后代再上抛.
+
+    复用 video/guardian 的进程组守护模式（start_new_session=True + killpg）：
+    子进程成为新会话/进程组首领（pgid=pid），收割面=且仅=本命令后代。超时与
+    异常（含取消 KeyboardInterrupt）都先收割再抛出——语义与 subprocess.run 一致
+    （TimeoutExpired 照常上抛，调用方 advisory/硬失败判据零变化）。
+    """
+    proc = subprocess.Popen(
+        argv, cwd=str(cwd), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, start_new_session=True,
+    )
+    try:
+        out, err = proc.communicate(timeout=timeout_s)
+    except BaseException:
+        _reap_owned_group(proc)
+        raise
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+
+
 def run_analyzer(
     root: Path, python: str, tool: str, cache_dir: str | None = None,
 ) -> tuple[str, collections.Counter[tuple[str, str, str, str]]]:
@@ -134,7 +179,7 @@ def run_analyzer(
         env["RUFF_CACHE_DIR"] = cache_dir
         env["PYRIGHT_PYTHON_CACHE_DIR"] = cache_dir
     version_cmd = [python, "-m", tool, "--version"]
-    version_run = subprocess.run(version_cmd, cwd=root, env=env, capture_output=True, text=True, timeout=30)
+    version_run = _run_owned_group(version_cmd, cwd=root, env=env, timeout_s=30)
     if version_run.returncode:
         raise RuntimeError(f"{tool} version check failed: {version_run.stderr[-300:]}")
     # pyright may append a network-free upgrade notice after the semantic
@@ -151,9 +196,7 @@ def run_analyzer(
     # hosted runners; Ruff's timeout is unchanged.
     analyzer_timeout = 900 if tool == "pyright" else 240
     try:
-        completed = subprocess.run(
-            argv, cwd=root, env=env, capture_output=True, text=True, timeout=analyzer_timeout
-        )
+        completed = _run_owned_group(argv, cwd=root, env=env, timeout_s=analyzer_timeout)
     except subprocess.TimeoutExpired as exc:
         # D6: pyright 墙钟超限 → advisory（本 run 无诊断数据，ledger 沿用）；
         # ruff 超时维持硬失败（TimeoutExpired 直通顶层 fail-closed exit 2）。
