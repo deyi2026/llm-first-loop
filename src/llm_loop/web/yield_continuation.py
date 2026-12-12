@@ -30,6 +30,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -125,6 +126,11 @@ REASON_OVERLOAD_EXHAUSTED = "overload_exhausted"
 REASON_TRUNCATION_SETTLED = "truncation_settled"
 
 # 终态 HOLD：不再自动重查（需人工处置）。其余原因按有界 recheck 重查。
+# R9 patch cf8c73a674e2 P1：RC_PENDING_TOOL_DECLARATIONS 移出本集——其恢复条件是
+# 「先结算后自动重查」（与 RC_SIDE_EFFECTS_UNSETTLED 同族：journal recover 收口后由
+# bounded tick 重判），归入终态集造成「文案承诺自动重查、行为永不重查」的自相矛盾。
+# R9 patch cf8c73a674e2 P2-4：RC_ROUND_BUDGET_UNKNOWN 加入本集——其文案明确
+# 「不得凭空刷新预算，需人工核验后处置」（人工语义），此前每 ~300s 无限重查且无升级信号。
 FINAL_HOLD_REASONS = frozenset(
     {
         RC_HANDOFF_CHANGED,
@@ -134,6 +140,7 @@ FINAL_HOLD_REASONS = frozenset(
         RC_KEY_MISSING,
         RC_CLAIM_POLICY,
         RC_INGRESS,
+        RC_ROUND_BUDGET_UNKNOWN,
         RC_ROUND_BUDGET_EXHAUSTED,
         RC_TASK_BUDGET_REVOKED,
         RC_ALREADY_CONTINUED,
@@ -143,7 +150,6 @@ FINAL_HOLD_REASONS = frozenset(
         RC_RUN_CANCELLED,
         RC_TASK_BUDGET_REVOKED,
         RC_MODEL_POLICY_UNKNOWN,
-        RC_PENDING_TOOL_DECLARATIONS,
         RC_TRUNCATION_FACTS_NOT_AUTHORITATIVE,
         RC_OVERLOAD_FACTS_NOT_AUTHORITATIVE,
     }
@@ -1222,8 +1228,21 @@ _CONTINUATION_VIEW_CACHE_MAX_ENTRIES = 64
 _CONTINUATION_VIEW_CACHE_LOCK = threading.Lock()
 
 
-def _continuation_view_fingerprint(event_store: Any, hq: Any) -> tuple | None:
-    """事件流 + 队列接续项的联合变更指纹；任一探测失败即 None（调用方不缓存）。"""
+def _continuation_view_fingerprint(
+    event_store: Any, hq: Any, *, session_exists: bool | None = None,
+) -> tuple | None:
+    """事件流 + 队列接续项的联合变更指纹；任一探测失败即 None（调用方不缓存）。
+
+    R9 patch cf8c73a674e2 P2-3：
+    - ``event_store._dir`` 是 EventLogStore 的既有私有实现细节（本仓库唯一实现），
+      属已文档化耦合——若未来实现改名，本函数返回 None → 不缓存走原路径（fail-open，
+      只损失优化不损失正确性）。
+    - ``count == 0``（目录无任何 .jsonl 段）时返回 None 不缓存：段命名假设一旦失效
+      （如实现改用其他后缀），退化指纹 (0,0,0) 会让缓存永不失效；不缓存时重建走原
+      路径，空目录扫描毫秒级，无性能代价。
+    - ``session_exists`` 并入指纹：session_exists_probe 的结果会写进 jump_targets，
+      该探测不在事件流/队列账本里，不并入则翻转不反映。
+    """
     try:
         directory = getattr(event_store, "_dir", None)
         if directory is None:
@@ -1241,12 +1260,14 @@ def _continuation_view_fingerprint(event_store: Any, hq: Any) -> tuple | None:
                 if stat.st_mtime_ns > last_mtime_ns:
                     last_mtime_ns = stat.st_mtime_ns
                 count += 1
+        if count == 0:
+            return None
         events_fp = (count, total_size, last_mtime_ns)
         continuation_items = hq.continuation_items()
         hq_fp = hashlib.sha256(
             json.dumps(continuation_items, ensure_ascii=False, sort_keys=True).encode()
         ).hexdigest()
-        return (events_fp, hq_fp)
+        return (events_fp, hq_fp, session_exists)
     except Exception:  # noqa: BLE001 — 指纹不可得即不缓存（正确性优先）
         return None
 
@@ -1271,7 +1292,19 @@ def continuation_view(
     ts = float(now) if now is not None else time.time()
     # ① 结果缓存（指纹未变且 TTL 内毫秒级复用；探测失败不缓存走原路径）。
     cache_key = str(session_id) if session_id else ""
-    fingerprint = _continuation_view_fingerprint(event_store, hq) if cache_key else None
+    # R9 patch cf8c73a674e2 P2-3：session_exists_probe 的结果写进 jump_targets，
+    # 并入指纹让存在性翻转即时反映（探测失败=None，指纹仍由其余两维覆盖）。
+    _session_exists: bool | None = None
+    if cache_key and callable(session_exists_probe):
+        try:
+            _session_exists = bool(session_exists_probe(session_id))
+        except Exception:  # noqa: BLE001 — 探测失败不缓存该维（None 不改变指纹正确性）
+            _session_exists = None
+    fingerprint = (
+        _continuation_view_fingerprint(event_store, hq, session_exists=_session_exists)
+        if cache_key
+        else None
+    )
     if fingerprint is not None:
         with _CONTINUATION_VIEW_CACHE_LOCK:
             cached = _CONTINUATION_VIEW_CACHE.get(cache_key)
@@ -1280,7 +1313,17 @@ def continuation_view(
             # 正确性锚=联合指纹（事件段 size+mtime_ns 覆盖追加；hq 摘要覆盖账本变化），
             # 指纹相等即事实未变，年龄无关；TTL 只用于惰性逐出（见写缓存处），不再把
             # 轮询间隔>2s 的请求打回全量重建（39MB 流解析 2-4s）。
-            return cached[2]
+            # R9 patch cf8c73a674e2 P2-1：命中返回深拷贝——缓存内结构不得被调用方
+            # mutation 污染（否则同指纹后续命中读到被改脏的行）。
+            # R9 patch cf8c73a674e2 P2-2：命中时按当前时刻重算 wait_remaining_s——
+            # 该字段是构建时的时间派生值，TTL-free 命中若不重算会对每次命中陈旧。
+            rows = copy.deepcopy(cached[2])
+            for row in rows:
+                if isinstance(row, dict) and row.get("next_recovery_at") is not None:
+                    row["wait_remaining_s"] = max(
+                        0.0, float(row["next_recovery_at"]) - ts
+                    )
+            return rows
     # ② 一次扫描：attached/run_end 事实建映射，循环内 O(1) 查（替代每条一次全量扫）。
     #    仅 session_id 显式给定时合并（逐条路径按各自 session 扫描，无法合并）。
     merged_scan = session_id is not None

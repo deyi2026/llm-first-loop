@@ -97,6 +97,38 @@ def test_cache_hit_across_ttl_when_fingerprint_unchanged(tmp_path: Path) -> None
     assert isinstance(third, list) and third  # 事实未变，投影直接复用
 
 
+def test_hit_recomputes_wait_remaining_at_current_time(tmp_path: Path) -> None:
+    """R9 patch cf8c73a674e2 P2-2：TTL-free 命中必须按当前时刻重算时间派生字段。"""
+    directory = tmp_path / "events"
+    _touch_segment(directory, "1.jsonl")
+    store = FakeEventStore(directory)
+    item = _item(1)
+    item["recheck_at"] = 150.0  # wake_at=150：now=100 → 余 50；now=140 → 余 10
+    queue = FakeQueue([item])
+    first = continuation_view(queue, session_id="s1", event_store=store, now=100.0)
+    row = first[0]
+    assert row["wait_remaining_s"] == 50.0
+    second = continuation_view(queue, session_id="s1", event_store=store, now=140.0)
+    assert store.reads == 1  # 命中，不重扫
+    assert second[0]["wait_remaining_s"] == 10.0  # 按当前 ts 重算（不陈旧）
+    # 缓存内的行不被命中路径污染（重算发生在深拷贝上）：
+    assert continuation_view(queue, session_id="s1", event_store=store, now=100.0)[0][
+        "wait_remaining_s"
+    ] == 50.0
+
+
+def test_empty_event_directory_is_not_cached(tmp_path: Path) -> None:
+    """R9 patch cf8c73a674e2 P2-3：空段目录返回 None 不缓存（退化指纹 (0,0,0) 防线）。"""
+    directory = tmp_path / "events"
+    directory.mkdir(parents=True, exist_ok=True)  # 存在但无任何 .jsonl 段
+    store = FakeEventStore(directory)
+    queue = FakeQueue([_item(1)])
+    continuation_view(queue, session_id="s1", event_store=store, now=100.0)
+    assert store.reads == 1  # 指纹 None → 走原路径重建
+    continuation_view(queue, session_id="s1", event_store=store, now=100.5)
+    assert store.reads == 2  # 依旧不缓存（永不以退化指纹冒充有效）
+
+
 def test_event_append_invalidates_cache(tmp_path: Path) -> None:
     directory = tmp_path / "events"
     _touch_segment(directory, "1.jsonl")
