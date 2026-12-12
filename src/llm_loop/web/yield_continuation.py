@@ -1275,11 +1275,11 @@ def continuation_view(
     if fingerprint is not None:
         with _CONTINUATION_VIEW_CACHE_LOCK:
             cached = _CONTINUATION_VIEW_CACHE.get(cache_key)
-        if (
-            cached is not None
-            and cached[0] == fingerprint
-            and ts - cached[1] < _CONTINUATION_VIEW_CACHE_TTL_S
-        ):
+        if cached is not None and cached[0] == fingerprint:
+            # Owner 21:07 验收反馈（两次 200 仍 2.5-4.6s）：命中条件不再受 2s TTL 限制。
+            # 正确性锚=联合指纹（事件段 size+mtime_ns 覆盖追加；hq 摘要覆盖账本变化），
+            # 指纹相等即事实未变，年龄无关；TTL 只用于惰性逐出（见写缓存处），不再把
+            # 轮询间隔>2s 的请求打回全量重建（39MB 流解析 2-4s）。
             return cached[2]
     # ② 一次扫描：attached/run_end 事实建映射，循环内 O(1) 查（替代每条一次全量扫）。
     #    仅 session_id 显式给定时合并（逐条路径按各自 session 扫描，无法合并）。

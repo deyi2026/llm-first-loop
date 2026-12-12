@@ -79,8 +79,22 @@ def test_cache_hit_reuses_without_rescan(tmp_path: Path) -> None:
     first = continuation_view(queue, session_id="s1", event_store=store, now=100.0)
     assert store.reads == 1
     second = continuation_view(queue, session_id="s1", event_store=store, now=100.5)
-    assert store.reads == 1  # 同指纹 + TTL 内：复用，不重扫
+    assert store.reads == 1  # 同指纹：复用，不重扫
     assert first == second
+
+
+def test_cache_hit_across_ttl_when_fingerprint_unchanged(tmp_path: Path) -> None:
+    """Owner 21:07 验收反馈回归：指纹不变时跨 TTL 也命中（TTL 只管逐出，不管命中）。"""
+    directory = tmp_path / "events"
+    _touch_segment(directory, "1.jsonl")
+    store = FakeEventStore(directory)
+    queue = FakeQueue([_item(1)])
+    continuation_view(queue, session_id="s1", event_store=store, now=100.0)
+    assert store.reads == 1
+    # 1000s 后（远超旧 2s TTL）同一指纹请求：仍复用，不重扫（旧实现在此全量重建）。
+    third = continuation_view(queue, session_id="s1", event_store=store, now=1100.0)
+    assert store.reads == 1
+    assert isinstance(third, list) and third  # 事实未变，投影直接复用
 
 
 def test_event_append_invalidates_cache(tmp_path: Path) -> None:
@@ -93,9 +107,9 @@ def test_event_append_invalidates_cache(tmp_path: Path) -> None:
     _touch_segment(directory, "2.jsonl")  # 事件追加 → 指纹变化
     continuation_view(queue, session_id="s1", event_store=store, now=101.0)
     assert store.reads == 2  # 指纹失效 → 一次重建（不漏新事实）
-    # TTL 过期同样触发重建（同指纹）。
+    # 同指纹跨 TTL 不再触发重建（正确性锚是指纹）；队列摘要变化仍会重建。
     continuation_view(queue, session_id="s1", event_store=store, now=200.0)
-    assert store.reads == 3
+    assert store.reads == 2
 
 
 def test_queue_change_invalidates_cache(tmp_path: Path) -> None:
