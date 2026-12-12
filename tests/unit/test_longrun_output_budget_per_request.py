@@ -20,7 +20,7 @@ import pytest
 from llm_loop.core.loop.engine import LoopEngine
 from llm_loop.core.loop.engine_services.routing import RoutingService
 from llm_loop.llm.client import LLMClient, LLMResponse
-from llm_loop.llm.errors import LLMProjectionError
+from llm_loop.llm.errors import LLMOutputBudgetBlockedError
 from llm_loop.llm.output_budget import (
     BLOCK_CONTEXT_EXHAUSTED,
     BOUND_CONTEXT_WINDOW,
@@ -191,23 +191,28 @@ class TestExplicitBudgets:
 
 class TestWindowFailClosed:
     def test_exhausted_window_blocks_before_transport(self):
+        # L02.1（P0 2026-12-12）: 预算 blocked 单独归因为 LLMOutputBudgetBlockedError
+        # （原断言 LLMProjectionError 属类型混装缺陷，见 test_output_budget_blocked_attribution.py）。
         with mock.patch("httpx.Client") as client_cls:
             client_cls.return_value.stream.return_value = _FakeStreamCtx(list(_SSE_OK))
             client = LLMClient(api_key="k", base_url="http://t/v1", model="m", max_tokens=16000)
-            with pytest.raises(LLMProjectionError) as exc:
+            with pytest.raises(LLMOutputBudgetBlockedError) as exc:
                 client.chat(
                     messages=[{"role": "user", "content": "hi"}],
                     tools=[],
                     budget_request=OutputBudgetRequest(context_window=1000, input_tokens=1200),
                 )
         assert BLOCK_CONTEXT_EXHAUSTED in str(exc.value)
-        assert BLOCK_CONTEXT_EXHAUSTED in tuple(getattr(exc.value, "violations", ()))
+        assert exc.value.blocked_reason == BLOCK_CONTEXT_EXHAUSTED
+        assert exc.value.budget_facts["output_budget_blocked_reason"] == BLOCK_CONTEXT_EXHAUSTED
+        assert exc.value.budget_facts["context_window"] == 1000
+        assert exc.value.budget_facts["estimated_input_tokens"] == 1200
 
     def test_exhausted_window_sends_zero_provider_requests(self):
         with mock.patch("httpx.Client") as client_cls:
             client_cls.return_value.stream.return_value = _FakeStreamCtx(list(_SSE_OK))
             client = LLMClient(api_key="k", base_url="http://t/v1", model="m", max_tokens=16000)
-            with pytest.raises(LLMProjectionError):
+            with pytest.raises(LLMOutputBudgetBlockedError):
                 client.chat(
                     messages=[{"role": "user", "content": "hi"}],
                     tools=[],

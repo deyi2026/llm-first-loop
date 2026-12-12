@@ -123,6 +123,7 @@ from llm_loop.llm.client import (
 )
 from llm_loop.llm.errors import (
     LLMError,
+    LLMOutputBudgetBlockedError,
     LLMProjectionError,
     LLMRequestTooLargeError,
     LLMStreamProviderError,
@@ -3545,6 +3546,49 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
                         )
                     _run_end_reason = "cancelled"
                     final_answer = _CANCELLED_ANSWER
+                    resp = None
+                    break
+                if isinstance(exc, LLMOutputBudgetBlockedError):
+                    # L02.1（P0 2026-12-12）: 预算类 blocked_before_transport 单独归因。
+                    # 这是本次请求的预算边界事实（估算余量耗尽），不是 wire 结构违规：
+                    # 不走投影重建（重建不改变预算估算，重试必然再 blocked）、不终止为
+                    # projection_invalid 文案；结构投影语义（合法重建能继续、非法
+                    # fail-closed）原样保留。零传输、零 provider 消耗、零副作用。
+                    if _provider_call_coordinator is not None:
+                        _provider_call_coordinator.settle_shadow_call(
+                            _provider_call, ProviderCallOutcome.BLOCKED_BEFORE_TRANSPORT
+                        )
+                    self._record_action(
+                        "action.llm_decide", "output_budget_blocked", str(exc)[:200]
+                    )
+                    if self.status:
+                        self.status.record_exception("output_budget_blocked", exc)
+                    try:
+                        self._event_append(
+                            session_id,
+                            "llm.output_budget_blocked",
+                            {
+                                "round": int(rounds or 0),
+                                "blocked_reason": str(getattr(exc, "blocked_reason", "") or ""),
+                                "budget_facts": dict(
+                                    getattr(exc, "budget_facts", None) or {}
+                                ),
+                            },
+                        )
+                    except Exception:  # noqa: BLE001 — 审计事件 fail-open
+                        logger.debug("llm.output_budget_blocked 事件写入失败（fail-open）")
+                    _run_end_reason = "output_budget_blocked"
+                    _blocked_facts = dict(getattr(exc, "budget_facts", None) or {})
+                    final_answer = (
+                        "[输出预算传输前阻断] 本次请求未发出（零传输、零 provider 消耗）："
+                        f"输出预算解析 blocked（{str(getattr(exc, 'blocked_reason', '') or 'unknown')}）。"
+                        f"估算事实: 输入≈{_blocked_facts.get('estimated_input_tokens')} tokens"
+                        f"（chars_per_token={_blocked_facts.get('chars_per_token')}）"
+                        f" vs 窗口 {_blocked_facts.get('context_window')} tokens。"
+                        "已结算工具回执保全，不重放副作用；本轮未复用陈旧 provider projection。"
+                        "可操作方向: 压缩会话或减小载荷；若为估算密度配置失真，"
+                        "由运营者修正 provider chars_per_token 后下次 run 可正常恢复。"
+                    )
                     resp = None
                     break
                 if isinstance(exc, LLMProjectionError):

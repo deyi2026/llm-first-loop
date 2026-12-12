@@ -190,6 +190,32 @@ class LLMRequestTooLargeError(LLMProtocolError):
         self.limit_chars = max(0, int(limit_chars))
 
 
+class LLMOutputBudgetBlockedError(LLMProtocolError):
+    """Per-request output budget blocked before any transport was opened.
+
+    L02.1（P0 2026-12-12，run f5987ca9bf2b4d118fba271418af0457 归因）: 这是**本次
+    请求的预算边界事实**（窗口-估算余量耗尽），不是 wire 结构违规——与
+    LLMProjectionError 平级，绝不能走投影重建链，也不得终止为 projection_invalid
+    文案。budget_facts 原样携带估算事实（context_window / estimated_input_tokens /
+    chars_per_token 及其来源），供 engine 单独归因与审计对账，不推断语义。
+
+    与 LLMEmptyResponseError（已结算耗尽，provider 以 length/max_tokens 收口）互补：
+    本类是**传输前**阻断——零 provider 消耗、零已投递产物、零副作用。
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        blocked_reason: str,
+        provider: str = "",
+        budget_facts: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message, provider=provider)
+        self.blocked_reason = str(blocked_reason or "")
+        self.budget_facts = dict(budget_facts or {})
+
+
 class LLMProjectionError(LLMProtocolError):
     """Local provider-request projection violated a mechanical wire invariant.
 
