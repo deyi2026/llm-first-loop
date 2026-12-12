@@ -9,6 +9,7 @@ run 的墙钟。本文件用真实 Python→Node 进程链复现该形态并锁�
 
 from __future__ import annotations
 
+import contextlib
 import os
 import signal
 import subprocess
@@ -98,10 +99,8 @@ def test_normal_exit_returns_and_kills_nothing(tmp_path: Path) -> None:
         alive_after = _probe_pids()
         assert bystander.pid in alive_after  # 无误杀：旁观者（其他 job 模拟）不受影响
     finally:
-        try:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
             os.kill(bystander.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
 
 
 def test_cancel_path_harvests_and_propagates(tmp_path: Path, monkeypatch) -> None:
