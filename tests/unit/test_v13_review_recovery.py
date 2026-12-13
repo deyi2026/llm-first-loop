@@ -14,6 +14,7 @@ from llm_loop.introspection.tools_lane import (
     run_lane_open,
     run_lane_update,
 )
+from llm_loop.tools.review_host_admission import HostReviewAdmission
 from llm_loop.tools.task_execution import TaskExecutionError
 
 
@@ -26,15 +27,25 @@ def _git(cwd: Path, *args: str) -> str:
 
 @pytest.fixture()
 def worktree(tmp_path: Path) -> Path:
-    wt = tmp_path / "wt"
-    wt.mkdir()
-    _git(wt, "init", "-q")
-    _git(wt, "config", "user.email", "t@example.com")
-    _git(wt, "config", "user.name", "t")
-    (wt / "a.txt").write_text("x", encoding="utf-8")
-    _git(wt, "add", "a.txt")
-    _git(wt, "commit", "-q", "-m", "init")
-    return wt
+    # R9 并行负载回归修复（ci_gate run4 官方红：test_missing_r9_authority_is_fail_closed
+    # 在 gw3 上拿到 r9_env_not_applicable 而非 r9_env_unavailable）：factory 装配路径
+    # （factory._configure_review_admission）会向模块级单例 set_authority(实例) 且无恢复，
+    # 同 xdist worker 先跑的装配类测试会污染本文件「missing authority」预置。本 fixture
+    # 显式 save→None→restore，保证测试语义不依赖执行顺序。
+    saved_authority = HostReviewAdmission.current()
+    HostReviewAdmission.set_authority(None)
+    try:
+        wt = tmp_path / "wt"
+        wt.mkdir()
+        _git(wt, "init", "-q")
+        _git(wt, "config", "user.email", "t@example.com")
+        _git(wt, "config", "user.name", "t")
+        (wt / "a.txt").write_text("x", encoding="utf-8")
+        _git(wt, "add", "a.txt")
+        _git(wt, "commit", "-q", "-m", "init")
+        yield wt
+    finally:
+        HostReviewAdmission.set_authority(saved_authority)
 
 
 class _Admission:
@@ -135,8 +146,20 @@ def test_r9_env_unavailable_keeps_active_without_cas_side_effects(tmp_path: Path
     _assert_untouched(host, lane_id, version, before)
 
 
-def test_missing_r9_authority_is_fail_closed(tmp_path: Path, worktree: Path) -> None:
+def test_missing_r9_authority_is_fail_closed(tmp_path: Path, worktree: Path, monkeypatch) -> None:
     host = _Host(tmp_path / "audit")
+    # R9 run4 实证（ci_gate fa1557bd run4）：HostReviewAdmission.current() 的进程级
+    # 单例可能被同 xdist worker 先跑的测试装配，令本测试拿到已装配实例且探针返回
+    # None → r9_env_not_applicable（与串行绿相悖的负载红）。本测试的意图是「R9 装配
+    # 不可用即 fail-closed」，显式固定该前提（current() 抛异常 = 装配不可用路径）。
+    from llm_loop.tools import review_host_admission as _rha
+
+    def _unavailable_current(cls):
+        raise RuntimeError("authority assembly unavailable (test premise)")
+
+    monkeypatch.setattr(
+        _rha.HostReviewAdmission, "current", classmethod(_unavailable_current)
+    )
     lane_id, version = _pin(worktree, host)
 
     result = run_lane_merge_request(
@@ -425,3 +448,29 @@ def test_identity_failure_propagates_unchanged(recovery) -> None:
     lanes.update(row["lane_id"], expected_version=row["version"], status="active")
     with pytest.raises(TaskExecutionError):
         call("review_admission", {"action": "status", "child_id": "child-1"})
+
+
+def test_global_registry_leak_does_not_bypass_missing_authority(
+    tmp_path: Path, worktree: Path, monkeypatch
+) -> None:
+    """并行回归（run4 实证）：gw 上先跑的测试建立 HostReviewAdmission 全局单例后，
+    「host 未装配审查授权」的 fail-closed 场景不得被全局探针误判为
+    r9_env_not_applicable——审查权威必须来自 host 装配（缺失即 unavailable）。"""
+    host = _Host(tmp_path / "audit")
+    # 模拟泄漏：确保全局 registry 单例存在（与 xdist 同 worker 先跑测试等效）。
+    try:
+        from llm_loop.tools.review_host_admission import HostReviewAdmission
+
+        HostReviewAdmission.current()
+    except Exception:  # noqa: BLE001 — 单例不可得也不影响本回归（host 仍无授权）
+        pass
+    lane_id, version = _pin(worktree, host)
+
+    result = run_lane_merge_request(
+        None, host, {"lane_id": lane_id, "expected_version": version}
+    )
+
+    assert result.status is ToolResultStatus.FAILURE
+    assert "r9_env_unavailable" in result.content
+    assert "r9_env_not_applicable" not in result.content
+    assert LaneStore(host.audit_dir).get(lane_id)["status"] == "active"

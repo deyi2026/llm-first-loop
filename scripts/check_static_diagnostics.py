@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -105,6 +106,148 @@ def analyzer_cache_dir() -> Any:
             shutil.rmtree(path, ignore_errors=True)
 
 
+def _wait_group_gone(pgid: int, timeout_s: float = 10.0) -> bool:
+    """轮询进程组直到全部成员被内核回收（True）或超时（False）。
+
+    R9 实证（2026-12-12，Owner 22:33 宿主核）：pyright 的 node 后代以 PPID1 孤儿
+    存活（3×~300% CPU / 7.4GiB RSS），抢 CPU 反过来打爆后续 run 的 pyright 墙钟。
+    收割必须「等待回收」——只发信号不确认会留下新的孤儿窗口。
+    """
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            os.killpg(pgid, 0)  # 组内仍有成员（信号 0 仅探测）
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return True  # 组仍存在但已不可 signal（init 收割中）；不再等待
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+
+
+def _terminate_group(pgid: int) -> None:
+    """SIGTERM → 等待回收 → SIGKILL 兜底（只作用于本分析器的独立进程组）。"""
+    import signal
+
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        return
+    if _wait_group_gone(pgid, timeout_s=10.0):
+        return
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        return
+    _wait_group_gone(pgid, timeout_s=10.0)
+
+
+def _run_analyzer_in_own_group(
+    argv: list[str], *, cwd: Path, env: dict[str, str], timeout_s: int
+) -> tuple[int | None, str, str]:
+    """独立进程组运行分析器；超时/异常/取消/父被终止时精确收割全部后代并等待回收.
+
+    Owner 22:34 P0 实证修复：原 ``subprocess.run(timeout=...)`` 超时只收割直接
+    子进程（python 包装器），pyright 的 node 后代变 PPID1 孤儿。修复后分析器
+    （start_new_session=True）自成进程组。收割覆盖：①超时；②Python 可见异常/
+    取消（KeyboardInterrupt、run 级停止——except BaseException）；③父收到
+    SIGTERM/SIGHUP/SIGQUIT（临时 handler 先收割再按默认处置终止）；④正常返回
+    但组内残留（防御探测）。SIGKILL 及其他不可捕获/未列信号不承诺（显式边界）。
+
+    Owner 01:47/01:50 缺口补齐（R9 实证）：
+    - **POSIX-only**（179a6631707c P2-4）：os.getpgid/killpg/SIGTERM handler 均为
+      POSIX 面——本仓库部署面（macOS/Linux）恒 POSIX；非 POSIX 宿主本脚本此前
+      的 fork/exec 假设同样不成立，此处不做降级分支（不扩大范围）。
+    - **PGID 预捕获**：``os.getpgid(proc.pid)`` 在 leader 退出后即失效（ProcessLookupError），
+      因此 Popen 后立即捕获并验证组归属（start_new_session ⇒ pgid == proc.pid）；
+      验证不成立时退化为仅单杀 leader（绝不误杀他人组）。
+    - **父被 SIGTERM/终止**：默认 SIGTERM 直接终止 Python、不跑 except，分析器组照旧
+      孤儿化。分析器运行期间装临时 SIGTERM handler（先收割本组再按默认行为自我终止），
+      finally 恢复原 handler；SIGKILL 不可捕获（不承诺，Owner 明知）。
+    - **正常路径组残留**：``proc.wait`` 只证明 leader 退出；忽略 SIGTERM 的 node 后代
+      仍可能在组内。正常返回前探测组空，残留即收割（防御性；正常情况组已空零等待）。
+    """
+    proc = subprocess.Popen(
+        argv,
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    # Owner 01:47：PGID 必须在 leader 存活时捕获——leader 退出后 getpgid 失效。
+    try:
+        pgid: int | None = os.getpgid(proc.pid)
+    except ProcessLookupError:
+        pgid = None
+    if pgid is not None and pgid != proc.pid:
+        # start_new_session 下组长恒为 leader 本身；不成立说明会话创建异常——
+        # 禁止对该 PGID 整组收割（防误杀未知同组进程），退化为仅单杀 leader。
+        pgid = None
+
+    import signal as _signal
+
+    # R9 增量审查 1e3cecc5825d F1/F2：可捕获致命信号对称覆盖——SIGTERM 之外，
+    # SIGHUP（tmux/SSH 会话挂断）与 SIGQUIT 默认终止同样孤儿化分析器组（分析器
+    # 已脱离前台组收不到挂断传播）。统一 handler：先收割本组，再按默认处置自我
+    # 终止（SIG_DFL + 自投递）。SIGKILL 不可捕获（显式不承诺）。装卸包 ValueError
+    # 守卫——非主线程调用时降级不装（收割仍由 except 路径覆盖，不 crash）。
+    _fatal_signals = (_signal.SIGTERM, _signal.SIGHUP, _signal.SIGQUIT)
+    previous_handlers: dict[int, object] = {}
+    if pgid is not None:
+        for sig in _fatal_signals:
+            try:
+                previous_handlers[sig] = _signal.getsignal(sig)
+            except ValueError:
+                previous_handlers = {}
+                break
+
+        def _harvest_then_die(signum, frame):  # noqa: ANN001
+            # 父收到可捕获致命信号：先精确收割本分析器组，再按该信号默认行为自我终止。
+            with contextlib.suppress(Exception):
+                _terminate_group(pgid)
+            _signal.signal(signum, _signal.SIG_DFL)
+            os.kill(os.getpid(), signum)
+
+        if previous_handlers:
+            for sig in _fatal_signals:
+                try:
+                    _signal.signal(sig, _harvest_then_die)
+                except ValueError:
+                    # 非主线程：无法装卸 handler——降级（except 路径仍覆盖收割）。
+                    previous_handlers = {}
+                    break
+
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        if pgid is not None:
+            _terminate_group(pgid)
+        proc.kill()
+        proc.wait(timeout=30)
+        raise
+    except BaseException:
+        # 取消/中断（KeyboardInterrupt、run 级停止）同样不留孤儿。
+        if pgid is not None:
+            with contextlib.suppress(Exception):
+                _terminate_group(pgid)
+        with contextlib.suppress(Exception):
+            proc.kill()
+            proc.wait(timeout=30)
+        raise
+    finally:
+        for sig, prev in previous_handlers.items():
+            with contextlib.suppress(Exception):
+                _signal.signal(sig, prev)  # type: ignore[arg-type]
+    if pgid is not None and not _wait_group_gone(pgid, timeout_s=1.0):
+        # Owner 01:47：wait 返回只证明 leader 退出——组内忽略 SIGTERM 的后代仍可能
+        # 存活（正常返回路径的防御性收割；探测一次 1s 窗，正常情况组已空零等待）。
+        _terminate_group(pgid)
+    return proc.returncode, stdout, stderr
+
+
 class AnalyzerWallclockExceededError(Exception):
     """Pyright full-tree run exceeded its wall-clock budget (advisory, non-blocking).
 
@@ -151,15 +294,20 @@ def run_analyzer(
     # hosted runners; Ruff's timeout is unchanged.
     analyzer_timeout = 900 if tool == "pyright" else 240
     try:
-        completed = subprocess.run(
-            argv, cwd=root, env=env, capture_output=True, text=True, timeout=analyzer_timeout
+        returncode, stdout, stderr = _run_analyzer_in_own_group(
+            argv, cwd=root, env=env, timeout_s=analyzer_timeout
         )
     except subprocess.TimeoutExpired as exc:
         # D6: pyright 墙钟超限 → advisory（本 run 无诊断数据，ledger 沿用）；
         # ruff 超时维持硬失败（TimeoutExpired 直通顶层 fail-closed exit 2）。
+        # 收割语义见 _run_analyzer_in_own_group（R9 孤儿实证 2026-12-12）。
         if tool == "pyright":
             raise AnalyzerWallclockExceededError(tool, analyzer_timeout) from exc
         raise
+    # communicate() 正常返回后 Popen 已 wait，returncode 恒非 None；类型层兜底 -1
+    #（pyright 定向补证 2026-12-13：int|None 传参收敛，修改文件 pyright 零红）。
+    returncode = returncode if returncode is not None else -1
+    completed = subprocess.CompletedProcess(argv, returncode, stdout, stderr)
     if completed.returncode not in (0, 1):
         raise RuntimeError(f"{tool} runner crashed (exit={completed.returncode}): {completed.stderr[-300:]}")
     try:
