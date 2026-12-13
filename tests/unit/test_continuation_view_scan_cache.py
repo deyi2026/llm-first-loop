@@ -68,12 +68,14 @@ def _item(handoff_seq: int, attached: bool = False) -> dict:
 
 def _touch_segment(directory: Path, name: str) -> None:
     directory.mkdir(parents=True, exist_ok=True)
-    (directory / name).write_text("{}\n", encoding="utf-8")
+    target = directory / name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("{}\n", encoding="utf-8")
 
 
 def test_cache_hit_reuses_without_rescan(tmp_path: Path) -> None:
     directory = tmp_path / "events"
-    _touch_segment(directory, "1.jsonl")
+    _touch_segment(directory, "s1/1.jsonl")
     store = FakeEventStore(directory)
     queue = FakeQueue([_item(1)])
     first = continuation_view(queue, session_id="s1", event_store=store, now=100.0)
@@ -86,7 +88,7 @@ def test_cache_hit_reuses_without_rescan(tmp_path: Path) -> None:
 def test_cache_hit_across_ttl_when_fingerprint_unchanged(tmp_path: Path) -> None:
     """Owner 21:07 验收反馈回归：指纹不变时跨 TTL 也命中（TTL 只管逐出，不管命中）。"""
     directory = tmp_path / "events"
-    _touch_segment(directory, "1.jsonl")
+    _touch_segment(directory, "s1/1.jsonl")
     store = FakeEventStore(directory)
     queue = FakeQueue([_item(1)])
     continuation_view(queue, session_id="s1", event_store=store, now=100.0)
@@ -100,7 +102,7 @@ def test_cache_hit_across_ttl_when_fingerprint_unchanged(tmp_path: Path) -> None
 def test_hit_recomputes_wait_remaining_at_current_time(tmp_path: Path) -> None:
     """R9 patch cf8c73a674e2 P2-2：TTL-free 命中必须按当前时刻重算时间派生字段。"""
     directory = tmp_path / "events"
-    _touch_segment(directory, "1.jsonl")
+    _touch_segment(directory, "s1/1.jsonl")
     store = FakeEventStore(directory)
     item = _item(1)
     item["recheck_at"] = 150.0  # wake_at=150：now=100 → 余 50；now=140 → 余 10
@@ -131,12 +133,12 @@ def test_empty_event_directory_is_not_cached(tmp_path: Path) -> None:
 
 def test_event_append_invalidates_cache(tmp_path: Path) -> None:
     directory = tmp_path / "events"
-    _touch_segment(directory, "1.jsonl")
+    _touch_segment(directory, "s1/1.jsonl")
     store = FakeEventStore(directory)
     queue = FakeQueue([_item(1)])
     continuation_view(queue, session_id="s1", event_store=store, now=100.0)
     assert store.reads == 1
-    _touch_segment(directory, "2.jsonl")  # 事件追加 → 指纹变化
+    _touch_segment(directory, "s1/2.jsonl")  # 事件追加 → 指纹变化
     continuation_view(queue, session_id="s1", event_store=store, now=101.0)
     assert store.reads == 2  # 指纹失效 → 一次重建（不漏新事实）
     # 同指纹跨 TTL 不再触发重建（正确性锚是指纹）；队列摘要变化仍会重建。
@@ -146,7 +148,7 @@ def test_event_append_invalidates_cache(tmp_path: Path) -> None:
 
 def test_queue_change_invalidates_cache(tmp_path: Path) -> None:
     directory = tmp_path / "events"
-    _touch_segment(directory, "1.jsonl")
+    _touch_segment(directory, "s1/1.jsonl")
     store = FakeEventStore(directory)
     queue = FakeQueue([_item(1)])
     continuation_view(queue, session_id="s1", event_store=store, now=100.0)
@@ -158,7 +160,7 @@ def test_queue_change_invalidates_cache(tmp_path: Path) -> None:
 def test_merged_scan_equivalent_to_legacy_path(tmp_path: Path) -> None:
     """合并扫描（session 给定）与逐条路径（session=None）对同一 item 的行等价。"""
     directory = tmp_path / "events"
-    _touch_segment(directory, "1.jsonl")
+    _touch_segment(directory, "s1/1.jsonl")
     store = FakeEventStore(directory)
     item = _item(1)
     queue = FakeQueue([item])
@@ -187,7 +189,7 @@ def test_fingerprint_failure_fails_open(tmp_path: Path) -> None:
 
 def test_full_projection_not_cached(tmp_path: Path) -> None:
     directory = tmp_path / "events"
-    _touch_segment(directory, "1.jsonl")
+    _touch_segment(directory, "s1/1.jsonl")
     store = FakeEventStore(directory)
     queue = FakeQueue([_item(1)])
     continuation_view(queue, session_id=None, event_store=store, now=100.0)
@@ -199,7 +201,7 @@ def test_full_projection_not_cached(tmp_path: Path) -> None:
 def test_scan_unknown_degrades_attached_to_unknown(tmp_path: Path) -> None:
     """事件流不可读（skipped lines）→ attached 如实降级 unknown（不虚构）。"""
     directory = tmp_path / "events"
-    _touch_segment(directory, "1.jsonl")
+    _touch_segment(directory, "s1/1.jsonl")
     store = FakeEventStore(directory)
     store.last_read_skipped = 3  # 模拟损坏行
     queue = FakeQueue([_item(1)])
