@@ -394,19 +394,19 @@ def scan_yield_facts(event_store: Any, session_id: str) -> dict[str, Any]:
         if result is not None:
             events, offsets, skipped_delta = result
             if state is not None and skipped_delta == 0 and state.get("clean"):
-                # 深拷贝返回：缓存内 facts 不得被调用方 mutation 污染（同 continuation
-                # view P2-1 教训——命中引用被改脏会让同键后续命中读到错误事实）。
-                merged = copy.deepcopy(state["facts"])
+                # R9 patch 10b076e81ee8 P0 修复：delta 行必须**先写回缓存 facts**再
+                # 返回——只推进 offsets 不写回会让下次命中丢失新事件（权威事实账本
+                # 残缺=数据丢失）。深拷贝返回：缓存内结构不得被调用方 mutation 污染。
                 for event in events:
-                    _append_scan_event(merged, event)
+                    _append_scan_event(state["facts"], event)
                 for key in ("handoffs", "continuations", "run_ends", "human_ingress"):
-                    merged[key].sort(key=lambda r: r["seq"])
-                merged["reason"] = ""
-                merged["status"] = "known"
+                    state["facts"][key].sort(key=lambda r: r["seq"])
+                state["facts"]["reason"] = ""
+                state["facts"]["status"] = "known"
                 with _YIELD_SCAN_LOCK:
                     state["offsets"] = offsets
                     _YIELD_SCAN_STATE[cache_key] = state
-                return merged
+                return copy.deepcopy(state["facts"])
             # 全量（首次/回退）：skipped 全量计数判据原样；build from scratch。
             fresh: dict[str, Any] = {
                 "status": "known",
@@ -425,10 +425,12 @@ def scan_yield_facts(event_store: Any, session_id: str) -> dict[str, Any]:
             for key in ("handoffs", "continuations", "run_ends", "human_ingress"):
                 fresh[key].sort(key=lambda r: r["seq"])
             if skipped_total == 0 and incremental:
+                # R9 patch 10b076e81ee8 P2-1 修复：缓存存副本、返回原件——防调用方
+                # mutation 污染缓存（P2-1 教训在基线分支同样适用）。
                 with _YIELD_SCAN_LOCK:
                     _YIELD_SCAN_STATE[cache_key] = {
                         "offsets": offsets,
-                        "facts": fresh,
+                        "facts": copy.deepcopy(fresh),
                         "clean": True,
                     }
                     while len(_YIELD_SCAN_STATE) > _YIELD_SCAN_STATE_MAX_SESSIONS:

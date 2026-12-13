@@ -1155,10 +1155,17 @@ class EventStore:
         paths: list[Path]
         if self._is_multi_segment(session_id):
             paths = list(self._all_segment_paths(session_id))
+            if not paths and offsets:
+                # R9 patch 10b076e81ee8 P2-1：先前读过（offsets 非空）而今段全消失
+                # （轮转/清空/目录被清）——增量不可信 → None 全量回退，绝不以空冒充。
+                return None
         else:
             p = self._path(session_id)
             if not os.path.exists(p):
-                # 会话文件不存在：与 read_matching 一致返回空（offsets 清空）。
+                if offsets:
+                    # 同上：数据曾存在而今文件消失——fail-safe 回退全量。
+                    return None
+                # 从未存在：与 read_matching 一致返回空基线（offsets 亦空）。
                 return [], {}, 0
             paths = [p]
         events: list[Event] = []

@@ -108,3 +108,35 @@ def test_scan_yield_facts_incremental_reads_bounded(tmp_path: Path, monkeypatch)
     assert reads["n"] == 0
     assert s2["status"] == "known"
     assert s2["run_ends"][-1]["payload"]["reason"] == "done"
+
+def test_delta_rows_persist_in_cached_facts(tmp_path: Path) -> None:
+    """R9 patch 10b076e81ee8 P0 回归：delta 必须写回缓存 facts——offsets 推进后
+    的下一次命中不得丢失已吸收的新事件（权威事实账本完整性）。"""
+    sid = "s-delta-persist"
+    store = _store(tmp_path)
+    _seed(store, sid)
+    s1 = scan_yield_facts(store, sid)
+    assert len(s1["handoffs"]) == 1
+    store.append(sid, "run.yield_handoff", {
+        "schema": "run.yield_handoff/v1", "session_id": sid,
+        "origin_run_generation": "g2", "handoff_id": "h2", "goal_id": "G1",
+        "next_at": 2.0, "model_policy": {"status": "known", "model_label": "m"},
+    })
+    s2 = scan_yield_facts(store, sid)  # 增量吸收 h2
+    assert len(s2["handoffs"]) == 2
+    s3 = scan_yield_facts(store, sid)  # offsets 已推进的同指纹命中
+    assert len(s3["handoffs"]) == 2, "P0：offsets 推进后命中不得丢失已吸收的 delta 行"
+    assert [r["payload"]["handoff_id"] for r in s3["handoffs"]] == ["h1", "h2"]
+
+
+def test_vanished_segments_with_offsets_fall_back(tmp_path: Path) -> None:
+    """R9 patch 10b076e81ee8 P2-1 回归：offsets 非空而段全消失 → None（全量回退），
+    绝不以空基线冒充「事实已清空」。"""
+    sid = "s-vanish"
+    store = _store(tmp_path)
+    _seed(store, sid)
+    _, offsets, _ = store.read_after(sid, {}, predicate=None)
+    assert offsets
+    import shutil
+    shutil.rmtree(store._dir)
+    assert store.read_after(sid, offsets, predicate=None) is None
