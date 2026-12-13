@@ -644,13 +644,12 @@ def _r9_env_precheck(host: Any, worktree: str) -> str:
     """
     authority = getattr(host, "review_admission", None)
     if authority is None:
-        try:
-            from llm_loop.tools.review_host_admission import HostReviewAdmission
-
-            authority = HostReviewAdmission.current()
-        except Exception:  # noqa: BLE001 — 导入/装配不可用即环境不可用
-            authority = None
-    if authority is None:
+        # R9 并行回归修复（run4 实证）：此处不得回退到进程级全局单例
+        # （HostReviewAdmission.current()）——xdist 同 worker 上先跑的测试建立全局
+        # 单例后，「host 未装配审查授权」的 fail-closed 场景会被全局探针误判为
+        # r9_env_not_applicable（pinned 对未装配 worktree 恒 None），两轮 ci_gate
+        # 均红。审查权威必须来自 host 装配本身：缺失即环境不可用（fail-closed）。
+        # 生产 host 装配齐全，不受影响。
         return "r9_env_unavailable"
     selector = getattr(authority, "preflight_args", None)
     if not callable(selector):

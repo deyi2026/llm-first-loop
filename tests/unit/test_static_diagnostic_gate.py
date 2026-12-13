@@ -217,17 +217,33 @@ def test_analyzer_version_drift_reports_uv_sync_hint(
 
 
 def _fake_wallclock_run(timeout_s: int, version_line: str):
-    """Intercept only the ``python -m <tool>`` subprocesses; git stays real."""
+    """Intercept the analyzer boundary; git/version plumbing stays real.
+
+    R9 实证（Owner 01:50）：旧 mock 只拦 ``gate.subprocess.run``，而新分析器载体
+    ``_run_analyzer_in_own_group`` 直接 ``Popen``——mock 失效后这些测试会**真跑全树
+    pyright**（12 分钟 + PPID1 孤儿）。现返回 ``(run_mock, group_run_mock)``：
+    version 探测仍经真实 ``subprocess.run`` 面（仅 ``--version`` 分支伪造），
+    分析器 helper 调用立即抛 ``TimeoutExpired``（不派任何真进程）。
+    """
     real_run = subprocess.run
 
     def fake_run(cmd, *args, **kwargs):
-        if len(cmd) > 1 and cmd[1] == "-m":
-            if "--version" in cmd:
-                return subprocess.CompletedProcess(cmd, 0, stdout=version_line, stderr="")
-            raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout", timeout_s))
+        if len(cmd) > 1 and cmd[1] == "-m" and "--version" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout=version_line, stderr="")
         return real_run(cmd, *args, **kwargs)
 
-    return fake_run
+    def fake_group_run(argv, *, cwd, env, timeout_s):
+        raise subprocess.TimeoutExpired(argv, timeout_s)
+
+    return fake_run, fake_group_run
+
+
+def _install_wallclock_mocks(
+    monkeypatch: pytest.MonkeyPatch, timeout_s: int, version_line: str
+) -> None:
+    fake_run, fake_group = _fake_wallclock_run(timeout_s, version_line)
+    monkeypatch.setattr(gate.subprocess, "run", fake_run)
+    monkeypatch.setattr(gate, "_run_analyzer_in_own_group", fake_group)
 
 
 def test_pyright_wallclock_timeout_is_advisory_not_blocking(
@@ -235,9 +251,7 @@ def test_pyright_wallclock_timeout_is_advisory_not_blocking(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """D6: pyright 900s 墙钟超限 → advisory 字段落 ratchet 报告 + stderr 警告 + 不拦截."""
-    monkeypatch.setattr(
-        gate.subprocess, "run", _fake_wallclock_run(900, "pyright 1.1.411\n")
-    )
+    _install_wallclock_mocks(monkeypatch, 900, "pyright 1.1.411\n")
     monkeypatch.setattr(sys, "argv", ["check_static_diagnostics.py", "--tool", "pyright"])
     assert gate.main() == 0
     captured = capsys.readouterr()
@@ -252,9 +266,7 @@ def test_ruff_wallclock_timeout_stays_hard_failure(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """D6: ruff 240s 超时保持硬失败（TimeoutExpired 直通，不走 advisory）."""
-    monkeypatch.setattr(
-        gate.subprocess, "run", _fake_wallclock_run(240, "ruff 0.16.5\n")
-    )
+    _install_wallclock_mocks(monkeypatch, 240, "ruff 0.16.5\n")
     monkeypatch.setattr(sys, "argv", ["check_static_diagnostics.py", "--tool", "ruff"])
     with pytest.raises(subprocess.TimeoutExpired):
         gate.main()
@@ -264,9 +276,7 @@ def test_ruff_wallclock_timeout_stays_hard_failure(
 def test_run_analyzer_pyright_timeout_maps_to_advisory_exception(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(
-        gate.subprocess, "run", _fake_wallclock_run(900, "pyright 1.1.411\n")
-    )
+    _install_wallclock_mocks(monkeypatch, 900, "pyright 1.1.411\n")
     with pytest.raises(gate.AnalyzerWallclockExceededError) as excinfo:
         gate.run_analyzer(tmp_path, sys.executable, "pyright")
     assert "exceeded_900s" in excinfo.value.advisory
@@ -276,9 +286,7 @@ def test_run_analyzer_pyright_timeout_maps_to_advisory_exception(
 def test_run_analyzer_ruff_timeout_propagates_unchanged(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(
-        gate.subprocess, "run", _fake_wallclock_run(240, "ruff 0.16.5\n")
-    )
+    _install_wallclock_mocks(monkeypatch, 240, "ruff 0.16.5\n")
     with pytest.raises(subprocess.TimeoutExpired):
         gate.run_analyzer(tmp_path, sys.executable, "ruff")
 
@@ -293,9 +301,7 @@ def test_pyright_wallclock_advisory_denies_release_qualification(
     在退出码上不可区分。本用例锁定：① status=unknown 机器可读态必现；
     ② 带 --require-complete 时 exit 3（资格不成立）；③ 不得出现 status=complete。
     """
-    monkeypatch.setattr(
-        gate.subprocess, "run", _fake_wallclock_run(900, "pyright 1.1.411\n")
-    )
+    _install_wallclock_mocks(monkeypatch, 900, "pyright 1.1.411\n")
     monkeypatch.setattr(
         sys,
         "argv",
