@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -1128,6 +1129,108 @@ class EventStore:
         self.last_read_skipped = skipped
         events.sort(key=lambda e: e.seq)
         return events
+
+    def read_after(
+        self,
+        session_id: str,
+        offsets: dict[str, int],
+        *,
+        predicate: Callable[[Event], bool] | None = None,
+    ) -> tuple[list[Event], dict[str, int], int] | None:
+        """增量尾读（Owner 22:34 P0：Web 活跃态 CPU 治理——seq/offset 增量索引）.
+
+        语义（append-only 事实流上的安全增量）：
+        - ``offsets`` 映射 段名→上次读到的字节偏移。已知段且当前 size ≥ offset →
+          ``seek(offset)`` 只解析增量；未知段（新段）→ 全读；已知段 size < offset
+          （轮转/截断/损坏）→ 返回 ``None``（调用方必须回退 ``read_matching`` 全量）。
+        - 返回 ``(events, new_offsets, skipped_delta)``；``events`` 已按 seq 排序且
+          仅含 ``predicate`` 命中行。``skipped_delta`` 是本次增量内的损坏行数——
+          历史行的损坏状态由上一次全量读确认（增量语义下由调用方状态维护）。
+        - 任何 OSError/不确定形态 → ``None``（fail-safe：调用方回退全量，正确性优先）。
+        - 与 ``read_matching`` 的关系：增量是性能路径，不是替代——首次/回退永远全量。
+        """
+        try:
+            session_id = _validate_session_id(session_id)
+        except ValueError:
+            return None
+        paths: list[Path]
+        if self._is_multi_segment(session_id):
+            paths = list(self._all_segment_paths(session_id))
+            if not paths and offsets:
+                # R9 patch 10b076e81ee8 P2-1：先前读过（offsets 非空）而今段全消失
+                # （轮转/清空/目录被清）——增量不可信 → None 全量回退，绝不以空冒充。
+                return None
+        else:
+            p = self._path(session_id)
+            if not os.path.exists(p):
+                if offsets:
+                    # 同上：数据曾存在而今文件消失——fail-safe 回退全量。
+                    return None
+                # 从未存在：与 read_matching 一致返回空基线（offsets 亦空）。
+                return [], {}, 0
+            paths = [p]
+        events: list[Event] = []
+        skipped_delta = 0
+        new_offsets: dict[str, list] = {}
+        for seg_path in paths:
+            path = Path(seg_path)
+            name = path.name
+            try:
+                size = path.stat().st_size
+            except OSError:
+                return None
+            # 段身份锚：段起始 64 字节的 sha256 前 16 hex——同名段被删除重建时
+            # （R9 patch 7ea39e185f02 P2-2）内容身份不符 → None 全量回退。
+            try:
+                with open(path, "rb") as head_f:
+                    head_sha = hashlib.sha256(head_f.read(64)).hexdigest()[:16]
+            except OSError:
+                return None
+            rec = offsets.get(name)
+            if rec is not None:
+                start, anchor = (rec[0], rec[1]) if isinstance(rec, (list, tuple)) else (rec, None)
+                if anchor is not None and anchor != head_sha:
+                    # 同名段内容身份不符（重建/外部重写）：增量不可信 → 全量回退。
+                    return None
+                if start > size:
+                    # 段缩短（轮转/截断/被外部重写）：增量不可信 → 全量回退。
+                    return None
+            else:
+                start = 0
+            try:
+                # 二进制读：readline+tell 为精确字节偏移（行迭代器缓冲 tell 会超前，
+                # R9 patch 7ea39e185f02 P2-1 实证）；撕裂尾行（无 \n）不解析、offset
+                # 不越过——写者补完换行后下轮重读。解码失败按损坏行如实计数。
+                with open(path, "rb") as f:
+                    if start:
+                        f.seek(start)
+                    last_complete = start
+                    while True:
+                        raw = f.readline()
+                        if not raw:
+                            break
+                        if not raw.endswith(b"\n"):
+                            break  # 撕裂尾行：不消费、不推进
+                        last_complete = f.tell()
+                        line = raw.strip()
+                        if not line:
+                            continue
+                        try:
+                            line_text = raw.decode("utf-8")
+                        except UnicodeDecodeError:
+                            skipped_delta += 1
+                            continue
+                        event = self._parse_line(line_text)
+                        if event is None:
+                            skipped_delta += 1
+                            continue
+                        if predicate is None or predicate(event):
+                            events.append(event)
+                    new_offsets[name] = [last_complete, head_sha]
+            except OSError:
+                return None
+        events.sort(key=lambda e: e.seq)
+        return events, new_offsets, skipped_delta
 
     def _write_hook_audit(self, audits: list) -> None:
         """写钩子审计到 _hook_audit.jsonl（append-only，不含原始 payload 敏感内容）."""
