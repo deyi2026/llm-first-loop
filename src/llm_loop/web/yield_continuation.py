@@ -1234,16 +1234,22 @@ _CONTINUATION_VIEW_CACHE_LOCK = threading.Lock()
 
 def _continuation_view_fingerprint(
     event_store: Any, hq: Any, *, session_exists: bool | None = None,
+    session_id: str | None = None,
 ) -> tuple | None:
     """事件流 + 队列接续项的联合变更指纹；任一探测失败即 None（调用方不缓存）。
 
-    R9 patch cf8c73a674e2 P2-3：
+    Owner 验收反馈（12-13 12:1x 实测 2.1-2.4s 非毫秒）：目录级指纹让**并行会话互相
+    打爆缓存**——本机多服务/多 run 并发写各自事件段，任一段追加 → 全目录 mtime 变
+    → 所有会话的缓存逐请求失效 → 每请求全量重建。会话级化后只 stat 本会话的段文件
+    （单文件 ``{dir}/{sid}.jsonl`` 或多段 ``{dir}/{sid}/*.jsonl``，与
+    ``EventLogStore._all_segment_paths`` 同构）：别的会话再活跃也不影响本会话命中。
+
+    R9 patch cf8c73a674e2 P2-3（保留）：
     - ``event_store._dir`` 是 EventLogStore 的既有私有实现细节（本仓库唯一实现），
       属已文档化耦合——若未来实现改名，本函数返回 None → 不缓存走原路径（fail-open，
       只损失优化不损失正确性）。
-    - ``count == 0``（目录无任何 .jsonl 段）时返回 None 不缓存：段命名假设一旦失效
-      （如实现改用其他后缀），退化指纹 (0,0,0) 会让缓存永不失效；不缓存时重建走原
-      路径，空目录扫描毫秒级，无性能代价。
+    - ``count == 0``（本会话无任何 .jsonl 段）时返回 None 不缓存：段命名假设一旦失效，
+      退化指纹会让缓存永不失效；不缓存时重建走原路径，空扫描毫秒级，无性能代价。
     - ``session_exists`` 并入指纹：session_exists_probe 的结果会写进 jump_targets，
       该探测不在事件流/队列账本里，不并入则翻转不反映。
     """
@@ -1255,15 +1261,37 @@ def _continuation_view_fingerprint(
         total_size = 0
         last_mtime_ns = 0
         count = 0
-        with os.scandir(str(directory)) as entries:
-            for entry in entries:
-                if not entry.name.endswith(".jsonl"):
-                    continue
-                stat = entry.stat(follow_symlinks=False)
-                total_size += stat.st_size
-                if stat.st_mtime_ns > last_mtime_ns:
-                    last_mtime_ns = stat.st_mtime_ns
-                count += 1
+        if session_id:
+            # 会话级：段目录形态优先（EventLogStore._is_multi_segment 以目录存在为准，
+            # 目录存在时单文件被忽略——指纹与 store 读取语义必须同构，否则漏感知追加）。
+            seg_dir = os.path.join(str(directory), session_id)
+            try:
+                with os.scandir(seg_dir) as entries:
+                    for entry in entries:
+                        if not entry.name.endswith(".jsonl"):
+                            continue
+                        stat = entry.stat(follow_symlinks=False)
+                        total_size += stat.st_size
+                        if stat.st_mtime_ns > last_mtime_ns:
+                            last_mtime_ns = stat.st_mtime_ns
+                        count += 1
+            except FileNotFoundError:
+                single = os.path.join(str(directory), f"{session_id}.jsonl")
+                try:
+                    stat = os.stat(single, follow_symlinks=False)
+                    count, total_size, last_mtime_ns = 1, stat.st_size, stat.st_mtime_ns
+                except FileNotFoundError:
+                    return None
+        else:
+            with os.scandir(str(directory)) as entries:
+                for entry in entries:
+                    if not entry.name.endswith(".jsonl"):
+                        continue
+                    stat = entry.stat(follow_symlinks=False)
+                    total_size += stat.st_size
+                    if stat.st_mtime_ns > last_mtime_ns:
+                        last_mtime_ns = stat.st_mtime_ns
+                    count += 1
         if count == 0:
             return None
         events_fp = (count, total_size, last_mtime_ns)
@@ -1305,7 +1333,9 @@ def continuation_view(
         except Exception:  # noqa: BLE001 — 探测失败不缓存该维（None 不改变指纹正确性）
             _session_exists = None
     fingerprint = (
-        _continuation_view_fingerprint(event_store, hq, session_exists=_session_exists)
+        _continuation_view_fingerprint(
+            event_store, hq, session_exists=_session_exists, session_id=session_id,
+        )
         if cache_key
         else None
     )
