@@ -2626,9 +2626,19 @@ def continuation_recheck(payload: ContinuationRecheckRequest, request: Request) 
         if reason in {"yield_continuation_persist_uncertain", "yield_continuation_not_committed"}:
             status_code = 503
             error = "continuation_recheck_unavailable"
+            detail = "账本持久化状态不确定；未受理、未改变任何状态，请稍后重试"
+        elif reason == "yield_continuation_facts_changed":
+            # V13 阶段2（lane-d3b05e2e）：按 reason_code 给中文可操作指引，
+            # 不再一律套用“仅终态 HOLD”文案（事实变化≠状态不合规）。
+            status_code = 409
+            error = "continuation_recheck_conflict"
+            detail = ("条目权威事实已变化（handoff 标识不匹配）：请刷新接续列表后"
+                      "使用最新条目重试；若持续出现，说明该条目已被更新的接续事实"
+                      "取代，请勿重复操作")
         else:
             status_code = 409
             error = "continuation_recheck_conflict"
+            detail = "接续项当前状态不可重新申请（仅终态 HOLD 可重判）"
         return UTF8JSONResponse(
             status_code=status_code,
             content={
@@ -2636,7 +2646,7 @@ def continuation_recheck(payload: ContinuationRecheckRequest, request: Request) 
                 "reason_code": reason,
                 "queue_id": payload.queue_id,
                 "state": str(receipt.get("status") or target.get("status") or ""),
-                "detail": "接续项当前状态不可重新申请（仅终态 HOLD 可重判）",
+                "detail": detail,
             },
         )
     item = receipt.get("item") or {}
@@ -2732,6 +2742,19 @@ def continuation_settle(payload: ContinuationSettleRequest, request: Request) ->
         else:
             status_code = 409
             error = "continuation_settle_conflict"
+        # V13 阶段2（lane-d3b05e2e）：账本层英文机械文案映射为中文可操作指引
+        # （人工处置面板直读 detail；reason_code 保留供程序化消费）。
+        _settle_raw = str(receipt.get("detail") or "")
+        _settle_hints = {
+            "absorbed_by_run_generation missing": "缺少承接 run 代次：请填写承接未完成工作的新 run 的 generation 后重试",
+            "absorbed_goal_id missing": "缺少承接 goal ID：请填写承接 run 绑定的 goal 后重试",
+            "already_absorbed_by_other_generation": "该条目已被另一承接代次结清：请刷新列表查看最新状态，勿重复操作",
+            "not_final_hold": "仅终态 HOLD 可结清：请刷新列表确认条目当前状态",
+            "unfinished/obligations/settlement not clean": "存在未结算面：请先完成该 run 的义务/结算收口后再结清此接续项",
+            "absorbed_by_run_generation == origin_run_generation": "承接代次必须与原 run 代次不同：请填写新 run 的 generation",
+            "facts.goal_id unknown; goal binding unverifiable": "条目未绑定可核验的 goal：无法确认承接归属，请人工核验后再操作",
+            "absorbed_goal_id != facts.goal_id": "承接 goal 与条目绑定 goal 不一致：请核对后填写正确的 goal ID",
+        }
         return UTF8JSONResponse(
             status_code=status_code,
             content={
@@ -2739,7 +2762,10 @@ def continuation_settle(payload: ContinuationSettleRequest, request: Request) ->
                 "reason_code": reason,
                 "queue_id": payload.queue_id,
                 "state": str(receipt.get("status") or target.get("status") or ""),
-                "detail": str(receipt.get("detail") or "")[:300],
+                "detail": _settle_hints.get(
+                    _settle_raw,
+                    "机械前置不满足（终态 HOLD/handoff 标识/无未结算面/承接代次≠原代次/goal 绑定任一不符），零写入；请刷新列表核对后重试",
+                )[:300],
             },
         )
     item = receipt.get("item") or {}
