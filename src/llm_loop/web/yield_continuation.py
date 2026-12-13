@@ -1262,8 +1262,13 @@ def _continuation_view_fingerprint(
         last_mtime_ns = 0
         count = 0
         if session_id:
-            # 会话级：段目录形态优先（EventLogStore._is_multi_segment 以目录存在为准，
-            # 目录存在时单文件被忽略——指纹与 store 读取语义必须同构，否则漏感知追加）。
+            # 会话级：段目录形态优先。store 语义可核实引用（src/llm_loop/event_log/
+            # store.py）：_is_multi_segment 定义于 :162（目录存在即多段，此时单文件
+            # {sid}.jsonl 被忽略）；_all_segment_paths 定义于 :187；read_matching
+            # （:1065）经 _read_matching 按 _is_multi_segment 选路径——指纹与该读取
+            # 面同构（否则漏感知追加）。集成证据见
+            # tests/unit/test_continuation_view_fingerprint_store.py（真实
+            # EventStore 逐形态验证：单文件/段目录/迁移/并存）。
             seg_dir = os.path.join(str(directory), session_id)
             try:
                 with os.scandir(seg_dir) as entries:
