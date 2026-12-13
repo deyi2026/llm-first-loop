@@ -61,7 +61,12 @@ from llm_loop.core.loop.engine_services.overload_exhausted_fact import (
     record_overload_exhausted_fact,
 )
 from llm_loop.core.loop.engine_services.recovery_controller import RecoveryController
-from llm_loop.core.loop.engine_services.round_progress_guard import observe_round_progress
+from llm_loop.core.loop.engine_services.round_progress_guard import (
+    external_wait_evidence,
+    non_preservable_inflight_job_ids,
+    observe_round_progress,
+    preserves_authorized_jobs_on_run_end,
+)
 from llm_loop.core.loop.engine_services.routing import (
     _CHARS_PER_TOKEN_EST,  # noqa: F401 — M53 拆分 re-export（原路径可导入，REQ-REF-06）
     _CONTEXT_SAFETY_MARGIN,  # noqa: F401 — M53 拆分 re-export（原路径可导入，REQ-REF-06）
@@ -1112,6 +1117,105 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
         )
         return True
 
+    def _authorized_jobs_preserved_at_run_end(
+        self, session_id: str, run_end_reason: Any
+    ) -> bool:
+        """run 末是否保留本会话已授权在飞 job（跳过 ``registry.cancel_session``）。
+
+        纯 reason 闸（``preserves_authorized_jobs_on_run_end``）之外，本处**重新核验**
+        四条安全前提；任一不可证即返回 False → 调用方照旧级联取消（fail-closed，
+        不留未授权副作用）：
+
+        1. 未结算非 job obligation 已清零（``_yh.yield_allowed``，状态必须 ``known``）；
+        2. 无取消/撤销事实（``_background_cancel_reason`` 为空）；
+        3. **本 run 本代次**确实写了 durable 让出交接事实——``origin_run_generation``
+           必须等于当前 run generation。**历史代次**的交接不得授权本 run 保留 job：
+           接续侧 ``attach_pending_yield`` 只认最近一次交接且要求新旧代次不同，本 run
+           若没有自己的权威交接，其在飞 job 会失去可对账的接续依据；
+        4. 本会话在飞 job 全部可保留——非 durable 句柄在 run 结束后无法被接续方按
+           job_id 读回既有句柄/终态；``cancel_requested``（含 durable 取消事实）为真
+           即撤销已发生，保留会让撤销失效。两者任一出现即回落级联取消。
+        """
+
+        if not preserves_authorized_jobs_on_run_end(run_end_reason):
+            return False
+        generation = str(_current_run_generation.get() or "")
+        if not generation or generation == str(getattr(_yh, "UNKNOWN", "unknown")):
+            # 本 run 代次不可读 → 无法证明"本 run 写过交接"，fail-closed。
+            return False
+        try:
+            allowed, _refuse = _yh.yield_allowed(self, session_id)
+        except Exception:  # noqa: BLE001 — 生命周期源不可读：不得留未授权副作用
+            logger.warning("run 末 obligation 复核失败（fail-closed，级联取消）", exc_info=True)
+            return False
+        if not allowed:
+            return False
+        try:
+            if str(_background_cancel_reason(self, session_id) or ""):
+                return False
+        except Exception:  # noqa: BLE001 — 取消事实不可核验
+            return False
+        try:
+            scan = _yh.scan_yield_handoffs(
+                getattr(self, "_event_store", None), str(session_id)
+            )
+        except Exception:  # noqa: BLE001 — 交接事实不可读
+            logger.warning("run 末交接事实复核失败（fail-closed，级联取消）", exc_info=True)
+            return False
+        if str(scan.get("status") or "") != "known":
+            return False
+        current_generation_handoff = False
+        for row in scan.get("handoffs") or []:
+            payload = row.get("payload") if isinstance(row, dict) else None
+            if not isinstance(payload, dict):
+                continue
+            if str(payload.get("origin_run_generation") or "") == generation:
+                current_generation_handoff = True
+                break
+        if not current_generation_handoff:
+            # 只有历史代次交接 → 本 run 无权威接续依据，级联取消。
+            return False
+        try:
+            non_preservable, source = non_preservable_inflight_job_ids(str(session_id))
+        except Exception:  # noqa: BLE001 — 注册表事实不可读
+            return False
+        return source == "job_registry" and not non_preservable
+
+    def _cancel_preserved_generation_jobs(self, session_id: str) -> None:
+        """非 completed 终态必须级联到**被让出保留的代次**（跨 Run 取消契约）。
+
+        ``registry.cancel_session`` 按 ``run_generation`` 过滤，被上一让出代次保留的
+        job 在本代次的级联取消中会被跳过——若不补这一刀，保留的 job 将无法被任何
+        后续 run（含 Owner 显式停止本 run 的非 completed 终态）收掉。此处按本会话
+        durable 交接事实里的 ``origin_run_generation`` 逐个显式补一次取消，使"下一
+        run 非 completed 必须级联"对被保留代次同样成立。读不到交接事实 → 不额外动作
+        （不伪造代次、不扩大到无代次全量取消）。
+        """
+
+        try:
+            scan = _yh.scan_yield_handoffs(
+                getattr(self, "_event_store", None), str(session_id)
+            )
+        except Exception:  # noqa: BLE001 — 交接事实不可读：不伪造代次
+            return
+        if str(scan.get("status") or "") != "known":
+            return
+        current = str(_current_run_generation.get() or "")
+        unknown = str(getattr(_yh, "UNKNOWN", "unknown"))
+        seen: set[str] = set()
+        for row in scan.get("handoffs") or []:
+            payload = row.get("payload") if isinstance(row, dict) else None
+            if not isinstance(payload, dict):
+                continue
+            preserved = str(payload.get("origin_run_generation") or "")
+            if not preserved or preserved in (unknown, current):
+                continue
+            if preserved in seen:
+                continue
+            seen.add(preserved)
+            with contextlib.suppress(Exception):
+                self.registry.cancel_session(str(session_id), run_generation=preserved)
+
     def _record_overload_yield_handoff(
         self, *, session_id: str, rounds: int, sess: Any
     ) -> bool:
@@ -1969,7 +2073,13 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
             sess,
             rounds,
             [REASON_ROUND_BUDGET_EXHAUSTED],
-            {"round": int(rounds or 0), "max_iterations": int(budget or 0)},
+            {
+                "round": int(rounds or 0),
+                "max_iterations": int(budget or 0),
+                # 轮预算边界同样是让出：交接必须携带精确在飞 job 身份，
+                # 接续方先读既有句柄/终态，不重放已结算工具。
+                "external_wait": external_wait_evidence(str(sess.session_id), self),
+            },
         )
 
     def _capture_run_end_truncation_facts(
@@ -4145,9 +4255,19 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
             run_end_reason=_run_end_reason,
         )
 
-        if _run_end_reason != "completed":
+        # 让出类终态**不得**杀掉本会话已授权的独立长任务——但**只有** ``yield_bounded_protection``
+        # 在跳过前于本处重新核验三条安全前提（未结算非 job obligation 已清零、无取消/撤销
+        # 事实、本会话 durable 交接事实确实存在），任一不可证即 fail-closed 回落级联取消，
+        # 不留未授权副作用。``max_iterations``/``cancelled``/异常终态不在保留集内，仍按既有
+        # 结构化并发规则级联取消；显式取消/授权撤销走 runner.stop →
+        # registry.cancel_session(run_generation=…)，与本分支无关。
+        if _run_end_reason != "completed" and not self._authorized_jobs_preserved_at_run_end(
+            session_id, _run_end_reason
+        ):
             with contextlib.suppress(Exception):
                 self.registry.cancel_session(session_id)
+            # 跨 Run 取消契约：被上一让出代次保留的 job 不会被本代次级联收掉，显式补一刀。
+            self._cancel_preserved_generation_jobs(session_id)
 
         _fallback_receipt = self._run_state().fallback_receipt
         _runtime_receipt = {
