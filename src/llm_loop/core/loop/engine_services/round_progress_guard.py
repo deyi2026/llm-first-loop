@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -36,6 +37,36 @@ SUSTAINED_PRESSURE_ROUNDS = 3
 REASON_REPEATED_FAILURE = "repeated_failure"
 REASON_NO_NEW_EVIDENCE = "no_new_evidence"
 REASON_RESOURCE_PRESSURE = "resource_pressure"
+# 未知/过期句柄：既不是可信等待（不得继续无限轮询），也不是"重复失败"（不得误归因）。
+REASON_AWAITING_UNVERIFIED = "awaiting_unverified_handle"
+
+# JobRegistry 终态；其余非终态（running / orphaned / 任何未知值）一律需逐条判定。
+_TERMINAL_JOB_STATES = frozenset({"completed", "failed", "killed"})
+
+# 让出类 run 终态：run 在**安全轮边界**主动结束并写 durable 交接事实，
+# 本会话已授权的独立长任务必须存活到接续方读取既有句柄/终态（不重放、不接管）。
+# 显式取消 / 授权撤销 / 异常终态不在此集合内，仍按既有结构化并发规则级联取消。
+#
+# 只含 ``yield_bounded_protection``：该终态由 ``_yield_at_round_boundary_if_tripped``
+# 在 ``yield_allowed`` 子任务闸通过后才产生，即**未结算 subagent obligation 已为零**，
+# 因此跳过 cancel_session 不会留下"parent 非 completed 仍继续产生副作用"的 structured
+# child（``tests/unit/test_subagent_async_engine.py`` 明确守护该不变量）。
+# ``max_iterations`` **不**纳入：轮预算边界不保证 obligation 已结算，保留会破坏
+# "parent 非 completed 退出必须级联 cancel" 的既有安全契约。
+_JOB_PRESERVING_RUN_END_REASONS = frozenset({"yield_bounded_protection"})
+
+
+def preserves_authorized_jobs_on_run_end(run_end_reason: Any) -> bool:
+    """该 run 终态是否必须保留本会话已授权的在飞后台 job（不触发 cancel_session）。
+
+    只覆盖 ``yield_bounded_protection``：此时无在飞工具执行、未结算 subagent obligation
+    已为零、交接事实已落盘，接续方按 ``JobRegistry.reconcile`` 先读既有句柄/终态
+    （``may_replay`` 恒 False）。显式取消走 ``runner.stop`` →
+    ``registry.cancel_session(run_generation=...)``，与本谓词无关，因此**不放宽**任何
+    取消/撤销语义；``max_iterations``/``cancelled``/异常终态仍按既有规则级联取消。
+    """
+
+    return str(run_end_reason or "") in _JOB_PRESERVING_RUN_END_REASONS
 
 
 @dataclass(frozen=True)
@@ -72,6 +103,18 @@ class RoundProgressFacts:
     frontier_open: int | None = None
     obligations_outstanding: int = 0
     awaiting_external: bool = False
+    # 程序验证的外部等待（JobRegistry 本地句柄 + running + 未请求取消 + durable）。
+    # 只由 ``collect_round_facts`` 从注册表事实导出，**不采信**模型自报或工具名。
+    verified_external_waiting: int = 0
+    # 存在但无法验证为"仍在运行"的句柄（orphaned / 已请求取消 / 非 durable / 未知非终态）。
+    unverified_external_handles: int = 0
+    # 本轮被派发调用的精确指纹所引用的 job_id（"当前等待对象"，程序事实）。
+    current_call_job_refs: tuple[str, ...] = ()
+    # 当前等待对象与已验证/未验证句柄的交集：只有它能抑制对应判据。
+    matched_verified_external_waiting: int = 0
+    matched_unverified_external_handles: int = 0
+    external_wait_source: str = "none"
+    external_job_refs: tuple[str, ...] = ()
     repeated_exact_call_count: int = 0
     consecutive_empty_searches: int = 0
     context_ratio: float | None = None
@@ -173,7 +216,20 @@ def advance_ledger(
     evidence_unknown = receipts_delta is None and not frontier_known
     new_evidence = bool((receipts_delta or 0) > 0 or frontier_changed)
 
-    waiting = bool(facts.obligations_outstanding > 0 or facts.awaiting_external)
+    verified_waiting = int(facts.verified_external_waiting or 0)
+    unverified_handles = int(facts.unverified_external_handles or 0)
+    matched_verified = int(facts.matched_verified_external_waiting or 0)
+    matched_unverified = int(facts.matched_unverified_external_handles or 0)
+    # 只有"本轮被派发调用确实在等一个已验证 durable 运行中 job"才解释本轮无进展。
+    # 无关的在飞 job（matched_verified == 0）**不得**掩盖真实重复失败。
+    waiting = bool(
+        facts.obligations_outstanding > 0
+        or facts.awaiting_external
+        or matched_verified > 0
+    )
+    # 本轮调用等的是无法验证的句柄：连击由过期/未知句柄解释，不得误记 repeated_failure，
+    # 但仍触发有界保护（不放宽护栏）。
+    stale_wait = matched_unverified > 0
 
     no_evidence_rounds = _int_or_none(state.get("no_evidence_rounds")) or 0
     pressure_rounds = _int_or_none(state.get("pressure_rounds")) or 0
@@ -185,21 +241,26 @@ def advance_ledger(
     )
 
     if waiting:
-        # 正常等待不是无进展：连击既不累加也不清零（保守保持），本轮绝不触发。
+        # 正常等待不是无进展：连击既不累加也不清零（保守保持）。
         pass
     else:
         if new_evidence:
             no_evidence_rounds = 0
         elif not evidence_unknown:
             no_evidence_rounds += 1
-        pressure_rounds = pressure_rounds + 1 if high_pressure else 0
+    # 资源压力是硬事实：等待解释的是"无进展"，不解释"上下文/持久化资源耗尽"。
+    # 因此压力连击**始终**累计，不被任何外部等待（含已验证匹配等待）抑制。
+    pressure_rounds = pressure_rounds + 1 if high_pressure else 0
 
     reasons: list[str] = []
-    if not waiting:
-        if facts.persistence_degraded or (
-            pressure_rounds >= thresholds.sustained_pressure_rounds and not new_evidence
-        ):
-            reasons.append(REASON_RESOURCE_PRESSURE)
+    if facts.persistence_degraded or (
+        pressure_rounds >= thresholds.sustained_pressure_rounds and not new_evidence
+    ):
+        reasons.append(REASON_RESOURCE_PRESSURE)
+    if unverified_handles > 0:
+        # 未知/过期句柄：既不得当作可信等待继续轮询，也不得被当作"没有句柄"而漏报。
+        reasons.append(REASON_AWAITING_UNVERIFIED)
+    if not waiting and not stale_wait:
         if int(facts.repeated_exact_call_count or 0) >= thresholds.repeated_call:
             reasons.append(REASON_REPEATED_FAILURE)
         if (
@@ -226,6 +287,14 @@ def advance_ledger(
         "frontier_open": frontier_open if frontier_open is not None else UNKNOWN,
         "obligations_outstanding": int(facts.obligations_outstanding or 0),
         "awaiting_external": bool(facts.awaiting_external),
+        "verified_external_waiting": verified_waiting,
+        "unverified_external_handles": unverified_handles,
+        "matched_verified_external_waiting": matched_verified,
+        "matched_unverified_external_handles": matched_unverified,
+        "current_call_job_refs": [str(ref) for ref in (facts.current_call_job_refs or ())],
+        "stale_wait": bool(stale_wait),
+        "external_wait_source": str(facts.external_wait_source or "none"),
+        "external_job_refs": [str(ref) for ref in (facts.external_job_refs or ())],
         "repeated_exact_call_count": int(facts.repeated_exact_call_count or 0),
         "consecutive_empty_searches": int(facts.consecutive_empty_searches or 0),
         "context_ratio": ratio if ratio is not None else UNKNOWN,
@@ -277,6 +346,139 @@ def _obligations(engine: Any, session_id: str) -> int | None:
         return None
 
 
+def _external_job_classification(
+    session_id: str,
+) -> tuple[frozenset[str], frozenset[str], str]:
+    """本会话后台 job 的**程序验证**等待分类（不采信模型自报、不按工具名豁免）。
+
+    返回 ``(verified_ids, unverified_ids, source)``：
+
+    - verified_ids：本进程持有句柄、``state == "running"``、未请求取消 **且**
+      ``state_durable`` 为真 → 正常等待的合法对象；
+    - unverified_ids：句柄存在但无法验证为仍在运行（``orphaned``、已请求取消、
+      **非 durable**、任何未知非终态、无精确 job_id）→ 既不是可信等待，也不得误归因
+      为重复失败；
+    - 终态（completed/failed/killed）两者都不计——已结算事实不是等待；
+    - 读不到注册表 → ``(∅, ∅, "unreadable")``：fail-closed，不得据此取消保护。
+
+    授权有效性只认注册表事实：``snapshots_for_session`` 已按 owner 作用域过滤，取消/
+    撤销由 ``cancel_requested``（含 durable 取消事实）承载；任一不满足即降级为
+    unverified。本函数**不**推断存活、不接管、不重放。
+    """
+
+    try:
+        from llm_loop.tools.builtin.job_registry import JobRegistry
+
+        snapshots = JobRegistry.instance().snapshots_for_session(session_id)
+    except Exception:  # noqa: BLE001 — 观测源不可读：不伪造、不取消保护
+        return frozenset(), frozenset(), "unreadable"
+
+    verified: set[str] = set()
+    unverified: set[str] = set()
+    for index, snap in enumerate(snapshots or ()):
+        if not isinstance(snap, dict):
+            continue
+        state = str(snap.get("state") or "")
+        if state in _TERMINAL_JOB_STATES:
+            continue
+        job_id = str(snap.get("job_id") or "")
+        if not job_id:
+            # 无精确身份 → 永远无法与任何等待对象匹配，一律按未验证处理。
+            unverified.add(f"unidentified:{index}")
+            continue
+        if (
+            state == "running"
+            and bool(snap.get("local_handle"))
+            and not bool(snap.get("cancel_requested"))
+            and bool(snap.get("state_durable"))
+        ):
+            verified.add(job_id)
+        else:
+            unverified.add(job_id)
+    return frozenset(verified), frozenset(unverified), "job_registry"
+
+
+def non_preservable_inflight_job_ids(session_id: str) -> tuple[frozenset[str], str]:
+    """本会话在飞（非终态）且**不得随让出保留**的 job 身份集合 + 事实来源。
+
+    两类在飞句柄不得保留，调用方须回落级联取消（fail-closed，不留未授权副作用）：
+
+    - ``state_durable`` 为假：run 结束后接续方无法按 ``job_id`` 读回既有句柄/终态
+      （不可对账），保留即留下无人对账的存活副作用；
+    - ``cancel_requested`` 为真（含 durable 取消事实）：撤销已发生，保留即让撤销失效
+      ——轮级分类器同样把该事实降级为 unverified（见 ``_external_job_classification``）。
+
+    读不到注册表 → ``(∅, "unreadable")``，调用方同样 fail-closed。本函数只读注册表
+    事实，不推断存活、不接管、不重放。
+    """
+
+    try:
+        from llm_loop.tools.builtin.job_registry import JobRegistry
+
+        snapshots = JobRegistry.instance().snapshots_for_session(session_id)
+    except Exception:  # noqa: BLE001 — 观测源不可读：不伪造
+        return frozenset(), "unreadable"
+    out: set[str] = set()
+    for index, snap in enumerate(snapshots or ()):
+        if not isinstance(snap, dict):
+            continue
+        if str(snap.get("state") or "") in _TERMINAL_JOB_STATES:
+            continue
+        if bool(snap.get("cancel_requested")) or not bool(snap.get("state_durable")):
+            job_id = str(snap.get("job_id") or "")
+            out.add(job_id or f"unidentified:{index}")
+    return frozenset(out), "job_registry"
+
+
+def _current_call_job_refs(engine: Any) -> frozenset[str]:
+    """当前被派发工具调用的精确指纹所引用的 job_id（程序事实，非模型自报）。
+
+    指纹由 ``tool_cycle._stagnation_fingerprint`` 以 ``tool|canonical_json(args)`` 记录
+    （``sort_keys=True`` 的规范 JSON），因此可机械还原"本轮到底在等哪个 job"——这正是
+    "当前等待对象"。解析失败/无活跃桶一律返回空集：无法证明匹配即**不**抑制任何判据。
+    """
+
+    try:
+        bucket = engine._run_state()
+    except Exception:  # noqa: BLE001 — 无活跃 run 桶
+        return frozenset()
+    state = getattr(bucket, "stagnation_state", None)
+    if not isinstance(state, dict):
+        return frozenset()
+    fp = state.get("fp")
+    if not isinstance(fp, str) or "|" not in fp:
+        return frozenset()
+    _, _, raw_args = fp.partition("|")
+    try:
+        args = json.loads(raw_args)
+    except (TypeError, ValueError):
+        return frozenset()
+    if not isinstance(args, dict):
+        return frozenset()
+    value = args.get("job_id")
+    if isinstance(value, str) and value.strip():
+        return frozenset({value.strip()})
+    return frozenset()
+
+
+def external_wait_evidence(session_id: str, engine: Any = None) -> dict[str, Any]:
+    """供交接事实使用的外部等待快照（精确 job 身份；接续方先读既有句柄/终态）。"""
+
+    verified_ids, unverified_ids, source = _external_job_classification(session_id)
+    call_refs = _current_call_job_refs(engine) if engine is not None else frozenset()
+    return {
+        "verified_external_waiting": len(verified_ids),
+        "unverified_external_handles": len(unverified_ids),
+        "external_wait_source": source,
+        "external_job_refs": sorted(verified_ids | unverified_ids),
+        "matched_verified_external_waiting": len(verified_ids & call_refs),
+        "matched_unverified_external_handles": len(unverified_ids & call_refs),
+        "current_call_job_refs": sorted(call_refs),
+        "replay_authorized": False,
+        "note": "接续方须先按 job_id 读既有句柄/终态；不重放已结算工具，killed/143 不作 PASS。",
+    }
+
+
 def collect_round_facts(
     engine: Any,
     session_id: str,
@@ -297,6 +499,8 @@ def collect_round_facts(
     ratio = breakdown.get("ratio") if isinstance(breakdown, dict) else None
     total, open_count = _frontier_counts(engine, session_id)
     obligations = _obligations(engine, session_id)
+    verified_ids, unverified_ids, wait_source = _external_job_classification(session_id)
+    call_refs = _current_call_job_refs(engine)
     return RoundProgressFacts(
         round=int(rounds or 0),
         receipts_committed_total=_journal_receipt_total(engine),
@@ -305,6 +509,13 @@ def collect_round_facts(
         # 生命周期源不可读时按"存在等待"处理（保守：不触发让出）。
         obligations_outstanding=obligations if obligations is not None else 1,
         awaiting_external=bool(awaiting_external),
+        verified_external_waiting=len(verified_ids),
+        unverified_external_handles=len(unverified_ids),
+        current_call_job_refs=tuple(sorted(call_refs)),
+        matched_verified_external_waiting=len(verified_ids & call_refs),
+        matched_unverified_external_handles=len(unverified_ids & call_refs),
+        external_wait_source=wait_source,
+        external_job_refs=tuple(sorted(verified_ids | unverified_ids)),
         repeated_exact_call_count=int(stagnation.get("count", 0) or 0),
         consecutive_empty_searches=int(stagnation.get("empty_count", 0) or 0),
         context_ratio=_float_or_none(ratio),
