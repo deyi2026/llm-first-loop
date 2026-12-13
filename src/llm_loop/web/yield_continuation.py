@@ -320,9 +320,41 @@ def _relevant(event: Any) -> bool:
     }
 
 
-def scan_yield_facts(event_store: Any, session_id: str) -> dict[str, Any]:
-    """只读扫描本会话的让出/接续/run 终态/人类输入事实；读不到即 unknown。"""
+# ── Owner 22:34 P0（Web 活跃态 CPU 治理）：增量扫描状态 ──
+# 实证：queue_recovery tick（每 3s）与 WebUI 队列轮询对活跃会话各自全量解析事件流
+# （本会话实测 39MB/53.7 万行 ≈ 2-4s Python 解析/GC/UTF8），构成 owner 采样的
+# 双并发 textiowrapper_iternext+scanner_call 线程与反复 103-111% CPU。增量路径：
+# 事实流 append-only ⇒ 段名→byte offset 记忆后只解析新行（毫秒级）；段消失/缩短/
+# 损坏/任何不确定 → 全量重建（fail-safe，正确性优先）。状态有界（LRU 64 会话）。
+_YIELD_SCAN_STATE: dict[str, dict[str, Any]] = {}
+_YIELD_SCAN_STATE_MAX_SESSIONS = 64
+_YIELD_SCAN_LOCK = threading.Lock()
 
+
+def _scan_row(event: Any) -> dict[str, Any]:
+    return {"seq": _event_seq(event), "payload": _event_payload(event)}
+
+
+def _append_scan_event(out: dict[str, Any], event: Any) -> None:
+    kind = _event_type(event)
+    if kind == YIELD_EVENT_TYPE:
+        out["handoffs"].append(_scan_row(event))
+    elif kind == YIELD_CONTINUATION_EVENT:
+        out["continuations"].append(_scan_row(event))
+    elif kind == RUN_END_EVENT:
+        out["run_ends"].append(_scan_row(event))
+    elif kind == HUMAN_INGRESS_EVENT and str(_event_payload(event).get("role") or "") == "user":
+        out["human_ingress"].append(_scan_row(event))
+
+
+def scan_yield_facts(event_store: Any, session_id: str) -> dict[str, Any]:
+    """只读扫描本会话的让出/接续/run 终态/人类输入事实；读不到即 unknown。
+
+    Owner 22:34 P0：优先增量（EventLogStore.read_after，段名→byte offset 尾读）；
+    段消失/缩短/损坏增量/任何不确定 → 全量重建（``read_matching`` 回退，fail-closed
+    语义与 skipped 判据原样保持）。状态 per（store, session）有界缓存；无状态则
+    首次经 read_after 空 offsets 一次完成全量+建 offsets（不重复解析两遍）。
+    """
     out: dict[str, Any] = {
         "status": "unknown",
         "reason": "",
@@ -338,9 +370,73 @@ def scan_yield_facts(event_store: Any, session_id: str) -> dict[str, Any]:
         if not bool(event_store.exists(session_id)):
             out["reason"] = "session_events_missing"
             return out
-        reader: Callable[[str, Callable[[Any], bool]], list[Any]] | None = getattr(
-            event_store, "read_matching", None
-        )
+    except Exception as exc:  # noqa: BLE001 — 读不到即不可判定
+        out["reason"] = f"event_read_failed:{type(exc).__name__}"
+        return out
+
+    cache_key = f"{getattr(event_store, '_dir', '') or ''}:{session_id}"
+    # 键用持久目录路径而非 id(store)：CPython id 会随对象回收复用（tmp_path 各测试
+    # 的新实例可能撞上已逐出状态的地址），目录路径才是跨实例稳定的持久身份。
+    reader: Callable[[str, Callable[[Any], bool]], list[Any]] | None = getattr(
+        event_store, "read_matching", None
+    )
+    incremental = callable(getattr(event_store, "read_after", None))
+    state: dict[str, Any] | None = None
+    if incremental:
+        with _YIELD_SCAN_LOCK:
+            state = _YIELD_SCAN_STATE.get(cache_key)
+        try:
+            result = event_store.read_after(
+                session_id, dict(state["offsets"]) if state else {}, predicate=_relevant
+            )
+        except Exception:  # noqa: BLE001 — 增量探测失败即回退全量（正确性优先）
+            result = None
+        if result is not None:
+            events, offsets, skipped_delta = result
+            if state is not None and skipped_delta == 0 and state.get("clean"):
+                # 深拷贝返回：缓存内 facts 不得被调用方 mutation 污染（同 continuation
+                # view P2-1 教训——命中引用被改脏会让同键后续命中读到错误事实）。
+                merged = copy.deepcopy(state["facts"])
+                for event in events:
+                    _append_scan_event(merged, event)
+                for key in ("handoffs", "continuations", "run_ends", "human_ingress"):
+                    merged[key].sort(key=lambda r: r["seq"])
+                merged["reason"] = ""
+                merged["status"] = "known"
+                with _YIELD_SCAN_LOCK:
+                    state["offsets"] = offsets
+                    _YIELD_SCAN_STATE[cache_key] = state
+                return merged
+            # 全量（首次/回退）：skipped 全量计数判据原样；build from scratch。
+            fresh: dict[str, Any] = {
+                "status": "known",
+                "reason": "",
+                "handoffs": [],
+                "continuations": [],
+                "run_ends": [],
+                "human_ingress": [],
+            }
+            skipped_total = skipped_delta
+            for event in events:
+                _append_scan_event(fresh, event)
+            if skipped_total > 0:
+                fresh["reason"] = "event_stream_has_skipped_lines"
+                fresh["status"] = "unknown"
+            for key in ("handoffs", "continuations", "run_ends", "human_ingress"):
+                fresh[key].sort(key=lambda r: r["seq"])
+            if skipped_total == 0 and incremental:
+                with _YIELD_SCAN_LOCK:
+                    _YIELD_SCAN_STATE[cache_key] = {
+                        "offsets": offsets,
+                        "facts": fresh,
+                        "clean": True,
+                    }
+                    while len(_YIELD_SCAN_STATE) > _YIELD_SCAN_STATE_MAX_SESSIONS:
+                        _YIELD_SCAN_STATE.pop(next(iter(_YIELD_SCAN_STATE)), None)
+            return fresh
+
+    # 回退：无增量 API 或增量不确定 → 原全量 read_matching 语义（skipped 判据原样）。
+    try:
         if callable(reader):
             events = list(reader(session_id, _relevant) or [])
         else:
@@ -352,16 +448,7 @@ def scan_yield_facts(event_store: Any, session_id: str) -> dict[str, Any]:
         out["reason"] = "event_stream_has_skipped_lines"
         return out
     for event in events:
-        row = {"seq": _event_seq(event), "payload": _event_payload(event)}
-        kind = _event_type(event)
-        if kind == YIELD_EVENT_TYPE:
-            out["handoffs"].append(row)
-        elif kind == YIELD_CONTINUATION_EVENT:
-            out["continuations"].append(row)
-        elif kind == RUN_END_EVENT:
-            out["run_ends"].append(row)
-        elif kind == HUMAN_INGRESS_EVENT and str(row["payload"].get("role") or "") == "user":
-            out["human_ingress"].append(row)
+        _append_scan_event(out, event)
     for key in ("handoffs", "continuations", "run_ends", "human_ingress"):
         out[key].sort(key=lambda r: r["seq"])
     out["status"] = "known"

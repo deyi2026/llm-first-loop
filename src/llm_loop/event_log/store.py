@@ -1129,6 +1129,72 @@ class EventStore:
         events.sort(key=lambda e: e.seq)
         return events
 
+    def read_after(
+        self,
+        session_id: str,
+        offsets: dict[str, int],
+        *,
+        predicate: Callable[[Event], bool] | None = None,
+    ) -> tuple[list[Event], dict[str, int], int] | None:
+        """增量尾读（Owner 22:34 P0：Web 活跃态 CPU 治理——seq/offset 增量索引）.
+
+        语义（append-only 事实流上的安全增量）：
+        - ``offsets`` 映射 段名→上次读到的字节偏移。已知段且当前 size ≥ offset →
+          ``seek(offset)`` 只解析增量；未知段（新段）→ 全读；已知段 size < offset
+          （轮转/截断/损坏）→ 返回 ``None``（调用方必须回退 ``read_matching`` 全量）。
+        - 返回 ``(events, new_offsets, skipped_delta)``；``events`` 已按 seq 排序且
+          仅含 ``predicate`` 命中行。``skipped_delta`` 是本次增量内的损坏行数——
+          历史行的损坏状态由上一次全量读确认（增量语义下由调用方状态维护）。
+        - 任何 OSError/不确定形态 → ``None``（fail-safe：调用方回退全量，正确性优先）。
+        - 与 ``read_matching`` 的关系：增量是性能路径，不是替代——首次/回退永远全量。
+        """
+        try:
+            session_id = _validate_session_id(session_id)
+        except ValueError:
+            return None
+        paths: list[Path]
+        if self._is_multi_segment(session_id):
+            paths = list(self._all_segment_paths(session_id))
+        else:
+            p = self._path(session_id)
+            if not os.path.exists(p):
+                # 会话文件不存在：与 read_matching 一致返回空（offsets 清空）。
+                return [], {}, 0
+            paths = [p]
+        events: list[Event] = []
+        skipped_delta = 0
+        new_offsets: dict[str, int] = {}
+        for seg_path in paths:
+            path = Path(seg_path)
+            name = path.name
+            try:
+                size = path.stat().st_size
+            except OSError:
+                return None
+            start = offsets.get(name, 0)
+            if start > size:
+                # 段缩短（轮转/截断/被外部重写）：增量不可信 → 全量回退。
+                return None
+            try:
+                with open(path, encoding="utf-8") as f:
+                    if start:
+                        f.seek(start)
+                    for raw in f:
+                        line = raw.strip()
+                        if not line:
+                            continue
+                        event = self._parse_line(line)
+                        if event is None:
+                            skipped_delta += 1
+                            continue
+                        if predicate is None or predicate(event):
+                            events.append(event)
+                    new_offsets[name] = f.tell()
+            except OSError:
+                return None
+        events.sort(key=lambda e: e.seq)
+        return events, new_offsets, skipped_delta
+
     def _write_hook_audit(self, audits: list) -> None:
         """写钩子审计到 _hook_audit.jsonl（append-only，不含原始 payload 敏感内容）."""
         if not audits:
