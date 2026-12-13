@@ -25,6 +25,20 @@ SID = "sess-yield-b6"
 NOW = time.time()
 
 
+@pytest.fixture(autouse=True)
+def _freeze_dispatch_now(monkeypatch):
+    """负载免疫（R9 实证 2026-12-13，run3/run1 两次全量 b6×11 同形态红）.
+
+    ``NOW`` 在文件 import（collection）时刻取值；xdist 大负载下 collection→执行间隔
+    可超过 ``HANDOFF_ADMISSION_TTL_S=300s``，``dispatch_claim`` 内部的真实 ``_now()``
+    会把本文件的接续项判 admission-stale 并降级回 handoff_pending——11 个 claim 用例
+    同形态全灭（串行恒绿）。本 fixture 把队列模块时间域冻结到 ``NOW``：所有断言仍为
+    相对时间语义（同 record/promote 显式传入的 now 一致），仅消除 collection-to-run
+    墙钟漂移；生产路径不受影响（dispatch_claim 生产侧用真实时钟）。
+    """
+    monkeypatch.setattr(hq_mod, "_now", lambda: NOW)
+
+
 @pytest.fixture()
 def store(tmp_path):
     return EventStore(tmp_path / "events")
