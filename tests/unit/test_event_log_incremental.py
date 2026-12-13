@@ -190,9 +190,9 @@ def test_rebuilt_segment_anchor_mismatch_falls_back(tmp_path: Path) -> None:
 
 
 def _segment_name(store: EventStore, sid: str) -> str:
-    from pathlib import Path as _P
+    import os as os_mod
 
-    return _P(store._path(sid)).name
+    return os_mod.path.basename(store._path(sid))
 
 
 def _scan_offsets(store: EventStore, sid: str) -> dict:
@@ -220,7 +220,6 @@ def test_concurrent_double_check_discards_stale_delta(tmp_path: Path, monkeypatc
         "origin_run_generation": "g2", "handoff_id": "h2", "goal_id": "G1",
         "next_at": 2.0, "model_policy": {"status": "known", "model_label": "m"},
     })
-    delta_events = store.read_matching(sid, yc._relevant)[len(s1["handoffs"]) + 1:]
     captured = {}
 
     def fake_read_after(session_id, offsets, *, predicate=None):
