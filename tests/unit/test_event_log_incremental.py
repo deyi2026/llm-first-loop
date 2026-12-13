@@ -226,13 +226,17 @@ def test_concurrent_double_check_discards_stale_delta(tmp_path: Path, monkeypatc
         captured["baseline"] = dict(offsets)
         if offsets == baseline:
             # 模拟：IO 返回了 delta，但在返回前「对方」已推进 state.offsets——
-            # 用尾读真实事实构造对方已合并形态。
-            evs, offs, sk = store.read_after(sid, offsets, predicate=yc._relevant)
+            # 对方合并形态用**真实现委托**（R9 patch 1362c219c62b P1：不得经
+            # store 实例属性调 read_after——那会解析回 fake 自身=无限递归，
+            # 被 scan 的 except 吞掉后走全量回退，被测分支从未真执行）。
+            evs, offs, sk = EventStore.read_after(
+                store, sid, offsets, predicate=yc._relevant
+            )
             for ev in evs:
                 yc._append_scan_event(state["facts"], ev)
             state["offsets"] = offs
             return evs, offs, sk
-        return store.read_after(session_id, offsets, predicate=yc._relevant)
+        return EventStore.read_after(store, sid, offsets, predicate=yc._relevant)
 
     monkeypatch.setattr(store, "read_after", fake_read_after)
     s2 = scan_yield_facts(store, sid)

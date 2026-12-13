@@ -431,8 +431,13 @@ def scan_yield_facts(event_store: Any, session_id: str) -> dict[str, Any]:
             for event in events:
                 _append_scan_event(fresh, event)
             if skipped_total > 0:
+                # R9 patch 1362c219c62b P2-3：流中出现损坏行 → unknown 已是 fail-closed；
+                # 事实列表**清空返回**（部分事实+unknown 与回退路径「读不到=空+unknown」
+                # 语义一致，不给调用方一半真相）。
                 fresh["reason"] = "event_stream_has_skipped_lines"
                 fresh["status"] = "unknown"
+                for key in ("handoffs", "continuations", "run_ends", "human_ingress"):
+                    fresh[key] = []
             for key in ("handoffs", "continuations", "run_ends", "human_ingress"):
                 fresh[key].sort(key=lambda r: r["seq"])
             if skipped_total == 0 and incremental:
@@ -449,6 +454,11 @@ def scan_yield_facts(event_store: Any, session_id: str) -> dict[str, Any]:
             return fresh
 
     # 回退：无增量 API 或增量不确定 → 原全量 read_matching 语义（skipped 判据原样）。
+    # R9 patch 1362c219c62b P2-2：回退成功后**清除**该会话增量状态——旧 offsets 保留
+    # 会让下轮增量以陈旧基线合并（基线读时段可能已被推进/改写）→ 先清空，下轮全量
+    # 重建基线后再恢复增量（正确性优先，一次全量成本可承受）。
+    with _YIELD_SCAN_LOCK:
+        _YIELD_SCAN_STATE.pop(cache_key, None)
     try:
         if callable(reader):
             events = list(reader(session_id, _relevant) or [])
