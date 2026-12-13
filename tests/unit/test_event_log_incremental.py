@@ -35,7 +35,7 @@ def test_read_after_incremental_equivalent_to_full(tmp_path: Path) -> None:
     events, offsets, skipped = store.read_after(sid, {}, predicate=None)
     assert skipped == 0
     assert [e.seq for e in events] == [e.seq for e in full]
-    assert offsets and all(v > 0 for v in offsets.values())
+    assert offsets and all(v[0] > 0 for v in offsets.values())  # [offset, head_sha]
     # 追加一条后：已知 offsets → 只解析增量（语义等价于全量）。
     store.append(sid, "run.yield_handoff", {
         "schema": "run.yield_handoff/v1", "session_id": sid,
@@ -140,3 +140,104 @@ def test_vanished_segments_with_offsets_fall_back(tmp_path: Path) -> None:
     import shutil
     shutil.rmtree(store._dir)
     assert store.read_after(sid, offsets, predicate=None) is None
+
+def test_torn_tail_line_deferred_until_complete(tmp_path: Path) -> None:
+    """R9 patch 7ea39e185f02 P2-1（撕裂行）：读与写竞态的残行不消费不推进——
+    写者补完换行后下轮重读该行（绝不永久丢失）。"""
+    sid = "s-torn"
+    store = _store(tmp_path)
+    _seed(store, sid)
+    s1 = scan_yield_facts(store, sid)
+    assert s1["status"] == "known"
+    # 追加撕裂尾行（无换行）——真实写者竞态形态：合法事件 JSON 被截断。
+    seg = store._dir / _segment_name(store, sid)
+    full_text = None
+    with open(seg, encoding="utf-8") as f:
+        for line in f:
+            if '"reason"' in line:
+                full_text = line
+    assert full_text, "seed 断言：append 的 run.end 行必须可检索"
+    torn = full_text[: max(1, len(full_text) // 2)]
+    with open(seg, "a", encoding="utf-8") as f:
+        f.write(torn)
+    s2 = scan_yield_facts(store, sid)
+    assert s2 == s1  # 残行不解析、事实不变化
+    assert all(
+        v[0] < (store._dir / k).stat().st_size for k, v in _scan_offsets(store, sid).items()
+    )  # offset 未越过撕裂残行
+    # 写者补完（写出剩余半行）→ 下轮重读该完整合法行（offset 推进越过撕裂点）。
+    with open(seg, "a", encoding="utf-8") as f:
+        f.write(full_text[len(torn):])
+    s3 = scan_yield_facts(store, sid)
+    assert s3["status"] == "known"  # 补完行合法 → 不回退 unknown
+    assert all(
+        v[0] >= (store._dir / k).stat().st_size for k, v in _scan_offsets(store, sid).items()
+    )  # 补完后 offset 覆盖至行尾（撕裂行被重读，绝不永久丢失）
+
+
+def test_rebuilt_segment_anchor_mismatch_falls_back(tmp_path: Path) -> None:
+    """R9 patch 7ea39e185f02 P2-2（同名段重建锚）：段删后同名重建但内容身份不同
+    → 锚不匹配 → None 全量回退（绝不把重建字节区间冒充旧事实增量）。"""
+    sid = "s-anchor"
+    store = _store(tmp_path)
+    _seed(store, sid)
+    scan_yield_facts(store, sid)  # 建基线（offsets+段头锚）
+    # 同名段删除重建为不同内容（size 恰好 ≥ 原 offset）。
+    seg = store._dir / _segment_name(store, sid)
+    old_size = seg.stat().st_size
+    seg.write_text("x" * (old_size + 50), encoding="utf-8")
+    assert store.read_after(sid, _last_offsets := _scan_offsets(store, sid), predicate=None) is None
+
+
+def _segment_name(store: EventStore, sid: str) -> str:
+    from pathlib import Path as _P
+
+    return _P(store._path(sid)).name
+
+
+def _scan_offsets(store: EventStore, sid: str) -> dict:
+    import llm_loop.web.yield_continuation as yc
+
+    key = f"{getattr(store, '_dir', '')}:{sid}"
+    return dict(yc._YIELD_SCAN_STATE.get(key, {}).get("offsets", {}))
+
+
+def test_concurrent_double_check_discards_stale_delta(tmp_path: Path, monkeypatch) -> None:
+    """R9 patch 7ea39e185f02 P1（并发单飞）：IO 期间对方已推进 offsets → 本线程
+    放弃 delta 合并并返回当前缓存事实（不重复行、不并发 mutate/sort 崩溃）。"""
+    sid = "s-double-check"
+    store = _store(tmp_path)
+    _seed(store, sid)
+    s1 = scan_yield_facts(store, sid)
+    assert len(s1["handoffs"]) == 1
+    import llm_loop.web.yield_continuation as yc
+
+    key = f"{getattr(store, '_dir', '')}:{sid}"
+    state = yc._YIELD_SCAN_STATE[key]
+    baseline = dict(state["offsets"])
+    store.append(sid, "run.yield_handoff", {
+        "schema": "run.yield_handoff/v1", "session_id": sid,
+        "origin_run_generation": "g2", "handoff_id": "h2", "goal_id": "G1",
+        "next_at": 2.0, "model_policy": {"status": "known", "model_label": "m"},
+    })
+    delta_events = store.read_matching(sid, yc._relevant)[len(s1["handoffs"]) + 1:]
+    captured = {}
+
+    def fake_read_after(session_id, offsets, *, predicate=None):
+        captured["baseline"] = dict(offsets)
+        if offsets == baseline:
+            # 模拟：IO 返回了 delta，但在返回前「对方」已推进 state.offsets——
+            # 用尾读真实事实构造对方已合并形态。
+            evs, offs, sk = store.read_after(sid, offsets, predicate=yc._relevant)
+            for ev in evs:
+                yc._append_scan_event(state["facts"], ev)
+            state["offsets"] = offs
+            return evs, offs, sk
+        return store.read_after(session_id, offsets, predicate=yc._relevant)
+
+    monkeypatch.setattr(store, "read_after", fake_read_after)
+    s2 = scan_yield_facts(store, sid)
+    assert captured["baseline"] == baseline
+    assert len(s2["handoffs"]) == 2  # 事实完整（对方已合并），无重复行
+    ids = [r["payload"]["handoff_id"] for r in s2["handoffs"]]
+    assert ids == ["h1", "h2"]

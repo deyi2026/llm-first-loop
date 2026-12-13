@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import logging
 import os
 import re
@@ -1170,7 +1171,7 @@ class EventStore:
             paths = [p]
         events: list[Event] = []
         skipped_delta = 0
-        new_offsets: dict[str, int] = {}
+        new_offsets: dict[str, list] = {}
         for seg_path in paths:
             path = Path(seg_path)
             name = path.name
@@ -1178,25 +1179,54 @@ class EventStore:
                 size = path.stat().st_size
             except OSError:
                 return None
-            start = offsets.get(name, 0)
-            if start > size:
-                # 段缩短（轮转/截断/被外部重写）：增量不可信 → 全量回退。
-                return None
+            # 段身份锚：段起始 64 字节的 sha256 前 16 hex——同名段被删除重建时
+            # （R9 patch 7ea39e185f02 P2-2）内容身份不符 → None 全量回退。
             try:
-                with open(path, encoding="utf-8") as f:
+                with open(path, "rb") as head_f:
+                    head_sha = hashlib.sha256(head_f.read(64)).hexdigest()[:16]
+            except OSError:
+                return None
+            rec = offsets.get(name)
+            if rec is not None:
+                start, anchor = (rec[0], rec[1]) if isinstance(rec, (list, tuple)) else (rec, None)
+                if anchor is not None and anchor != head_sha:
+                    # 同名段内容身份不符（重建/外部重写）：增量不可信 → 全量回退。
+                    return None
+                if start > size:
+                    # 段缩短（轮转/截断/被外部重写）：增量不可信 → 全量回退。
+                    return None
+            else:
+                start = 0
+            try:
+                # 二进制读：readline+tell 为精确字节偏移（行迭代器缓冲 tell 会超前，
+                # R9 patch 7ea39e185f02 P2-1 实证）；撕裂尾行（无 \n）不解析、offset
+                # 不越过——写者补完换行后下轮重读。解码失败按损坏行如实计数。
+                with open(path, "rb") as f:
                     if start:
                         f.seek(start)
-                    for raw in f:
+                    last_complete = start
+                    while True:
+                        raw = f.readline()
+                        if not raw:
+                            break
+                        if not raw.endswith(b"\n"):
+                            break  # 撕裂尾行：不消费、不推进
+                        last_complete = f.tell()
                         line = raw.strip()
                         if not line:
                             continue
-                        event = self._parse_line(line)
+                        try:
+                            line_text = raw.decode("utf-8")
+                        except UnicodeDecodeError:
+                            skipped_delta += 1
+                            continue
+                        event = self._parse_line(line_text)
                         if event is None:
                             skipped_delta += 1
                             continue
                         if predicate is None or predicate(event):
                             events.append(event)
-                    new_offsets[name] = f.tell()
+                    new_offsets[name] = [last_complete, head_sha]
             except OSError:
                 return None
         events.sort(key=lambda e: e.seq)

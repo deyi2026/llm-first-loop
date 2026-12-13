@@ -385,25 +385,36 @@ def scan_yield_facts(event_store: Any, session_id: str) -> dict[str, Any]:
     if incremental:
         with _YIELD_SCAN_LOCK:
             state = _YIELD_SCAN_STATE.get(cache_key)
+            # R9 patch 7ea39e185f02 P1（并发单飞 double-check 基线）：读取基线快照。
+            baseline = dict(state["offsets"]) if state else {}
         try:
-            result = event_store.read_after(
-                session_id, dict(state["offsets"]) if state else {}, predicate=_relevant
-            )
+            # IO 在锁外：全量/增量解析 2-4s 不得阻塞并发 scanner。
+            result = event_store.read_after(session_id, baseline, predicate=_relevant)
         except Exception:  # noqa: BLE001 — 增量探测失败即回退全量（正确性优先）
+            result = None
+        if result is not None and result[2] > 0 and state is not None:
+            # R9 patch 7ea39e185f02 P2-3：delta 内现损坏行——"fresh"只会是 delta-only
+            # 陷阱（缺累积事实）。丢弃 delta 结果，走下方 read_matching 全量回退
+            #（其 skipped 判据覆盖全流，语义原样）。
             result = None
         if result is not None:
             events, offsets, skipped_delta = result
             if state is not None and skipped_delta == 0 and state.get("clean"):
-                # R9 patch 10b076e81ee8 P0 修复：delta 行必须**先写回缓存 facts**再
-                # 返回——只推进 offsets 不写回会让下次命中丢失新事件（权威事实账本
-                # 残缺=数据丢失）。深拷贝返回：缓存内结构不得被调用方 mutation 污染。
-                for event in events:
-                    _append_scan_event(state["facts"], event)
-                for key in ("handoffs", "continuations", "run_ends", "human_ingress"):
-                    state["facts"][key].sort(key=lambda r: r["seq"])
-                state["facts"]["reason"] = ""
-                state["facts"]["status"] = "known"
                 with _YIELD_SCAN_LOCK:
+                    if state.get("offsets") != baseline:
+                        # P1 double-check：等待 IO 期间对方 scanner 已吸收本基线之后的
+                        # delta——放弃本次合并（防重复行/防并发 mutate/sort 竞争），
+                        # 直接返回当前缓存事实（已含本基线之后的全部事实）。
+                        return copy.deepcopy(state["facts"])
+                    # R9 patch 10b076e81ee8 P0 修复：delta 行必须**先写回缓存 facts**再
+                    # 返回——只推进 offsets 不写回会让下次命中丢失新事件（权威事实账本
+                    # 残缺=数据丢失）。持锁内合并+深拷贝返回（缓存结构不被污染）。
+                    for event in events:
+                        _append_scan_event(state["facts"], event)
+                    for key in ("handoffs", "continuations", "run_ends", "human_ingress"):
+                        state["facts"][key].sort(key=lambda r: r["seq"])
+                    state["facts"]["reason"] = ""
+                    state["facts"]["status"] = "known"
                     state["offsets"] = offsets
                     _YIELD_SCAN_STATE[cache_key] = state
                 return copy.deepcopy(state["facts"])
