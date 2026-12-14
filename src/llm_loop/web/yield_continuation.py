@@ -320,9 +320,41 @@ def _relevant(event: Any) -> bool:
     }
 
 
-def scan_yield_facts(event_store: Any, session_id: str) -> dict[str, Any]:
-    """只读扫描本会话的让出/接续/run 终态/人类输入事实；读不到即 unknown。"""
+# ── Owner 22:34 P0（Web 活跃态 CPU 治理）：增量扫描状态 ──
+# 实证：queue_recovery tick（每 3s）与 WebUI 队列轮询对活跃会话各自全量解析事件流
+# （本会话实测 39MB/53.7 万行 ≈ 2-4s Python 解析/GC/UTF8），构成 owner 采样的
+# 双并发 textiowrapper_iternext+scanner_call 线程与反复 103-111% CPU。增量路径：
+# 事实流 append-only ⇒ 段名→byte offset 记忆后只解析新行（毫秒级）；段消失/缩短/
+# 损坏/任何不确定 → 全量重建（fail-safe，正确性优先）。状态有界（LRU 64 会话）。
+_YIELD_SCAN_STATE: dict[str, dict[str, Any]] = {}
+_YIELD_SCAN_STATE_MAX_SESSIONS = 64
+_YIELD_SCAN_LOCK = threading.Lock()
 
+
+def _scan_row(event: Any) -> dict[str, Any]:
+    return {"seq": _event_seq(event), "payload": _event_payload(event)}
+
+
+def _append_scan_event(out: dict[str, Any], event: Any) -> None:
+    kind = _event_type(event)
+    if kind == YIELD_EVENT_TYPE:
+        out["handoffs"].append(_scan_row(event))
+    elif kind == YIELD_CONTINUATION_EVENT:
+        out["continuations"].append(_scan_row(event))
+    elif kind == RUN_END_EVENT:
+        out["run_ends"].append(_scan_row(event))
+    elif kind == HUMAN_INGRESS_EVENT and str(_event_payload(event).get("role") or "") == "user":
+        out["human_ingress"].append(_scan_row(event))
+
+
+def scan_yield_facts(event_store: Any, session_id: str) -> dict[str, Any]:
+    """只读扫描本会话的让出/接续/run 终态/人类输入事实；读不到即 unknown。
+
+    Owner 22:34 P0：优先增量（EventLogStore.read_after，段名→byte offset 尾读）；
+    段消失/缩短/损坏增量/任何不确定 → 全量重建（``read_matching`` 回退，fail-closed
+    语义与 skipped 判据原样保持）。状态 per（store, session）有界缓存；无状态则
+    首次经 read_after 空 offsets 一次完成全量+建 offsets（不重复解析两遍）。
+    """
     out: dict[str, Any] = {
         "status": "unknown",
         "reason": "",
@@ -338,9 +370,96 @@ def scan_yield_facts(event_store: Any, session_id: str) -> dict[str, Any]:
         if not bool(event_store.exists(session_id)):
             out["reason"] = "session_events_missing"
             return out
-        reader: Callable[[str, Callable[[Any], bool]], list[Any]] | None = getattr(
-            event_store, "read_matching", None
-        )
+    except Exception as exc:  # noqa: BLE001 — 读不到即不可判定
+        out["reason"] = f"event_read_failed:{type(exc).__name__}"
+        return out
+
+    cache_key = f"{getattr(event_store, '_dir', '') or ''}:{session_id}"
+    # 键用持久目录路径而非 id(store)：CPython id 会随对象回收复用（tmp_path 各测试
+    # 的新实例可能撞上已逐出状态的地址），目录路径才是跨实例稳定的持久身份。
+    reader: Callable[[str, Callable[[Any], bool]], list[Any]] | None = getattr(
+        event_store, "read_matching", None
+    )
+    incremental = callable(getattr(event_store, "read_after", None))
+    state: dict[str, Any] | None = None
+    if incremental:
+        with _YIELD_SCAN_LOCK:
+            state = _YIELD_SCAN_STATE.get(cache_key)
+            # R9 patch 7ea39e185f02 P1（并发单飞 double-check 基线）：读取基线快照。
+            baseline = dict(state["offsets"]) if state else {}
+        try:
+            # IO 在锁外：全量/增量解析 2-4s 不得阻塞并发 scanner。
+            result = event_store.read_after(session_id, baseline, predicate=_relevant)
+        except Exception:  # noqa: BLE001 — 增量探测失败即回退全量（正确性优先）
+            result = None
+        if result is not None and result[2] > 0 and state is not None:
+            # R9 patch 7ea39e185f02 P2-3：delta 内现损坏行——"fresh"只会是 delta-only
+            # 陷阱（缺累积事实）。丢弃 delta 结果，走下方 read_matching 全量回退
+            #（其 skipped 判据覆盖全流，语义原样）。
+            result = None
+        if result is not None:
+            events, offsets, skipped_delta = result
+            if state is not None and skipped_delta == 0 and state.get("clean"):
+                with _YIELD_SCAN_LOCK:
+                    if state.get("offsets") != baseline:
+                        # P1 double-check：等待 IO 期间对方 scanner 已吸收本基线之后的
+                        # delta——放弃本次合并（防重复行/防并发 mutate/sort 竞争），
+                        # 直接返回当前缓存事实（已含本基线之后的全部事实）。
+                        return copy.deepcopy(state["facts"])
+                    # R9 patch 10b076e81ee8 P0 修复：delta 行必须**先写回缓存 facts**再
+                    # 返回——只推进 offsets 不写回会让下次命中丢失新事件（权威事实账本
+                    # 残缺=数据丢失）。持锁内合并+深拷贝返回（缓存结构不被污染）。
+                    for event in events:
+                        _append_scan_event(state["facts"], event)
+                    for key in ("handoffs", "continuations", "run_ends", "human_ingress"):
+                        state["facts"][key].sort(key=lambda r: r["seq"])
+                    state["facts"]["reason"] = ""
+                    state["facts"]["status"] = "known"
+                    state["offsets"] = offsets
+                    _YIELD_SCAN_STATE[cache_key] = state
+                return copy.deepcopy(state["facts"])
+            # 全量（首次/回退）：skipped 全量计数判据原样；build from scratch。
+            fresh: dict[str, Any] = {
+                "status": "known",
+                "reason": "",
+                "handoffs": [],
+                "continuations": [],
+                "run_ends": [],
+                "human_ingress": [],
+            }
+            skipped_total = skipped_delta
+            for event in events:
+                _append_scan_event(fresh, event)
+            if skipped_total > 0:
+                # R9 patch 1362c219c62b P2-3：流中出现损坏行 → unknown 已是 fail-closed；
+                # 事实列表**清空返回**（部分事实+unknown 与回退路径「读不到=空+unknown」
+                # 语义一致，不给调用方一半真相）。
+                fresh["reason"] = "event_stream_has_skipped_lines"
+                fresh["status"] = "unknown"
+                for key in ("handoffs", "continuations", "run_ends", "human_ingress"):
+                    fresh[key] = []
+            for key in ("handoffs", "continuations", "run_ends", "human_ingress"):
+                fresh[key].sort(key=lambda r: r["seq"])
+            if skipped_total == 0 and incremental:
+                # R9 patch 10b076e81ee8 P2-1 修复：缓存存副本、返回原件——防调用方
+                # mutation 污染缓存（P2-1 教训在基线分支同样适用）。
+                with _YIELD_SCAN_LOCK:
+                    _YIELD_SCAN_STATE[cache_key] = {
+                        "offsets": offsets,
+                        "facts": copy.deepcopy(fresh),
+                        "clean": True,
+                    }
+                    while len(_YIELD_SCAN_STATE) > _YIELD_SCAN_STATE_MAX_SESSIONS:
+                        _YIELD_SCAN_STATE.pop(next(iter(_YIELD_SCAN_STATE)), None)
+            return fresh
+
+    # 回退：无增量 API 或增量不确定 → 原全量 read_matching 语义（skipped 判据原样）。
+    # R9 patch 1362c219c62b P2-2：回退成功后**清除**该会话增量状态——旧 offsets 保留
+    # 会让下轮增量以陈旧基线合并（基线读时段可能已被推进/改写）→ 先清空，下轮全量
+    # 重建基线后再恢复增量（正确性优先，一次全量成本可承受）。
+    with _YIELD_SCAN_LOCK:
+        _YIELD_SCAN_STATE.pop(cache_key, None)
+    try:
         if callable(reader):
             events = list(reader(session_id, _relevant) or [])
         else:
@@ -352,16 +471,7 @@ def scan_yield_facts(event_store: Any, session_id: str) -> dict[str, Any]:
         out["reason"] = "event_stream_has_skipped_lines"
         return out
     for event in events:
-        row = {"seq": _event_seq(event), "payload": _event_payload(event)}
-        kind = _event_type(event)
-        if kind == YIELD_EVENT_TYPE:
-            out["handoffs"].append(row)
-        elif kind == YIELD_CONTINUATION_EVENT:
-            out["continuations"].append(row)
-        elif kind == RUN_END_EVENT:
-            out["run_ends"].append(row)
-        elif kind == HUMAN_INGRESS_EVENT and str(row["payload"].get("role") or "") == "user":
-            out["human_ingress"].append(row)
+        _append_scan_event(out, event)
     for key in ("handoffs", "continuations", "run_ends", "human_ingress"):
         out[key].sort(key=lambda r: r["seq"])
     out["status"] = "known"
