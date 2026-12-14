@@ -116,6 +116,13 @@ class RoundProgressFacts:
     external_wait_source: str = "none"
     external_job_refs: tuple[str, ...] = ()
     repeated_exact_call_count: int = 0
+    # 本轮被派发调用与上一次**精确相同调用**的结果指纹未变（同一调用+同指纹 =
+    # 无新信息）。由执行层结构化事实给出（ToolResult.result_fingerprint /
+    # 执行层回执指纹），不采信模型自报、不按工具名豁免。
+    duplicate_result_unchanged: bool = False
+    # 本轮被派发的重复精确调用其如实状态为失败（failure/error/timeout/blocked/
+    # unauthorized）。真实失败不得被新增失败回执抵消：失败回执不是进展证据。
+    repeated_call_result_failed: bool = False
     consecutive_empty_searches: int = 0
     context_ratio: float | None = None
     persistence_degraded: bool = False
@@ -215,6 +222,11 @@ def advance_ledger(
     # 证据可判定性：回执计数与 frontier 至少一路可读且有基线，才可判定"本轮无新证据"。
     evidence_unknown = receipts_delta is None and not frontier_known
     new_evidence = bool((receipts_delta or 0) > 0 or frontier_changed)
+    # 同一调用+同结果指纹：本轮回执是重复信息，不构成新证据。重复**成功**调用
+    # 不是失败（不得记 repeated_failure）；真实无进展由既有 no_new_evidence
+    # 有界机制承载，归因准确且不放宽任何阈值。
+    duplicate_unchanged = bool(facts.duplicate_result_unchanged)
+    effective_new_evidence = bool(new_evidence and not duplicate_unchanged)
 
     verified_waiting = int(facts.verified_external_waiting or 0)
     unverified_handles = int(facts.unverified_external_handles or 0)
@@ -244,7 +256,7 @@ def advance_ledger(
         # 正常等待不是无进展：连击既不累加也不清零（保守保持）。
         pass
     else:
-        if new_evidence:
+        if effective_new_evidence:
             no_evidence_rounds = 0
         elif not evidence_unknown:
             no_evidence_rounds += 1
@@ -254,14 +266,18 @@ def advance_ledger(
 
     reasons: list[str] = []
     if facts.persistence_degraded or (
-        pressure_rounds >= thresholds.sustained_pressure_rounds and not new_evidence
+        pressure_rounds >= thresholds.sustained_pressure_rounds
+        and not effective_new_evidence
     ):
         reasons.append(REASON_RESOURCE_PRESSURE)
     if unverified_handles > 0:
         # 未知/过期句柄：既不得当作可信等待继续轮询，也不得被当作"没有句柄"而漏报。
         reasons.append(REASON_AWAITING_UNVERIFIED)
     if not waiting and not stale_wait:
-        if int(facts.repeated_exact_call_count or 0) >= thresholds.repeated_call:
+        if int(facts.repeated_exact_call_count or 0) >= thresholds.repeated_call and (
+            # 真实失败：新增的失败回执不是进展证据，不得抵消重复失败。
+            bool(facts.repeated_call_result_failed) or not new_evidence
+        ):
             reasons.append(REASON_REPEATED_FAILURE)
         if (
             int(facts.consecutive_empty_searches or 0) >= thresholds.empty_search
@@ -296,6 +312,8 @@ def advance_ledger(
         "external_wait_source": str(facts.external_wait_source or "none"),
         "external_job_refs": [str(ref) for ref in (facts.external_job_refs or ())],
         "repeated_exact_call_count": int(facts.repeated_exact_call_count or 0),
+        "duplicate_result_unchanged": bool(duplicate_unchanged),
+        "repeated_call_result_failed": bool(facts.repeated_call_result_failed),
         "consecutive_empty_searches": int(facts.consecutive_empty_searches or 0),
         "context_ratio": ratio if ratio is not None else UNKNOWN,
         "persistence_degraded": bool(facts.persistence_degraded),
@@ -517,6 +535,8 @@ def collect_round_facts(
         external_wait_source=wait_source,
         external_job_refs=tuple(sorted(verified_ids | unverified_ids)),
         repeated_exact_call_count=int(stagnation.get("count", 0) or 0),
+        duplicate_result_unchanged=bool(stagnation.get("result_unchanged", False)),
+        repeated_call_result_failed=bool(stagnation.get("result_failed", False)),
         consecutive_empty_searches=int(stagnation.get("empty_count", 0) or 0),
         context_ratio=_float_or_none(ratio),
         persistence_degraded=bool(persistence_degraded),

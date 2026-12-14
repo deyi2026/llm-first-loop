@@ -429,3 +429,107 @@ def test_issued_fact_is_durable_and_bounded():
     assert len(issued) == 1
     assert issued[0].payload["fact_source"] == claim_mod.FACT_SOURCE
     assert issued[0].payload["schema"] == claim_mod.ISSUED_SCHEMA
+
+
+# ── 通用自动接续：接续模型解析必须与实际路由同源（ycont_d705b12437be） ────────
+#
+# 真实案例：原会话严格覆盖（session_model_override），自动派发 model=None →
+# 旧实现用 ``_default_model_label()``（装配默认）解析本 run 生效模型，与实际路由
+# （per-call override > 会话 override > 默认装配）不同源 → 误判
+# ``continuation_model_changed``，剩余轮次无法继承。
+
+
+def _strict_override_store(**over):
+    return _store_with_handoff(
+        model_policy={
+            "status": "known",
+            "model_label": "prov/strict-model",
+            "session_model_override": "prov/strict-model",
+            "override_strict": True,
+        },
+        **over,
+    )
+
+
+def _engine_with_planned(store, *, default="prov/default-model"):
+    eng = _engine(store=store)
+    _StubEngine._default_model_label = lambda self: default
+
+    def _planned(self, model, sess, *, registry_snapshot=None):
+        # 与实际路由同序：per-call override > 会话 override > 默认装配。
+        if model is not None:
+            return str(model)
+        override = getattr(sess, "model_override", None) if sess is not None else None
+        if override:
+            return str(override)
+        return default
+
+    _StubEngine._planned_model_label = _planned
+    return eng
+
+
+def test_strict_override_continuation_resolves_from_actual_route():
+    eng = _engine_with_planned(_strict_override_store())
+    claim = _issue(eng)["claim"]
+    sess = SimpleNamespace(model_override="prov/strict-model")
+    out = _attach(eng, claim, sess=sess)
+    assert out["attached"] is True, out
+    assert out["effective_round_budget"] == 500 - 120
+
+
+def test_strict_override_continuation_inherits_remaining_rounds():
+    eng = _engine_with_planned(_strict_override_store(rounds_completed=82))
+    claim = _issue(eng)["claim"]
+    sess = SimpleNamespace(model_override="prov/strict-model")
+    out = _attach(eng, claim, sess=sess)
+    assert out["attached"] is True, out
+    assert out["effective_round_budget"] == 418
+
+
+def test_strict_override_without_session_facts_defers_to_session_verification():
+    """自动派发且接续会话事实尚不可读：不得用装配默认误判换模型；
+    实际路由由 attach 之后的 ``_verify_continuation_session_model(sess)``
+    强制复核（不一致即 HOLD）。"""
+
+    eng = _engine_with_planned(_strict_override_store())
+    claim = _issue(eng)["claim"]
+    out = _attach(eng, claim)
+    assert out["attached"] is True, out
+    assert out["effective_round_budget"] == 500 - 120
+
+
+def test_default_route_change_is_still_refused_without_override():
+    """原会话无 override（走默认路由）时，装配默认变化仍必须在 attach 期拒绝."""
+
+    eng = _engine_with_planned(
+        _store_with_handoff(
+            model_policy={
+                "status": "known",
+                "model_label": "prov/origin-default",
+                "session_model_override": None,
+                "override_strict": False,
+            }
+        )
+    )
+    claim = _issue(eng)["claim"]
+    out = _attach(eng, claim)
+    assert out["attached"] is False
+    assert out["reason"] == "continuation_model_changed"
+
+
+def test_continuation_session_with_different_override_is_refused():
+    eng = _engine_with_planned(_strict_override_store())
+    claim = _issue(eng)["claim"]
+    sess = SimpleNamespace(model_override="prov/other-model")
+    out = _attach(eng, claim, sess=sess)
+    assert out["attached"] is False
+    assert out["reason"] == "continuation_model_changed"
+
+
+def test_explicit_dispatch_model_still_wins_over_session():
+    eng = _engine_with_planned(_strict_override_store())
+    claim = _issue(eng)["claim"]
+    sess = SimpleNamespace(model_override="prov/strict-model")
+    out = _attach(eng, claim, dispatch_model="prov/other-model", sess=sess)
+    assert out["attached"] is False
+    assert out["reason"] == "continuation_model_changed"

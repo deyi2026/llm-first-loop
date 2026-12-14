@@ -3407,18 +3407,75 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
                                     ttft_first_ms = (time.perf_counter() - _llm_start) * 1000.0
                                 cap.on_delta(d)
                                 if cap.fuse_tripped:
-                                    # EVO-20260915-789eb9d5：机械非收敛熔断——先落半截产物
-                                    # 与 llm.interrupted 审计，再终态终止本生成（不再 yield）。
-                                    cap.fire(sess, "nonconvergence_fuse", rounds)
-                                    close_stream = getattr(it, "close", None)
-                                    if callable(close_stream):
+                                    # 默认疑似观察（Owner 裁决 2026-12-15）：机械信号**不**
+                                    # 中断本请求。先按策略判定：疑似 → 复位守卫（本请求继续，
+                                    # 需重新攒满窗口才可再触发 = 单请求内有界恢复）；再触发 →
+                                    # 落半截产物与 llm.interrupted 审计，交外层走既有 durable
+                                    # 自动接续（不终止任务）。
+                                    from llm_loop.core.loop.engine_services.nonconvergence_policy import (
+                                        decide_nonconvergence as _decide_nc,
+                                    )
+
+                                    try:
+                                        _nc_bucket_s = self._run_state()
+                                    except Exception:  # noqa: BLE001 — 无活跃 run 桶
+                                        _nc_bucket_s = None
+                                    _nc_used_s = bool(
+                                        getattr(
+                                            _nc_bucket_s,
+                                            "nonconvergence_recovery_used",
+                                            False,
+                                        )
+                                        if _nc_bucket_s is not None
+                                        else getattr(self, "_nonconvergence_recovery_used", False)
+                                    )
+                                    _nc_decision_s = _decide_nc(recovery_used=_nc_used_s)
+                                    if _nc_decision_s.suspected:
+                                        if _nc_bucket_s is not None:
+                                            _nc_bucket_s.nonconvergence_recovery_used = True
+                                        else:
+                                            self._nonconvergence_recovery_used = True
+                                        _nc_evidence_s = dict(cap.fuse_evidence or {})
+                                        self._record_action(
+                                            "action.llm_decide",
+                                            "nonconvergence_suspected",
+                                            str(_nc_evidence_s)[:200],
+                                        )
                                         try:
-                                            close_stream()
-                                        except Exception:  # noqa: BLE001 — 熔断释放流 fail-open
-                                            logger.debug(
-                                                "LLM stream close 失败（fail-open）", exc_info=True
+                                            self._event_append(
+                                                sess.session_id,
+                                                "llm.nonconvergence_suspected",
+                                                {
+                                                    "round": int(rounds or 0),
+                                                    "interrupted_request": False,
+                                                    "terminal": False,
+                                                    "policy_reason": _nc_decision_s.reason,
+                                                    "recovery_request_budget": _nc_decision_s.recovery_requests_allowed,
+                                                    "recovery_requests_remaining": _nc_decision_s.recovery_requests_remaining,
+                                                    **_nc_evidence_s,
+                                                },
                                             )
-                                    raise NonconvergenceFuseError(cap.fuse_evidence)
+                                        except Exception:  # noqa: BLE001 — 审计事件 fail-open
+                                            logger.debug(
+                                                "llm.nonconvergence_suspected 事件写入失败（fail-open）"
+                                            )
+                                        _nc_guard_s = getattr(cap, "_nc_guard", None)
+                                        if _nc_guard_s is not None:
+                                            _nc_guard_s.rearm()
+                                        cap.fuse_tripped = False
+                                        cap.fuse_evidence = {}
+                                    else:
+                                        cap.fire(sess, "nonconvergence_fuse", rounds)
+                                        close_stream = getattr(it, "close", None)
+                                        if callable(close_stream):
+                                            try:
+                                                close_stream()
+                                            except Exception:  # noqa: BLE001 — 熔断释放流 fail-open
+                                                logger.debug(
+                                                    "LLM stream close 失败（fail-open）",
+                                                    exc_info=True,
+                                                )
+                                        raise NonconvergenceFuseError(cap.fuse_evidence)
                                 yield d
                             except StopIteration as exc:
                                 resp = exc.value
@@ -3613,8 +3670,57 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
                 # 全部真实故障路径（spec 5.1.1-6）；标记未置位时行为与现状一致。
                 _cancel_reason = _background_cancel_reason(self, session_id)
                 if isinstance(exc, NonconvergenceFuseError):
-                    # EVO-20260915-789eb9d5：机械非收敛熔断——终态化收口，短路
-                    # guard/overflow/err1210/fallback 全部重试环（绝不无限重试）。
+                    # 默认疑似观察（Owner 裁决 2026-12-15）：机械非收敛信号不再直接
+                    # 终态终止。本 run 至多一次有界恢复请求；再触发即带证据终止
+                    # （不新增机械截断、不放宽任何既有护栏）。
+                    try:
+                        _nc_bucket = self._run_state()
+                    except Exception:  # noqa: BLE001 — 无活跃 run 桶
+                        _nc_bucket = None
+                    _nc_used = bool(
+                        getattr(_nc_bucket, "nonconvergence_recovery_used", False)
+                        if _nc_bucket is not None
+                        else getattr(self, "_nonconvergence_recovery_used", False)
+                    )
+                    from llm_loop.core.loop.engine_services.nonconvergence_policy import (
+                        decide_nonconvergence,
+                    )
+
+                    _nc_decision = decide_nonconvergence(recovery_used=_nc_used)
+                    if _nc_decision.suspected:
+                        if _nc_bucket is not None:
+                            _nc_bucket.nonconvergence_recovery_used = True
+                        else:
+                            self._nonconvergence_recovery_used = True
+                        if _provider_call_coordinator is not None:
+                            _provider_call_coordinator.settle_shadow_call(
+                                _provider_call, ProviderCallOutcome.INTERRUPTED
+                            )
+                        self._record_action(
+                            "action.llm_decide", "nonconvergence_suspected", str(exc)[:200]
+                        )
+                        if self.status:
+                            self.status.record_exception("nonconvergence_suspected", exc)
+                        try:
+                            self._event_append(
+                                sess.session_id,
+                                "llm.nonconvergence_suspected",
+                                {
+                                    "round": int(rounds or 0),
+                                    "recovery_request_budget": _nc_decision.recovery_requests_allowed,
+                                    "recovery_requests_remaining": _nc_decision.recovery_requests_remaining,
+                                    "policy_reason": _nc_decision.reason,
+                                    "terminal": False,
+                                    **(getattr(exc, "evidence", None) or {}),
+                                },
+                            )
+                        except Exception:  # noqa: BLE001 — 审计事件 fail-open
+                            logger.debug(
+                                "llm.nonconvergence_suspected 事件写入失败（fail-open）"
+                            )
+                        resp = None
+                        continue
+                    # 再触发（真正循环）：走**既有** durable 自动接续，不终止任务。
                     self._tool_cycle._reachability_finalize("nonconvergence_fuse")
                     if _provider_call_coordinator is not None:
                         _provider_call_coordinator.settle_shadow_call(
@@ -3631,19 +3737,51 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
                             "llm.nonconvergence_fuse",
                             {
                                 "round": int(rounds or 0),
+                                "terminal": False,
+                                "continuation_requested": True,
                                 **(getattr(exc, "evidence", None) or {}),
                             },
                         )
                     except Exception:  # noqa: BLE001 — 审计事件 fail-open
                         logger.debug("llm.nonconvergence_fuse 事件写入失败（fail-open）")
-                    _run_end_reason = "nonconvergence_fuse"
-                    final_answer = (
-                        "[非收敛熔断 EVO-20260915-789eb9d5] 模型生成连续 "
-                        f"{int((getattr(exc, 'evidence', None) or {}).get('streak', 0) or 0)} 个"
-                        "检查点窗口无新工具草稿、无持久状态写入且推理同语义复读，"
-                        "已机械熔断终止；半截产物与窗口证据见 llm.interrupted 与 "
-                        "llm.nonconvergence_fuse 事件。请上层策略决定下一步。"
-                    )
+                    _nc_handoff_ok = False
+                    try:
+                        _nc_handoff_ok = bool(
+                            self._record_round_boundary_handoff(
+                                sess,
+                                rounds,
+                                [REASON_BOUNDED_PROTECTION],
+                                {
+                                    "round": int(rounds or 0),
+                                    "nonconvergence": dict(getattr(exc, "evidence", None) or {}),
+                                    "external_wait": external_wait_evidence(
+                                        str(sess.session_id), self
+                                    ),
+                                },
+                            )
+                        )
+                    except Exception:  # noqa: BLE001 — 交接写入异常即未持久化
+                        _nc_handoff_ok = False
+                    if _nc_handoff_ok:
+                        _run_end_reason = "yield_bounded_protection"
+                        final_answer = (
+                            "本 run 检测到模型生成持续机械非收敛（连续 "
+                            f"{int((getattr(exc, 'evidence', None) or {}).get('streak', 0) or 0)} 个"
+                            "检查点窗口无新工具草稿、无持久状态写入且推理同语义复读），"
+                            "已在安全边界让出并写入 durable 交接事实；未宣称完成、未终止任务。"
+                            "接续需新 run generation，且不重置原预算、不重放已执行工具。"
+                            "半截产物与窗口证据见 llm.interrupted 与 llm.nonconvergence_fuse 事件。"
+                        )
+                    else:
+                        # 交接事实未能可靠落盘 → 不得宣称可接续：保留既有带证据终止（不伪造）。
+                        _run_end_reason = "nonconvergence_fuse"
+                        final_answer = (
+                            "[非收敛熔断 EVO-20260915-789eb9d5] 模型生成连续 "
+                            f"{int((getattr(exc, 'evidence', None) or {}).get('streak', 0) or 0)} 个"
+                            "检查点窗口无新工具草稿、无持久状态写入且推理同语义复读，"
+                            "已机械熔断终止；半截产物与窗口证据见 llm.interrupted 与 "
+                            "llm.nonconvergence_fuse 事件。请上层策略决定下一步。"
+                        )
                     resp = None
                     break
                 self._tool_cycle._reachability_finalize(

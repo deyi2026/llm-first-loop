@@ -89,6 +89,17 @@ class NonconvergenceGuard:
     def tripped(self) -> bool:
         return self._tripped
 
+    def rearm(self) -> None:
+        """疑似观察后复位：清除熔断位与连击，**保留**窗口基线。
+
+        复位后必须重新攒满 ``windows`` 个合格窗口才可再次熔断——即"单请求内有界恢复"
+        的机械上界；不改变任何判定阈值，不放宽既有护栏。
+        """
+
+        self._tripped = False
+        self._streak = 0
+        self.evidence = {}
+
     def observe_checkpoint(
         self,
         *,

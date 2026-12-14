@@ -260,8 +260,23 @@ def revoke_continuation_claim(
     return {"revoked": True, "reason": "", "seq": int(getattr(event, "seq", 0) or 0)}
 
 
+def _origin_has_strict_override(policy: Any) -> bool:
+    """原会话是否为严格 override（实际路由由会话 override 决定）."""
+
+    if not isinstance(policy, dict):
+        return False
+    override = policy.get("session_model_override")
+    if isinstance(override, str) and override and override != UNKNOWN:
+        return True
+    return bool(policy.get("override_strict"))
+
+
 def _model_policy_problem(
-    payload: dict[str, Any], dispatch_model: Any, *, engine: Any = None
+    payload: dict[str, Any],
+    dispatch_model: Any,
+    *,
+    engine: Any = None,
+    sess: Any = None,
 ) -> str:
     """接续不得静默换模型：原模型策略未知或本 run 派发模型不在原允许集内即拒.
 
@@ -281,17 +296,39 @@ def _model_policy_problem(
             allowed.add(value)
     effective = str(dispatch_model or "")
     if not effective and engine is not None:
-        for getter in ("_default_model_label", "_planned_model_label"):
-            fn = getattr(engine, getter, None)
-            if not callable(fn):
-                continue
-            try:
-                candidate = fn() if getter == "_default_model_label" else fn(None, None)
-            except Exception:  # noqa: BLE001 — 标签不可读即未知（不伪造）
-                continue
-            if isinstance(candidate, str) and candidate:
-                effective = candidate
-                break
+        # 自动派发（model=None）：本 run 实际路由 = per-call override(无) >
+        # 会话 override > 默认装配，解析必须与实际路由**同源**。
+        if sess is not None:
+            # 会话事实可读：按实际路由同序解析后比较。
+            for getter, args in (
+                ("_planned_model_label", (None, sess)),
+                ("_default_model_label", ()),
+            ):
+                fn = getattr(engine, getter, None)
+                if not callable(fn):
+                    continue
+                try:
+                    candidate = fn(*args)
+                except Exception:  # noqa: BLE001 — 标签不可读即未知（不伪造）
+                    continue
+                if isinstance(candidate, str) and candidate:
+                    effective = candidate
+                    break
+        elif _origin_has_strict_override(policy):
+            # 原会话为严格 override 且接续会话事实尚不可读：实际路由由会话
+            # override 决定，由 attach 之后的 ``_verify_continuation_session_model``
+            # 强制复核（不一致即 HOLD，不静默换模型）。此处用**装配默认**比较
+            # 会把「继承同一 override」误判为 continuation_model_changed。
+            return ""
+        else:
+            fn = getattr(engine, "_default_model_label", None)
+            if callable(fn):
+                try:
+                    candidate = fn()
+                except Exception:  # noqa: BLE001 — 标签不可读即未知（不伪造）
+                    candidate = ""
+                if isinstance(candidate, str) and candidate:
+                    effective = candidate
     if not effective:
         return "continuation_model_unknown"
     if effective not in allowed:
@@ -1166,6 +1203,7 @@ def attach_pending_yield(
     current_operation_id: str = "",
     claim_source: str = UNKNOWN,
     now: float | None = None,
+    sess: Any = None,
 ) -> dict[str, Any]:
     """新 generation 幂等接续最近一次让出交接；任何不确定一律不接续（fail-closed）.
 
@@ -1242,7 +1280,9 @@ def attach_pending_yield(
         }
 
     # 模型策略：接续不得静默换模型（原策略未知即 fail-closed）。
-    policy_problem = _model_policy_problem(payload, dispatch_model, engine=engine)
+    policy_problem = _model_policy_problem(
+        payload, dispatch_model, engine=engine, sess=sess
+    )
     if policy_problem:
         return {"attached": False, "reason": policy_problem, "handoff_seq": handoff_seq}
 
