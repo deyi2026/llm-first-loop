@@ -127,7 +127,9 @@ def test_physical_restart_survives_dead_caller_stdout_pipe(tmp_path: Path) -> No
 
     final = store.read_action(action.action_id)
     assert final is not None
-    assert final.status == "failed", final.detail
+    # EVO-202614-e838325d：脚本自身 exit 3 = starting 超窗语义（进程存活、
+    # warmup+WS 未完成）——非物理失败、非管道伪影；屏障 keep、不全局回滚。
+    assert final.status == "starting", final.detail
     # The script exited 3; the recorded rc must be 3, not -13 (SIGPIPE).
     assert "rc=-13" not in final.detail, final.detail
     assert "rc=3" in final.detail, final.detail
