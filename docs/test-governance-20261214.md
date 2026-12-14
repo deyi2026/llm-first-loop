@@ -110,3 +110,12 @@ ci_gate 正常全量分支执行序（已核脚本 279-358 行；--quick 分支�
 | pyright 实测 | （后台运行中，完成后补记） | — |
 
 统计口径注记：族分组按测试名关键词聚类为初版；JUnit classname=模块路径（无 file 属性），参数化用例名与 AST 名差异产生 unmatched 243 用例（25.3s，占 2.7%，不影响族级结论）。
+
+### 8.1 B2 前置核验（fixture 独立性，只读 AST 分析）
+
+| 文件 | 行数 | 共享 fixture | session 级 | 模块级可变态 | subprocess | 拆分判定 |
+|---|---|---|---|---|---|---|
+| test_review_host_admission.py | 5583 | 无（自建隔离环境） | 无 | 无（4 处常量） | 189 处（进程级隔离模式） | **安全性高**：按族拆为多文件即可负载均衡 |
+| test_host_verify_issuer.py | 3557 | 函数级 helper（isolated_data_dir/build_test_engine/host 等 15 个） | 无 | 无（9 处常量） | 36 处 | **安全**：helper 随拆分提公共模块；env 写 4 处需逐处核 monkeypatch 是否恢复 |
+
+结论：两大文件均具备按族拆分（dist 语义友好）的隔离条件，无 session 级/进程级共享态阻断；env 直写 4 处列入 B2 拆分时的逐处核验清单。备选最小改动路径为 dist=worksteal（xdist 3.8.0 已核支持），两者在 B2 设计稿中给出对照实验后择一。
