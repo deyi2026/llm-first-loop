@@ -688,6 +688,29 @@ def test_witness_issuer_signs_short_lived_envelope_accepted_by_web_host(
     assert not (world["audit"] / "verify_receipts.jsonl").exists()  # 签发端与发起端都不产生凭证
 
 
+@pytest.mark.parametrize("umask_bits", [0o077, 0o022])
+def test_witness_envelope_final_mode_is_exact_0640_under_umask(
+    tmp_path, crypto_for_unit_tests, web_owned, umask_bits,
+):
+    """回归（lane-1615da59，gw2 三连红根因）：os.open 的 mode 受进程 umask 掩蔽，
+    xdist gw 隔离 HOME（umask 077）曾把 0o640 envelope 实际建成 0o600，serial 环境
+    （umask 022）却通过——环境敏感 flaky。签发侧必须 fchmod 固定最终权限：
+    0o077/0o022 两种 umask 下 envelope 都精确 0o640；私钥/审计 0o600 路径与 umask
+    无交集，不放宽任何私钥权限。"""
+    import os as _os
+
+    old = _os.umask(umask_bits)
+    try:
+        world = _witness_world(tmp_path)
+        result = _issue(world)
+    finally:
+        _os.umask(old)
+    assert result["decision"] == "SIGNED_VERIFY_RECEIPT_WITNESS"
+    path = Path(result["receipt_path"])
+    actual = path.stat().st_mode & 0o777
+    assert actual == 0o640, f"envelope mode drifted under umask {oct(umask_bits)}: {oct(actual)}"
+
+
 def test_witness_issuer_holds_on_every_untrusted_input(tmp_path, crypto_for_unit_tests, web_owned):
     from llm_loop.introspection.lane import LaneStore
 

@@ -7,6 +7,7 @@ import threading
 import time
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 
 import pytest
@@ -35,32 +36,42 @@ from tests.unit.test_review_host_admission import _repo
 TEST_REVIEWER_MODELS = "glm/glm-5.3,glm/glm-5.3-flashx"
 
 
+_RESOLVE_STATE = {"calls": 0}
+
+
 def _start_review(tmp_path: Path, verdict: str = "PASS"):
+    _RESOLVE_STATE["calls"] = 0
     repo = _repo(tmp_path)
     sha, _ = _source_snapshot(str(repo))
     release = threading.Event()
     events = EventStore(tmp_path / "events", enabled=True)
 
-    class GatedLLM:
-        # P1-1：provider 侧自报 model；未自报时 Host 必须 DENIED。
-        observed_model = ""
-
-        def chat(self, messages, tools, **kwargs):  # noqa: ANN001, ANN201, ARG002
-            assert release.wait(5), "test did not release reviewer"
-            if verdict == "ERROR":
-                raise RuntimeError("test reviewer failed")
-            return LLMResponse(
-                content=f"VERDICT: {verdict}\nP0=0 P1=0 P2=0\nSHA256: {sha}",
-                tool_calls=[], provider="fake", observed_model=self.observed_model,
-            )
-
-    llm = cast(LLMClient, GatedLLM())
+    def _reviewer_chat(model: str, messages, tools, **kwargs):  # noqa: ANN001, ANN202, ARG002
+        assert release.wait(5), "test did not release reviewer"
+        if verdict == "ERROR":
+            raise RuntimeError("test reviewer failed")
+        return LLMResponse(
+            content=f"VERDICT: {verdict}\nP0=0 P1=0 P2=0\nSHA256: {sha}",
+            tool_calls=[], provider="fake", observed_model=model,
+        )
 
     def _resolve(model: str):  # noqa: ANN202
-        llm.observed_model = model
-        return llm
+        # 每个 child（普通/reviewer）解析得到按 model 绑定的独立视图。旧实现把
+        # model 写进共享 llm 实例属性：普通 child 的解析发生在 reviewer chat 阻塞
+        # 期间时，reviewer 完成时读到被覆盖的身份，Host（正确地）DENIED——gw2
+        # 三连红根因。绑定语义与真实 provider 一致；Host DENIED 判据未放宽。
+        _RESOLVE_STATE["calls"] += 1
+        return cast(LLMClient, SimpleNamespace(
+            chat=lambda messages, tools, **kw: _reviewer_chat(model, messages, tools, **kw),
+            observed_model=model,
+        ))
+
     runner = SubAgentRunner(
-        llm=llm, registry=ToolRegistry(),
+        llm=cast(LLMClient, SimpleNamespace(
+            chat=lambda messages, tools, **kw: _reviewer_chat("", messages, tools, **kw),
+            observed_model="",
+        )),
+        registry=ToolRegistry(),
         session_store=SessionStore(tmp_path / "sessions", event_store=events),
         max_iterations=1, llm_resolver=_resolve,
     )
@@ -315,6 +326,43 @@ def test_mixed_normal_final_cancels_only_side_effect_child_not_host_review(tmp_p
         assert host.poll("owner", review_child)["qualification"] == "pending"
         release.set()
         assert runner._handles[review_child].done_event.wait(3)
-        assert host.poll("owner", review_child)["qualification"] == "PASS"
+        final_receipt = host.poll("owner", review_child)
+        # 失败时输出完整回执（DENIED reason/detail），杜绝再靠盲猜定位。
+        assert final_receipt["qualification"] == "PASS", final_receipt
+    finally:
+        release.set()
+
+
+def test_ordinary_child_resolve_cannot_poison_reviewer_identity(tmp_path):
+    """确定性复现 gw2 三连红竞态（lane-1615da59）：普通 child 的模型解析先于
+    reviewer 完成。旧实现把 model 写进共享 llm 实例属性——reviewer chat 从
+    release 阻塞恢复后读到被覆盖的身份，Host（正确地）DENIED，本测试在
+    gw2 上非确定红。修复后 resolver 按 child 绑定身份：同此时序下 Host PASS，
+    DENIED 判据未放宽、未 skip/xfail。"""
+    host, runner, review_child, release, _ = _start_review(tmp_path)
+    registry = ToolRegistry()
+    registry.add_async_obligation_hook(runner.pending_obligations)
+    registry.add_session_cancel_hook(runner.cancel_parent)
+    token = current_session_id.set("owner")
+    try:
+        started = runner.start("ordinary child with potential tools", depth=0, max_rounds=1)
+    finally:
+        current_session_id.reset(token)
+    assert started["accepted"], started
+    # 确定性注入：手动触发一次"普通 child 的模型解析"（与 gw2 中普通 child 先于
+    # reviewer 完成而解析的时序等价，不依赖线程调度）。旧实现该调用把共享实例的
+    # observed_model 覆盖为普通模型，reviewer 随后完成即 DENIED；修复后按 child
+    # 绑定，reviewer 自报身份不受影响。
+    assert runner._llm_resolver is not None
+    _RESOLVE_STATE["calls"] = 1  # reviewer 解析已发生（host.start 时）
+    runner._llm_resolver("ordinary-provider-model")  # 普通 child 解析（gw2 竞态等价点）
+    assert _RESOLVE_STATE["calls"] >= 2, _RESOLVE_STATE["calls"]
+    try:
+        assert registry.cancel_normal_final_obligations("owner") >= 1
+        assert host.poll("owner", review_child)["qualification"] == "pending"
+        release.set()
+        assert runner._handles[review_child].done_event.wait(3)
+        receipt = host.poll("owner", review_child)
+        assert receipt["qualification"] == "PASS", receipt
     finally:
         release.set()

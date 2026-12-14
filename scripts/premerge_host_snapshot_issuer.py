@@ -349,6 +349,7 @@ def issue(*, pr: int, run_id: int, lane_id: str, worktree: Path,
     fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
                  getattr(os, "O_NOFOLLOW", 0), 0o640)
     try:
+        os.fchmod(fd, 0o640)  # explicit final mode: survive umask (077 in ci_gate isolated HOME)
         write_all(fd, (json.dumps(envelope, ensure_ascii=False, sort_keys=True) + "\n").encode())
         os.fsync(fd)
     finally:
@@ -465,6 +466,7 @@ def issue_recovery(*, review_path: Path, r9_path: Path, private_dir: Path,
     staging = private_dir / (".recovery-pending-" + secrets.token_hex(12))
     fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o640)
     try:
+        os.fchmod(fd, 0o640)  # explicit final mode: survive umask (077 in ci_gate isolated HOME)
         write_all(fd, (json.dumps(envelope, sort_keys=True, ensure_ascii=False) + "\n").encode())
         os.fsync(fd)
     finally:
@@ -544,6 +546,7 @@ def issue_review_resume(*, review_path: Path, request_path: Path, private_dir: P
     staging = private_dir / (".resume-pending-" + secrets.token_hex(12))
     fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640)
     try:
+        os.fchmod(fd, 0o640)  # explicit final mode: survive umask (077 in ci_gate isolated HOME)
         write_all(fd, (json.dumps(envelope, sort_keys=True) + "\n").encode())
         os.fsync(fd)
     finally:
@@ -809,6 +812,7 @@ def issue_verify_receipt_resume(*, request_bytes: bytes, request_sha256: str,
     staging = private_dir / (".witness-pending-" + secrets.token_hex(12))
     fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640)
     try:
+        os.fchmod(fd, 0o640)  # explicit final mode: survive umask (077 in ci_gate isolated HOME)
         write_all(fd, (json.dumps(envelope, sort_keys=True, ensure_ascii=False) + "\n").encode())
         os.fsync(fd)
     finally:
