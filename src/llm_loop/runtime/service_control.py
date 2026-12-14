@@ -164,6 +164,9 @@ _ACTION_STATUSES = frozenset(
         # restarted=物理完成、verify_evidence_ready=证据就绪待模型裁决。
         "restarted",
         "verify_evidence_ready",
+        # EVO-202614-e838325d：starting=进程存活但 warmup+WS 未完成（rc=3 超窗）——
+        # 非终态中间态：屏障 keep、不触发回滚，由运行期对账（心跳/接管）继续观察。
+        "starting",
         "succeeded",
         "failed",
     }
@@ -5024,6 +5027,23 @@ def run_action_worker(store: ManagedServiceDeploymentStore, action_id: str) -> i
                     stderr=subprocess.STDOUT,
                 )
             rc = int(proc.returncode or 0)
+            if rc == 3:
+                # EVO-202614-e838325d（Owner 07:51 P0）：starting 超窗——进程存活、
+                # warmup+WS 未完成（实测 >90s 旧窗）。**范围记录**：action 置
+                # starting（非 failed），屏障 keep，绝不触发全局回滚/旧版重拉；
+                # 由运行期对账（心跳/接管）继续观察。旧 pid 回执不冒充新健康；
+                # 真崩溃（rc=1）或超限仍按范围恢复。
+                _mark_action(
+                    store,
+                    running,
+                    status="starting",
+                    detail=(
+                        f"restart_mirror rc=3 starting_timeout (process alive; "
+                        f"warmup+WS over window); log={restart_log}"
+                    ),
+                    release_barriers="keep",
+                )
+                return rc, desired_now, restarted_at, None
             if rc != 0:
                 # 脚本输出尾部（真因透传：脚本早崩不写回执时，stderr 尾行
                 # 是唯一线索——2026-09-24 unbound DATA_DIR 被陈旧回执掩埋实证）
@@ -5070,8 +5090,11 @@ def run_action_worker(store: ManagedServiceDeploymentStore, action_id: str) -> i
         # 当时 41 分钟人工回滚）→ 单次自动回滚到 receipt 历史最近一条 known-good
         # generation。仅尝试一次、失败不循环；无 known-good 或 CAS 冲突即放弃，
         # 维持 fail-closed keep 交操作员接管。
+        # EVO-202614-e838325d：rc==3（starting 超窗，进程存活）已在上方按范围
+        # 记录并直接返回——绝不进入全局回滚（Owner 07:51 两次假阴性回滚实证）。
         if (
-            rc != 0 and desired_now is not None and failure_released is False
+            rc != 3
+            and rc != 0 and desired_now is not None and failure_released is False
             and not action.origin.startswith("auto-rollback:")
         ):
             _recover_failed_restart(store, action, desired_now, rc)
