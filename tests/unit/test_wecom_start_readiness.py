@@ -162,6 +162,6 @@ def test_worker_rc3_excluded_from_global_rollback_anchor() -> None:
     # 顺序锚（R9 patch 8c180ba018f6 P2-2 行级形态，对行内长文本距离鲁棒）：
     # rc==3 的范围记录必须先于 _recover_failed_restart 调用点（先范围返回，不落回滚分支）。
     _lines = src.splitlines()
-    rc_line = next(i for i, l in enumerate(_lines) if "rc == 3" in l)
-    rec_line = next(i for i, l in enumerate(_lines) if "_recover_failed_restart(store" in l)
+    rc_line = next(i for i, ln in enumerate(_lines) if "rc == 3" in ln)
+    rec_line = next(i for i, ln in enumerate(_lines) if "_recover_failed_restart(store" in ln)
     assert rc_line < rec_line
