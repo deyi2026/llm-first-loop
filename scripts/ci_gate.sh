@@ -288,7 +288,7 @@ if [[ "$MODE" == "--quick" ]]; then
   exit 0
 fi
 
-echo "═══ [5/5] pytest 全量门禁（xdist loadfile 并行；提交门禁恒为全量）═══"
+echo "═══ [5/5] pytest 全量门禁（xdist worksteal 并行；提交门禁恒为全量）═══"
 # `-n auto` otherwise schedules 18 workers on this macOS host and can
 # collide with another session's full-suite run, failing before pytest can
 # even produce FAILED/ERROR node IDs. Bound concurrency; do NOT reduce
@@ -355,7 +355,7 @@ run_logged() {
   fi
   return "${statuses[0]}"
 }
-if run_logged "$GATE_OUT" "$PY" -m pytest --dist loadfile -n auto -q -m "not real_llm and not serial_signal and not serial_perf" --junitxml="$GATE_XML"; then
+if run_logged "$GATE_OUT" "$PY" -m pytest --dist worksteal -n auto -q -m "not real_llm and not serial_signal and not serial_perf" --junitxml="$GATE_XML"; then
   echo "（xdist 全量绿）"
 else
   GATE_RC=$?
@@ -393,7 +393,7 @@ else
   if run_logged "$GATE_SER" "$PY" -m pytest $fail_files -q -m "not real_llm and not serial_signal and not serial_perf" --junitxml="$GATE_SER.xml"; then  # shellcheck disable=SC2086
     echo "── serial 复核绿 → 并行同构复跑（保持原 xdist 条件；串行绿不构成放行依据）──"
     GATE_RETRY_XML="$GATE_TMP/retry.xml"; GATE_RETRY_OUT="$GATE_TMP/retry.log"
-    if run_logged "$GATE_RETRY_OUT" "$PY" -m pytest --dist loadfile -n auto -q -m "not real_llm and not serial_signal and not serial_perf" --junitxml="$GATE_RETRY_XML"; then
+    if run_logged "$GATE_RETRY_OUT" "$PY" -m pytest --dist worksteal -n auto -q -m "not real_llm and not serial_signal and not serial_perf" --junitxml="$GATE_RETRY_XML"; then
       # 2026-11-11（P1-1 暴露面收口）：放行语义不变（抖动不该退化成假红噪声），
       # 但放行必须与「零失败」在**外部输出上可区分**。此前本分支只打印一行 ⚠️ 就继续
       # 往下走，最终仍打无条件 ✅ 结论行——抖动绿与干净绿对下游不可区分，引用「CI 绿」
