@@ -319,40 +319,47 @@ class ScheduleWakeDelivery:
         if claims is None:
             # discover_for_session yields None for missing/revoked leases.
             return self._defer(entry, "v13_signature_lease_missing")
-        signed_projects = tuple(
-            resource.identity
-            for resource in claims.resources
-            if resource.kind == "project"
-        )
-        claimed = entry.wake_workdir or self.workspace_root
-        normalized_signed = {os.path.realpath(item) for item in signed_projects}
-        workspace_kind = (
-            "task_isolated"
-            if claimed and os.path.realpath(claimed) in normalized_signed
-            else "unknown"
-        )
-        entry_task_id = str(getattr(entry, "wake_task_id", "") or "")
-        verdict = _v13_wake_eligibility.evaluate_wake_eligibility(
-            _v13_wake_eligibility.WakeEligibilityRequest(
-                session_id=entry.session_id,
-                goal_id=entry.goal_id,
-                task_id=entry_task_id,
-                worktree=claimed,
-                wake_kind="standing" if standing else "task_once",
-                signed_lease_present=True,
-                signed_owner_session_id=claims.owner_session_id,
-                signed_goal_id=claims.goal_id,
-                signed_task_id=claims.task_id,
-                signed_worktrees=signed_projects,
-                lease_not_after=claims.expires_at,
-                workspace_kind=workspace_kind,
-                signed_lease_revision=int(claims.revision),
-                entry_revision=(
-                    int(getattr(entry, "wake_lease_revision", 0) or 0) or None
+        try:
+            # R9 patch c37fa5ad6489 P1-2a: everything after the resolver call
+            # (claims iteration/attribute access/int(revision)/request build) is
+            # the same untrusted contract surface — a contract-violating claims
+            # object must defer (fail-closed), not raise out of the hot path.
+            signed_projects = tuple(
+                resource.identity
+                for resource in claims.resources
+                if resource.kind == "project"
+            )
+            claimed = entry.wake_workdir or self.workspace_root
+            normalized_signed = {os.path.realpath(item) for item in signed_projects}
+            workspace_kind = (
+                "task_isolated"
+                if claimed and os.path.realpath(claimed) in normalized_signed
+                else "unknown"
+            )
+            entry_task_id = str(getattr(entry, "wake_task_id", "") or "")
+            verdict = _v13_wake_eligibility.evaluate_wake_eligibility(
+                _v13_wake_eligibility.WakeEligibilityRequest(
+                    session_id=entry.session_id,
+                    goal_id=entry.goal_id,
+                    task_id=entry_task_id,
+                    worktree=claimed,
+                    wake_kind="standing" if standing else "task_once",
+                    signed_lease_present=True,
+                    signed_owner_session_id=claims.owner_session_id,
+                    signed_goal_id=claims.goal_id,
+                    signed_task_id=claims.task_id,
+                    signed_worktrees=signed_projects,
+                    lease_not_after=claims.expires_at,
+                    workspace_kind=workspace_kind,
+                    signed_lease_revision=int(claims.revision),
+                    entry_revision=(
+                        int(getattr(entry, "wake_lease_revision", 0) or 0) or None
+                    ),
                 ),
-            ),
-            now=system_local_now(),
-        )
+                now=system_local_now(),
+            )
+        except Exception:  # noqa: BLE001 - contract violation cannot authorize a run
+            return self._defer(entry, "v13_wake_gate_contract_violation")
         if not verdict.eligible:
             return self._defer(entry, f"v13_wake_rejected:{verdict.reason_code}")
         return None

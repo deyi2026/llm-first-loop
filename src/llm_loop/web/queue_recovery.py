@@ -822,14 +822,30 @@ class QueueServerFallback:
         if str(claimed.get("origin") or "") == YIELD_CONTINUATION_ORIGIN:
             from llm_loop.web.yield_continuation import continuation_claim_for_item
 
-            issued = continuation_claim_for_item(
-                claimed,
-                engine=self._engine,
-                cancel_probe=lambda: self._continuation_cancel_reason(sid),
-                live_budget_probe=self._continuation_live_budget,
-                expected_ingress_channel="web",
-                authorization_probe=self._coordinator_authorization_active,
-            )
+            try:
+                issued = continuation_claim_for_item(
+                    claimed,
+                    engine=self._engine,
+                    cancel_probe=lambda: self._continuation_cancel_reason(sid),
+                    live_budget_probe=self._continuation_live_budget,
+                    expected_ingress_channel="web",
+                    authorization_probe=self._coordinator_authorization_active,
+                )
+            except Exception:  # noqa: BLE001 - R9 patch c37fa5ad6489 P1-2b:
+                # 契约违规的 handoff facts 在 claim 内抛异常不得把条目永久卡在
+                # claimed（reaper 只清超时 claim，刚领取的未超时）——降级
+                # fail-closed，对齐下方 refused 分支语义。
+                logger.exception("yield continuation claim contract violation: qid=%s", qid)
+                try:
+                    self._hq.demote_continuation(
+                        qid,
+                        reason_code="yield_continuation_claim_contract_violation",
+                        now=time.time(),
+                        final=False,
+                    )
+                except Exception:  # noqa: BLE001 — 降级失败只记日志
+                    logger.exception("yield continuation demote failed: qid=%s", qid)
+                return 0
             if not issued.get("ok"):
                 reason_code = str(issued.get("reason_code") or "yield_continuation_claim_invalid")
                 logger.info(

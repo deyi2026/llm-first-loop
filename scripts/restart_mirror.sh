@@ -1,4 +1,16 @@
 #!/usr/bin/env bash
+#
+# restart_mirror.sh — desired-deployment restart 执行面（Host 侧唯一权威物理执行）。
+#
+# 公共退出码契约（EVO-202614-e838325d 起，**破坏性变更**，consumer=runtime/service_control.py
+# 的 worker rc 判定与 docs 侧审计）：
+#   rc=0  成功：所有目标服务 ready（HTTP/ws 联通或 0 字节探针通过）
+#   rc=1  物理失败：目标服务进程死亡/健康探测失败（启动器自身失败亦归此类）
+#   rc=2  使用/参数错误（不产生任何物理动作）
+#   rc=3  starting：进程存活但 warmup+ws 未在 LFL_WECOM_READY_TIMEOUT_S（默认
+#         300s，可配置正整数）内完成——**非终态**：consumer 侧对应 action
+#         status="starting"（屏障 keep、不触发全局回滚），由运行期对账
+#         （心跳新鲜度/接管）继续观察。旧 rc=3=物理失败语义已废除。
 # restart_mirror.sh — 唯一工作区常驻服务重启脚本（2026-08-22 实践整理；2026-09-29 主区退役，本区即唯一区）
 #
 # 拓扑现状（2026-09-29，用户指示）: 原主区（同级 llm-first-loop 目录，:8902）已物理删除，
@@ -1088,7 +1100,14 @@ _start_wecom() {
   #   - 三态返回：0=ready；1=进程死亡（真崩溃）；3=进程存活但超窗未就绪（starting）——
   #     3 由调用点按「范围恢复」处理（仅 wecom 记 starting，不触发全局回滚）；
   #   - 心跳 pid 匹配放宽历史包袱：认证即视为活证据（state 权威）。
+  # R9 patch c37fa5ad6489 P2-4：非法/非正数配置回退默认 300s（数值契约验证）。
   local _ready_timeout_s="${LFL_WECOM_READY_TIMEOUT_S:-300}"
+  case "$_ready_timeout_s" in
+    ''|*[!0-9]*)
+      echo "[wecom] invalid LFL_WECOM_READY_TIMEOUT_S='$_ready_timeout_s' (expect positive integer); fallback to 300" >&2
+      _ready_timeout_s=300
+      ;;
+  esac
   local _dead=0
   local _deadline=$(( SECONDS + _ready_timeout_s ))
   while true; do
@@ -1355,7 +1374,16 @@ case "${1:-web}" in
              _log "wecom 停止失败，跳过启动"
            else
              export LFL_RESTART_STAGE_FACT=wecom_stopped
-             _start_wecom; _sw_rc=$?
+             # Errexit-unsafe fix (R9 patch c37fa5ad6489 P1-1): `_start_wecom;
+             # _sw_rc=$?` under set -e/-E treats a nonzero return as a failing
+             # simple command and aborts the whole script (later stages never run,
+             # worker still sees rc=3 -> "starting" silently masking an incomplete
+             # restart). if/else form is set -e safe.
+             if _start_wecom; then
+               _sw_rc=0
+             else
+               _sw_rc=$?
+             fi
              if [[ "$_sw_rc" -eq 0 ]]; then
                export LFL_RESTART_STAGE_FACT=started
              elif [[ "$_sw_rc" -eq 3 ]]; then
