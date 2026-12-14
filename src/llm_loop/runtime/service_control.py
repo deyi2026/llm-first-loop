@@ -164,6 +164,9 @@ _ACTION_STATUSES = frozenset(
         # restarted=物理完成、verify_evidence_ready=证据就绪待模型裁决。
         "restarted",
         "verify_evidence_ready",
+        # EVO-202614-e838325d：starting=进程存活但 warmup+WS 未完成（rc=3 超窗）——
+        # 非终态中间态：屏障 keep、不触发回滚，由运行期对账（心跳/接管）继续观察。
+        "starting",
         "succeeded",
         "failed",
     }
