@@ -211,6 +211,10 @@ def test_settle_rejects_non_final_hold_409_no_write(env, store):
     assert r.status_code == 409, r.text
     d = r.json()
     assert d.get("error") == "continuation_settle_conflict", d
-    assert "not_final_hold" in str(d.get("detail") or ""), d
+    # 机器契约：reason_code 是稳定枚举，精确标识「非终态 HOLD 拒绝结清」。
+    # detail 为人类可读指引（V13 阶段2 起面向人工处置面板可为中文文案），措辞
+    # 允许演进，不作字面断言——安全语义由 409 + error + 零写入本断言锁定。
+    assert d.get("reason_code") == "yield_continuation_absorb_not_eligible", d
+    assert str(d.get("detail") or "").strip(), d
     items = hq.continuation_items()
     assert items[0]["status"] == "handoff_pending"  # 零写入
