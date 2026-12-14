@@ -45,7 +45,7 @@ case "$*" in
   *"--tool pyright"*) printf '%s\\n' "$FAKE_PYRIGHT_OUTPUT"; exit 0 ;;
   *"-m pytest"*)
     case "$*" in
-      *"--dist loadfile"*)
+      *"--dist worksteal"*)
         _N=$(cat "$_STATE/parallel_calls" 2>/dev/null || echo 0)
         _N=$((_N + 1))
         echo "$_N" > "$_STATE/parallel_calls"
@@ -284,7 +284,7 @@ def test_full_does_not_repeat_quick_or_guard_report(tmp_path: Path) -> None:
     calls = [line for line in result.stdout.splitlines() if line.startswith("TEST_ARGS:")]
     assert len(calls) == 4, calls
     assert not any("tier0" in line or "-m guard_report" in line for line in calls)
-    assert any("--dist loadfile" in line for line in calls)
+    assert any("--dist worksteal" in line for line in calls)
     assert any("serial_signal" in line and "--dist" not in line for line in calls)
     assert any("serial_perf" in line and "--dist" not in line for line in calls)
 

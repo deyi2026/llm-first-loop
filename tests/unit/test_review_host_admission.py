@@ -109,6 +109,7 @@ def _repo(tmp_path: Path) -> Path:
 @pytest.mark.parametrize(("command", "expected"), [
     ("pytest -q", "full_test"),
     ("python -m pytest --dist loadfile -n auto -q", "full_test"),
+    ("python -m pytest --dist worksteal -n auto -q", "full_test"),
     ("bash scripts/ci_gate.sh", "full_test"),
     ("git push origin main", "git_push"),
     ("git -C . push --force-with-lease origin main", "git_push"),

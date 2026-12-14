@@ -119,3 +119,44 @@ ci_gate 正常全量分支执行序（已核脚本 279-358 行；--quick 分支�
 | test_host_verify_issuer.py | 3557 | 函数级 helper（isolated_data_dir/build_test_engine/host 等 15 个） | 无 | 无（9 处常量） | 36 处 | **安全**：helper 随拆分提公共模块；env 写 4 处需逐处核 monkeypatch 是否恢复 |
 
 结论：两大文件均具备按族拆分（dist 语义友好）的隔离条件，无 session 级/进程级共享态阻断；env 直写 4 处列入 B2 拆分时的逐处核验清单。备选最小改动路径为 dist=worksteal（xdist 3.8.0 已核支持），两者在 B2 设计稿中给出对照实验后择一。
+
+### 9 B2 实施记录（2026-12-14，对照实验后择定 worksteal 最小改动路径）
+
+**9.1 对照实验（lane 内定向验证，nice15 低优先级，worker=4，非正式门禁）**
+
+| 口径 | 命令 | 结果 | wallclock |
+|---|---|---|---|
+| A 现口径 | `--dist loadfile -n 4` | 594 passed | **337.38s** |
+| B 候选 | `--dist worksteal -n 4` | 594 passed | **196.29s** |
+
+子集 = 两大 Host 文件（唯一负载敏感面，JUnit 累计 926.2s）；**双口径全绿，收益 141s（-42%）**，文件内并发依赖未暴露。证据：`.cache/b2_exp_loadfile.{log,xml}` / `.cache/b2_exp_worksteal.{log,xml}`（worktree 内）。
+
+**9.2 worksteal 全量安全论证（三条）**
+
+1. 唯一负载敏感面（两大文件 594 用例）双口径实验全绿（9.1）；
+2. 全树 module 级 fixture 21 文件逐个扫描：0 处固定端口/固定路径/锁文件等独占资源模式——多 worker 重复实例化仅是成本非正确性问题；session 级 fixture（6 文件）在 xdist 下本就每 worker 一次，worksteal 无新增风险；本轮 337s→196s 实验直接覆盖该风险面对应的全部长尾；
+3. serial_signal / serial_perf / plateau 三段仍在并行集之前串行执行（时序敏感/性能阈值语义不变），worker 钳制 `PYTEST_XDIST_AUTO_NUM_WORKERS:-4` 不变。
+
+**9.3 改动清单（全部在本 lane，同候选一并交付）**
+
+| 文件 | 改动 |
+|---|---|
+| scripts/ci_gate.sh | 291 提示行 + 358 主全量命令 + 396 同构复跑命令：`--dist loadfile`→`--dist worksteal`（口径一致性：复跑与首轮同条件）；375 历史注释保留 |
+| src/llm_loop/tools/review_host_admission.py | `_OFFICIAL_R9_GATE_SHA256` e3bdbdf2…→**795e70b5…**（新脚本 SHA），注释披露变更与实验依据 |
+| tests/unit/test_ci_gate_conclusion_line.py | 48 fake-gate case 分支 + 287 断言同步 worksteal |
+| tests/unit/test_review_host_admission.py | 命令分类样本表新增 worksteal 形态行（分类器按"裸 pytest 全量"判定与 dist 值无关，样本锁定契约） |
+
+**9.4 定向验证（全绿）**
+
+- `test_ci_gate_conclusion_line.py` 19 passed（fake 门脚本 mock 识别 worksteal 命令、结论行三分语义不变）
+- `test_candidate_gate_and_probe_pins_match_source` passed（**SHA 绑定自校验：文件哈希==新常量**）
+- `test_classify_reviewer_failure_taxonomy` passed
+- `test_shell_trigger_scoping` 15 passed（含新增 worksteal 样本）
+- ruff（改动 py 文件）All checks passed
+
+**9.5 剩余义务（不可自行豁免）**
+
+1. 本候选（ci_gate.sh+SHA pin+2 测试文件）按 RULE-AI-28 高风险独立审查（门禁脚本变更本身按高风险处理）；
+2. Host 正式激活（安装新 release）后方可用新口径跑官方全量——届时以 review_admission full_test 完成一次新旧同口径全量对照（对照历史可信基线 run10=756.50s / cbd=1863.98s，不反复全量），记录 p50/长尾/覆盖差异；
+3. pyright 有界实测进行中（bench_pyright_wallclock.py，预算 2400s，进程组回收+nice15，失败/超时保留事实不标 PASS）；
+4. B3（RULE-AI-28/34/30/35 统一生效口径）与 B4（分片回执复用/Host 信任根一体化）沿既定方向另批推进，不与 B2 混批。
