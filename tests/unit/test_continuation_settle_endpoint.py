@@ -24,7 +24,10 @@ from fastapi.testclient import TestClient
 
 from llm_loop.event_log.store import EventStore
 from llm_loop.web import yield_continuation as yc
-from llm_loop.web.human_turn_queue import HumanTurnQueue
+from llm_loop.web.human_turn_queue import (
+    RC_CONTINUATION_ABSORB_NOT_ELIGIBLE,
+    HumanTurnQueue,
+)
 
 SID = "sess-yield-endpoint"
 GEN_ORIGIN = "gen-origin-ep"
@@ -211,10 +214,13 @@ def test_settle_rejects_non_final_hold_409_no_write(env, store):
     assert r.status_code == 409, r.text
     d = r.json()
     assert d.get("error") == "continuation_settle_conflict", d
-    # 机器契约：reason_code 是稳定枚举，精确标识「非终态 HOLD 拒绝结清」。
-    # detail 为人类可读指引（V13 阶段2 起面向人工处置面板可为中文文案），措辞
-    # 允许演进，不作字面断言——安全语义由 409 + error + 零写入本断言锁定。
-    assert d.get("reason_code") == "yield_continuation_absorb_not_eligible", d
+    # 机器契约：reason_code 直接引用实现侧常量（符号级绑定——实现改值即 import
+    # 期暴露，不存在测试字符串与实现漂移）；该常量定义于
+    # src/llm_loop/web/human_turn_queue.py（RC_CONTINUATION_ABSORB_NOT_ELIGIBLE），
+    # 由 settle 409 body（routes.py）原样透传。detail 为人类可读指引（V13 阶段2
+    # 起面向人工处置面板可为中文文案），措辞允许演进，不作字面断言——安全语义
+    # 由 409 + error + 零写入本断言锁定。
+    assert d.get("reason_code") == RC_CONTINUATION_ABSORB_NOT_ELIGIBLE, d
     assert str(d.get("detail") or "").strip(), d
     items = hq.continuation_items()
     assert items[0]["status"] == "handoff_pending"  # 零写入
