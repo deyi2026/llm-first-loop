@@ -3569,7 +3569,10 @@ def _full_test_target_for_command(workdir: str, command: str) -> tuple[str, str]
 # If the gate changes, the old strict admission remains until the new pin is reviewed.
 # Gen498（GOAL-20261210-e45cd68b Fix1b）：门脚本新增 test-honesty 扫描段，
 # pin 同步更新并随本 lane 一并接受独立审查（披露于提交信息）。
-_OFFICIAL_R9_GATE_SHA256 = "e3bdbdf2ccf3a973b93bcd7a6a8eb195697539af27770b56c518fd3fc7bbb198"
+# 测试治理（GOAL-20261213-602f66a6 lane-757daa96）：全量并行调度 loadfile→worksteal
+# （两大 Host 文件 594 用例对照实验 337.4s→196.3s 双口径全绿；serial_signal/perf/plateau
+# 串行段与 worker 钳制不变），pin 同步更新并随本 lane 一并接受独立高风险审查。
+_OFFICIAL_R9_GATE_SHA256 = "795e70b54d49681e34f68f3320025a880d7676f2c19175f29047ab86c3121855"
 
 
 _R9_WEBUI_PREFLIGHT_SHA256 = "1b1f0799f7737098a2498a95a298fe2e32b7d0eda98f29592903781ba3ee97d2"

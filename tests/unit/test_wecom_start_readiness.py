@@ -15,6 +15,9 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -27,6 +30,9 @@ PYEXE = sys.executable
 
 def _probe_dir(name: str) -> Path:
     d = PROBE_BASE / name
+    # 每次运行清空遗留探针目录（陈旧 bg.pid/心跳文件会破坏 pid 匹配语义且跨 run 累积）
+    if d.exists():
+        shutil.rmtree(d, ignore_errors=True)
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -92,6 +98,13 @@ exit "$rc"
         ["bash", "-c", script], capture_output=True, text=True,
         timeout=timeout_s + 90, cwd=str(probe_dir),
     )
+    # 测试卫生：stub 派生的后台 sleep 120 在 bash 退出后成为孤儿进程（存活 2 分钟）。
+    # 心跳/bg.pid 消费均发生在 _start_wecom 运行时内，此处清理不影响断言语义。
+    try:
+        bg_pid = int((probe_dir / "bg.pid").read_text().strip())
+        os.kill(bg_pid, signal.SIGTERM)
+    except (OSError, ValueError):
+        pass
     return proc.returncode, proc.stdout
 
 
