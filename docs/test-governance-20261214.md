@@ -99,3 +99,14 @@ ci_gate 正常全量分支执行序（已核脚本 279-358 行；--quick 分支�
 - **B4（分片复用资格，最高风险，沿既定规则衔接）**：复用资格与 Host 信任根一体化——候选/树/base/选测/环境/证据绑定的分片回执复用机制，按 RULE-AI-28/30/34 全流程，禁止先行放行。脚本 SHA 绑定同步纳入同一候选并核真实已部署 Host 策略，避免自信任可写脚本。
 
 目标（待验证非承诺）：开发快反馈 1-3min（tier0+定向已有此形态，补入口封装）；全量 30-50% 缩短从 B2 实测对照得出。
+
+## 8. B1 实测产出（2026-12-14，lane-757daa96）
+
+| 产出 | 路径 | 关键数字 |
+|---|---|---|
+| 逐用例 duration CSV+族分组 | .cache/b1_host_tests_duration.csv | 594 行/926.2s（与 JUnit TOP 吻合）；**push 族 389.5s/30 用例**为最大可识别族（拆分/nightly 首选素材）；other 463.1s/259 需 B2 细聚类 |
+| sleep/外部调用静态清单 | .cache/b1_sleep_external_calls.md | sleep 295 处、外部调用 908 处（tests/ 全树 AST 扫描） |
+| pyright 有界测量脚本 | scripts/bench_pyright_wallclock.py | 进程组回收+nice15+可配有界预算（默认 2400s），JSON 落盘 .cache/pyright_wallclock_measurement.json，失败/超时保留事实不重跑 |
+| pyright 实测 | （后台运行中，完成后补记） | — |
+
+统计口径注记：族分组按测试名关键词聚类为初版；JUnit classname=模块路径（无 file 属性），参数化用例名与 AST 名差异产生 unmatched 243 用例（25.3s，占 2.7%，不影响族级结论）。
