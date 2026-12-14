@@ -4307,7 +4307,7 @@ def test_push_batch_over_path_limit_is_startable(tmp_path: Path, monkeypatch) ->
     command = "git push origin main"
 
     # Gen499-F3b 后 _STREAM_REVIEW_BODY_CHARS=144K：该 wide fixture 不再自然产生
-    # >40 路径/批；monkeypatch 回 36K 保留「计划超闸受理上限仍可执行」的回归语义。
+    # >40 路径/批；monkeypatch 提至 240_000（大于真实常量）保留「计划超闸受理上限仍可执行」的回归语义。
     monkeypatch.setattr(rha, "_STREAM_REVIEW_BODY_CHARS", 240_000)
     plan = _gate_split_plan(host, repo, command)
     sizes = [len(b["paths"]) for b in plan]
