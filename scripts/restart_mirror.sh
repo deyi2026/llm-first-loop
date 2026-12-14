@@ -1103,7 +1103,7 @@ _start_wecom() {
   # R9 patch c37fa5ad6489 P2-4：非法/非正数配置回退默认 300s（数值契约验证）。
   local _ready_timeout_s="${LFL_WECOM_READY_TIMEOUT_S:-300}"
   case "$_ready_timeout_s" in
-    ''|*[!0-9]*)
+    ''|0|*[!0-9]*)
       echo "[wecom] invalid LFL_WECOM_READY_TIMEOUT_S='$_ready_timeout_s' (expect positive integer); fallback to 300" >&2
       _ready_timeout_s=300
       ;;
