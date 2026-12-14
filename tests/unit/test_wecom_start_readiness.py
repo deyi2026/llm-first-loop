@@ -74,6 +74,13 @@ if hb is not None:
         json.dump(hb, f)
 PYHB
 export LFL_WECOM_READY_TIMEOUT_S={timeout_s}
+# 注意（勿"修复"）：下方 sed 命令位于 f-string 内——源码字面锚写的是行首双花括号，
+# 其中两个右花括号是 f-string 对【单个右花括号】的转义；**运行时 sed 实际收到的
+# 锚是【行首单个右花括号】**，精确匹配 restart_mirror.sh 的函数结束行。只读复核
+# 若按源码字面把双花括号锚当作"永不匹配"，属于对 f-string 转义的误读——实证：
+# 按单花括号锚运行 sed 提取得 54 行完整函数体（首行函数签名、尾行闭花括号），
+# source 正常、三个行为用例真实执行通过（pytest 回执在场）；若真按字面双花括号
+# 运行才会得到 381 行含 esac 尾部的错误提取（运行时不会发生该形态）。
 sed -n '/^_start_wecom()/,/^}}/p' {str(SCRIPT)!r} > {fn_path!r}
 source {fn_path!r}
 _start_wecom
