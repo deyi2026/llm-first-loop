@@ -30,11 +30,11 @@
 最慢单用例 TOP：test_push_batch_mixed_plan_versions 168.4s、test_scale51_units_across_ttl_and_restart 153.6s、test_scale51_restart_redispatches 109.6s、test_push_batch_over_path_limit 60.6s、test_stream_sized_push_plan_210k 40.6s（scan/push 域真实长跑族 8+ 个 ≥14s）。
 
 ### 1.3 测试总量
-tests/ 主目录 1214 文件；ctp/tests 21 文件；webui 70 测试文件（Vitest，独立门，19.32s 非瓶颈）。
+tests/ 主目录 1214 文件；ctp/tests 21 文件；webui 测试以 Vitest 门回执为准：**90 文件/923 用例 19.32s**（此前盘点 glob 统计 70 为模式覆盖不全，非同口径，不冒充同范围）。
 
 ## 2. 现行执行架构（已核，4d45f272 树）
 
-ci_gate 五段：①Ruff ratchet（精确历史债，frozen ledger b7ed6806，analyzer 版本钉死）→②env-pin 声明门禁→③Pyright ratchet（**900s wallclock 预算，超时=UNKNOWN**，结论行二分如实、绝不标 PASS——check_static_diagnostics.py WallclockTimeout 机制，count-ratchet 沿用既有 ledger）→④WebUI Vitest（独立 npm 门）→⑤tier0 预检（-m "tier0 and not real_llm"）+ **xdist 全量（PYTEST_XDIST_AUTO_NUM_WORKERS 默认 4，显式防 -n auto 18 worker 拖垮）**→serial_signal 串行补跑（空选集即阻断，防静默丢覆盖）→serial_perf 串行性能门（阈值不降级）→plateau。
+ci_gate 正常全量分支执行序（已核脚本 279-358 行；--quick 分支止于 tier0 预检=R9-WF-01c，不构成提交门禁，正常全量不跑 tier0）：①Ruff ratchet（精确历史债，frozen ledger b7ed6806，analyzer 版本钉死）→②env-pin 声明门禁→③Pyright ratchet（**900s wallclock 预算，超时=UNKNOWN**，结论行二分如实、绝不标 PASS——check_static_diagnostics.py WallclockTimeout 机制，count-ratchet 沿用既有 ledger）→④WebUI Vitest（独立 npm 门）→⑤**串行三段先于并行**：serial_signal 串行补跑（空选集即阻断，防静默丢覆盖）→serial_perf 串行性能门（阈值不降级；--ignore plateau 文件）→plateau 内存门（**指定文件 tests/unit/test_state_lifetime_plateau.py + serial_perf marker，fresh process**——tracemalloc 进程全局，不能进长驻 xdist worker）→⑥xdist 全量并行（`--dist loadfile -n auto`；PYTEST_XDIST_AUTO_NUM_WORKERS 默认 4 显式防 -n auto 18 worker 拖垮；-m 显式排除 real_llm+serial_signal+serial_perf）。
 失败路径：首轮并行红→失败文件 serial 单点复核（D-B2-09 降级）→同构全量并行重跑对账。
 
 **Host 绑定（关键同步点）**：review_host_admission.py:3572 `_OFFICIAL_R9_GATE_SHA256="e3bdbdf2…"` + canonical 命令精确匹配（:1087-1088）。已核当前脚本 SHA256=该常量（一致）。**任何 gate 脚本修改必须同提交同步该常量，且按 RULE-AI-28 高风险审查**——否则官方 R9 并行通道全断（canonical/SHA 不匹配→回退旧准入），这是治理实施的硬约束而非障碍。
@@ -51,7 +51,7 @@ ci_gate 五段：①Ruff ratchet（精确历史债，frozen ledger b7ed6806，an
 | 批次交付纪律(28 修订) | lane+TaskStore | 开发/验证/审查/官方R9 分阶段；候选一次冻结 | 分片回执+覆盖对账 | 不以串行绿掩盖并行红 |
 
 **规则文本多时点叠加现状**：RULE-AI-28 含 2026-11-27 / 12-01 / 12-02 三层修订；RULE-AI-34 含 12-01 口径+11-06 并行纪律+11-09 机械层扩展。映射表需给出"现行生效单口径"收敛稿——属规则治理实施批次内容（高风险审查）。
-**R9-WF 命名核实**：docs/ai_rules.md 无 "R9-WF" 章节（grep 0 命中）；R9 相关承载于 RULE-AI-28 正文+docs/DESIGN-20261008-r9-static-diagnostic-ratchet.md 等。已如实记录，待 Owner 澄清所指。
+**R9-WF 命名（Owner 12:22 已澄清，纳入语义映射）**：执行层历史规则标签——scripts/ci_gate.sh:6/287 写 R9-WF-01c（tier0 仅预检、非提交门禁）；pyproject.toml:34 写 R9-WF-02（xdist loadfile 全量口径）。docs/ai_rules.md 无该字面章节不构成阻塞；B3 规则收敛时把 R9-WF-01c/02 纳入"规则→入口→义务→证据→验收"映射表统一语义，不需用户再解释。
 
 ## 4. 已识别矛盾/硬编码/绑定点（初版，持续补充）
 
@@ -92,10 +92,10 @@ ci_gate 五段：①Ruff ratchet（精确历史债，frozen ledger b7ed6806，an
 
 ## 7. 最小实施批次提案（每批独立验收，Owner 批准后才实施）
 
-- **B0（报告本体，已交付）**：本档=真实基线+映射+矛盾清单+方法论。
-- **B1（测量补全，纯只读/低风险）**：pyright 单独实测 wallclock；worker 资源采样脚本（psutil 侧车，不入门禁）；两大 Host 文件逐用例 duration CSV+族分组清单；sleep/外部调用清单。产出=数据，不改门禁。
-- **B2（无争议调度优化，须 SHA 同步+高风险独审）**：xdist --dist worktime 实验（同 4 worker，负载均衡）；两大 Host 文件按族拆分（fixture 独立性实测）；最终一次新旧同口径全量对照。
-- **B3（规则收敛+分类矩阵落地，高风险）**：RULE-AI-28/34 单口径收敛稿；退役候选逐项四要件审查；测试同步修改；Host 批准+安装激活+正反例实测（RULE-AI-35）。
-- **B4（分片复用资格，最高风险）**：候选/树/base/选测/环境/证据绑定的分片回执复用机制——按 RULE-AI-28/30/34 全流程，禁止先行放行。
+- **B0（报告本体，已交付+已纠偏）**：本档=真实基线+映射+矛盾清单+方法论。v1.1 纠偏（Owner 12:22）：执行序（tier0 仅 quick/serial 先于并行/plateau=指定文件+serial_perf marker）、WebUI 口径（90/923 为准）、R9-WF 已澄清、B2 调度选项以 xdist 3.8.0 实测为准。
+- **B1（测量补全——Owner 12:22 已批准直接实施，纯只读/低风险）**：pyright 单独一次有界实测（进程组回收+JobRegistry 防泄漏，nice 降优先级避开生产/R9 资源，有界预算不无限延长，失败保留事实不重跑 900s UNKNOWN）；两大 Host 文件逐用例 duration CSV+族分组清单（重用已有 JUnit）；sleep/外部调用静态清单（AST）。产出=数据，不改门禁。
+- **B2（无争议调度优化，须 SHA 同步+高风险独审，沿既定规则衔接）**：xdist 3.8.0 实测支持 dist=load/loadfile/loadscope/loadgroup/**worksteal**/each（源码已核，无 worktime）——优先按族拆分两大 Host 文件（fixture 独立性实测）或最小改动切 worksteal/loadgroup；两大 Host 测试不因慢退役，nightly 迁移仅在替代关键覆盖+正式新策略生效后执行；同口径对照优先历史可信基线（run10/ cbd），必要时只跑一次完整新门禁验证。
+- **B3（规则收敛+分类矩阵落地，高风险，沿既定规则衔接）**：RULE-AI-28/34/30/35 历史修订统一生效口径收敛稿；退役候选逐项四要件审查；测试同步修改；Host 批准+安装激活+正反例实测（RULE-AI-35）。
+- **B4（分片复用资格，最高风险，沿既定规则衔接）**：复用资格与 Host 信任根一体化——候选/树/base/选测/环境/证据绑定的分片回执复用机制，按 RULE-AI-28/30/34 全流程，禁止先行放行。脚本 SHA 绑定同步纳入同一候选并核真实已部署 Host 策略，避免自信任可写脚本。
 
 目标（待验证非承诺）：开发快反馈 1-3min（tier0+定向已有此形态，补入口封装）；全量 30-50% 缩短从 B2 实测对照得出。
