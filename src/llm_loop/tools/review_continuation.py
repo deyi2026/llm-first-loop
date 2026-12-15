@@ -25,20 +25,31 @@ _SHA = re.compile(r"[0-9a-f]{40}\Z")
 _DELIVERY_TOOLS = frozenset({"lane_queue_submit", "lane_queue_confirm"})
 
 
-def _observe_git(worktree: str, *args: str) -> str:
+def _run_git(worktree: str, *args: str) -> subprocess.CompletedProcess[str]:
     env = _task_git_env()
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
                GIT_NO_REPLACE_OBJECTS="1", GIT_OPTIONAL_LOCKS="0")
     try:
-        result = subprocess.run(
+        return subprocess.run(
             ["git", "-C", worktree, *args], env=env, capture_output=True,
             text=True, timeout=10, check=False,
         )
     except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
         raise TaskExecutionError("task_delivery_git_unavailable") from exc
+
+
+def _observe_git(worktree: str, *args: str) -> str:
+    result = _run_git(worktree, *args)
     if result.returncode:
         raise TaskExecutionError("task_delivery_git_unavailable")
     return result.stdout if "-z" in args else result.stdout.strip()
+
+
+def _is_ancestor(worktree: str, ancestor: str, descendant: str) -> bool:
+    """True only when Git proves ancestry; undecidable is False (fail-closed)."""
+    return _run_git(
+        worktree, "merge-base", "--is-ancestor", ancestor, descendant,
+    ).returncode == 0
 
 
 @dataclass(frozen=True)
@@ -70,13 +81,13 @@ class ReviewContinuationExecution(TrustedTaskExecution):
         ):
             raise TaskExecutionError("task_review_lease_changed")
         lane = self.lanes.get(self.lane_id)
-        if (
-            not lane or lane.get("status") not in ("verifying", "merging")
-            or lane.get("owner_session_id") != self.owner_session_id
-            or lane.get("goal_id") != self.goal_id
-            or (lane.get("version"), lane.get("head_sha")) != self.git_cas
-        ):
-            raise TaskExecutionError("task_lane_cas_conflict")
+        previous = self.git_cas
+        # A closing continuation never adopts a different candidate head: only a
+        # same-owner forward version bump on the reviewed head re-binds the cursor.
+        fenced = self._reconciled_lane_cas(
+            lane, statuses=("verifying", "merging"), allow_head_advance=False,
+        )
+        self._adopt_git_cas(previous, fenced)
         if name in _DELIVERY_TOOLS:
             if args.get("lane_id") != self.lane_id:
                 raise TaskExecutionError("task_review_only")
@@ -143,7 +154,7 @@ class ReviewContinuationExecution(TrustedTaskExecution):
                     or any(entry.get(key) != value for key, value in identity.items())
                 ):
                     raise TaskExecutionError("task_delivery_queue_cas_conflict")
-                if action == "done" and args.get("merge_commit") != head:
+                if action == "done" and not _SHA.fullmatch(str(args.get("merge_commit") or "")):
                     raise TaskExecutionError("task_delivery_merge_unverified")
                 if action == "confirm" and "merge_commit" in args:
                     raise TaskExecutionError("task_delivery_identity_invalid")
@@ -163,12 +174,29 @@ class ReviewContinuationExecution(TrustedTaskExecution):
         except (OSError, ValueError, RuntimeError) as exc:
             raise TaskExecutionError("task_delivery_store_unavailable") from exc
         if (
+            _observe_git(worktree, "status", "--porcelain")
+            or _observe_git(worktree, "merge-base", base, head) != base
+        ):
+            raise TaskExecutionError("task_delivery_git_cas_conflict")
+        if action == "done":
+            # Non-fast-forward reconciliation (Owner 2026-12-15): the merge commit
+            # need not equal the reviewed candidate. It must be a real commit that
+            # contains the candidate and already sits in main; the worktree and the
+            # lane branch must be exactly on the candidate or on that merge commit,
+            # so no unmerged extra commit can ride along.
+            merge = str(args.get("merge_commit") or "")
+            tips = {head, merge}
+            if (
+                _observe_git(worktree, "rev-parse", "--verify", "HEAD") not in tips
+                or _observe_git(worktree, "rev-parse", "--verify", f"refs/heads/{branch}") not in tips
+                or not _is_ancestor(worktree, head, merge)
+                or not _is_ancestor(worktree, merge, "refs/heads/main")
+            ):
+                raise TaskExecutionError("task_delivery_git_cas_conflict")
+        elif (
             _observe_git(worktree, "rev-parse", "--verify", "HEAD") != head
             or _observe_git(worktree, "rev-parse", "--verify", f"refs/heads/{branch}") != head
-            or _observe_git(worktree, "rev-parse", "--verify", "refs/heads/main")
-            != (head if action == "done" else base)
-            or _observe_git(worktree, "status", "--porcelain")
-            or _observe_git(worktree, "merge-base", base, head) != base
+            or _observe_git(worktree, "rev-parse", "--verify", "refs/heads/main") != base
         ):
             raise TaskExecutionError("task_delivery_git_cas_conflict")
         changed = _observe_git(worktree, "diff", "--name-only", "--no-renames", "-z", base, head)
@@ -210,13 +238,11 @@ class ReviewContinuationExecution(TrustedTaskExecution):
         ):
             raise TaskExecutionError("task_review_lease_changed")
         lane = self.lanes.get(self.lane_id)
-        if (
-            not lane or lane.get("status") not in ("verifying", "merging")
-            or lane.get("owner_session_id") != self.owner_session_id
-            or lane.get("goal_id") != self.goal_id
-            or (lane.get("version"), lane.get("head_sha")) != self.git_cas
-        ):
-            raise TaskExecutionError("task_lane_cas_conflict")
+        previous = self.git_cas
+        fenced = self._reconciled_lane_cas(
+            lane, statuses=("verifying", "merging"), allow_head_advance=False,
+        )
+        self._adopt_git_cas(previous, fenced)
         worktree = str(lane.get("worktree") or "")
         base = str(lane.get("base_main_sha") or "")
         head = str(lane.get("head_sha") or "")
