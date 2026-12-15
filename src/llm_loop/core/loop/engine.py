@@ -1770,8 +1770,8 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
 
         try:
             continuation = getattr(self._run_state(), "yield_continuation", None)
-        except Exception:  # noqa: BLE001 — 无活跃桶即非接续 run
-            return
+        except Exception:  # noqa: BLE001 — 无活跃桶：仍须按预检权威事实复核（fail-closed）
+            continuation = None
         if not isinstance(continuation, dict):
             payload = deferred.get("payload") if isinstance(deferred, dict) else None
             continuation = payload if isinstance(payload, dict) else None

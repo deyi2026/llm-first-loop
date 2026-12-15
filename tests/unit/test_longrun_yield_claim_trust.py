@@ -810,3 +810,124 @@ def test_real_engine_real_model_change_refusal_consumes_nothing_then_recovers(
     )
     assert len(_e2e_continuations(store)) == 1, "合法恢复后必须真正接续"
     assert llm.calls >= 1, "接续成功后必须真正进入 provider"
+
+
+class _NCStreamingLLM:
+    """流式 provider 替身：每 delta 产出同语义复读推理增量（无工具草稿、无持久写入）."""
+
+    def __init__(self, *, deltas: int, piece: str) -> None:
+        self.model = "fake"
+        self.timeout_s = 30.0
+        self.max_tokens = None
+        self.wire_protocol = "openai"
+        self.calls = 0
+        self.produced = 0
+        self._deltas = int(deltas)
+        self._piece = piece
+
+    def chat(self, messages: Any, tools: Any, **kwargs: Any) -> LLMResponse:
+        self.calls += 1
+        return LLMResponse(content="完成", tool_calls=[], provider="fake")
+
+    def chat_stream(self, messages: Any, tools: Any, **kwargs: Any) -> Any:
+        self.calls += 1
+
+        def _gen() -> Any:
+            for _ in range(self._deltas):
+                self.produced += 1
+                yield SimpleNamespace(text="", reasoning=self._piece)
+            return LLMResponse(content="完成", tool_calls=[], provider="fake")
+
+        return _gen()
+
+    def close(self) -> None:
+        pass
+
+
+def test_real_capture_two_windows_first_suspected_reset_retrigger_durable_handoff(
+    tmp_path: Any,
+) -> None:
+    """真实 InterruptedCapture 运行时：两次窗口 / 首次疑似 / 复位 / 再触发 → durable 交接.
+
+    钉住真实 cap 的 ``_nc_guard`` 接线：复位后必须重新攒满 windows 个合格窗口才可再次
+    熔断（cap 缺该属性时会在下一个 delta 立即再触发，消费的 delta 数会少于 7）。
+    """
+
+    store = _E2EStore()
+    llm = _NCStreamingLLM(deltas=7, piece="重复推理片段 " * 200)
+    engine = _e2e_engine(tmp_path, store, llm)
+    sid = engine.session.create()
+
+    handoff_calls: list[tuple[Any, ...]] = []
+    original_handoff = engine._record_round_boundary_handoff
+
+    def _spy(*args: Any, **kwargs: Any) -> Any:
+        handoff_calls.append(args)
+        return original_handoff(*args, **kwargs)
+
+    engine._record_round_boundary_handoff = _spy  # type: ignore[method-assign]
+
+    token = issue_ingress("web")
+    for _ in engine.run_stream(sid, "继续", ingress=token):
+        pass
+
+    types = [e.type for e in store.events]
+    assert "llm.nonconvergence_suspected" in types, "首次触发必须是疑似观察（不终止本请求）"
+    assert "llm.nonconvergence_fuse" in types, "再触发必须走既有熔断通道"
+    assert types.index("llm.nonconvergence_suspected") < types.index("llm.nonconvergence_fuse")
+    assert llm.produced == 7, (
+        "复位后必须重新攒满 windows 个合格窗口才可再次熔断；"
+        f"实际消费 {llm.produced} 个 delta（cap._nc_guard 接线失效时会提前再触发）"
+    )
+    assert handoff_calls, "再触发必须复用既有 durable 交接通道"
+    assert any("bounded_protection" in repr(a) for a in handoff_calls)
+
+
+def test_deferred_payload_is_rechecked_when_run_state_unreadable(tmp_path: Any) -> None:
+    """run 桶不可读时仍须按预检权威事实复核模型策略（fail-closed，不得静默放行）."""
+
+    store = _E2EStore()
+    llm = _E2ERecordingLLM()
+    engine = _e2e_engine(tmp_path, store, llm)
+
+    original_run_state = engine._run_state
+    state_calls = {"n": 0}
+
+    def _flaky_run_state() -> Any:
+        state_calls["n"] += 1
+        if state_calls["n"] == 1:
+            raise RuntimeError("no active bucket")
+        return original_run_state()
+
+    engine._run_state = _flaky_run_state  # type: ignore[method-assign]
+
+    sess = SimpleNamespace(model_override="prov-c/changed")
+    deferred = {
+        "payload": {
+            "model_policy": {"status": "known", "session_model_override": "prov-a/strict"}
+        }
+    }
+    with pytest.raises(claim_mod.YieldContinuationRefusedError) as exc:
+        engine._verify_continuation_session_model(sess, deferred)
+    assert exc.value.reason == "continuation_session_model_changed"
+
+    # 无预检 payload 时保持既有语义（无活跃桶即非接续 run，不误拒）。
+    engine._verify_continuation_session_model(sess, None)
+
+
+def test_planned_model_label_accepts_session_positional() -> None:
+    """run_yield_handoff 以 fn(None, sess) 调用；真实签名必须接受第二位置参数."""
+
+    import inspect
+
+    params = list(inspect.signature(LoopEngine._planned_model_label).parameters)
+    assert params[:3] == ["self", "model", "sess"], params
+
+
+def test_engine_imports_external_wait_evidence_from_round_progress_guard() -> None:
+    """再触发交接路径引用的 external_wait_evidence 必须在 engine 模块真实可解析."""
+
+    from llm_loop.core.loop import engine as engine_mod
+    from llm_loop.core.loop.engine_services import round_progress_guard as guard
+
+    assert engine_mod.external_wait_evidence is guard.external_wait_evidence
