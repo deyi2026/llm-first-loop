@@ -54,6 +54,7 @@ from llm_loop.core.loop.engine_services.interrupted_capture import InterruptedCa
 from llm_loop.core.loop.engine_services.nonconvergence_guard import (
     NonconvergenceFuseError,
 )
+from llm_loop.core.loop.engine_services.nonconvergence_policy import decide_nonconvergence
 from llm_loop.core.loop.engine_services.observation_visibility import (
     ensure_latest_observation_visible,
 )
@@ -3465,10 +3466,6 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
                                     # 需重新攒满窗口才可再触发 = 单请求内有界恢复）；再触发 →
                                     # 落半截产物与 llm.interrupted 审计，交外层走既有 durable
                                     # 自动接续（不终止任务）。
-                                    from llm_loop.core.loop.engine_services.nonconvergence_policy import (
-                                        decide_nonconvergence as _decide_nc,
-                                    )
-
                                     try:
                                         _nc_bucket_s = self._run_state()
                                     except Exception:  # noqa: BLE001 — 无活跃 run 桶
@@ -3482,7 +3479,7 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
                                         if _nc_bucket_s is not None
                                         else getattr(self, "_nonconvergence_recovery_used", False)
                                     )
-                                    _nc_decision_s = _decide_nc(recovery_used=_nc_used_s)
+                                    _nc_decision_s = decide_nonconvergence(recovery_used=_nc_used_s)
                                     if _nc_decision_s.suspected:
                                         if _nc_bucket_s is not None:
                                             _nc_bucket_s.nonconvergence_recovery_used = True
@@ -3735,10 +3732,6 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
                         if _nc_bucket is not None
                         else getattr(self, "_nonconvergence_recovery_used", False)
                     )
-                    from llm_loop.core.loop.engine_services.nonconvergence_policy import (
-                        decide_nonconvergence,
-                    )
-
                     _nc_decision = decide_nonconvergence(recovery_used=_nc_used)
                     if _nc_decision.suspected:
                         if _nc_bucket is not None:
