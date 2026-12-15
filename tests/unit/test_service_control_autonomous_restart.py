@@ -368,3 +368,292 @@ def test_tool_restart_omits_expected_generation_defaults_to_current(tmp_path: Pa
     bad = tool2.execute(action="restart", target="web", expected_generation=99)
     assert bad.status == "failure", bad.content
     assert "generation" in bad.content
+
+
+# ---------------------------------------------------------------------------
+# Owner 2026-12-16 00:45 步骤2/3：starting per-service coverage 消费 +
+# 失效屏障自动解除（reap_orphaned_service_barriers）
+# ---------------------------------------------------------------------------
+
+_RECEIPT_RC3_FIXTURE_BODY = r'''#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p data
+printf '%s\n' "{\"ts\": \"$(date +%Y-%m-%dT%H:%M:%S%z)\", \"action\": \"all\", \"rc\": 3, \"git_head\": \"head\", \"git_head_full\": \"head\", \"detail\": \"web_stopped=1 feishu_stopped=1 learning_stopped=1 wecom_stopped=1 web_rc=0 feishu_rc=3 learning_rc=0 wecom_rc=0\", \"action_id\": \"${LFL_RESTART_ACTION_ID:-}\", \"stage_fact\": \"starting_timeout\", \"authority\": \"service_control\", \"authoritative\": true}" > data/restart-receipt.json
+echo starting-over-window
+exit 3
+'''
+
+
+def _make_failed_keep_store(tmp_path: Path):
+    """Incident shape：running → failed（§8.3 推断 keep），四服务屏障全 keep.
+
+    tmp_path 必须是本用例专属目录（内部建 git repo + store；多分支复用同一
+    tmp_path 会因 store generation 已推进而 gen 冲突）。
+    """
+    _git_fixture(tmp_path)
+    deployment = _publish_gen1(tmp_path)
+    store = ManagedServiceDeploymentStore(tmp_path / "data")
+    action = store.accept_restart(
+        target="all", expected_generation=deployment.generation, requester_session_id=""
+    )
+    store.update_action(action.action_id, status="running", detail="")
+    store.update_action(action.action_id, status="failed", detail="restart_mirror rc=1 keep")
+    return store, deployment, action
+
+
+def _write_converged_evidence(tmp_path: Path, deployment) -> None:
+    """四服务「身份匹配 desired + pid 活 + audit ok」与「桥空闲」的物理证据."""
+    live_pid = os.getpid()
+    runtime_dir = tmp_path / "data" / "runtime"
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+    for service in ("web", "feishu", "learning", "wecom"):
+        (runtime_dir / f"runtime_manifest.{service}.json").write_text(
+            json.dumps(
+                {
+                    "service": service,
+                    "pid": live_pid,
+                    "git_head": deployment.git_head,
+                    "started_at": sc._local_now(),
+                    "audit_write_health": {"ok": True},
+                }
+            ),
+            encoding="utf-8",
+        )
+    # 桥心跳空闲判据（_target_idle_state）：processing_msg_id 空 + queue_depth 0
+    for bridge in ("feishu", "wecom"):
+        (tmp_path / "data" / f"{bridge}_heartbeat.json").write_text(
+            json.dumps({"processing_msg_id": "", "queue_depth": 0}),
+            encoding="utf-8",
+        )
+
+
+def test_starting_rc3_releases_ready_services_per_receipt(tmp_path: Path) -> None:
+    """all 目标 rc=3：回执 coverage 可信 → rc==0 服务释放屏障，starting 服务
+    keep；action 置 starting 且 detail 记录 per-service coverage."""
+    _git_fixture(tmp_path, script_body=_RECEIPT_RC3_FIXTURE_BODY)
+    deployment = _publish_gen1(tmp_path)
+    store = ManagedServiceDeploymentStore(tmp_path / "data")
+    action = store.accept_restart(
+        target="all", expected_generation=deployment.generation, requester_session_id=""
+    )
+    rc = run_action_worker(store, action.action_id)
+    assert rc == 3
+    final = store.read_action(action.action_id)
+    assert final is not None
+    assert final.status == "starting", final.detail
+    assert "per-service coverage" in (final.detail or "")
+    # coverage: web/learning/wecom rc=0 → 释放；feishu rc=3 → keep
+    assert store.barriers.blocked("web") is None
+    assert store.barriers.blocked("learning") is None
+    assert store.barriers.blocked("wecom") is None
+    kept = store.barriers.blocked("feishu")
+    assert kept is not None
+    assert kept.operation_id == action.action_id
+    audit_text = " ".join(
+        p.read_text(encoding="utf-8")
+        for p in (tmp_path / "data" / "audit").glob("*.jsonl")
+    )
+    assert "release_service_ready_during_starting" in audit_text
+
+
+def test_starting_rc3_untrusted_receipt_keeps_all(tmp_path: Path) -> None:
+    """rc=3 但回执身份不可信（action_id 不符=上一次动作残留）→ keep 全体，
+    绝不按不可信凭据释放任何屏障。"""
+    stale_body = r'''#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p data
+printf '%s\n' "{\"ts\": \"$(date +%Y-%m-%dT%H:%M:%S%z)\", \"action\": \"all\", \"rc\": 3, \"detail\": \"web_rc=0 feishu_rc=3 learning_rc=0 wecom_rc=0\", \"action_id\": \"svc-stale-previous-run\", \"stage_fact\": \"starting_timeout\"}" > data/restart-receipt.json
+exit 3
+'''
+    _git_fixture(tmp_path, script_body=stale_body)
+    deployment = _publish_gen1(tmp_path)
+    store = ManagedServiceDeploymentStore(tmp_path / "data")
+    action = store.accept_restart(
+        target="all", expected_generation=deployment.generation, requester_session_id=""
+    )
+    rc = run_action_worker(store, action.action_id)
+    assert rc == 3
+    final = store.read_action(action.action_id)
+    assert final is not None and final.status == "starting"
+    for service in ("web", "feishu", "learning", "wecom"):
+        barrier = store.barriers.blocked(service)
+        assert barrier is not None, service
+        assert barrier.operation_id == action.action_id
+
+
+def test_consume_starting_receipt_identity_gate(tmp_path: Path) -> None:
+    """_consume_starting_receipt_per_service 身份闸：scope/rc/action_id 不符
+    一律空 dict（不可信）；非受管服务名过滤掉。"""
+    receipt = tmp_path / "data" / "restart-receipt.json"
+    receipt.parent.mkdir(parents=True, exist_ok=True)
+    created = sc._local_now()
+    payload = {
+        "ts": created,
+        "action": "all",
+        "rc": 3,
+        "detail": "web_rc=0 feishu_rc=3 bogus_rc=9 wecom_rc=0",
+        "action_id": "svc-abc",
+        "stage_fact": "starting_timeout",
+    }
+    receipt.write_text(json.dumps(payload), encoding="utf-8")
+
+    cov = sc._consume_starting_receipt_per_service(
+        tmp_path, target="all", rc=3, action_id="svc-abc", action_created_at=created
+    )
+    assert cov == {"web": 0, "feishu": 3, "wecom": 0}
+    # scope 不符
+    assert sc._consume_starting_receipt_per_service(
+        tmp_path, target="web", rc=3, action_id="svc-abc", action_created_at=created
+    ) == {}
+    # rc 不符
+    assert sc._consume_starting_receipt_per_service(
+        tmp_path, target="all", rc=1, action_id="svc-abc", action_created_at=created
+    ) == {}
+    # action_id 不符
+    assert sc._consume_starting_receipt_per_service(
+        tmp_path, target="all", rc=3, action_id="svc-other", action_created_at=created
+    ) == {}
+    # 陈旧回执（ts 真早于 action 创建整秒）→ 不可信
+    stale_payload = dict(payload)
+    stale_payload["ts"] = "2020-01-01T00:00:00+00:00"
+    receipt.write_text(json.dumps(stale_payload), encoding="utf-8")
+    assert sc._consume_starting_receipt_per_service(
+        tmp_path,
+        target="all",
+        rc=3,
+        action_id="svc-abc",
+        action_created_at=created,
+    ) == {}
+    # 同秒截断容忍（生产回执 timespec=seconds）：ts 与创建同秒 → 不算陈旧
+    same_second = dict(payload)
+    same_second["ts"] = created.split(".")[0] + created[-6:]  # 微秒→秒截断保时区
+    receipt.write_text(json.dumps(same_second), encoding="utf-8")
+    assert sc._consume_starting_receipt_per_service(
+        tmp_path,
+        target="all",
+        rc=3,
+        action_id="svc-abc",
+        action_created_at=created,
+    ) == {"web": 0, "feishu": 3, "wecom": 0}
+
+
+def test_reap_orphaned_releases_failed_owner_when_converged(tmp_path: Path) -> None:
+    """正例：failed+keep、desired 未前进、无在途动作、worker 无、身份健康、
+    服务空闲 → 四服务屏障自动解除；action 保持 failed（不冒充成功）。"""
+    store, deployment, action = _make_failed_keep_store(tmp_path)
+    for service in ("web", "feishu", "learning", "wecom"):
+        assert store.barriers.blocked(service) is not None  # keep 前提（§8.3）
+    _write_converged_evidence(tmp_path, deployment)
+
+    results = sc.reap_orphaned_service_barriers(store)
+    released = {r["service"] for r in results if r["released"]}
+    assert released == {"web", "feishu", "learning", "wecom"}
+    for service in ("web", "feishu", "learning", "wecom"):
+        assert store.barriers.blocked(service) is None
+    # 核心不变量：真实失败不被改写
+    final = store.read_action(action.action_id)
+    assert final is not None
+    assert final.status == "failed"
+    # 不冒充成功：无 verify 记账（字段默认空串 = 未核验）
+    assert final.verify_verdict == ""
+    audit_text = " ".join(
+        p.read_text(encoding="utf-8")
+        for p in (tmp_path / "data" / "audit").glob("*.jsonl")
+    )
+    assert "auto_release_orphaned_barrier" in audit_text
+
+
+def test_reap_orphaned_fail_closed_on_guard_failures(tmp_path: Path) -> None:
+    """反例矩阵：任一核验环不满足 → fail-closed keep。
+
+    1) 其他非终态 action 在飞；2) desired 已前进；3) owner 非 orphaned
+    形态（accepted）；4) owner worker 活；5) 身份不符（git_head 漂移）。
+    各分支用独立子目录（fixture 内建 git repo + store，共享会 gen 冲突）。
+    """
+    # 1) 其他非终态 action 在飞（ghost 记录，不触屏障——accept 会 adopt
+    #    改变 owner，无法命中本环；waiting reaper 管 accepted/waiting 形态）
+    case1 = tmp_path / "case1-inflight"
+    case1.mkdir()
+    store, deployment, action = _make_failed_keep_store(case1)
+    _write_converged_evidence(case1, deployment)
+    import dataclasses
+
+    ghost = dataclasses.replace(
+        action, action_id="svc-ghost-inflight", status="waiting_for_idle"
+    )
+    store._write_action_unlocked(ghost)
+    results = sc.reap_orphaned_service_barriers(store)
+    assert all(not r["released"] for r in results)
+    assert any(r["reason"] == "other_actions_in_flight" for r in results)
+
+    # 2) desired 已前进（gen2 发布后旧代 owner 不由本路径代答）
+    case2 = tmp_path / "case2-advanced"
+    case2.mkdir()
+    store2, deployment2, action2 = _make_failed_keep_store(case2)
+    _write_converged_evidence(case2, deployment2)
+    gen2 = sc.build_deployment(
+        code_root=str(case2), runtime_root=str(case2), generation=2
+    )
+    store2.compare_and_swap(gen2, expected_generation=1)
+    results2 = sc.reap_orphaned_service_barriers(store2)
+    assert all(not r["released"] for r in results2)
+    assert any(r["reason"] == "desired_advanced_or_missing" for r in results2)
+
+    # 3) owner 非 orphaned（accepted，归 waiting reaper 管）
+    case3 = tmp_path / "case3-accepted"
+    case3.mkdir()
+    store3, deployment3, action3 = _make_failed_keep_store(case3)
+    _write_converged_evidence(case3, deployment3)
+    # fresh accept 已 adopt 终态 owner 的屏障（S4b）——屏障 owner=fresh(accepted)
+    store3.accept_restart(
+        target="all", expected_generation=deployment3.generation, requester_session_id=""
+    )
+    results3 = sc.reap_orphaned_service_barriers(store3)
+    assert all(not r["released"] for r in results3)
+    assert any(
+        r["reason"].startswith("owner_not_orphaned status=accepted") for r in results3
+    )
+
+    # 4) owner worker 活（在途副作用，绝不解除）
+    case4 = tmp_path / "case4-alive"
+    case4.mkdir()
+    store4, deployment4, action4 = _make_failed_keep_store(case4)
+    _write_converged_evidence(case4, deployment4)
+    alive = store4.read_action(action4.action_id)
+    assert alive is not None
+    store4._write_action_unlocked(
+        dataclasses.replace(alive, worker_pid=os.getpid(), updated_at=sc._local_now())
+    )
+    results4 = sc.reap_orphaned_service_barriers(store4)
+    assert all(not r["released"] for r in results4)
+    assert any(r["reason"] == "owner_worker_alive" for r in results4)
+
+    # 5) 身份不符（服务跑的是漂移 git_head）
+    case5 = tmp_path / "case5-drift"
+    case5.mkdir()
+    store5, deployment5, action5 = _make_failed_keep_store(case5)
+    runtime_dir = case5 / "data" / "runtime"
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+    for service in ("web", "feishu", "learning", "wecom"):
+        (runtime_dir / f"runtime_manifest.{service}.json").write_text(
+            json.dumps(
+                {
+                    "service": service,
+                    "pid": os.getpid(),
+                    "git_head": "drifted-head-not-desired",
+                    "started_at": sc._local_now(),
+                    "audit_write_health": {"ok": True},
+                }
+            ),
+            encoding="utf-8",
+        )
+    for bridge in ("feishu", "wecom"):
+        (case5 / "data" / f"{bridge}_heartbeat.json").write_text(
+            json.dumps({"processing_msg_id": "", "queue_depth": 0}),
+            encoding="utf-8",
+        )
+    results5 = sc.reap_orphaned_service_barriers(store5)
+    assert all(not r["released"] for r in results5)
+    assert any(r["reason"].startswith("identity_unverified") for r in results5)
+    for service in ("web", "feishu", "learning", "wecom"):
+        assert store5.barriers.blocked(service) is not None

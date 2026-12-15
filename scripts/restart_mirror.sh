@@ -1023,6 +1023,17 @@ _start_web() {
   started_at="$(date +%s)"
   deadline=$(( started_at + ready_budget ))
   while (( $(date +%s) < deadline )); do
+    # 三态分离（Owner 2026-12-16 00:45 步骤2，对齐 wecom EVO-202614-e838325d）：
+    # 进程死亡=真崩溃 → rc=1 立即返回（不等满窗）；存活未就绪超窗 → rc=3
+    # starting（范围观察）。旧实现两者坍缩成 rc=1 → worker 判物理失败触发
+    # 全局回滚——而新进程可能正在正常 warmup（冷启动实测 29~31s 波动）。
+    if ! kill -0 "$pid" 2>/dev/null; then
+      # 注意：$pid 后不得紧跟全角标点（U+FF0C 首字节 0xEF 会被 bash 变量名
+      # 解析吞入 → "pid\xef: unbound variable"，set -u 下 127 退出）。
+      _log "✗ web 进程提前退出（pid $pid 真崩溃），最近日志:"
+      tail -10 data/web.log || true
+      return 1
+    fi
     auth_code="$(curl -sS --max-time 2 -o /dev/null -w '%{http_code}' "http://$check_host:$check_port/auth/status" 2>/dev/null || true)"
     ui_code="$(curl -sS --max-time 2 -o /dev/null -w '%{http_code}' "http://$check_host:$check_port/ui/v2/" 2>/dev/null || true)"
     if [[ "$auth_code" == "200" && "$ui_code" =~ ^[23][0-9][0-9]$ ]]; then
@@ -1034,11 +1045,11 @@ _start_web() {
   done
   elapsed=$(( $(date +%s) - started_at ))
   if [[ "$auth_code" == "200" ]]; then
-    _log "✗ web backend ready but Web V2 unavailable (auth/status=$auth_code, ui/v2=$ui_code, elapsed=${elapsed}s/${ready_budget}s)"
+    _log "⚠️ web backend ready but Web V2 unavailable (auth/status=$auth_code, ui/v2=$ui_code, elapsed=${elapsed}s/${ready_budget}s)"
   fi
-  _log "✗ web ${ready_budget}s 预算内未就绪（实测 elapsed=${elapsed}s），最近日志:"
+  _log "⚠️ web 进程存活(pid $pid)但 ${ready_budget}s 预算内未就绪（实测 elapsed=${elapsed}s）——starting（按范围观察，不全局回滚；EVO-202614-e838325d 同类治理），最近日志:"
   tail -10 data/web.log || true
-  return 1
+  return 3
 }
 
 _start_feishu() {
@@ -1052,9 +1063,23 @@ _start_feishu() {
   local pid=$!
   # 校验: 预检失败会立即退出；WS 连接成功后心跳文件写 state=connected。
   # 心跳文件优先（权威；lsof 查 feishu.cn 连接有时序误报）。WS 握手含 token 获取+
-  # 建链，实测 15s~55s 波动，故轮询至多 90s、连上即刻提前返回（2026-08-28 实证）。
+  # 建链，实测 15s~55s 波动。三态分离（Owner 2026-12-16 00:45 步骤2，对齐
+  # wecom EVO-202614-e838325d）：0=心跳 connected；1=进程死亡（真崩溃）；
+  # 3=进程存活但超窗未 connected（starting，范围观察）。旧实现两处真实缺陷：
+  # (a) 超窗路径只 _log 后函数结束，bash 隐式返回 echo 的 rc=0——**假成功**
+  #     （WS 未连被回执成启动成功）；(b) 90 轮固定迭代窗不可配置。修复：
+  # 窗口可配置 LFL_FEISHU_READY_TIMEOUT_S（默认 90s，墙钟 deadline 语义，
+  # 数值契约对齐 wecom：非法/非正数回退默认）。
+  local _ready_timeout_s="${LFL_FEISHU_READY_TIMEOUT_S:-90}"
+  case "$_ready_timeout_s" in
+    ''|0|*[!0-9]*)
+      echo "[feishu] invalid LFL_FEISHU_READY_TIMEOUT_S='$_ready_timeout_s' (expect positive integer); fallback to 90" >&2
+      _ready_timeout_s=90
+      ;;
+  esac
   local _dead=0
-  for _ in $(seq 1 90); do
+  local _deadline=$(( SECONDS + _ready_timeout_s ))
+  while true; do
     if ! kill -0 "$pid" 2>/dev/null; then
       _dead=1
       break
@@ -1067,18 +1092,22 @@ sys.exit(0 if d.get('pid') == $pid and d.get('state') == 'connected' else 1)
       _log "✅ 飞书桥心跳 connected (pid $pid)"
       return 0
     fi
+    if (( SECONDS >= _deadline )); then
+      break
+    fi
     sleep 1
   done
   if [[ "$_dead" == "1" ]]; then
-    _log "✗ 飞书桥退出，日志:"
+    _log "✗ 飞书桥退出（真崩溃），日志:"
     tail -8 data/feishu.log || true
     return 1
   fi
   if lsof -p "$pid" -iTCP 2>/dev/null | grep -q "feishu.cn"; then
-    _log "✅ 飞书桥运行中 (WS connected, pid $pid)"
+    _log "⚠️ 飞书桥进程存活(pid $pid, WS 已连)但心跳未见 connected——starting（按范围观察，不冒充成功）"
   else
-    _log "⚠️ 飞书桥进程存活(pid $pid)但心跳未见 connected，确认 WS 状态"
+    _log "⚠️ 飞书桥进程存活(pid $pid)但心跳未见 connected/WS 未连——starting（按范围观察，不冒充成功）"
   fi
+  return 3
 }
 
 # 企微桥启动（对齐 _start_feishu）：
@@ -1329,8 +1358,20 @@ case "${1:-web}" in
              _log "web 停止失败，跳过启动（防双进程）"
            else
              export LFL_RESTART_STAGE_FACT=web_stopped
+             # 三态（Owner 2026-12-16 步骤2）：Errexit-safe if/else（同 wecom
+             # 分支 R9 patch c37fa5ad6489 P1-1）；rc=3 starting 超窗按范围记录，
+             # 绝不坍缩成失败触发全局回滚。
              if _start_web; then
+               _sw_rc=0
+             else
+               _sw_rc=$?
+             fi
+             if [[ "$_sw_rc" -eq 0 ]]; then
                export LFL_RESTART_STAGE_FACT=started
+             elif [[ "$_sw_rc" -eq 3 ]]; then
+               _rc=3
+               export LFL_RESTART_STAGE_FACT=starting_timeout
+               _log "⚠️ web starting 超窗（进程存活）——按范围记录，不全局回滚"
              else
                _rc=1
              fi
@@ -1350,8 +1391,19 @@ case "${1:-web}" in
              _log "feishu 停止失败，跳过启动"
            else
              export LFL_RESTART_STAGE_FACT=feishu_stopped
+             # 三态（Owner 2026-12-16 步骤2，对齐 web 分支）：rc=3 starting
+             # 超窗按范围记录（同时修复旧超窗路径隐式 rc=0 假成功）。
              if _start_feishu; then
+               _sw_rc=0
+             else
+               _sw_rc=$?
+             fi
+             if [[ "$_sw_rc" -eq 0 ]]; then
                export LFL_RESTART_STAGE_FACT=started
+             elif [[ "$_sw_rc" -eq 3 ]]; then
+               _rc=3
+               export LFL_RESTART_STAGE_FACT=starting_timeout
+               _log "⚠️ feishu starting 超窗（进程存活）——按范围记录，不全局回滚"
              else
                _rc=1
              fi
@@ -1428,10 +1480,16 @@ case "${1:-web}" in
            _runtime_toml_schema_preflight || { _write_receipt all "1" "runtime_toml_preflight_failed"; exit 1; }
            # 修2(2026-09-09): 失败补偿——web 停/启失败不再 && 短路吞掉 feishu 恢复；
            # 各服务按自身停止成败独立决定是否重启（停失败强启=制造双进程，禁止）。
-            _rc=0; _web_stopped=0; _feishu_stopped=0; _learning_stopped=0
+           # Owner 2026-12-16 00:45 步骤1：all 四服务完整覆盖（含 wecom）。旧注释
+           # 「批量重启不连带踢企微长连接、all 不含 wecom」被本裁决显式取代；
+           # wecom 停止成功才启动（防双进程），三态语义与单服务分支一致
+           # （rc=3 starting 超窗范围观察不全局回滚，EVO-202614-e838325d）。
+            _rc=0; _web_stopped=0; _feishu_stopped=0; _learning_stopped=0; _wecom_stopped=0
+            _web_rc=0; _feishu_rc=0; _learning_rc=0; _wecom_rc=0
             _stop_web "$RESTART_PORT" && _web_stopped=1 || _rc=1
             _feishu_stop && _feishu_stopped=1 || _rc=1
             _learning_stop && _learning_stopped=1 || _rc=1
+            _wecom_stop && _wecom_stopped=1 || _rc=1
             # stage_fact 取"已执行到的最远阶段"（L4：worker 据此判断零副作用）
             if [[ "$_learning_stopped" -eq 1 ]]; then
               export LFL_RESTART_STAGE_FACT=learning_stopped
@@ -1439,29 +1497,55 @@ case "${1:-web}" in
               export LFL_RESTART_STAGE_FACT=feishu_stopped
             elif [[ "$_web_stopped" -eq 1 ]]; then
               export LFL_RESTART_STAGE_FACT=web_stopped
+            elif [[ "$_wecom_stopped" -eq 1 ]]; then
+              export LFL_RESTART_STAGE_FACT=wecom_stopped
             else
               # N-1/OQ-11：停止尝试已发生且全部失败 ⇒ 副作用已产生，不得残留 not_started
               export LFL_RESTART_STAGE_FACT=stop_failed
             fi
             if [[ "$_web_stopped" -eq 1 ]]; then
-             _start_web || _rc=1
-           else
+             if _start_web; then _web_rc=0; else _web_rc=$?; fi
+            else
              _log "web 停止失败，跳过其启动（防双进程）"
-           fi
-           if [[ "$_feishu_stopped" -eq 1 ]]; then
-             _start_feishu || _rc=1
-           else
+             _web_rc=1
+            fi
+            if [[ "$_feishu_stopped" -eq 1 ]]; then
+             if _start_feishu; then _feishu_rc=0; else _feishu_rc=$?; fi
+            else
              _log "feishu 停止失败，跳过其启动"
-           fi
-           if [[ "$_learning_stopped" -eq 1 ]]; then
-             _start_learning || _rc=1
-           else
+             _feishu_rc=1
+            fi
+            if [[ "$_learning_stopped" -eq 1 ]]; then
+             if _start_learning; then _learning_rc=0; else _learning_rc=$?; fi
+            else
              _log "Learning worker 停止失败，跳过其启动"
-           fi
+             _learning_rc=1
+            fi
+            if [[ "$_wecom_stopped" -eq 1 ]]; then
+             if _start_wecom; then _wecom_rc=0; else _wecom_rc=$?; fi
+            else
+             _log "企微桥停止失败，跳过其启动（防双进程）"
+             _wecom_rc=1
+            fi
+            # 汇总（回执与实际 coverage 一致）：任一真实失败(rc=1) → 整体 1；
+            # 否则任一 starting 超窗(rc=3) → 整体 3（范围观察）；否则 0。
+            # per-service rc 全量写入回执 detail，供 worker 按服务粒度释放屏障。
+            _all_rc=0
+            for _svc_rc in "$_web_rc" "$_feishu_rc" "$_learning_rc" "$_wecom_rc"; do
+              if [[ "$_svc_rc" -eq 1 ]]; then _all_rc=1; break; fi
+            done
+            if [[ "$_all_rc" -ne 1 ]]; then
+              for _svc_rc in "$_web_rc" "$_feishu_rc" "$_learning_rc" "$_wecom_rc"; do
+                if [[ "$_svc_rc" -eq 3 ]]; then _all_rc=3; break; fi
+              done
+            fi
+            _rc="$_all_rc"
             if [[ "$_rc" -eq 0 ]]; then
               export LFL_RESTART_STAGE_FACT=started
+            elif [[ "$_rc" -eq 3 ]]; then
+              export LFL_RESTART_STAGE_FACT=starting_timeout
             fi
-            _write_receipt all "$_rc" "web_stopped=$_web_stopped feishu_stopped=$_feishu_stopped learning_stopped=$_learning_stopped"
+            _write_receipt all "$_rc" "web_stopped=$_web_stopped feishu_stopped=$_feishu_stopped learning_stopped=$_learning_stopped wecom_stopped=$_wecom_stopped web_rc=$_web_rc feishu_rc=$_feishu_rc learning_rc=$_learning_rc wecom_rc=$_wecom_rc"
            exit "$_rc" ;;
   status)  _status ;;
   *)       echo "用法: $0 {web|feishu|learning|wecom|all|status}"; exit 1 ;;
