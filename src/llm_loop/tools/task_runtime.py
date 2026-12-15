@@ -132,6 +132,105 @@ def _v13_shadow_probe(claims: TaskLeaseClaims) -> None:
         return
 
 
+def _terminal_reconciliation_facts(
+    *, lane: dict, workspace_root: str, observed_head: str, lanes: LaneStore,
+) -> bool:
+    """Prove one REAL same-tree non-ff terminal reconciliation, or return False.
+
+    D scenario (Owner 2026-12-15). The lane worktree itself already sits on the
+    merge commit, so Run activation must not demand HEAD == candidate. Every
+    fact is proven from the signed Lane, the Host queue/receipt store and Git
+    inside the signed worktree: the exact reviewed candidate, the exact queue
+    entry in its terminal stage, a valid Host receipt, the candidate inside the
+    physical HEAD, that HEAD already inside main, a clean tree and a lane branch
+    carrying no unmerged extra commit. Anything unprovable is False.
+    """
+    import re
+
+    from llm_loop.introspection.lane import _normalize_paths
+    from llm_loop.introspection.merge_queue import (
+        MergeQueueStore,
+        check_verify_covers_base,
+        load_receipts,
+    )
+
+    sha = re.compile(r"[0-9a-f]{40}\Z")
+    lane_id = str(lane.get("lane_id") or "")
+    base = str(lane.get("base_main_sha") or "")
+    head = str(lane.get("head_sha") or "")
+    branch = str(lane.get("branch") or "")
+    paths = _normalize_paths(lane.get("paths"))
+    if (
+        not sha.fullmatch(base)
+        or not sha.fullmatch(head)
+        or not sha.fullmatch(observed_head)
+        or observed_head == head
+        or not branch
+        or not paths
+    ):
+        return False
+    env = _task_git_env()
+    env.update(
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_NO_REPLACE_OBJECTS="1",
+        GIT_OPTIONAL_LOCKS="0",
+    )
+
+    def git(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", "-C", workspace_root, *args], env=env, capture_output=True,
+            text=True, timeout=10, check=False,
+        )
+
+    try:
+        store = MergeQueueStore(
+            lanes._dir, repo_root=workspace_root, main_ref="refs/heads/main", create=False,
+        )
+        ref = f"{lane_id}:{base[:8]}"
+        identity = {
+            "lane_id": lane_id, "branch": branch, "base_main_sha": base,
+            "head_sha": head, "paths": paths, "verify_ref": ref,
+        }
+        entry = store.get(lane_id)
+        if (
+            not entry
+            or entry.get("status") != "merging"
+            or any(entry.get(key) != value for key, value in identity.items())
+        ):
+            return False
+        receipts = load_receipts(store.receipts_path)
+        receipt = receipts.get(ref, {})
+        if (
+            receipt.get("scope") != "local_merge"
+            or receipt.get("head_sha") != head
+            or not str(receipt.get("evidence") or "").startswith(
+                ("host-review:", "host-code-review-reuse:", "host-local-validation:")
+            )
+            or check_verify_covers_base(identity, receipts)["verdict"] != "pass"
+        ):
+            return False
+        if git("status", "--porcelain").stdout.strip():
+            return False
+        if git("merge-base", "--is-ancestor", head, observed_head).returncode != 0:
+            return False
+        if git("merge-base", "--is-ancestor", observed_head, "refs/heads/main").returncode != 0:
+            return False
+        tip = git("rev-parse", "--verify", f"refs/heads/{branch}")
+        if tip.returncode != 0 or tip.stdout.strip() not in (head, observed_head):
+            return False
+        if git("merge-base", base, head).stdout.strip() != base:
+            return False
+        changed = git("diff", "--name-only", "--no-renames", "-z", base, head)
+        if changed.returncode != 0:
+            return False
+        if not set(changed.stdout.split("\0")).difference({""}).issubset(paths):
+            return False
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return False
+    return True
+
+
 def resolve_signed_run_workspace(
     *,
     session_id: str,
@@ -300,19 +399,39 @@ def resolve_task_execution_for_run(
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise TaskRuntimeActivationError("task_git_head_unavailable") from exc
-    if head.returncode != 0 or head.stdout.strip() != lane["head_sha"]:
-        raise TaskRuntimeActivationError("task_git_head_cas_conflict")
+    observed_head = head.stdout.strip() if head.returncode == 0 else ""
+    reconciliation = False
+    if observed_head != lane["head_sha"]:
+        # D scenario (Owner 2026-12-15): a REAL same-tree non-ff terminal
+        # reconciliation may activate with the worktree on the merge commit, but
+        # only when every fact proves it, and only as a reconciliation-only Run
+        # that is refused every development effect.
+        if (
+            not observed_head
+            or lane["status"] not in ("verifying", "merging")
+            or not _terminal_reconciliation_facts(
+                lane=lane, workspace_root=workspace_root,
+                observed_head=observed_head, lanes=lanes,
+            )
+        ):
+            raise TaskRuntimeActivationError("task_git_head_cas_conflict")
+        reconciliation = True
     validator = _task_lifecycle_validator(audit, claims)
     try:
         validator()
     except TaskExecutionError as exc:
         raise TaskRuntimeActivationError(exc.reason_code) from exc
-    from llm_loop.tools.review_continuation import ReviewContinuationExecution
-
-    execution_cls = (
-        ReviewContinuationExecution if lane["status"] in ("verifying", "merging")
-        else TrustedTaskExecution
+    from llm_loop.tools.review_continuation import (
+        ReviewContinuationExecution,
+        TerminalReconciliationExecution,
     )
+
+    if reconciliation:
+        execution_cls = TerminalReconciliationExecution
+    elif lane["status"] in ("verifying", "merging"):
+        execution_cls = ReviewContinuationExecution
+    else:
+        execution_cls = TrustedTaskExecution
     return execution_cls(
         authority=authority,
         lanes=lanes,

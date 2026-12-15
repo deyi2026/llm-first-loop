@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -610,3 +612,213 @@ def test_loop_unbound_session_keeps_engine_workspace(build_test_engine, monkeypa
     ambient = engine.workspace_root or ""
     assert captured[0]["workspace_root"] == ambient
     assert observed == [ambient]
+
+
+# --- V13 Stage 2: same-owner forward Lane advance re-binds the Run cursor ---
+
+
+@contextmanager
+def _bound_run(ctx, a):
+    sid = current_session_id.set("owner-1")
+    ws = current_workspace_root.set(str(a))
+    token = current_task_execution.set(ctx)
+    try:
+        yield ctx
+    finally:
+        current_task_execution.reset(token)
+        current_workspace_root.reset(ws)
+        current_session_id.reset(sid)
+
+
+def _raw_commit(repo: Path, name: str, text: str, message: str) -> str:
+    """Commit outside the managed adapter, as another writer of the same owner would."""
+    (repo / name).write_text(text)
+    _git(repo, "add", name)
+    _git(
+        repo, "-c", "user.name=test", "-c", "user.email=test@example.invalid",
+        "commit", "-q", "-m", message,
+    )
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _rewrite_lane_row(data: Path, lane_id: str, **fields) -> dict:
+    """Test-only ledger surgery: raw fields, no store CAS or constraints."""
+    path = data / "audit" / "lanes.jsonl"
+    rows = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        if row.get("lane_id") == lane_id:
+            row.update(fields)
+        rows.append(row)
+    path.write_text(
+        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows),
+        encoding="utf-8",
+    )
+    return next(row for row in rows if row.get("lane_id") == lane_id)
+
+
+def _active_ctx(active_binding):
+    a, _b, host, data, _lanes, _claims, _row = active_binding
+    ctx = resolve_task_execution_for_run(
+        session_id="owner-1", workspace_root=str(a), data_dir=str(data),
+        authority_root=host,
+    )
+    assert ctx is not None
+    return ctx
+
+
+def test_same_owner_forward_version_rebinds_cursor(active_binding):
+    a, b, host, data, lanes, claims, row = active_binding
+    ctx = _active_ctx(active_binding)
+    with _bound_run(ctx, a):
+        before = ctx.git_cas
+        assert before == (row["version"], row["head_sha"])
+        advanced = lanes.update(claims.lane_id, expected_version=before[0], priority="hotfix")
+        assert ctx.authorize_file(str(b / "new.txt"), "write") == str(b)
+        assert ctx.git_cas == (advanced["version"], before[1])
+        ctx.authorize_app("com.microsoft.VSCode", os_permission_granted=True, backend_supported=True)
+
+
+def test_preflight_adopts_only_after_every_validation_passes(active_binding):
+    """P1 (Owner 2026-12-15): a denied preflight leaves the Run cursor untouched.
+
+    Compilation is the last gate, so on a host without the sandbox backend the
+    call is denied after every other check passed: the cursor must still be the
+    one this Run started with, never the forward Lane state it only observed.
+    """
+    a, _b, _host, _data, lanes, claims, _row = active_binding
+    ctx = _active_ctx(active_binding)
+    with _bound_run(ctx, a):
+        before = ctx.git_cas
+        advanced = lanes.update(claims.lane_id, expected_version=before[0], priority="hotfix")
+        try:
+            ctx.preflight("true", str(a), "sandbox-exec")
+        except TaskExecutionError as exc:
+            assert exc.reason_code == "task_sandbox_backend_or_roots_unsupported"
+            assert ctx.git_cas == before
+        else:
+            assert ctx.git_cas == (advanced["version"], before[1])
+
+
+def test_preflight_head_advance_denied_leaves_cursor_unchanged(active_binding):
+    """P1: never ratchet onto a head this Run never observed as physical HEAD."""
+    a, _b, _host, _data, lanes, claims, _row = active_binding
+    ctx = _active_ctx(active_binding)
+    with _bound_run(ctx, a):
+        before = ctx.git_cas
+        descendant = _raw_commit(a, "source.txt", "version two", "descendant")
+        # The ledger names a real descendant, but the worktree moved past it.
+        _raw_commit(a, "source.txt", "version three", "further ahead")
+        lanes.update(claims.lane_id, expected_version=before[0], head_sha=descendant)
+        with pytest.raises(TaskExecutionError, match="task_git_head_cas_conflict"):
+            ctx.preflight("true", str(a), "sandbox-exec")
+        assert ctx.git_cas == before
+
+
+def test_same_owner_descendant_head_rebinds_and_managed_commit_continues(active_binding):
+    a, b, _host, data, lanes, claims, _row = active_binding
+    (data / "audit" / "git-locks").mkdir()
+    ctx = _active_ctx(active_binding)
+    with _bound_run(ctx, a):
+        before = ctx.git_cas
+        new_head = _raw_commit(a, "source.txt", "version two", "external advance")
+        advanced = lanes.update(claims.lane_id, expected_version=before[0], head_sha=new_head)
+        assert ctx.authorize_file(str(b / "new.txt"), "write") == str(b)
+        assert ctx.git_cas == (advanced["version"], new_head)
+        (a / "source.txt").write_text("version three")
+        result = TaskGitCommitTool().execute(paths=["source.txt"], message="feat: after rebind")
+        assert result.status == ToolResultStatus.SUCCESS, result.content
+        assert ctx.git_cas == (advanced["version"] + 1, _git(a, "rev-parse", "HEAD"))
+
+
+@pytest.mark.parametrize("mutation", [
+    "rollback", "rewrite_without_bump", "rewound_head", "side_head",
+    "head_not_checked_out", "bad_version_type",
+])
+def test_forward_rebind_requires_provable_facts(active_binding, mutation):
+    a, b, _host, data, lanes, claims, row = active_binding
+    ctx = _active_ctx(active_binding)
+    base_head = row["head_sha"]
+    descendant = _raw_commit(a, "source.txt", "version two", "descendant")
+    with _bound_run(ctx, a):
+        before = ctx.git_cas
+        if mutation == "rollback":
+            _rewrite_lane_row(data, claims.lane_id, version=before[0] - 1, head_sha=before[1])
+            code = "task_lane_cas_conflict"
+        elif mutation == "rewrite_without_bump":
+            _rewrite_lane_row(data, claims.lane_id, head_sha=descendant)
+            code = "task_lane_cas_conflict"
+        elif mutation == "rewound_head":
+            # First re-bind legitimately onto the descendant, then rewind the ledger
+            # to the strictly older commit under a still-forward version.
+            advanced = lanes.update(claims.lane_id, expected_version=before[0], head_sha=descendant)
+            assert ctx.authorize_file(str(b / "ratchet.txt"), "write") == str(b)
+            assert ctx.git_cas == (advanced["version"], descendant)
+            before = ctx.git_cas
+            _rewrite_lane_row(data, claims.lane_id, version=before[0] + 1, head_sha=base_head)
+            code = "task_lane_cas_conflict"
+        elif mutation == "side_head":
+            # An orphan commit shares no history with the cursor head.
+            _git(a, "checkout", "-q", "--orphan", "side")
+            side = _raw_commit(a, "side.txt", "side", "side commit")
+            _rewrite_lane_row(data, claims.lane_id, version=before[0] + 1, head_sha=side)
+            code = "task_lane_cas_conflict"
+        elif mutation == "head_not_checked_out":
+            # The ledger names a real descendant, but the worktree moved past it.
+            _raw_commit(a, "source.txt", "version three", "further ahead")
+            _rewrite_lane_row(data, claims.lane_id, version=before[0] + 1, head_sha=descendant)
+            code = "task_git_head_cas_conflict"
+        else:
+            _rewrite_lane_row(
+                data, claims.lane_id, version=str(before[0] + 1), head_sha=descendant,
+            )
+            code = "task_lane_cas_conflict"
+        with pytest.raises(TaskExecutionError, match=code):
+            ctx.authorize_file(str(b / "new.txt"), "write")
+        assert ctx.git_cas == before
+
+
+def test_cross_owner_lane_never_rebinds(active_binding):
+    a, b, _host, data, _lanes, claims, _row = active_binding
+    ctx = _active_ctx(active_binding)
+    with _bound_run(ctx, a):
+        before = ctx.git_cas
+        _rewrite_lane_row(
+            data, claims.lane_id, version=before[0] + 1, owner_session_id="owner-2",
+        )
+        with pytest.raises(TaskExecutionError, match="task_lane_cas_conflict"):
+            ctx.authorize_file(str(b / "new.txt"), "write")
+        assert ctx.git_cas == before
+
+
+def test_rebind_ratchets_so_later_rollback_conflicts(active_binding):
+    a, b, _host, _data, lanes, claims, _row = active_binding
+    ctx = _active_ctx(active_binding)
+    with _bound_run(ctx, a):
+        before = ctx.git_cas
+        advanced = lanes.update(claims.lane_id, expected_version=before[0], priority="hotfix")
+        assert ctx.authorize_file(str(b / "new.txt"), "write") == str(b)
+        assert ctx.git_cas == (advanced["version"], before[1])
+        _rewrite_lane_row(data=active_binding[3], lane_id=claims.lane_id,
+                          version=before[0], head_sha=before[1])
+        with pytest.raises(TaskExecutionError, match="task_lane_cas_conflict"):
+            ctx.authorize_file(str(b / "other.txt"), "write")
+
+
+def test_revoked_lease_denies_rebind_and_keeps_cursor(active_binding, monkeypatch):
+    a, b, _host, _data, lanes, claims, _row = active_binding
+    ctx = _active_ctx(active_binding)
+    with _bound_run(ctx, a):
+        before = ctx.git_cas
+        lanes.update(claims.lane_id, expected_version=before[0], priority="hotfix")
+
+        def revoked(*_args, **_kwargs):
+            raise TaskAuthorityError("authority_lease_revoked")
+
+        with monkeypatch.context() as m:
+            m.setattr(ctx.authority, "verify", revoked)
+            with pytest.raises(TaskExecutionError, match="authority_lease_revoked"):
+                ctx.authorize_file(str(b / "new.txt"), "write")
+        assert ctx.git_cas == before

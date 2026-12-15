@@ -22,6 +22,13 @@ grants a general shell, arbitrary writes, pushes, merges, or a second Lane:
 Identity, lease validity (expiry / revocation) and Lane CAS are **not**
 re-implemented here: the existing review authorization is re-entered first, so
 every existing gate still applies and nothing is widened by duplication.
+After this Run's own provable rework (``verifying → active`` through this
+surface: same owner and Goal, same candidate head, one CAS version) the Run
+keeps its read-only progress, settlement and coordination entries plus the
+read-only R9 records. Frozen-candidate entries (R9 start/resume, rework,
+terminal reclaim) and every shell, write and delivery call stay denied; the
+existing review authorization is still re-entered first, so nothing is widened
+by duplication.
 """
 
 from __future__ import annotations
@@ -30,6 +37,7 @@ import os
 from collections.abc import Callable
 from typing import Any
 
+from llm_loop.tools.review_continuation import reworked_review_cas
 from llm_loop.tools.task_execution import TaskExecutionError
 
 # Re-entering the existing review authorization with a tool it always allows
@@ -197,7 +205,8 @@ def authorize_recovery_tool(
     execution.authorize_review_tool(_IDENTITY_PROBE_TOOL, {})
 
     lane = execution.lanes.get(execution.lane_id)
-    if (
+    closing = reworked_review_cas(execution, lane) is None
+    if closing and (
         not lane
         or lane.get("status") not in ("verifying", "merging")
         or lane.get("owner_session_id") != execution.owner_session_id
@@ -212,12 +221,18 @@ def authorize_recovery_tool(
         _authorize_help(lane, args)
         return
     if name == "review_admission":
+        if not closing and str(args.get("action") or "") in _START_R9_ACTIONS:
+            # Starting a Host reviewer needs a frozen candidate, not a rework.
+            raise _deny("task_recovery_scope_denied")
         _authorize_r9(lane, args, admission)
         return
     if name == "lane_update":
         _authorize_rework(lane, args, obligations)
         return
     if name == "lane_close":
+        if not closing:
+            # Terminal reclaim is the escape hatch of a frozen Lane, not a rework.
+            raise _deny("task_recovery_scope_denied")
         _authorize_reclaim(lane, args, obligations)
         return
     raise _deny("task_review_only")

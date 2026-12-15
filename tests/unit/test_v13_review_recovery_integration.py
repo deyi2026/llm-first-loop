@@ -231,10 +231,40 @@ def test_registry_terminal_reclaim_rejects_merged_claim(closing_lane) -> None:
 
 def test_registry_recovery_denied_after_lane_cas_drift(closing_lane) -> None:
     ctx, lanes, row, _worktree = closing_lane
-    lanes.update(row["lane_id"], expected_version=row["version"], status="active")
+    # A candidate move is never adopted by a closing Run: real drift stays denied.
+    lanes.update(row["lane_id"], expected_version=row["version"], head_sha="f" * 40)
     result = _run(closing_lane, "review_admission", {"action": "status", "child_id": "child-1"})
     assert _denied(result)
     assert "task_lane_cas_conflict" in result.content
+
+
+def test_registry_own_rework_keeps_readonly_r9_and_help(closing_lane) -> None:
+    _ctx, lanes, row, worktree = closing_lane
+    reworked = lanes.update(row["lane_id"], expected_version=row["version"], status="active")
+    allowed = _run(closing_lane, "review_admission", {"action": "status", "child_id": "child-1"})
+    assert not _denied(allowed), allowed.content
+    helped = _run(
+        closing_lane, "help_request",
+        {"topic": "rework handoff", "body": "needs a dev run", "lane_id": row["lane_id"]},
+    )
+    assert not _denied(helped), helped.content
+    for name, args, code in (
+        ("review_admission", {"action": "start", "kind": "full_test", "workdir": worktree,
+                              "command": "bash scripts/ci_gate.sh"},
+         "task_recovery_scope_denied"),
+        ("lane_close", {"lane_id": row["lane_id"], "expected_version": reworked["version"],
+                        "status": "abandoned", "reason": "rework"},
+         "task_recovery_scope_denied"),
+        ("execute_command", {"command": "echo denied"}, "task_review_only"),
+        ("edit_file", {"path": "source.txt"}, "task_review_only"),
+        ("task_git_commit", {"paths": ["source.txt"], "message": "x"}, "task_review_only"),
+    ):
+        result = _run(
+            closing_lane, name, args,
+            obligations=lambda session_id, *, run_generation="": [],
+        )
+        assert _denied(result), f"{name} must stay denied: {result.content}"
+        assert code in result.content
 
 
 def test_registry_allows_readonly_progress_observation(closing_lane) -> None:

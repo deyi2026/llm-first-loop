@@ -173,6 +173,27 @@ _LANE_DEFAULT_TTL = 4 * 3600
 _LANE_MAX_TTL = 8 * 3600
 _LANE_MAX_LEDGER = 16 * 1024 * 1024
 
+# --- Root authorization cap (Owner-approved long-term grant) -----------------
+#
+# Relation to the Host legacy windows, stated once: ONE lease still carries the
+# unchanged legacy TTL (_LANE_DEFAULT_TTL = 4h default, _LANE_MAX_TTL = 8h
+# maximum; the legacy `issue` approval keeps its own 86400s ceiling). The root
+# authorization is a SEPARATE long-term grant that bounds the whole lease chain
+# of ONE identity (goal/task/lane/owner): no lease issued or renewed under it
+# may expire after the root window, and once that window is over issuance and
+# renewal stop. An identity with no root record keeps exactly today's Host
+# behaviour (no silent change); the cap takes effect the moment the Host records
+# a root for that identity. Root terms are hard-capped — 7 days by default, 30
+# days only for an explicitly marked large task — and a longer root is
+# REJECTED, never clamped.
+_ROOT_REQUEST_SCHEMA = "lfl.task-root-authorization-request/v1"
+_ROOT_SCHEMA = "lfl.task-root-authorization/v1"
+_ROOT_DOMAIN = b"lfl.task-root.v1"
+_ROOT_DEFAULT_TERM = 7 * 24 * 3600
+_ROOT_MAX_TERM = 30 * 24 * 3600
+_ROOT_MAX_FILES = 256
+_ROOT_MAX_LEASES = 1024
+
 
 def _lane_rows(path: Path, owner: int) -> list[dict[str, Any]]:
     """Bounded, read-only snapshot of existing ledger; never import repo code as Host."""
@@ -527,6 +548,9 @@ def issue_receipts(
         "parent_lease_id": approval["parent_lease_id"],
         "resources": approval["resources"],
     }
+    # Root authorization hard cap: a lease may never outlive the identity's
+    # root window when one is in force (no root record keeps legacy behaviour).
+    _enforce_root_window(lease, key=key, eddsa=eddsa, now=clock)
     state = {
         "schema": "lfl.task-lease-state/v1",
         "lease_id": ident,
@@ -916,6 +940,12 @@ def _issue_lane_request(raw: bytes, digest: str, key: Any, eddsa: Any) -> dict[s
         raise
     with _session_issue_lock(approval["owner_session_id"]):
         _require_no_active_binding(approval["owner_session_id"], datetime.now(UTC))
+        # Stronger than the binding scan: an unbound but still valid lease of
+        # this identity would otherwise become a second concurrent authority.
+        if _active_lease_ids(
+            approval["owner_session_id"], datetime.now(UTC), key, eddsa
+        ):
+            raise IssuerHoldError("issuer_identity_dual_lease")
         # Check again under the publication lock; no silent adoption of a new Lane.
         _check_lane_request(json.loads(raw), datetime.now(UTC))
         _ensure_lane_gitconfig(approval_workspace)
@@ -1001,7 +1031,7 @@ def _v13_latest_revise_digest(audit: Path, lane_id: str) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=("keygen", "issue", "revoke", "lane-request", "issue-lane", "init-lane-gitconfig", "renew-v13", "recovery-v13"), required=True)
+    parser.add_argument("--mode", choices=("keygen", "issue", "revoke", "lane-request", "issue-lane", "init-lane-gitconfig", "renew-v13", "recovery-v13", "root-authorize"), required=True)
     parser.add_argument("--approval-id", default="")
     parser.add_argument("--lease-id", default="")
     parser.add_argument("--repo", default="")
@@ -1163,6 +1193,15 @@ def main(argv: list[str] | None = None) -> int:
                         and not args.session_id and args.ttl_seconds == _LANE_DEFAULT_TTL,
                         "lane_request_arguments_invalid")
                 result = _issue_lane_request(sys.stdin.buffer.read(65537),
+                                             args.request_sha256, key, eddsa)
+            elif args.mode == "root-authorize":
+                require(not args.approval_id and not args.lease_id and not args.repo
+                        and not args.workspace and not args.lane_id and not args.task_id
+                        and not args.session_id
+                        and args.ttl_seconds == _LANE_DEFAULT_TTL
+                        and bool(re.fullmatch(r"[0-9a-f]{64}", args.request_sha256)),
+                        "root_request_arguments_invalid")
+                result = _issue_root_request(sys.stdin.buffer.read(65537),
                                              args.request_sha256, key, eddsa)
             else:
                 require(bool(_ID.fullmatch(args.lease_id)), "lease_id_invalid")
@@ -1769,6 +1808,299 @@ def _v13_existing_successor_owner(lease_id: str, key: Any, eddsa: Any) -> str | 
     return owner
 
 
+# --- Root authorization records + the single root-cap chokepoint ------------
+
+
+def _roots_directory() -> Path:
+    return _BASE / "roots"
+
+
+def _require_roots_directory() -> Path:
+    directory = _roots_directory()
+    info = directory.lstat()
+    require(
+        stat.S_ISDIR(info.st_mode)
+        and info.st_uid == _ISSUER_UID
+        and info.st_mode & 0o022 == 0,
+        "issuer_root_dir_untrusted",
+    )
+    return directory
+
+
+def _root_identity(payload: dict[str, Any]) -> tuple[str, str, str, str]:
+    return (
+        payload["goal_id"],
+        payload["task_id"],
+        payload["lane_id"],
+        payload["owner_session_id"],
+    )
+
+
+def _verify_root_document(document: bytes | str, key: Any, eddsa: Any) -> dict[str, Any]:
+    """Parse and cryptographically verify one root-authorization envelope."""
+    try:
+        doc = json.loads(document)
+        payload = doc["payload"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise IssuerHoldError("root_document_invalid") from exc
+    require(
+        isinstance(payload, dict)
+        and payload.get("schema") == _ROOT_SCHEMA
+        and isinstance(payload.get("root_id"), str)
+        and bool(_ID.fullmatch(payload["root_id"])),
+        "root_document_invalid",
+    )
+    expected = json.loads(_envelope(key, payload, _ROOT_DOMAIN, eddsa))
+    require(expected["signature"] == doc.get("signature"), "root_signature_invalid")
+    return payload
+
+
+def _root_records_for_identity(
+    identity: tuple[str, str, str, str], key: Any, eddsa: Any
+) -> list[dict[str, Any]]:
+    """Every signed root record of one identity (live or expired), fail-closed.
+
+    An absent roots directory means no identity is capped yet, which keeps the
+    legacy Host behaviour untouched. A present directory is trusted only when it
+    is issuer-owned and not group/other writable, and EVERY file inside must be
+    a verifiable signed root document: an unreadable or unverifiable record is a
+    HOLD, never a silently ignored cap.
+    """
+    directory = _roots_directory()
+    if not os.path.lexists(directory):
+        return []
+    _require_roots_directory()
+    files = sorted(directory.iterdir())
+    require(len(files) <= _ROOT_MAX_FILES, "issuer_roots_unavailable")
+    records: list[dict[str, Any]] = []
+    for path in files:
+        require(
+            path.suffix == ".json" and bool(_ID.fullmatch(path.stem)),
+            "issuer_root_file_invalid",
+        )
+        payload = _verify_root_document(
+            _read_owned(path, mode_private=False), key, eddsa
+        )
+        require(payload["root_id"] == path.stem, "issuer_root_file_invalid")
+        if _root_identity(payload) == identity:
+            records.append(payload)
+    return records
+
+
+def _enforce_root_window(
+    lease: dict[str, Any], *, key: Any, eddsa: Any, now: datetime
+) -> None:
+    """THE single root-cap chokepoint for issuance, renewal and recovery.
+
+    Called at every point that mints a lease window. No root record for the
+    identity keeps legacy behaviour; once any root record exists the identity is
+    capped: at most one live root may be in force, the minted lease may never
+    outlive it, and an expired root stops issuance and renewal (fail-closed —
+    never a silent fresh 8h lease past the root window). The window is REJECTED
+    when exceeded, never clamped to the root deadline.
+    """
+    records = _root_records_for_identity(_root_identity(lease), key, eddsa)
+    if not records:
+        return
+    live = [
+        record
+        for record in records
+        if _utc(record["issued_at"]) <= now < _utc(record["not_after"])
+    ]
+    require(len(live) <= 1, "root_ambiguous")
+    require(live, "root_authorization_expired")
+    require(
+        _utc(lease["expires_at"]) <= _utc(live[0]["not_after"]),
+        "root_window_exceeded",
+    )
+
+
+def _active_lease_ids(
+    owner_session_id: str, now: datetime, key: Any, eddsa: Any
+) -> set[str]:
+    """Every currently VALID lease of one owner, re-verified from disk.
+
+    This is the dual-lease guard: one identity may never end up with two
+    concurrently valid leases. A lease counts only when its own documents verify
+    AND bind to each other AND its state is active and unexpired - the exact
+    condition under which the runtime would accept it. Anything that cannot be
+    proven valid (missing, drifted or unverifiable state, foreign filename) is
+    NOT a second authority: the runtime refuses such a lease too, and the
+    issuer's own crash-window repair / CAS-HOLD paths must stay convergent
+    instead of deadlocking on a guard that cannot read a half-written pair.
+    """
+    directory = _BASE / "leases"
+    if not os.path.lexists(directory):
+        return set()
+    files = sorted(path for path in directory.iterdir() if path.suffix == ".json")
+    require(len(files) <= _ROOT_MAX_LEASES, "issuer_leases_unavailable")
+    active: set[str] = set()
+    for path in files:
+        try:
+            raw = _read_owned(path, mode_private=False)
+            payload = _v13_verify_lease_document(raw, key, eddsa)
+            if payload.get("owner_session_id") != owner_session_id:
+                continue
+            state = _v13_verify_state_document(
+                _read_owned(_BASE / "states" / path.name, mode_private=False),
+                key,
+                eddsa,
+            )
+            valid = (
+                payload["lease_id"] == path.stem
+                and state.get("lease_id") == payload["lease_id"]
+                and state.get("lease_sha256")
+                == hashlib.sha256(canonical(payload)).hexdigest()
+                and state.get("status") == "active"
+                and _utc(payload["expires_at"]) > now
+            )
+        except (OSError, IssuerHoldError, ValueError, KeyError, TypeError):
+            continue
+        if valid:
+            active.add(payload["lease_id"])
+    return active
+
+
+def _check_root_request(request: dict[str, Any], now: datetime) -> None:
+    require(
+        set(request)
+        == {
+            "schema",
+            "request_id",
+            "created_at",
+            "goal_id",
+            "task_id",
+            "lane_id",
+            "owner_session_id",
+            "agent_id",
+            "term_seconds",
+            "large_task",
+        }
+        and request["schema"] == _ROOT_REQUEST_SCHEMA
+        and isinstance(request["request_id"], str)
+        and bool(_ID.fullmatch(request["request_id"]))
+        and all(
+            isinstance(request[field], str) and bool(_ID.fullmatch(request[field]))
+            for field in (
+                "goal_id",
+                "task_id",
+                "lane_id",
+                "owner_session_id",
+                "agent_id",
+            )
+        )
+        and type(request["large_task"]) is bool
+        and type(request["term_seconds"]) is int,
+        "root_request_schema_invalid",
+    )
+    require(
+        timedelta(seconds=-60)
+        <= now - _utc(request["created_at"])
+        <= timedelta(minutes=30),
+        "root_request_stale",
+    )
+    term = request["term_seconds"]
+    require(1 <= term <= _ROOT_MAX_TERM, "root_term_exceeds_hard_cap")
+    require(
+        term <= _ROOT_DEFAULT_TERM or request["large_task"],
+        "root_term_requires_large_task",
+    )
+
+
+def _owner_root_confirm(request: dict[str, Any], digest: str) -> bool:
+    # stdin carries the untrusted request; only a real local controlling
+    # terminal may authorize a LONG-TERM root grant. No --yes, no Web approval.
+    with open("/dev/tty", encoding="utf-8") as terminal_in, open(
+        "/dev/tty", "w", encoding="utf-8"
+    ) as terminal_out:
+        require(
+            terminal_in.isatty() and terminal_out.isatty(),
+            "root_request_owner_tty_required",
+        )
+        terminal_out.write(
+            "\nReview ONE long-term ROOT authorization (bounds every lease of this "
+            "identity; no push/merge/release):\n"
+            + json.dumps(request, ensure_ascii=True, indent=2, sort_keys=True)
+            + f"\nSHA256: {digest}\nType APPROVE {digest[:12]} to authorize: "
+        )
+        terminal_out.flush()
+        return terminal_in.readline(128).strip() == f"APPROVE {digest[:12]}"
+
+
+def _issue_root_request(
+    raw: bytes,
+    digest: str,
+    key: Any,
+    eddsa: Any,
+    *,
+    confirm: Callable[[dict[str, Any], str], bool] = _owner_root_confirm,
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+) -> dict[str, Any]:
+    """Publish one Owner-approved root authorization for one exact identity."""
+    require(
+        0 < len(raw) <= 65536
+        and bool(re.fullmatch(r"[0-9a-f]{64}", digest))
+        and hashlib.sha256(raw).hexdigest() == digest,
+        "root_request_digest_mismatch",
+    )
+    request = json.loads(raw)
+    require(
+        isinstance(request, dict) and raw == canonical(request) + b"\n",
+        "root_request_encoding_invalid",
+    )
+    _check_root_request(request, clock())
+    require(confirm(request, digest), "root_request_owner_declined")
+    now = clock()
+    _check_root_request(request, now)
+    identity = (
+        request["goal_id"],
+        request["task_id"],
+        request["lane_id"],
+        request["owner_session_id"],
+    )
+    with _session_issue_lock(request["owner_session_id"]):
+        records = _root_records_for_identity(identity, key, eddsa)
+        live = [
+            record
+            for record in records
+            if _utc(record["issued_at"]) <= now < _utc(record["not_after"])
+        ]
+        require(len(live) <= 1, "root_ambiguous")
+        require(not live, "root_already_in_force")
+        root_id = "root-" + secrets.token_hex(16)
+        payload = {
+            "schema": _ROOT_SCHEMA,
+            "root_id": root_id,
+            "goal_id": request["goal_id"],
+            "task_id": request["task_id"],
+            "lane_id": request["lane_id"],
+            "owner_session_id": request["owner_session_id"],
+            "agent_id": request["agent_id"],
+            "issued_at": now.isoformat(),
+            "not_after": (
+                now + timedelta(seconds=request["term_seconds"])
+            ).isoformat(),
+            "term_seconds": request["term_seconds"],
+            "large_task": request["large_task"],
+            "authority_epoch": 1,
+            "revision": 1,
+            "request_sha256": digest,
+        }
+        document = _envelope(key, payload, _ROOT_DOMAIN, eddsa)
+        directory = _roots_directory()
+        with contextlib.suppress(FileExistsError):
+            directory.mkdir(mode=0o755)
+        _require_roots_directory()
+        _create(directory / f"{root_id}.json", document, 0o644)
+        _audit("root_authorization_published", root_id, request["request_id"])
+        return {
+            "decision": "SIGNED",
+            "root_id": root_id,
+            "not_after": payload["not_after"],
+            "term_seconds": payload["term_seconds"],
+        }
+
+
 def renew_lease_v13_candidate(
     prior_lease_document: bytes,
     prior_state_document: bytes,
@@ -1851,12 +2183,25 @@ def renew_lease_v13_candidate(
             successor_id, key, eddsa
         )
         if verified_lease is None:
+            # Dual-lease guard, evaluated AFTER the pinned ledger / state-CAS
+            # refusals so those named HOLDs stay authoritative: apart from the
+            # prior being renewed and this deterministic successor, the identity
+            # may hold no other concurrently valid lease.
+            if _active_lease_ids(prior["owner_session_id"], clock, key, eddsa) - {
+                prior["lease_id"],
+                successor_id,
+            }:
+                return {"decision": "HOLD", "reason_code": "issuer_identity_dual_lease"}
             successor = dict(tentative)
             successor["lease_id"] = successor_id
             successor["issued_at"] = clock.isoformat()
             successor["expires_at"] = (
                 clock + timedelta(seconds=ttl_seconds)
             ).isoformat()
+            try:
+                _enforce_root_window(successor, key=key, eddsa=eddsa, now=clock)
+            except IssuerHoldError as exc:
+                return {"decision": "HOLD", "reason_code": str(exc)}
             lease_doc, state_doc, ident = _v13_sign_lease_pair(successor, key, eddsa)
             require(ident == successor_id, "v13_successor_identity_invalid")
             _create(_BASE / "leases" / f"{ident}.json", lease_doc, 0o644)
@@ -1873,6 +2218,13 @@ def renew_lease_v13_candidate(
             _v13_revoke_prior(prior, prior_lease_document, key, eddsa)
         elif fresh.get("status") != "revoked":
             return {"decision": "HOLD", "reason_code": "renewal_state_invalid"}
+        # Post-condition: once the prior is revoked this identity must hold
+        # exactly ONE valid lease - the published successor. Anything else is
+        # an ambiguous double authority, never a silently published binding.
+        if _active_lease_ids(prior["owner_session_id"], clock, key, eddsa) != {
+            successor_id
+        }:
+            return {"decision": "HOLD", "reason_code": "issuer_identity_dual_lease"}
         _v13_publish_binding(prior["owner_session_id"], successor_id)
         _audit("v13_renew_published", successor_id, prior["lease_id"])
         return {
@@ -2019,12 +2371,23 @@ def issue_v13_recovery(
             successor_id, key, eddsa
         )
         if verified_lease is None:
+            # Dual-lease guard, evaluated AFTER the pinned ledger / state-CAS
+            # refusals: a recovery successor may never coexist with any other
+            # valid lease of the same identity.
+            if _active_lease_ids(request["owner_session_id"], clock, key, eddsa) - {
+                successor_id
+            }:
+                return {"decision": "HOLD", "reason_code": "issuer_identity_dual_lease"}
             successor = dict(tentative)
             successor["lease_id"] = successor_id
             successor["issued_at"] = clock.isoformat()
             successor["expires_at"] = (
                 clock + timedelta(seconds=int(request["ttl_seconds"]))
             ).isoformat()
+            try:
+                _enforce_root_window(successor, key=key, eddsa=eddsa, now=clock)
+            except IssuerHoldError as exc:
+                return {"decision": "HOLD", "reason_code": str(exc)}
             lease_doc, state_doc, ident = _v13_sign_lease_pair(successor, key, eddsa)
             require(ident == successor_id, "v13_successor_identity_invalid")
             _create(_BASE / "leases" / f"{ident}.json", lease_doc, 0o644)
@@ -2034,6 +2397,12 @@ def issue_v13_recovery(
             tentative
         ):
             return {"decision": "HOLD", "reason_code": "recovery_successor_mismatch"}
+        # Post-condition: this identity must hold exactly ONE valid lease -
+        # the published recovery successor.
+        if _active_lease_ids(request["owner_session_id"], clock, key, eddsa) != {
+            successor_id
+        }:
+            return {"decision": "HOLD", "reason_code": "issuer_identity_dual_lease"}
         _v13_publish_binding(request["owner_session_id"], successor_id)
         _audit("v13_recovery_published", successor_id)
         return {
