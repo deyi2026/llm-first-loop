@@ -14,8 +14,15 @@ from typing import Any
 
 import pytest
 
+from llm_loop.config import Settings
+from llm_loop.core.loop.engine import LoopEngine
 from llm_loop.core.loop.engine_services import run_yield_handoff as yield_mod
 from llm_loop.core.loop.engine_services import yield_continuation_claim as claim_mod
+from llm_loop.core.run_context import current_run_generation
+from llm_loop.core.session import SessionStore
+from llm_loop.core.trace_leak.ingress_token import delegate_ingress, issue_ingress
+from llm_loop.llm.client import LLMResponse
+from llm_loop.tools.registry import ToolRegistry
 
 _GENERATION = "gen-origin"
 _NEW_GENERATION = "gen-next"
@@ -533,3 +540,231 @@ def test_explicit_dispatch_model_still_wins_over_session():
     out = _attach(eng, claim, dispatch_model="prov/other-model", sess=sess)
     assert out["attached"] is False
     assert out["reason"] == "continuation_model_changed"
+
+
+# ── 真实 engine 端到端：attach → 会话加载 → 强制模型复核（defer 分支）────────────
+#
+# 上面的回归经 ``_StubEngine`` 直调 attach，不覆盖「会话加载之后、provider 之前」的
+# 强制复核。本节经公共入口 ``engine.run_stream`` 驱动真实链路：
+#     _attach_run_continuation → _session_lifecycle.reconcile（会话加载）
+#         → _verify_continuation_session_model（provider 前强制复核）
+# 结算/任务预算事实沿用本模块 autouse 夹具（外部账本替身）；engine 链路本身为真实
+# LoopEngine，provider 边界为记录调用的替身（零网络、零真实模型）。
+
+_E2E_ORIGIN_GEN = "gen-origin-e2e"
+_E2E_NEW_GEN = "gen-next-e2e"
+_E2E_OPERATION = "op-e2e-1"
+_E2E_STRICT = "prov-a/strict-model"
+
+
+class _E2EEvent:
+    def __init__(self, seq: int, type_: str, payload: dict[str, Any]) -> None:
+        self.seq = seq
+        self.type = type_
+        self.payload = payload
+
+
+class _E2EStore:
+    """事件源替身：只实现生产扫描/签发/结算真实读取的方法面。"""
+
+    enabled = True
+
+    def __init__(self) -> None:
+        self.events: list[_E2EEvent] = []
+        self._seq = 0
+
+    def append(self, session_id: str, event_type: str, payload: dict[str, Any]) -> _E2EEvent:
+        self._seq += 1
+        event = _E2EEvent(self._seq, event_type, dict(payload))
+        self.events.append(event)
+        return event
+
+    def exists(self, session_id: str) -> bool:
+        return True
+
+    def read(self, session_id: str) -> list[_E2EEvent]:
+        return list(self.events)
+
+    def read_matching(self, session_id: str, predicate: Any) -> list[_E2EEvent]:
+        return [e for e in self.events if predicate(e)]
+
+    def last_seq(self, session_id: str) -> int:
+        return self._seq
+
+
+class _E2ERecordingLLM:
+    """provider 边界替身：记录调用次数（证明复核发生在 provider 之前）。"""
+
+    def __init__(self) -> None:
+        self.model = "fake"
+        self.timeout_s = 30.0
+        self.max_tokens = None
+        self.wire_protocol = "openai"
+        self.calls = 0
+
+    def chat(self, messages: Any, tools: Any, **kwargs: Any) -> LLMResponse:
+        self.calls += 1
+        return LLMResponse(content="完成", tool_calls=[], provider="fake")
+
+    def chat_stream(self, messages: Any, tools: Any, **kwargs: Any) -> Any:
+        def _gen() -> Any:
+            yield from ()
+            return self.chat(messages, tools, **kwargs)
+
+        return _gen()
+
+    def close(self) -> None:
+        pass
+
+
+def _e2e_engine(tmp_path: Any, store: _E2EStore, llm: _E2ERecordingLLM) -> LoopEngine:
+    settings = Settings(
+        llm_api_key="k",
+        llm_base_url="http://t",
+        llm_model="m",
+        data_dir=str(tmp_path / "data"),
+        extract_enabled=False,
+        summary_mode="off",
+    )
+    return LoopEngine(
+        llm_client=llm,  # type: ignore[arg-type]
+        registry=ToolRegistry(),  # type: ignore[arg-type]
+        memory=None,  # type: ignore[arg-type]
+        session=SessionStore(tmp_path / "sessions"),
+        settings=settings,
+        event_store=store,
+    )
+
+
+def _e2e_handoff_payload(
+    *, session_id: str, channel: str, policy: dict[str, Any]
+) -> dict[str, Any]:
+    return {
+        "schema": yield_mod.SCHEMA,
+        "session_id": session_id,
+        "origin_run_generation": _E2E_ORIGIN_GEN,
+        "goal_id": "GOAL-E2E",
+        "task_id": "unknown",
+        "rounds_completed": 120,
+        "reason_codes": ["bounded_protection"],
+        "progress_evidence": {"new_evidence": 3},
+        "round_budget": {"status": "known", "max_iterations": 500, "source": "explicit_env"},
+        "task_budget": {"status": "not_bound"},
+        "ingress": {"status": "known", "channel": channel, "entry": channel, "delegated": False},
+        "model_policy": policy,
+        "unfinished": {"pending_tool_declarations": 0, "note": "continuation resumes remainder"},
+        "continuation": {"idempotency_key": "key-e2e"},
+    }
+
+
+def _e2e_strict_policy(label: str = _E2E_STRICT) -> dict[str, Any]:
+    return {
+        "status": "known",
+        "model_label": label,
+        "session_model_override": label,
+        "override_strict": True,
+    }
+
+
+def _e2e_prepare(
+    tmp_path: Any,
+    *,
+    channel: str,
+    policy: dict[str, Any],
+    session_override: str | None,
+) -> tuple[LoopEngine, _E2EStore, _E2ERecordingLLM, str, dict[str, Any]]:
+    store = _E2EStore()
+    llm = _E2ERecordingLLM()
+    engine = _e2e_engine(tmp_path, store, llm)
+    sid = engine.session.create(
+        model_override=session_override,
+        model_override_source="user" if session_override else None,
+    )
+    handoff = store.append(
+        sid,
+        yield_mod.EVENT_TYPE,
+        _e2e_handoff_payload(session_id=sid, channel=channel, policy=policy),
+    )
+    receipt = yield_mod.issue_continuation_claim(
+        engine,
+        session_id=sid,
+        handoff_seq=int(handoff.seq),
+        issuer="managed_entry",
+        operation_id=_E2E_OPERATION,
+    )
+    assert receipt["issued"] is True, receipt
+    return engine, store, llm, sid, receipt["claim"]
+
+
+def _e2e_drive(
+    engine: LoopEngine, sid: str, claim: dict[str, Any], *, channel: str, delegated: bool
+) -> None:
+    token = issue_ingress(channel)
+    if delegated:
+        token = delegate_ingress(token, entry="wake-e2e")
+    metadata = {claim_mod.CLAIM_META_KEY: claim, "human_turn_queue_id": _E2E_OPERATION}
+    gen_token = current_run_generation.set(_E2E_NEW_GEN)
+    try:
+        for _ in engine.run_stream(sid, "继续", ingress=token, user_metadata=metadata):
+            pass
+    finally:
+        current_run_generation.reset(gen_token)
+
+
+def _e2e_continuations(store: _E2EStore) -> list[_E2EEvent]:
+    return [e for e in store.events if e.type == yield_mod.CONTINUATION_EVENT]
+
+
+@pytest.mark.parametrize("channel", ["web", "feishu", "cli", "wecom"])
+@pytest.mark.parametrize("delegated", [False, True])
+def test_real_engine_deferred_verification_passes_and_reaches_provider(
+    tmp_path: Any, channel: str, delegated: bool
+) -> None:
+    """正常继承：attach（defer）→ 会话加载 → 强制复核通过 → provider 才被调用。"""
+
+    engine, store, llm, sid, claim = _e2e_prepare(
+        tmp_path, channel=channel, policy=_e2e_strict_policy(), session_override=_E2E_STRICT
+    )
+    _e2e_drive(engine, sid, claim, channel=channel, delegated=delegated)
+    assert len(_e2e_continuations(store)) == 1
+    assert llm.calls >= 1, "强制复核通过后必须真正进入 provider"
+
+
+@pytest.mark.parametrize("label", ["prov-a/strict-model", "prov-b/other-strict"])
+def test_real_engine_real_model_change_is_refused_before_provider(
+    tmp_path: Any, label: str
+) -> None:
+    """真正模型身份变更：会话 override 与原策略不一致 → HOLD，且 provider 零调用。"""
+
+    engine, store, llm, sid, claim = _e2e_prepare(
+        tmp_path,
+        channel="web",
+        policy=_e2e_strict_policy(label),
+        session_override="prov-c/changed",
+    )
+    with pytest.raises(claim_mod.YieldContinuationRefusedError) as exc:
+        _e2e_drive(engine, sid, claim, channel="web", delegated=False)
+    assert exc.value.reason == "continuation_session_model_changed"
+    assert llm.calls == 0, "复核必须在 provider 之前拒绝（零 provider 调用）"
+
+
+def test_real_engine_invalid_model_policy_is_refused_without_consuming_claim(
+    tmp_path: Any,
+) -> None:
+    """无效配置（原策略 status 非 known）：attach 期即拒绝，不写接续事实、不误消费凭据。"""
+
+    engine, store, llm, sid, claim = _e2e_prepare(
+        tmp_path,
+        channel="web",
+        policy={
+            "status": "unknown",
+            "model_label": _E2E_STRICT,
+            "session_model_override": _E2E_STRICT,
+        },
+        session_override=_E2E_STRICT,
+    )
+    with pytest.raises(claim_mod.YieldContinuationRefusedError) as exc:
+        _e2e_drive(engine, sid, claim, channel="web", delegated=False)
+    assert exc.value.reason == "model_policy_unknown"
+    assert llm.calls == 0
+    assert _e2e_continuations(store) == [], "无效配置不得写入接续事实（不误消费凭据）"
