@@ -697,13 +697,19 @@ def _e2e_prepare(
 
 
 def _e2e_drive(
-    engine: LoopEngine, sid: str, claim: dict[str, Any], *, channel: str, delegated: bool
+    engine: LoopEngine,
+    sid: str,
+    claim: dict[str, Any],
+    *,
+    channel: str,
+    delegated: bool,
+    generation: str = _E2E_NEW_GEN,
 ) -> None:
     token = issue_ingress(channel)
     if delegated:
         token = delegate_ingress(token, entry="wake-e2e")
     metadata = {claim_mod.CLAIM_META_KEY: claim, "human_turn_queue_id": _E2E_OPERATION}
-    gen_token = current_run_generation.set(_E2E_NEW_GEN)
+    gen_token = current_run_generation.set(generation)
     try:
         for _ in engine.run_stream(sid, "继续", ingress=token, user_metadata=metadata):
             pass
@@ -768,3 +774,39 @@ def test_real_engine_invalid_model_policy_is_refused_without_consuming_claim(
     assert exc.value.reason == "model_policy_unknown"
     assert llm.calls == 0
     assert _e2e_continuations(store) == [], "无效配置不得写入接续事实（不误消费凭据）"
+
+
+@pytest.mark.parametrize("label", ["prov-a/strict-model", "prov-b/other-strict"])
+def test_real_engine_real_model_change_refusal_consumes_nothing_then_recovers(
+    tmp_path: Any, label: str
+) -> None:
+    """真正模型身份变更被拒绝：零消费（不写接续事实/凭据未消费/预算未落），合法恢复后可接续."""
+
+    engine, store, llm, sid, claim = _e2e_prepare(
+        tmp_path,
+        channel="web",
+        policy=_e2e_strict_policy(label),
+        session_override="prov-c/changed",
+    )
+    with pytest.raises(claim_mod.YieldContinuationRefusedError) as exc:
+        _e2e_drive(engine, sid, claim, channel="web", delegated=False)
+    assert exc.value.reason == "continuation_session_model_changed"
+    assert llm.calls == 0
+    # 拒绝不得消费接续事实/凭据，也不得把预算落到本 run（否则等于刷新预算）。
+    assert _e2e_continuations(store) == [], "拒绝后不得写入消费性接续事实"
+    bucket = engine._run_state()
+    assert getattr(bucket, "continuation_round_budget_set", False) is False
+    assert getattr(bucket, "yield_continuation", None) is None
+
+    # 合法模型恢复（会话 override 回到原严格身份）后，同一凭据在新 generation 必须能接续。
+    assert engine.session.set_model_override(sid, label, source="user") is True
+    _e2e_drive(
+        engine,
+        sid,
+        claim,
+        channel="web",
+        delegated=False,
+        generation=_E2E_NEW_GEN + "-recovered",
+    )
+    assert len(_e2e_continuations(store)) == 1, "合法恢复后必须真正接续"
+    assert llm.calls >= 1, "接续成功后必须真正进入 provider"

@@ -1204,6 +1204,7 @@ def attach_pending_yield(
     claim_source: str = UNKNOWN,
     now: float | None = None,
     sess: Any = None,
+    defer_commit: bool = False,
 ) -> dict[str, Any]:
     """新 generation 幂等接续最近一次让出交接；任何不确定一律不接续（fail-closed）.
 
@@ -1594,6 +1595,76 @@ def attach_pending_yield(
         },
         "attached_at": time.time(),
     }
+    deferred_out: dict[str, Any] = {
+        "attached": True,
+        "deferred": True,
+        "handoff_seq": handoff_seq,
+        "origin_run_generation": origin_generation,
+        "new_run_generation": generation,
+        "effective_round_budget": effective_limit,
+        "payload": continuation_payload,
+        "commit_context": {
+            "payload": payload,
+            "unfinished": dict(unfinished),
+            "overload_facts": overload_facts,
+            "truncation_facts": truncation_facts,
+            "budget_reason": budget_reason,
+            "effective_limit": effective_limit,
+            "origin_generation": origin_generation,
+            "generation": generation,
+        },
+    }
+    if defer_commit:
+        # 两阶段接续第一阶段：预检全部通过但**零副作用**——不写消费性接续事实、不落预算。
+        # 调用方必须在会话加载后的强制复核通过后才调用 ``commit_pending_yield``。
+        return deferred_out
+    return commit_pending_yield(engine, str(session_id), deferred=deferred_out)
+
+
+def commit_pending_yield(
+    engine: Any,
+    session_id: str,
+    *,
+    deferred: dict[str, Any],
+) -> dict[str, Any]:
+    """两阶段接续第二阶段：复核通过后才写**消费性**接续事实并把预算落到本 run.
+
+    与原 ``attach_pending_yield`` 尾部**同一段逻辑**（默认路径逐字等价）：写
+    ``run.yield_continuation`` 事件 → 首写者 CAS 复核 → 预算/接续事实落到本 run 桶。
+    任何不确定一律 ``attached=False``（fail-closed；调用方按携带凭据 HOLD）。
+    """
+
+    ctx = deferred if isinstance(deferred, dict) else {}
+    if not bool(ctx.get("deferred")):
+        return {"attached": False, "reason": "commit_context_invalid"}
+    handoff_seq = int(ctx.get("handoff_seq") or 0)
+    continuation_payload = ctx.get("payload")
+    commit_ctx = ctx.get("commit_context")
+    if not isinstance(continuation_payload, dict) or not isinstance(commit_ctx, dict):
+        return {
+            "attached": False,
+            "reason": "commit_context_invalid",
+            "handoff_seq": handoff_seq,
+        }
+    payload = commit_ctx.get("payload") if isinstance(commit_ctx.get("payload"), dict) else {}
+    unfinished = (
+        commit_ctx.get("unfinished") if isinstance(commit_ctx.get("unfinished"), dict) else {}
+    )
+    overload_facts = (
+        commit_ctx.get("overload_facts")
+        if isinstance(commit_ctx.get("overload_facts"), dict)
+        else {}
+    )
+    truncation_facts = (
+        commit_ctx.get("truncation_facts")
+        if isinstance(commit_ctx.get("truncation_facts"), dict)
+        else {}
+    )
+    budget_reason = str(commit_ctx.get("budget_reason") or "")
+    effective_limit = commit_ctx.get("effective_limit")
+    origin_generation = str(commit_ctx.get("origin_generation") or "")
+    generation = str(commit_ctx.get("generation") or "")
+
     event = None
     try:
         event = engine._event_append(str(session_id), CONTINUATION_EVENT, continuation_payload)

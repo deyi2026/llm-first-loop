@@ -78,6 +78,7 @@ from llm_loop.core.loop.engine_services.run_yield_handoff import (
     REASON_BOUNDED_PROTECTION,
     REASON_ROUND_BUDGET_EXHAUSTED,
     attach_pending_yield,
+    commit_pending_yield,
 )
 from llm_loop.core.loop.engine_services.runtime_params import RuntimeParamsService
 from llm_loop.core.loop.engine_services.schema_capacity import (
@@ -1713,6 +1714,7 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
         dispatch_model: Any = None,
         current_operation_id: str = "",
         claim_source: str = "unknown",
+        defer_commit: bool = False,
     ) -> dict[str, Any] | None:
         """run 入口：新 generation 幂等接续最近一次让出交接；任何不确定一律不接续.
 
@@ -1720,6 +1722,9 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
         （权威=会话事件流签发事实；user_metadata 自述不构成信任）；缺省即普通新用户
         消息，一律不接续（不自动消费旧 handoff、不重放已执行工具、不刷新已耗尽预算）。
         探测异常一律按"未接续"返回，由调用方在携带凭据时 HOLD。
+        ``defer_commit=True`` 只做零副作用预检（两阶段接续第一阶段）：不写消费性接续
+        事实、不落预算；调用方必须在会话加载后的强制复核通过后调用
+        ``_commit_run_continuation``。
         """
 
         try:
@@ -1730,11 +1735,19 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
                 dispatch_model=dispatch_model,
                 current_operation_id=str(current_operation_id or ""),
                 claim_source=str(claim_source or "unknown"),
+                defer_commit=defer_commit,
             )
         except Exception:  # noqa: BLE001 — 验真异常即未接续（携带凭据时调用方 HOLD）
             logger.warning("让出接续验真失败（不接续）", exc_info=True)
             return {"attached": False, "reason": "continuation_verify_error"}
-        if out.get("attached"):
+        if out.get("attached") and out.get("deferred"):
+            # 预检通过但尚未消费：不得记为已接续（消费性事实由第二阶段写入）。
+            self._record_action(
+                "run.yield",
+                "continuation_precheck_passed",
+                f"handoff_seq={out.get('handoff_seq')};new_generation={out.get('new_run_generation')}",
+            )
+        elif out.get("attached"):
             self._record_action(
                 "run.yield",
                 "continuation_attached",
@@ -1744,17 +1757,24 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
             self._record_action("run.yield", "continuation_refused", str(out.get("reason")))
         return out
 
-    def _verify_continuation_session_model(self, sess: Any) -> None:
+    def _verify_continuation_session_model(
+        self, sess: Any, deferred: dict[str, Any] | None = None
+    ) -> None:
         """接续 run 的会话模型策略复核（session 可读后）：与原 run 不一致即 HOLD.
 
         严格 override 会话不得在接续轮被改成普通首选（反之亦然）；任何不确定一律拒绝，
-        不得静默换模型或静默改变替补策略。
+        不得静默换模型或静默改变替补策略。两阶段接续下消费性接续事实尚未写入时，按
+        预检返回的权威事实（``deferred["payload"]``）复核，保证拒绝发生在任何
+        消费/落预算**之前**。
         """
 
         try:
             continuation = getattr(self._run_state(), "yield_continuation", None)
         except Exception:  # noqa: BLE001 — 无活跃桶即非接续 run
             return
+        if not isinstance(continuation, dict):
+            payload = deferred.get("payload") if isinstance(deferred, dict) else None
+            continuation = payload if isinstance(payload, dict) else None
         if not isinstance(continuation, dict):
             return
         policy = continuation.get("model_policy")
@@ -1959,12 +1979,15 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
 
     def _attach_run_continuation(
         self, session_id: str, ingress: Any, user_metadata: Any, model: Any
-    ) -> None:
+    ) -> dict[str, Any] | None:
         """L01.3：新 generation 幂等接续最近一次让出交接；**必须**携带可核验接续凭据.
 
         普通新用户消息不带凭据 → 绝不自动消费旧 handoff；无安全恢复能力即不接续。
         携带凭据但验真失败一律 HOLD（抛 ``YieldContinuationRefusedError``：不得把固定继续
         提示当普通用户消息执行、不得以"新 run"冒充完成）。
+
+        返回两阶段接续第一阶段的零副作用预检结果（``deferred``）；调用方必须在会话
+        加载后的强制复核通过后才调用 ``_commit_run_continuation`` 消费。
         """
 
         _ingress_facts: dict[str, Any] | None = None
@@ -1986,6 +2009,7 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
             dispatch_model=model,
             current_operation_id=str(_meta.get("human_turn_queue_id") or ""),
             claim_source="user_metadata" if _claim_present else "absent",
+            defer_commit=True,
         )
         if _claim_present and not bool((_attach_out or {}).get("attached")):
             _reason = str((_attach_out or {}).get("reason") or "continuation_not_attached")
@@ -1993,6 +2017,33 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
             raise YieldContinuationRefusedError(
                 reason=_reason, detail=str((_attach_out or {}).get("claim_detail") or "")
             )
+        # 两阶段接续第一阶段：只返回零副作用预检结果；消费性写入延后到强制复核之后。
+        return _attach_out if bool((_attach_out or {}).get("deferred")) else None
+
+    def _commit_run_continuation(
+        self, session_id: str, deferred: dict[str, Any] | None
+    ) -> None:
+        """两阶段接续第二阶段：会话加载后的强制复核通过后，才写消费性接续事实并落预算.
+
+        拒绝路径（模型身份变更/策略未知）在 ``_verify_continuation_session_model`` 抛出，
+        本方法不会被调用 → 拒绝时零消费：不写 ``run.yield_continuation``、不消费凭据、
+        不刷新预算、不重放副作用。本阶段失败一律 HOLD（fail-closed）。
+        """
+
+        if not isinstance(deferred, dict):
+            return
+        out = commit_pending_yield(self, str(session_id), deferred=deferred)
+        if not bool((out or {}).get("attached")):
+            _reason = str((out or {}).get("reason") or "continuation_commit_failed")
+            self._record_action("run.yield", "continuation_hold", _reason)
+            raise YieldContinuationRefusedError(
+                reason=_reason, detail=str((out or {}).get("claim_detail") or "")
+            )
+        self._record_action(
+            "run.yield",
+            "continuation_attached",
+            f"handoff_seq={out.get('handoff_seq')};new_generation={out.get('new_run_generation')}",
+        )
 
     def _record_ingress_event_seq(self, user_event: Any) -> None:
         """V12-529-D4：原请求（durable human ingress）事件序号入桶；记录失败不影响本 run."""
@@ -2144,7 +2195,7 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
         # L01.3: 新 generation 幂等接续最近一次让出交接；**必须**携带可核验接续凭据
         # （普通新用户消息不带凭据 → 绝不自动消费旧 handoff；无安全恢复能力即不接续）；
         # 携带凭据但验真失败一律 HOLD。原内联块原样外提为 _attach_run_continuation。
-        self._attach_run_continuation(session_id, ingress, user_metadata, model)
+        _deferred_attach = self._attach_run_continuation(session_id, ingress, user_metadata, model)
         # P1-A/P1-B: runtime does not parse current-user semantics into task or
         # tool-selection authority. Delegated wakes remain explicitly attributable.
         if bool(getattr(ingress, "delegated", False)):
@@ -2157,7 +2208,9 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
         )
         sess = plan.sess
         # L01.3（D7）: 接续 run 的会话模型策略复核（严格 override 不得被静默改成普通首选）。
-        self._verify_continuation_session_model(sess)
+        self._verify_continuation_session_model(sess, _deferred_attach)
+        # 两阶段接续第二阶段：复核通过后才消费（写接续事实/落预算）；拒绝路径已在此之前抛出。
+        self._commit_run_continuation(session_id, _deferred_attach)
         self._recover_pre_ingress_runtime_state(session_id, sess)
         # Adjacent overflow handoff is durable provider-invisible metadata on the prior
         # program-final placeholder.  Restore only mechanical read/frontier facts; the
