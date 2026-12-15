@@ -21,6 +21,7 @@ import json
 import os
 import subprocess
 import sys
+from datetime import UTC
 from pathlib import Path
 
 import pytest
@@ -657,3 +658,147 @@ def test_reap_orphaned_fail_closed_on_guard_failures(tmp_path: Path) -> None:
     assert any(r["reason"].startswith("identity_unverified") for r in results5)
     for service in ("web", "feishu", "learning", "wecom"):
         assert store5.barriers.blocked(service) is not None
+
+
+# ---------------------------------------------------------------------------
+# guard4「真正在途」语义（R9 subagent_1b125721f833 P1 修复）：历史 starting /
+# stale-running 记录不再永久毒化 reaper；活 worker / 未知记录仍 fail-closed。
+# ---------------------------------------------------------------------------
+
+
+def _make_dead_pid() -> int:
+    """确定性死 pid：起一个立即退出的子进程并 wait（pid 必已终止）。"""
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait(timeout=30)
+    return proc.pid
+
+
+def test_reap_survives_historical_starting_record(tmp_path: Path) -> None:
+    """P1 正例：历史 starting 记录（rc=3 观察态、worker 已 return）存在时，
+    failed+keep 孤儿屏障照常解除——auto-release 不再在首次 rc=3 后自锁。"""
+    import dataclasses
+
+    case = tmp_path / "p1-starting-history"
+    case.mkdir()
+    store, deployment, action = _make_failed_keep_store(case)
+    _write_converged_evidence(case, deployment)
+    store._write_action_unlocked(
+        dataclasses.replace(
+            action,
+            action_id="svc-hist-starting-1",
+            status="starting",
+            worker_pid=_make_dead_pid(),
+            updated_at=sc._local_now(),
+        )
+    )
+    results = sc.reap_orphaned_service_barriers(store)
+    released = {r["service"] for r in results if r["released"]}
+    assert released == {"web", "feishu", "learning", "wecom"}
+    assert not any(
+        r["reason"] == "other_actions_in_flight" for r in results
+    )
+
+
+def test_reap_survives_consecutive_slow_start_rounds(tmp_path: Path) -> None:
+    """P1 正例（连续两次慢启动）：两轮 all restart 各留一条 starting 记录，
+    不同服务的孤儿屏障仍被清理——逐次累积不再使 reaper 永久失效。"""
+    import dataclasses
+
+    case = tmp_path / "p1-two-slow-rounds"
+    case.mkdir()
+    store, deployment, action = _make_failed_keep_store(case)
+    _write_converged_evidence(case, deployment)
+    for i in (1, 2):
+        store._write_action_unlocked(
+            dataclasses.replace(
+                action,
+                action_id=f"svc-hist-starting-{i}",
+                status="starting",
+                worker_pid=_make_dead_pid(),
+                updated_at=sc._local_now(),
+            )
+        )
+    results = sc.reap_orphaned_service_barriers(store)
+    released = {r["service"] for r in results if r["released"]}
+    assert released == {"web", "feishu", "learning", "wecom"}
+
+
+def test_reap_blocked_by_alive_worker_of_starting_record(tmp_path: Path) -> None:
+    """P1 反例（不忽略全部 starting）：starting 记录的 worker 仍活（异常形态）
+    → 保守在途，孤儿屏障 keep。"""
+    import dataclasses
+
+    case = tmp_path / "p1-starting-alive-worker"
+    case.mkdir()
+    store, deployment, action = _make_failed_keep_store(case)
+    _write_converged_evidence(case, deployment)
+    store._write_action_unlocked(
+        dataclasses.replace(
+            action,
+            action_id="svc-starting-alive-worker",
+            status="starting",
+            worker_pid=os.getpid(),
+            updated_at=sc._local_now(),
+        )
+    )
+    results = sc.reap_orphaned_service_barriers(store)
+    assert all(not r["released"] for r in results)
+    assert any(r["reason"] == "other_actions_in_flight" for r in results)
+
+
+def test_reap_stale_running_respects_grace_window(tmp_path: Path) -> None:
+    """P1 两面例：running 死 worker 在 grace 窗口内保守在途（keep）；超窗后
+    归入 stale 形态（不再毒化）→ 孤儿屏障可解除。"""
+    import dataclasses
+    from datetime import datetime, timedelta
+
+    case = tmp_path / "p1-stale-running-grace"
+    case.mkdir()
+    store, deployment, action = _make_failed_keep_store(case)
+    _write_converged_evidence(case, deployment)
+    dead_pid = _make_dead_pid()
+    # grace 内：死 worker running + updated_at=now → 保守在途
+    store._write_action_unlocked(
+        dataclasses.replace(
+            action,
+            action_id="svc-recent-dead-running",
+            status="running",
+            worker_pid=dead_pid,
+            updated_at=sc._local_now(),
+        )
+    )
+    results = sc.reap_orphaned_service_barriers(store)
+    assert all(not r["released"] for r in results)
+    assert any(r["reason"] == "other_actions_in_flight" for r in results)
+    # 超过 grace（_STALE_PID_GRACE_S=30 → 拨老 31s）：stale，不再阻止
+    stale_ts = (
+        (datetime.now(UTC) - timedelta(seconds=31))
+        .astimezone()
+        .isoformat()
+    )
+    store._write_action_unlocked(
+        dataclasses.replace(
+            action,
+            action_id="svc-recent-dead-running",
+            status="running",
+            worker_pid=dead_pid,
+            updated_at=stale_ts,
+        )
+    )
+    results2 = sc.reap_orphaned_service_barriers(store)
+    released = {r["service"] for r in results2 if r["released"]}
+    assert released == {"web", "feishu", "learning", "wecom"}
+
+
+def test_reap_blocked_by_unreadable_action_record(tmp_path: Path) -> None:
+    """P1 反例（未知不放行）：存在不可读 action 记录 → 无法证明无在途副作用
+    → fail-closed keep（unreadable_action_records）。"""
+    case = tmp_path / "p1-unreadable"
+    case.mkdir()
+    store, deployment, action = _make_failed_keep_store(case)
+    _write_converged_evidence(case, deployment)
+    junk = store.actions_dir / "svc-corrupt-record.json"
+    junk.write_text("{not-valid-json", encoding="utf-8")
+    results = sc.reap_orphaned_service_barriers(store)
+    assert all(not r["released"] for r in results)
+    assert any(r["reason"] == "unreadable_action_records" for r in results)

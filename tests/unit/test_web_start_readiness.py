@@ -166,3 +166,23 @@ def test_auth_ok_but_ui_missing_over_window_returns_3() -> None:
     )
     assert code == 3, out
     assert "starting" in out
+
+
+def test_start_web_postloop_liveness_recheck_anchor() -> None:
+    """P2-4（R9 subagent_1b125721f833）：超窗 ``return 3`` 前必须存在
+    ``kill -0`` 复检（源码锚，对齐 test_wecom_start_readiness 纪律）——
+    进程死在最后一轮循环探测之后、超窗判定之前的 race 必须归真崩溃 rc=1，
+    绝不把死进程谎报成 rc=3 starting。
+
+    行为级窄窗口复现在宿主沙盒深层进程树不可靠（python→bash→sleep 的
+    kill -0 误报死亡 + bash 悬挂 30s，2026-12-16 实证），故用源码锚锁定
+    防御逻辑存在性与位置；两侧语义（窗口内死亡 rc=1 / 存活超窗 rc=3）已由
+    上方行为用例覆盖。"""
+    text = SCRIPT.read_text(encoding="utf-8")
+    fn_start = text.index("_start_web()")
+    fn_end = text.index("\n}", fn_start)
+    body = text[fn_start:fn_end]
+    loop_end = body.index("done")
+    recheck = body.index('if ! kill -0 "$pid" 2>/dev/null; then', loop_end)
+    return_starting = body.index("return 3", recheck)
+    assert recheck < return_starting, "超窗 starting 归类前必须有存活复检"

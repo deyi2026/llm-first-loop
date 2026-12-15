@@ -1829,6 +1829,13 @@ def _barrier_view(store: ManagedServiceDeploymentStore, service: str) -> dict[st
 
 _TERMINAL_ACTION_STATUSES = frozenset({"succeeded", "failed"})
 
+# worker 已 return 的记录态（EVO-202614-e838325d rc=3 语义 + design 2.1.3.4）：
+# 这些状态只在 worker 进程结束后写入，本身不携带在途副作用；guard4 判定
+# 「其他动作真正在途」时以 worker_pid 存活为唯一翻案条件（异常形态保守在途）。
+_WORKER_RETURNED_ACTION_STATUSES = frozenset(
+    {"starting", "restarted", "verify_evidence_ready"}
+)
+
 
 def _terminal_action_barrier_reason(
     store: ManagedServiceDeploymentStore, service: str
@@ -3107,18 +3114,50 @@ def reap_orphaned_service_barriers(
         deployment = store.read()
     except (OSError, ValueError):
         deployment = None
-    # 非终态 action 集合（终态 = succeeded/failed；starting 虽非终态但它是
-    # 本 reaper 的处置对象之一，排除自身 owner 后再判"其他在途"）。
-    non_terminal_others: set[str] = set()
+    # guard4「其他动作真正在途」集合（R9 subagent_1b125721f833 P1 修复）：
+    # 旧实现把所有非终态记录（含 starting / stale-running）无差别计入——
+    # rc=3 后 action 置 starting 留在 actions 目录（观察态、永不自行终态化），
+    # 集合永非空 → reaper 在首次 rc=3 事件后永久自我失效（fail-closed 安全
+    # 但功能死）。新语义=**真正在途**（可能仍有 worker 副作用或即将接管）：
+    #   - accepted / waiting_for_requester_exit / waiting_for_idle：排队或
+    #     待接管 → 在途（worker 必然将来运行）；
+    #   - running：活 worker → 在途；worker 死/0 但 updated_at 未超
+    #     _STALE_PID_GRACE_S（或不可读）→ 保守在途（防刚退出未终态化的
+    #     重绘空窗误判）；超 grace → stale，不在途（本 reaper 的处置形态）；
+    #   - starting / restarted / verify_evidence_ready：worker 已 return 的
+    #     记录态 → 不在途；**不忽略全部 starting**——worker 仍活的异常形态
+    #     保守在途；
+    #   - succeeded / failed：终态 → 不在途。
+    # 记录不可读 = 未知 → 保守在途（unknown 不放行，单独记 unreadable）。
+    in_flight_others: set[str] = set()
+    unreadable_others = False
     for action_path in sorted(store.actions_dir.glob("*.json")):
         try:
             act = ServiceControlAction.from_dict(
                 json.loads(action_path.read_text(encoding="utf-8"))
             )
         except (OSError, ValueError):
+            unreadable_others = True
             continue
-        if act.status not in {"succeeded", "failed"}:
-            non_terminal_others.add(act.action_id)
+        if act.status in _TERMINAL_ACTION_STATUSES:
+            continue
+        if act.status in _PRE_RESTART_STATUSES:
+            in_flight_others.add(act.action_id)
+            continue
+        if act.status in _WORKER_RETURNED_ACTION_STATUSES:
+            if act.worker_pid > 0 and not _pid_dead(act.worker_pid):
+                in_flight_others.add(act.action_id)
+            continue
+        # running 及未来新增的非终态形态（未知 → 保守）
+        if act.worker_pid > 0 and not _pid_dead(act.worker_pid):
+            in_flight_others.add(act.action_id)
+            continue
+        updated_ts = _parse_iso(act.updated_at)
+        if updated_ts is None or (
+            (system_local_now() - updated_ts).total_seconds()
+            <= _STALE_PID_GRACE_S
+        ):
+            in_flight_others.add(act.action_id)
     for service in sorted(_MANAGED_SERVICES):
         barrier = store.barriers.blocked(service)
         if barrier is None:
@@ -3166,7 +3205,11 @@ def reap_orphaned_service_barriers(
         ):
             _keep(service, "desired_advanced_or_missing")
             continue
-        if non_terminal_others - {action.action_id}:
+        if unreadable_others:
+            # 存在不可读 action 记录 = 未知是否在途 → fail-closed keep。
+            _keep(service, "unreadable_action_records")
+            continue
+        if in_flight_others - {action.action_id}:
             _keep(service, "other_actions_in_flight")
             continue
         if action.worker_pid > 0 and not _pid_dead(action.worker_pid):

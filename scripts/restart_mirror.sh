@@ -5,8 +5,10 @@
 # 公共退出码契约（EVO-202614-e838325d 起，**破坏性变更**，consumer=runtime/service_control.py
 # 的 worker rc 判定与 docs 侧审计）：
 #   rc=0  成功：所有目标服务 ready（HTTP/ws 联通或 0 字节探针通过）
-#   rc=1  物理失败：目标服务进程死亡/健康探测失败（启动器自身失败亦归此类）
-#   rc=2  使用/参数错误（不产生任何物理动作）
+#   rc=1  物理失败：目标服务进程死亡/健康探测失败（启动器自身失败亦归此类；
+#         usage/参数错误同样 exit 1——dispatch 层不产生物理动作但不单独占用
+#         退出码，R9 subagent_1b125721f833 P2-2 契约对齐。consumer 侧 rc=1
+#         且无合法回执时按 §8.3 fail-closed keep，屏障恢复走操作员覆盖路径）
 #   rc=3  starting：进程存活但 warmup+ws 未在 LFL_WECOM_READY_TIMEOUT_S（默认
 #         300s，可配置正整数）内完成——**非终态**：consumer 侧对应 action
 #         status="starting"（屏障 keep、不触发全局回滚），由运行期对账
@@ -1044,6 +1046,14 @@ _start_web() {
     sleep 1
   done
   elapsed=$(( $(date +%s) - started_at ))
+  # P2-4（R9 subagent_1b125721f833）：终检 race——进程可能在最后一次循环内
+  # kill -0 与超窗判定之间死亡；此时返回 3（"存活 starting"）会谎报。死亡
+  # =真崩溃 rc=1；复检存活才归 starting rc=3（三态语义保持精确）。
+  if ! kill -0 "$pid" 2>/dev/null; then
+    _log "✗ web 进程在等待窗尾退出（pid $pid 真崩溃），最近日志:"
+    tail -10 data/web.log || true
+    return 1
+  fi
   if [[ "$auth_code" == "200" ]]; then
     _log "⚠️ web backend ready but Web V2 unavailable (auth/status=$auth_code, ui/v2=$ui_code, elapsed=${elapsed}s/${ready_budget}s)"
   fi
