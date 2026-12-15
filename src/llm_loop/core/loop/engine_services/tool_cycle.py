@@ -67,6 +67,84 @@ logger = logging.getLogger(__name__)
 _REPEAT_GUARD_AT = 3  # 同 (tool, 精确参数) 本 run 内成功执行达到该次数
 _REPEAT_GUARD_EVIDENCE_AT = 5  # read_evidence 同一 evidence_ref 成功读取达到该次数
 
+def _result_identity(result: Any) -> str:
+    """执行层结构化结果指纹；不可读即空串（不伪造）。"""
+
+    if result is None:
+        return ""
+    try:
+        explicit = getattr(result, "result_fingerprint", None)
+        if isinstance(explicit, str) and explicit:
+            return explicit
+        status = str(getattr(result, "status", "") or "")
+        content = getattr(result, "content", "") or ""
+        if not isinstance(content, str):
+            content = str(content)
+        return hashlib.sha256(
+            f"{status}\x00{content}".encode("utf-8", "replace")
+        ).hexdigest()
+    except Exception:  # noqa: BLE001 — 指纹不可读即未知
+        return ""
+
+
+_FAILURE_STATUSES = frozenset({"failure", "error", "timeout", "blocked", "unauthorized"})
+
+# 等待/轮询类工具：其回执的"进展"只认权威状态（Reviewer/R9/CI 终态、job 状态迁移），
+# 不认指纹或倒计时变化。
+_WAIT_LIKE_TOOLS = frozenset(
+    {
+        "wait",
+        "job_output",
+        "subagent_result",
+        "subagent_lease",
+        "subagent_topology",
+        "review_admission",
+        "lane_queue_status",
+        "service_control",
+    }
+)
+
+
+def _result_failed(result: Any) -> bool:
+    """执行层如实状态是否为失败（失败回执不是进展证据）。"""
+
+    if result is None:
+        return False
+    try:
+        status = str(getattr(result, "status", "") or "").strip().lower()
+    except Exception:  # noqa: BLE001 — 状态不可读即未知（不伪造）
+        return False
+    return status in _FAILURE_STATUSES
+
+
+def _authoritative_wait_key(result: Any) -> str:
+    """等待/轮询回执的权威状态键：剥离倒计时/累计时长等易变片段后的指纹。
+
+    纯机械：只做确定性数值-时长片段剥离，不做语义推断；不可读即空串（不伪造）。
+    """
+
+    if result is None:
+        return ""
+    try:
+        import re as _re
+
+        status = str(getattr(result, "status", "") or "")
+        content = getattr(result, "content", "") or ""
+        if not isinstance(content, str):
+            content = str(content)
+        volatile = _re.compile(
+            r"\d+(?:\.\d+)?\s*(?:ms|s|sec|secs|second|seconds|分钟|秒|分)"
+            r"|(?:elapsed|remaining|duration|waited|cumulative|累计|实际时长|剩余|已等待)[^,;，；\n]{0,24}",
+            _re.IGNORECASE,
+        )
+        normalized = " ".join(volatile.sub(" ", content).split())
+        return hashlib.sha256(
+            f"{status}\x00{normalized}".encode("utf-8", "replace")
+        ).hexdigest()
+    except Exception:  # noqa: BLE001 — 不可读即未知
+        return ""
+
+
 class ToolCycleService:
     # legacy 字段名 stagnation_state 仅承载事实观测；P2-A 后无 breaker authority。
 
@@ -1371,6 +1449,26 @@ class ToolCycleService:
             state["fp"] = fp
             state["count"] = 1
             state["reminded"] = False
+        # ①-b 结果指纹（既有 ToolResult.result_fingerprint 契约；工具未提供时由
+        #     执行层按 status+content 计算，不做 prose 推断）：同一调用+同指纹
+        #     才是"无新信息"。轮级判据据此区分「重复成功调用/正常轮询」与
+        #     「真实无进展」，不把成功调用误记为失败。
+        result_fp = _result_identity(result)
+        same_call = int(state.get("count", 0) or 0) > 1
+        _wait_like = str(getattr(tc, "name", "") or "") in _WAIT_LIKE_TOOLS
+        # 等待/轮询类：进展只认权威状态键（剥离倒计时/累计时长）；仅指纹或倒计时
+        # 变化不算新信息（静态 pending 既不得被误判为进展，也不得被误记为失败）。
+        compare_fp = _authoritative_wait_key(result) if _wait_like else result_fp
+        prev_result_fp = state.get("result_fp")
+        state["result_unchanged"] = bool(
+            same_call and compare_fp and prev_result_fp and compare_fp == prev_result_fp
+        )
+        if compare_fp:
+            state["result_fp"] = compare_fp
+        elif not same_call:
+            state["result_fp"] = None
+        # 如实状态：真实失败不得被新增失败回执抵消（失败回执不是进展证据）。
+        state["result_failed"] = _result_failed(result)
 
         if state["count"] >= _STAGNATION_REMIND_AT and not state["reminded"]:
             state["reminded"] = True
