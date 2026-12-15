@@ -9,6 +9,7 @@ Every process spawn re-verifies the signed state and physical sandbox plan.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -44,6 +45,32 @@ def _task_git_env(keys: tuple[str, ...] = ("PATH", "HOME", "LANG")) -> dict[str,
     return {key: value for key, value in values.items() if value}
 
 
+_SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
+
+
+def _git_probe(
+    worktree: str, *args: str, keys: tuple[str, ...] = ("PATH", "HOME", "LANG"),
+) -> subprocess.CompletedProcess[str]:
+    """Run one read-only Git observation without ambient config or replace refs."""
+    env = _task_git_env(keys)
+    env.update(
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_NO_REPLACE_OBJECTS="1",
+    )
+    try:
+        return subprocess.run(
+            ["git", "-C", worktree, *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise TaskExecutionError("task_git_head_unavailable") from exc
+
+
 @dataclass(frozen=True)
 class TrustedTaskExecution:
     authority: RootOwnedTaskAuthority
@@ -74,10 +101,13 @@ class TrustedTaskExecution:
     ) -> None:
         """Advance only from this Run's successful managed Git receipt.
 
-        Never refresh from an arbitrary Lane or Git HEAD. The adapter serializes
-        commits and updates the Lane with CAS before returning its receipt. A
-        single tuple replacement preserves the pair across copied ContextVars.
-        Signed identity, resources and revision remain frozen.
+        The adapter serializes commits and updates the Lane with CAS before
+        returning its receipt. A single tuple replacement preserves the pair
+        across copied ContextVars. Signed identity, resources and revision
+        remain frozen. A cursor is never taken from an arbitrary Lane or Git
+        HEAD: ``_reconciled_lane_cas`` accepts only a same-owner, strictly
+        forward, descendant Lane advance, and ``_adopt_git_cas`` ratchets it
+        only after the signed lease re-verified for the current effect.
         """
         if (
             current_task_execution.get() is not self
@@ -90,6 +120,76 @@ class TrustedTaskExecution:
         ):
             raise TaskExecutionError("git_effect_committed_context_sync_failed")
         object.__setattr__(self, "_git_cas", (new_version, new_head))
+
+    def _reconciled_lane_cas(
+        self,
+        lane: dict | None,
+        worktree: str = "",
+        *,
+        statuses: tuple[str, ...],
+        require_git: bool = False,
+        allow_head_advance: bool = True,
+    ) -> tuple[int, str]:
+        """Return the Lane CAS this effect is fenced by, or deny with a named code.
+
+        In sync, this is the Run cursor and nothing is observed. When the signed
+        lane moved forward under the SAME owner, goal and status, the cursor may
+        re-bind, but only on provable facts: a strictly forward version and --
+        when the head moved -- Git proving inside the signed worktree that the
+        new head descends from the cursor head. A version regression, a head
+        rewritten without a version bump, a non-descendant head, a cross-owner
+        lane and a status change all deny. This never widens authority: the
+        caller still compares the physical HEAD and re-verifies the signed
+        lease, and only then is the cursor ratcheted (``_adopt_git_cas``), so a
+        revoked lease can never advance it.
+        """
+        cursor = self.git_cas
+        if (
+            not lane
+            or lane.get("status") not in statuses
+            or lane.get("goal_id") != self.goal_id
+            or lane.get("owner_session_id") != self.owner_session_id
+        ):
+            raise TaskExecutionError("task_lane_cas_conflict")
+        version = lane.get("version")
+        head = lane.get("head_sha")
+        if (
+            type(version) is not int
+            or not isinstance(head, str)
+            or not _SHA_RE.fullmatch(head)
+        ):
+            raise TaskExecutionError("task_lane_cas_conflict")
+        if (version, head) != cursor:
+            if version <= cursor[0] or (head != cursor[1] and not allow_head_advance):
+                raise TaskExecutionError("task_lane_cas_conflict")
+            if head != cursor[1]:
+                if not os.path.lexists(os.path.join(worktree, ".git")):
+                    raise TaskExecutionError("task_lane_cas_conflict")
+                ancestry = _git_probe(
+                    worktree, "merge-base", "--is-ancestor", cursor[1], head,
+                )
+                if ancestry.returncode != 0:
+                    raise TaskExecutionError("task_lane_cas_conflict")
+        if require_git and not os.path.lexists(os.path.join(worktree, ".git")):
+            raise TaskExecutionError("task_worktree_git_missing")
+        return (version, head)
+
+    def _adopt_git_cas(self, previous: tuple[int, str], candidate: tuple[int, str]) -> None:
+        """Ratchet the Run cursor onto a provably observed forward Lane advance.
+
+        Only reached after the signed lease re-verified for this exact effect.
+        A cursor that moved underneath this call denies instead of overwriting.
+        """
+        if candidate == previous:
+            return
+        if (
+            current_task_execution.get() is not self
+            or current_session_id.get() != self.owner_session_id
+            or self._git_cas != previous
+            or candidate[0] <= previous[0]
+        ):
+            raise TaskExecutionError("task_lane_cas_rebind_failed")
+        object.__setattr__(self, "_git_cas", candidate)
 
     def authorize_app(
         self,
@@ -119,19 +219,14 @@ class TrustedTaskExecution:
             parent_scope = current_write_scope.get()
             if parent_scope is not None and parent_scope.declared:
                 raise TaskExecutionError("task_parent_scope_requires_precise_compilation")
-        git_cas = self.git_cas
+        previous = self.git_cas
         lane = self.lanes.get(self.lane_id)
-        if (
-            not lane
-            or lane.get("status") != "active"
-            or lane.get("goal_id") != self.goal_id
-            or lane.get("owner_session_id") != self.owner_session_id
-            or (lane.get("version"), lane.get("head_sha")) != git_cas
-        ):
+        if not lane:
             raise TaskExecutionError("task_lane_cas_conflict")
         worktree = os.path.realpath(str(lane.get("worktree") or ""))
-        if not os.path.lexists(os.path.join(worktree, ".git")):
-            raise TaskExecutionError("task_worktree_git_missing")
+        fenced = self._reconciled_lane_cas(
+            lane, worktree, statuses=("active",), require_git=True,
+        )
         env = _task_git_env()
         env.update(
             GIT_CONFIG_NOSYSTEM="1",
@@ -149,7 +244,7 @@ class TrustedTaskExecution:
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise TaskExecutionError("task_git_head_unavailable") from exc
-        if observed.returncode != 0 or observed.stdout.strip() != git_cas[1]:
+        if observed.returncode != 0 or observed.stdout.strip() != fenced[1]:
             raise TaskExecutionError("task_git_head_cas_conflict")
         protected = tuple(os.path.realpath(p) for p in self.protected_roots)
         if (
@@ -174,6 +269,7 @@ class TrustedTaskExecution:
             raise TaskExecutionError(exc.reason_code) from exc
         if claims.parent_lease_id is not None:
             raise TaskExecutionError("task_parent_lease_chain_unverified")
+        self._adopt_git_cas(previous, fenced)
         verdict = resolve_capability(
             request,
             lease=claims,
@@ -212,19 +308,14 @@ class TrustedTaskExecution:
         parent_scope = current_write_scope.get()
         if parent_scope is not None and parent_scope.declared:
             raise TaskExecutionError("task_parent_scope_requires_precise_compilation")
-        git_cas = self.git_cas
+        previous = self.git_cas
         lane = self.lanes.get(self.lane_id)
-        if (
-            not lane
-            or lane.get("status") != "active"
-            or lane.get("goal_id") != self.goal_id
-            or lane.get("owner_session_id") != self.owner_session_id
-            or (lane.get("version"), lane.get("head_sha")) != git_cas
-        ):
+        if not lane:
             raise TaskExecutionError("task_lane_cas_conflict")
         worktree = os.path.realpath(str(lane.get("worktree") or ""))
-        if not os.path.lexists(os.path.join(worktree, ".git")):
-            raise TaskExecutionError("task_worktree_git_missing")
+        fenced = self._reconciled_lane_cas(
+            lane, worktree, statuses=("active",), require_git=True,
+        )
         env = _task_git_env()
         env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_NO_REPLACE_OBJECTS="1")
         try:
@@ -234,7 +325,7 @@ class TrustedTaskExecution:
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise TaskExecutionError("task_git_head_unavailable") from exc
-        if observed.returncode != 0 or observed.stdout.strip() != git_cas[1]:
+        if observed.returncode != 0 or observed.stdout.strip() != fenced[1]:
             raise TaskExecutionError("task_git_head_cas_conflict")
         protected = tuple(os.path.realpath(path) for path in self.protected_roots)
         if (
@@ -252,6 +343,7 @@ class TrustedTaskExecution:
             raise TaskExecutionError(exc.reason_code) from exc
         if claims.parent_lease_id is not None:
             raise TaskExecutionError("task_parent_lease_chain_unverified")
+        self._adopt_git_cas(previous, fenced)
         verdict = resolve_capability(
             request, lease=claims,
             facts=HostAuthorityFacts(
@@ -270,6 +362,20 @@ class TrustedTaskExecution:
         FileService must still perform its own atomic write/CAS and durable
         effect journal. This check is repeated at its mutation boundary.
         """
+        return self._authorize_file(target, verb, statuses=("active",))
+
+    def _authorize_file(
+        self, target: str, verb: str, *, statuses: tuple[str, ...],
+        allow_head_advance: bool = True,
+    ) -> str:
+        """Shared file authorization for one exact path.
+
+        ``statuses``/``allow_head_advance`` only let a closing subclass admit a
+        READ of its own frozen candidate. Every other check below (identity,
+        Goal/Task state, physical HEAD, cross-lane roots, parent scope,
+        protected roots, the signed lease and the capability verdict) is
+        unchanged, and none of them is reachable from tool arguments.
+        """
         if (
             current_task_execution.get() is not self
             or current_session_id.get() != self.owner_session_id
@@ -279,17 +385,14 @@ class TrustedTaskExecution:
         ):
             raise TaskExecutionError("task_file_identity_or_path_invalid")
         self.task_state_validator()
-        git_cas = self.git_cas
+        previous = self.git_cas
         lane = self.lanes.get(self.lane_id)
-        if (
-            not lane
-            or lane.get("status") != "active"
-            or lane.get("goal_id") != self.goal_id
-            or lane.get("owner_session_id") != self.owner_session_id
-            or (lane.get("version"), lane.get("head_sha")) != git_cas
-        ):
+        if not lane:
             raise TaskExecutionError("task_lane_cas_conflict")
         worktree = os.path.realpath(str(lane.get("worktree") or ""))
+        fenced = self._reconciled_lane_cas(
+            lane, worktree, statuses=statuses, allow_head_advance=allow_head_advance,
+        )
         if os.path.lexists(os.path.join(worktree, ".git")):
             env = _task_git_env(("PATH", "HOME"))
             env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
@@ -304,7 +407,7 @@ class TrustedTaskExecution:
                 )
             except (OSError, subprocess.TimeoutExpired) as exc:
                 raise TaskExecutionError("task_git_head_unavailable") from exc
-            if observed.returncode != 0 or observed.stdout.strip() != git_cas[1]:
+            if observed.returncode != 0 or observed.stdout.strip() != fenced[1]:
                 raise TaskExecutionError("task_git_head_cas_conflict")
         repo_root = getattr(self.lanes, "_repo_root", None)
         for other in self.lanes.list():
@@ -363,6 +466,7 @@ class TrustedTaskExecution:
             raise TaskExecutionError(exc.reason_code) from exc
         if claims.parent_lease_id is not None:
             raise TaskExecutionError("task_parent_lease_chain_unverified")
+        self._adopt_git_cas(previous, fenced)
         roots = [
             resource.identity
             for resource in claims.resources
@@ -420,17 +524,11 @@ class TrustedTaskExecution:
             raise TaskExecutionError("task_parent_scope_requires_precise_compilation")
         if not os.path.isabs(workdir) or os.path.realpath(workdir) != workdir:
             raise TaskExecutionError("task_workdir_not_canonical")
-        git_cas = self.git_cas
+        previous = self.git_cas
         lane = self.lanes.get(self.lane_id)
-        if (
-            not lane
-            or lane.get("status") != "active"
-            or lane.get("goal_id") != self.goal_id
-            or lane.get("owner_session_id") != self.owner_session_id
-            or (lane.get("version"), lane.get("head_sha")) != git_cas
-            or os.path.realpath(str(lane.get("worktree") or "")) != workdir
-        ):
+        if not lane or os.path.realpath(str(lane.get("worktree") or "")) != workdir:
             raise TaskExecutionError("task_lane_cas_conflict")
+        fenced = self._reconciled_lane_cas(lane, workdir, statuses=("active",))
         protected = tuple(os.path.realpath(p) for p in self.protected_roots)
         if (
             not protected
@@ -484,7 +582,7 @@ class TrustedTaskExecution:
                 )
             except (OSError, subprocess.TimeoutExpired) as exc:
                 raise TaskExecutionError("task_git_head_unavailable") from exc
-            if observed.returncode != 0 or observed.stdout.strip() != git_cas[1]:
+            if observed.returncode != 0 or observed.stdout.strip() != fenced[1]:
                 raise TaskExecutionError("task_git_head_cas_conflict")
         for root in roots:
             root_request = CapabilityRequest(
@@ -510,7 +608,7 @@ class TrustedTaskExecution:
             if not verdict.allowed:
                 raise TaskExecutionError(verdict.reason_code)
         try:
-            return compile_task_sandbox(
+            plan = compile_task_sandbox(
                 command,
                 workdir,
                 verified_project_roots=roots,
@@ -519,6 +617,12 @@ class TrustedTaskExecution:
             )
         except (RuntimeError, ValueError) as exc:
             raise TaskExecutionError("task_sandbox_backend_or_roots_unsupported") from exc
+        # P1 (Owner 2026-12-15): the cursor ratchets only after EVERY check
+        # above passed, so a denied preflight leaves this Run's proof chain
+        # exactly where it was. No denial can move it onto a head this Run
+        # never observed as physical HEAD.
+        self._adopt_git_cas(previous, fenced)
+        return plan
 
     def recheck(self, command: str, workdir: str, mode: str, original: TaskSandboxPlan) -> None:
         """Mutation-boundary re-verification, including revocation and Lane CAS."""

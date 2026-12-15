@@ -260,8 +260,23 @@ def revoke_continuation_claim(
     return {"revoked": True, "reason": "", "seq": int(getattr(event, "seq", 0) or 0)}
 
 
+def _origin_has_strict_override(policy: Any) -> bool:
+    """原会话是否为严格 override（实际路由由会话 override 决定）."""
+
+    if not isinstance(policy, dict):
+        return False
+    override = policy.get("session_model_override")
+    if isinstance(override, str) and override and override != UNKNOWN:
+        return True
+    return bool(policy.get("override_strict"))
+
+
 def _model_policy_problem(
-    payload: dict[str, Any], dispatch_model: Any, *, engine: Any = None
+    payload: dict[str, Any],
+    dispatch_model: Any,
+    *,
+    engine: Any = None,
+    sess: Any = None,
 ) -> str:
     """接续不得静默换模型：原模型策略未知或本 run 派发模型不在原允许集内即拒.
 
@@ -281,17 +296,39 @@ def _model_policy_problem(
             allowed.add(value)
     effective = str(dispatch_model or "")
     if not effective and engine is not None:
-        for getter in ("_default_model_label", "_planned_model_label"):
-            fn = getattr(engine, getter, None)
-            if not callable(fn):
-                continue
-            try:
-                candidate = fn() if getter == "_default_model_label" else fn(None, None)
-            except Exception:  # noqa: BLE001 — 标签不可读即未知（不伪造）
-                continue
-            if isinstance(candidate, str) and candidate:
-                effective = candidate
-                break
+        # 自动派发（model=None）：本 run 实际路由 = per-call override(无) >
+        # 会话 override > 默认装配，解析必须与实际路由**同源**。
+        if sess is not None:
+            # 会话事实可读：按实际路由同序解析后比较。
+            for getter, args in (
+                ("_planned_model_label", (None, sess)),
+                ("_default_model_label", ()),
+            ):
+                fn = getattr(engine, getter, None)
+                if not callable(fn):
+                    continue
+                try:
+                    candidate = fn(*args)
+                except Exception:  # noqa: BLE001 — 标签不可读即未知（不伪造）
+                    continue
+                if isinstance(candidate, str) and candidate:
+                    effective = candidate
+                    break
+        elif _origin_has_strict_override(policy):
+            # 原会话为严格 override 且接续会话事实尚不可读：实际路由由会话
+            # override 决定，由 attach 之后的 ``_verify_continuation_session_model``
+            # 强制复核（不一致即 HOLD，不静默换模型）。此处用**装配默认**比较
+            # 会把「继承同一 override」误判为 continuation_model_changed。
+            return ""
+        else:
+            fn = getattr(engine, "_default_model_label", None)
+            if callable(fn):
+                try:
+                    candidate = fn()
+                except Exception:  # noqa: BLE001 — 标签不可读即未知（不伪造）
+                    candidate = ""
+                if isinstance(candidate, str) and candidate:
+                    effective = candidate
     if not effective:
         return "continuation_model_unknown"
     if effective not in allowed:
@@ -1166,6 +1203,8 @@ def attach_pending_yield(
     current_operation_id: str = "",
     claim_source: str = UNKNOWN,
     now: float | None = None,
+    sess: Any = None,
+    defer_commit: bool = False,
 ) -> dict[str, Any]:
     """新 generation 幂等接续最近一次让出交接；任何不确定一律不接续（fail-closed）.
 
@@ -1242,7 +1281,9 @@ def attach_pending_yield(
         }
 
     # 模型策略：接续不得静默换模型（原策略未知即 fail-closed）。
-    policy_problem = _model_policy_problem(payload, dispatch_model, engine=engine)
+    policy_problem = _model_policy_problem(
+        payload, dispatch_model, engine=engine, sess=sess
+    )
     if policy_problem:
         return {"attached": False, "reason": policy_problem, "handoff_seq": handoff_seq}
 
@@ -1554,6 +1595,76 @@ def attach_pending_yield(
         },
         "attached_at": time.time(),
     }
+    deferred_out: dict[str, Any] = {
+        "attached": True,
+        "deferred": True,
+        "handoff_seq": handoff_seq,
+        "origin_run_generation": origin_generation,
+        "new_run_generation": generation,
+        "effective_round_budget": effective_limit,
+        "payload": continuation_payload,
+        "commit_context": {
+            "payload": payload,
+            "unfinished": dict(unfinished),
+            "overload_facts": overload_facts,
+            "truncation_facts": truncation_facts,
+            "budget_reason": budget_reason,
+            "effective_limit": effective_limit,
+            "origin_generation": origin_generation,
+            "generation": generation,
+        },
+    }
+    if defer_commit:
+        # 两阶段接续第一阶段：预检全部通过但**零副作用**——不写消费性接续事实、不落预算。
+        # 调用方必须在会话加载后的强制复核通过后才调用 ``commit_pending_yield``。
+        return deferred_out
+    return commit_pending_yield(engine, str(session_id), deferred=deferred_out)
+
+
+def commit_pending_yield(
+    engine: Any,
+    session_id: str,
+    *,
+    deferred: dict[str, Any],
+) -> dict[str, Any]:
+    """两阶段接续第二阶段：复核通过后才写**消费性**接续事实并把预算落到本 run.
+
+    与原 ``attach_pending_yield`` 尾部**同一段逻辑**（默认路径逐字等价）：写
+    ``run.yield_continuation`` 事件 → 首写者 CAS 复核 → 预算/接续事实落到本 run 桶。
+    任何不确定一律 ``attached=False``（fail-closed；调用方按携带凭据 HOLD）。
+    """
+
+    ctx = deferred if isinstance(deferred, dict) else {}
+    if not bool(ctx.get("deferred")):
+        return {"attached": False, "reason": "commit_context_invalid"}
+    handoff_seq = int(ctx.get("handoff_seq") or 0)
+    continuation_payload = ctx.get("payload")
+    commit_ctx = ctx.get("commit_context")
+    if not isinstance(continuation_payload, dict) or not isinstance(commit_ctx, dict):
+        return {
+            "attached": False,
+            "reason": "commit_context_invalid",
+            "handoff_seq": handoff_seq,
+        }
+    payload = commit_ctx.get("payload") if isinstance(commit_ctx.get("payload"), dict) else {}
+    unfinished = (
+        commit_ctx.get("unfinished") if isinstance(commit_ctx.get("unfinished"), dict) else {}
+    )
+    overload_facts = (
+        commit_ctx.get("overload_facts")
+        if isinstance(commit_ctx.get("overload_facts"), dict)
+        else {}
+    )
+    truncation_facts = (
+        commit_ctx.get("truncation_facts")
+        if isinstance(commit_ctx.get("truncation_facts"), dict)
+        else {}
+    )
+    budget_reason = str(commit_ctx.get("budget_reason") or "")
+    effective_limit = commit_ctx.get("effective_limit")
+    origin_generation = str(commit_ctx.get("origin_generation") or "")
+    generation = str(commit_ctx.get("generation") or "")
+
     event = None
     try:
         event = engine._event_append(str(session_id), CONTINUATION_EVENT, continuation_payload)

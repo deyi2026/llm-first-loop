@@ -609,7 +609,13 @@ def run_lane_merge_advice(ctx: Any, host: Any, args: dict) -> ToolResult:
 
 
 def _verified_merge_lane(lane: dict, entry: dict, store: MergeQueueStore) -> bool:
-    """Read-only proof that this exact Lane candidate is integrated and clean."""
+    """Read-only proof that this exact Lane candidate is integrated and clean.
+
+    A non-fast-forward merge is reconciled by provable facts (candidate is an
+    ancestor of the merge commit, the merge commit is in main, the worktree is
+    clean, queue and lane identities agree); the worktree may sit on the
+    candidate or on that merge commit, never on an unrelated commit.
+    """
     from llm_loop.core.lane_main_write_guard import _git_out, _is_ancestor
 
     version = entry.get("lane_version")
@@ -634,7 +640,7 @@ def _verified_merge_lane(lane: dict, entry: dict, store: MergeQueueStore) -> boo
     common_args = ["rev-parse", "--path-format=absolute", "--git-common-dir"]
     common = _git_out(common_args, root)
     return bool(common and _git_out(common_args, worktree) == common
-                and _git_out(["rev-parse", "--verify", "HEAD"], worktree) == head
+                and _git_out(["rev-parse", "--verify", "HEAD"], worktree) in (head, merged)
                 and _git_out(["symbolic-ref", "--short", "HEAD"], worktree) == lane.get("branch"))
 
 

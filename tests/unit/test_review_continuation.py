@@ -163,9 +163,85 @@ def test_closing_review_continuation_rechecks_revocation_and_lane_cas(active_bin
             m.setattr(ctx.authority, "discover_for_session", revoked)
             with pytest.raises(TaskExecutionError, match="authority_no_active_lease"):
                 ctx.authorize_review_tool("subagent_result", {})
-        lanes.update(claims.lane_id, expected_version=row["version"], status="active")
+        # Owner 2026-12-15: this Run's own provable rework (verifying → active,
+        # same candidate head, exactly one forward CAS version) re-binds the
+        # cursor for the bounded review surface instead of locking the Run out.
+        reworked = lanes.update(claims.lane_id, expected_version=row["version"], status="active")
+        assert ctx.authorize_review_tool("subagent_result", {}) is None
+        assert ctx.git_cas == (reworked["version"], row["head_sha"])
+        # A candidate move is still never adopted: real drift stays a hard denial.
+        lanes.update(claims.lane_id, expected_version=reworked["version"], head_sha="f" * 40)
         with pytest.raises(TaskExecutionError, match="task_lane_cas_conflict"):
             ctx.authorize_review_tool("subagent_result", {})
+    finally:
+        current_task_execution.reset(token)
+        current_session_id.reset(sid)
+
+
+def test_own_rework_keeps_bounded_review_surface_and_denies_development(active_binding):
+    ctx, claims, row, sid, token = _verifying_continuation(active_binding)
+    lanes = active_binding[4]
+    try:
+        reworked = lanes.update(claims.lane_id, expected_version=row["version"], status="active")
+        # Waiting on an existing child / human decision is zero-effect.
+        assert ctx.authorize_review_tool("subagent_result", {"child_id": "c"}) is None
+        assert ctx.authorize_review_tool("escalation_wait", {"request_id": "r"}) is None
+        assert ctx.git_cas == (reworked["version"], row["head_sha"])
+        # Frozen-candidate operations and every development call stay denied.
+        for name, args in (
+            ("lane_queue_submit", {"lane_id": claims.lane_id}),
+            ("lane_queue_confirm", {"lane_id": claims.lane_id, "action": "confirm"}),
+            ("merge_review_start", {"lane_id": claims.lane_id}),
+            ("verify_receipt_request", {"lane_id": claims.lane_id}),
+            ("execute_command", {"command": "echo hi"}),
+            ("edit_file", {"path": "source.txt"}),
+            ("task_git_commit", {"paths": ["source.txt"], "message": "x"}),
+        ):
+            with pytest.raises(TaskExecutionError, match="task_review_only"):
+                ctx.authorize_review_tool(name, args)
+        # A candidate move after the rework is not a provable rework receipt.
+        lanes.update(claims.lane_id, expected_version=reworked["version"], head_sha="f" * 40)
+        with pytest.raises(TaskExecutionError, match="task_lane_cas_conflict"):
+            ctx.authorize_review_tool("subagent_result", {"child_id": "c"})
+    finally:
+        current_task_execution.reset(token)
+        current_session_id.reset(sid)
+
+
+def test_closing_run_reads_frozen_candidate_but_never_writes(active_binding):
+    ctx, claims, row, sid, token = _verifying_continuation(active_binding)
+    a, _b, _host, _data, lanes, _claims, _row = active_binding
+    try:
+        # The review surface already admits read_file for a frozen Lane; the file
+        # layer must not contradict it with an active-only status gate.
+        assert ctx.authorize_file(str(a / "source.txt"), "read") == str(a)
+        assert ctx.git_cas == (row["version"], row["head_sha"])
+        for verb in ("write", "create", "rename", "delete"):
+            with pytest.raises(TaskExecutionError, match="task_lane_cas_conflict"):
+                ctx.authorize_file(str(a / "source.txt"), verb)
+        # A closing Run never adopts a different candidate head, not even to read.
+        lanes.update(claims.lane_id, expected_version=ctx.git_cas[0], head_sha="f" * 40)
+        with pytest.raises(TaskExecutionError, match="task_lane_cas_conflict"):
+            ctx.authorize_file(str(a / "source.txt"), "read")
+    finally:
+        current_task_execution.reset(token)
+        current_session_id.reset(sid)
+
+
+def test_closing_run_read_denied_when_lease_revoked(active_binding, monkeypatch):
+    from llm_loop.tools.task_authority import TaskAuthorityError
+
+    ctx, _claims, _row, sid, token = _verifying_continuation(active_binding)
+    a = active_binding[0]
+    try:
+        def revoked(*_args, **_kwargs):
+            raise TaskAuthorityError("authority_lease_revoked")
+
+        # A revoked lease denies even a read: the file layer re-verifies the
+        # signed lease for the exact target and verb.
+        monkeypatch.setattr(ctx.authority, "verify", revoked)
+        with pytest.raises(TaskExecutionError, match="authority_lease_revoked"):
+            ctx.authorize_file(str(a / "source.txt"), "read")
     finally:
         current_task_execution.reset(token)
         current_session_id.reset(sid)
@@ -588,3 +664,110 @@ def test_narrow_rereview_verdict_drift_fails_closed_per_key():
     assert ok is False and reasons == ("verdict_counts_invalid",)
     ok, reasons = verify_narrow_rereview_verdict(binding, {"lane_id": "lane-x"})
     assert ok is False and reasons == ("verdict_malformed",)
+
+
+# --- Owner 2026-12-15: a signed Run that moved its own Lane back to ``active``
+# must still be able to observe state and settle its obligations. Blocking
+# read-only state/settlement queries is a false denial; identity, lease,
+# Goal/Task state, Lane ownership and every effectful tool stay security-
+# necessary denials.
+
+
+def _verifying_continuation(active_binding):
+    a, _, host, data, lanes, claims, _row = active_binding
+    current = lanes.get(claims.lane_id)
+    row = lanes.update(claims.lane_id, expected_version=current["version"], status="verifying")
+    ctx = resolve_task_execution_for_run(
+        session_id="owner-1", workspace_root=str(a), data_dir=str(data), authority_root=host,
+    )
+    assert isinstance(ctx, ReviewContinuationExecution)
+    sid = current_session_id.set("owner-1")
+    token = current_task_execution.set(ctx)
+    return ctx, claims, row, sid, token
+
+
+def test_observation_and_settlement_survive_review_to_active_rework(active_binding):
+    ctx, claims, row, sid, token = _verifying_continuation(active_binding)
+    try:
+        # The Run itself moves its Lane back to active so the rework can start.
+        active_binding[4].update(claims.lane_id, expected_version=ctx.git_cas[0], status="active")
+        for name, args in (
+            ("task_state", {"action": "read"}),
+            ("task_state", {"action": "recent_tools"}),
+            ("job_output", {"job_id": "job-1"}),
+            ("settlement_pending", {}),
+            ("settlement_submit", {"work_unit_id": "TASK-1", "items": []}),
+            ("search_records", {"kind": "all", "query": "x"}),
+            ("event_stream", {}),
+            ("get_goal", {}),
+            ("task_frontier", {}),
+            ("task_get", {"task_id": "t"}),
+            ("coordination_status", {}),
+            ("lane_queue_status", {}),
+            ("verify_path_scope", {}),
+            ("read_file", {"path": "source.txt"}),
+            ("get_tool_schema", {"tool_name": "x"}),
+        ):
+            assert ctx.authorize_review_tool(name, args) is None, name
+        # Security-necessary denials: every effectful / state-changing call.
+        for name, args in (
+            ("execute_command", {"command": "echo hi"}),
+            ("edit_file", {"path": "source.txt"}),
+            ("task_git_commit", {"paths": ["source.txt"], "message": "x"}),
+            ("task_state", {"action": "save", "state": "x"}),
+            ("task_state", {"action": "clear"}),
+            ("lane_queue_confirm", {"lane_id": claims.lane_id, "action": "done"}),
+            ("review_admission", {"action": "status", "child_id": "c"}),
+            ("lane_update", {"lane_id": claims.lane_id, "status": "active"}),
+        ):
+            with pytest.raises(TaskExecutionError):
+                ctx.authorize_review_tool(name, args)
+        # No denied call moved the Run cursor.
+        assert ctx.git_cas == (row["version"], row["head_sha"])
+    finally:
+        current_task_execution.reset(token)
+        current_session_id.reset(sid)
+
+
+def test_observation_still_requires_signed_lease_and_lane_ownership(active_binding):
+    from llm_loop.tools.task_authority import TaskAuthorityError
+
+    ctx, _claims, _row, sid, token = _verifying_continuation(active_binding)
+    try:
+        class _Refusing:
+            def discover_for_session(self, session_id):
+                raise TaskAuthorityError("authority_lease_revoked")
+
+            def verify(self, lease_id, request):
+                raise TaskAuthorityError("authority_lease_revoked")
+
+        object.__setattr__(ctx, "authority", _Refusing())
+        for name, args in (
+            ("settlement_pending", {}),
+            ("task_state", {"action": "read"}),
+            ("get_goal", {}),
+        ):
+            with pytest.raises(TaskExecutionError, match="authority_lease_revoked"):
+                ctx.authorize_review_tool(name, args)
+    finally:
+        current_task_execution.reset(token)
+        current_session_id.reset(sid)
+
+    ctx2, _claims2, _row2, sid2, token2 = _verifying_continuation(active_binding)
+    try:
+        class _ForeignLanes:
+            """The same ledger, as observed by a lane that is no longer ours."""
+
+            def __init__(self, inner):
+                self._inner = inner
+
+            def get(self, lane_id):
+                row = self._inner.get(lane_id)
+                return {**row, "owner_session_id": "owner-2"} if row else row
+
+        object.__setattr__(ctx2, "lanes", _ForeignLanes(ctx2.lanes))
+        with pytest.raises(TaskExecutionError, match="task_lane_cas_conflict"):
+            ctx2.authorize_review_tool("settlement_pending", {})
+    finally:
+        current_task_execution.reset(token2)
+        current_session_id.reset(sid2)

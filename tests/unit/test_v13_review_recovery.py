@@ -445,9 +445,51 @@ def test_identity_failure_propagates_unchanged(recovery) -> None:
         call("review_admission", {"action": "status", "child_id": "child-1"})
     execution.deny_identity = ""
     lanes = execution.lanes
-    lanes.update(row["lane_id"], expected_version=row["version"], status="active")
-    with pytest.raises(TaskExecutionError):
+    # Owner 2026-12-15: this Run's own provable rework keeps read-only R9 records
+    # visible, while frozen-candidate entries stay closing-only.
+    reworked = lanes.update(row["lane_id"], expected_version=row["version"], status="active")
+    call("review_admission", {"action": "status", "child_id": "child-1"})
+    call("review_admission", {"action": "history"})
+    for name, args in (
+        (
+            "review_admission",
+            {"action": "start", "kind": "full_test", "workdir": str(row["worktree"]),
+             "command": "bash scripts/ci_gate.sh"},
+        ),
+        ("lane_update", {"lane_id": row["lane_id"], "expected_version": reworked["version"],
+                         "status": "active"}),
+        ("lane_close", {"lane_id": row["lane_id"], "expected_version": reworked["version"],
+                        "status": "abandoned", "reason": "rework"}),
+    ):
+        with pytest.raises(TaskExecutionError, match="task_recovery_scope_denied"):
+            call(name, args)
+    # A candidate move is still a hard CAS denial.
+    lanes.update(row["lane_id"], expected_version=reworked["version"], head_sha="c" * 40)
+    with pytest.raises(TaskExecutionError, match="task_lane_cas_conflict"):
         call("review_admission", {"action": "status", "child_id": "child-1"})
+
+
+def test_own_rework_keeps_readonly_and_help_visible(recovery) -> None:
+    execution, row, call = recovery
+    execution.lanes.update(row["lane_id"], expected_version=row["version"], status="active")
+    for name, args in (
+        ("lane_queue_status", {}),
+        ("coordination_status", {}),
+        ("get_goal", {}),
+        ("read_file", {"path": "src/a.py"}),
+    ):
+        call(name, args)
+    call(
+        "help_request",
+        {"topic": "rework handoff", "body": "needs a dev run", "lane_id": row["lane_id"]},
+    )
+    for name, args in (
+        ("execute_command", {"command": "echo hi"}),
+        ("edit_file", {"path": "src/a.py"}),
+        ("task_git_commit", {"paths": ["src/a.py"], "message": "x"}),
+    ):
+        with pytest.raises(TaskExecutionError, match="task_review_only"):
+            call(name, args)
 
 
 def test_global_registry_leak_does_not_bypass_missing_authority(
