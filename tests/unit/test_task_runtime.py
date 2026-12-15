@@ -681,7 +681,13 @@ def test_same_owner_forward_version_rebinds_cursor(active_binding):
         ctx.authorize_app("com.microsoft.VSCode", os_permission_granted=True, backend_supported=True)
 
 
-def test_preflight_rebinds_before_sandbox_compilation(active_binding):
+def test_preflight_adopts_only_after_every_validation_passes(active_binding):
+    """P1 (Owner 2026-12-15): a denied preflight leaves the Run cursor untouched.
+
+    Compilation is the last gate, so on a host without the sandbox backend the
+    call is denied after every other check passed: the cursor must still be the
+    one this Run started with, never the forward Lane state it only observed.
+    """
     a, _b, _host, _data, lanes, claims, _row = active_binding
     ctx = _active_ctx(active_binding)
     with _bound_run(ctx, a):
@@ -690,10 +696,25 @@ def test_preflight_rebinds_before_sandbox_compilation(active_binding):
         try:
             ctx.preflight("true", str(a), "sandbox-exec")
         except TaskExecutionError as exc:
-            # The sandbox backend may be absent on a CI host; the Lane
-            # reconciliation under test happens before plan compilation.
             assert exc.reason_code == "task_sandbox_backend_or_roots_unsupported"
-        assert ctx.git_cas == (advanced["version"], before[1])
+            assert ctx.git_cas == before
+        else:
+            assert ctx.git_cas == (advanced["version"], before[1])
+
+
+def test_preflight_head_advance_denied_leaves_cursor_unchanged(active_binding):
+    """P1: never ratchet onto a head this Run never observed as physical HEAD."""
+    a, _b, _host, _data, lanes, claims, _row = active_binding
+    ctx = _active_ctx(active_binding)
+    with _bound_run(ctx, a):
+        before = ctx.git_cas
+        descendant = _raw_commit(a, "source.txt", "version two", "descendant")
+        # The ledger names a real descendant, but the worktree moved past it.
+        _raw_commit(a, "source.txt", "version three", "further ahead")
+        lanes.update(claims.lane_id, expected_version=before[0], head_sha=descendant)
+        with pytest.raises(TaskExecutionError, match="task_git_head_cas_conflict"):
+            ctx.preflight("true", str(a), "sandbox-exec")
+        assert ctx.git_cas == before
 
 
 def test_same_owner_descendant_head_rebinds_and_managed_commit_continues(active_binding):

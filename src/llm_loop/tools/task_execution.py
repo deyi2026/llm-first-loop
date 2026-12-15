@@ -539,7 +539,6 @@ class TrustedTaskExecution:
             # Until recursive parent-chain verification is wired, never treat
             # an unchecked parent as an implicit all-access grant.
             raise TaskExecutionError("task_parent_lease_chain_unverified")
-        self._adopt_git_cas(previous, fenced)
         roots = tuple(
             resource.identity
             for resource in claims.resources
@@ -593,7 +592,7 @@ class TrustedTaskExecution:
             if not verdict.allowed:
                 raise TaskExecutionError(verdict.reason_code)
         try:
-            return compile_task_sandbox(
+            plan = compile_task_sandbox(
                 command,
                 workdir,
                 verified_project_roots=roots,
@@ -602,6 +601,12 @@ class TrustedTaskExecution:
             )
         except (RuntimeError, ValueError) as exc:
             raise TaskExecutionError("task_sandbox_backend_or_roots_unsupported") from exc
+        # P1 (Owner 2026-12-15): the cursor ratchets only after EVERY check
+        # above passed, so a denied preflight leaves this Run's proof chain
+        # exactly where it was. No denial can move it onto a head this Run
+        # never observed as physical HEAD.
+        self._adopt_git_cas(previous, fenced)
+        return plan
 
     def recheck(self, command: str, workdir: str, mode: str, original: TaskSandboxPlan) -> None:
         """Mutation-boundary re-verification, including revocation and Lane CAS."""

@@ -362,3 +362,125 @@ def test_verified_merge_lane_rejects_unprovable_inputs(queue_repo, mutation):
     else:
         _commit(q.repo, "source.txt", "extra", "extra beyond the merge")
     assert _verified_merge_lane(q.lane, entry, q.store) is False
+
+
+# --- D scenario (Owner 2026-12-15): Run activation for a REAL same-tree non-ff
+# terminal reconciliation. The lane worktree itself already sits on the merge
+# commit that main contains, so activation must not demand HEAD == candidate.
+# The only legal effect is the terminal ``done`` reconciliation: exact reviewed
+# candidate, exact queue entry, valid Host receipt, main parent chain, clean
+# branch. Development authority stays refused; every other shape is denied.
+
+
+def _same_tree_merge(d) -> str:
+    """Real same-tree non-ff merge: the lane worktree itself sits on the merge commit."""
+    merge = _merge_noff_into_main(d)
+    _git(d.a, "reset", "-q", "--hard", merge)
+    return merge
+
+
+def _reconciliation_ctx(d):
+    from llm_loop.tools.review_continuation import TerminalReconciliationExecution
+
+    ctx = resolve_task_execution_for_run(
+        session_id="owner-1", workspace_root=str(d.a), data_dir=str(d.data),
+        authority_root=d.host,
+    )
+    assert isinstance(ctx, TerminalReconciliationExecution)
+    return ctx
+
+
+def _bound(ctx):
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _inner():
+        sid = current_session_id.set("owner-1")
+        token = current_task_execution.set(ctx)
+        try:
+            yield ctx
+        finally:
+            current_task_execution.reset(token)
+            current_session_id.reset(sid)
+
+    return _inner()
+
+
+def test_same_tree_nonff_terminal_reconciliation_activates_run(nonff_delivery):
+    d = nonff_delivery
+    _host, row = _to_merging(d)
+    merge = _same_tree_merge(d)
+    assert merge != d.head
+    ctx = _reconciliation_ctx(d)
+    with _bound(ctx):
+        assert ctx.authorize_review_tool("lane_queue_confirm", _done(d, row, merge)) is not None
+        assert ctx.authorize_review_tool("settlement_pending", {}) is None
+        with pytest.raises(TaskExecutionError, match="task_terminal_reconciliation_only"):
+            ctx.authorize_review_tool(
+                "lane_queue_confirm", {"lane_id": d.lane_id, "action": "confirm"},
+            )
+        with pytest.raises(TaskExecutionError, match="task_terminal_reconciliation_only"):
+            ctx.authorize_review_tool("lane_queue_submit", d.args)
+        with pytest.raises(TaskExecutionError, match="task_terminal_reconciliation_only"):
+            ctx.authorize_review_tool("merge_review_start", {"lane_id": d.lane_id})
+
+
+def test_same_tree_nonff_done_closes_queue_and_lane(nonff_delivery):
+    d = nonff_delivery
+    host, row = _to_merging(d)
+    merge = _same_tree_merge(d)
+    ctx = _reconciliation_ctx(d)
+    with _bound(ctx):
+        result = run_lane_queue_confirm(None, host, _done(d, row, merge))
+        assert result.status == ToolResultStatus.SUCCESS, result.content
+        assert d.queue.get(d.lane_id)["status"] == "merged"
+        assert d.lanes.get(d.lane_id)["status"] == "merged"
+
+
+def test_terminal_reconciliation_never_grants_development(nonff_delivery):
+    d = nonff_delivery
+    _host, _row = _to_merging(d)
+    _same_tree_merge(d)
+    ctx = _reconciliation_ctx(d)
+    with _bound(ctx):
+        for call in (
+            lambda: ctx.preflight("true", str(d.a), "sandbox-exec"),
+            lambda: ctx.authorize_file(str(d.a / "source.txt"), "write"),
+            lambda: ctx.authorize_app(
+                "com.microsoft.VSCode", os_permission_granted=True, backend_supported=True,
+            ),
+            lambda: ctx.authorize_service(
+                "web", os_permission_granted=True, backend_supported=True,
+            ),
+        ):
+            with pytest.raises(TaskExecutionError, match="task_terminal_reconciliation_only"):
+                call()
+
+
+@pytest.mark.parametrize("mutation", [
+    "merge_not_in_main", "dirty", "extra_commit", "receipt_removed", "queue_not_merging",
+])
+def test_terminal_reconciliation_activation_denies_unprovable_shapes(nonff_delivery, mutation):
+    d = nonff_delivery
+    _host, _row = _to_merging(d)
+    if mutation == "queue_not_merging":
+        # The queue entry is not in the terminal stage, so no reconciliation
+        # can be proven no matter where the worktree sits.
+        _same_tree_merge(d)
+        d.queue.abort(d.lane_id, expected_version=_row["version"], reason="not merging")
+    else:
+        merge = _same_tree_merge(d)
+        if mutation == "merge_not_in_main":
+            _git(d.a, "update-ref", "refs/heads/main", d.base, merge)
+        elif mutation == "dirty":
+            (d.a / "source.txt").write_text("uncommitted")
+        elif mutation == "extra_commit":
+            _commit(d.a, "source.txt", "version three", "extra beyond the merge")
+        else:
+            (d.audit / "verify_receipts.jsonl").write_text("", encoding="utf-8")
+    with pytest.raises(Exception) as exc:
+        resolve_task_execution_for_run(
+            session_id="owner-1", workspace_root=str(d.a), data_dir=str(d.data),
+            authority_root=d.host,
+        )
+    assert "task_git_head_cas_conflict" in str(exc.value)

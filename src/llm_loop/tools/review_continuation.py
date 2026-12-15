@@ -24,6 +24,46 @@ from llm_loop.tools.task_execution import (
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
 _DELIVERY_TOOLS = frozenset({"lane_queue_submit", "lane_queue_confirm"})
 
+# Zero-effect observation and knowledge settlement (Owner 2026-12-15). A signed
+# Run that moved its own Lane back to ``active`` for rework must still be able
+# to see where it is and to settle its own obligations; blocking those is a
+# false denial, not a security gate. None of these can touch the project, the
+# Lane, the queue, Git or the service. The signed identity, lease validity,
+# Goal/Task state and Lane ownership checks still apply to every one of them.
+_READONLY_OBSERVATION_TOOLS = frozenset({
+    "get_tool_schema",
+    "read_file",
+    "search_files",
+    "get_goal",
+    "task_frontier",
+    "task_get",
+    "lane_queue_status",
+    "lane_merge_advice",
+    "lane_gate_check",
+    "coordination_status",
+    "help_inbox",
+    "verify_path_scope",
+    "list_evidence",
+    "read_evidence",
+    "search_evidence",
+    "job_output",
+    "settlement_pending",
+    "search_records",
+    "event_stream",
+})
+_TASK_STATE_READ_ACTIONS = frozenset({"read", "recent_tools", "read_message", "read_manifest"})
+# The one knowledge-ledger write a signed Run needs to close its own obligations.
+_SETTLEMENT_TOOLS = frozenset({"settlement_submit"})
+
+
+def _is_observation(name: str, args: dict) -> bool:
+    """True for zero-effect observation and knowledge-settlement calls only."""
+    if name in _READONLY_OBSERVATION_TOOLS:
+        return True
+    if name == "task_state":
+        return str(args.get("action") or "") in _TASK_STATE_READ_ACTIONS
+    return name in _SETTLEMENT_TOOLS
+
 
 def _run_git(worktree: str, *args: str) -> subprocess.CompletedProcess[str]:
     env = _task_git_env()
@@ -82,21 +122,37 @@ class ReviewContinuationExecution(TrustedTaskExecution):
             raise TaskExecutionError("task_review_lease_changed")
         lane = self.lanes.get(self.lane_id)
         previous = self.git_cas
+        if _is_observation(name, args):
+            # Zero-effect observation and knowledge settlement. The closing-lane
+            # status is deliberately NOT required: a signed Run that moved its own
+            # Lane back to ``active`` for rework must still see where it is and
+            # settle its obligations. Lane ownership stays a hard gate, and every
+            # effectful call below keeps its existing denial.
+            if (
+                not lane
+                or lane.get("goal_id") != self.goal_id
+                or lane.get("owner_session_id") != self.owner_session_id
+            ):
+                raise TaskExecutionError("task_lane_cas_conflict")
+            return None
         # A closing continuation never adopts a different candidate head: only a
         # same-owner forward version bump on the reviewed head re-binds the cursor.
         fenced = self._reconciled_lane_cas(
             lane, statuses=("verifying", "merging"), allow_head_advance=False,
         )
-        self._adopt_git_cas(previous, fenced)
         if name in _DELIVERY_TOOLS:
             if args.get("lane_id") != self.lane_id:
                 raise TaskExecutionError("task_review_only")
-            return self._authorize_delivery(name, args, lane, claims.resources)
+            store = self._authorize_delivery(name, args, lane, claims.resources)
+            self._adopt_git_cas(previous, fenced)
+            return store
         if name in ("merge_review_start", "verify_receipt_request"):
             if args.get("lane_id") == self.lane_id:
-                return
-        elif name in ("get_tool_schema", "subagent_result", "escalation_wait"):
-            return
+                self._adopt_git_cas(previous, fenced)
+                return None
+        elif name in ("subagent_result", "escalation_wait"):
+            self._adopt_git_cas(previous, fenced)
+            return None
         raise TaskExecutionError("task_review_only")
 
     def _authorize_delivery(
@@ -487,3 +543,49 @@ def verify_narrow_rereview_verdict(
         if type(value) is not int or value < 0:
             reasons.append("verdict_counts_invalid")
     return (not reasons), tuple(reasons)
+
+
+# --- D scenario (Owner 2026-12-15): reconciliation-only Run activation ---
+
+
+@dataclass(frozen=True)
+class TerminalReconciliationExecution(ReviewContinuationExecution):
+    """One real same-tree non-ff terminal reconciliation, never development.
+
+    Activated only when ``task_runtime`` proved the exact reviewed candidate,
+    the exact queue entry, a valid Host receipt, the main parent chain and a
+    clean branch. The single legal effect is closing the queue entry as
+    ``merged`` with that exact merge commit; every other review, delivery and
+    development call is refused here as well as at the dispatch surface, so a
+    reconciliation Run can never write the candidate again.
+    """
+
+    def authorize_review_tool(self, name: str, args: dict) -> MergeQueueStore | None:
+        if name == "lane_queue_confirm":
+            if str(args.get("action") or "") != "done":
+                raise TaskExecutionError("task_terminal_reconciliation_only")
+        elif not _is_observation(name, args):
+            raise TaskExecutionError("task_terminal_reconciliation_only")
+        return super().authorize_review_tool(name, args)
+
+    def preflight(self, command: str, workdir: str, mode: str):
+        """No sandbox: a reconciliation Run never spawns a process."""
+        raise TaskExecutionError("task_terminal_reconciliation_only")
+
+    def authorize_file(self, target: str, verb: str) -> str:
+        raise TaskExecutionError("task_terminal_reconciliation_only")
+
+    def authorize_app(
+        self,
+        bundle_id: str,
+        *,
+        verb: str = "edit",
+        os_permission_granted: bool,
+        backend_supported: bool,
+    ) -> None:
+        raise TaskExecutionError("task_terminal_reconciliation_only")
+
+    def authorize_service(
+        self, service: str, *, os_permission_granted: bool, backend_supported: bool,
+    ) -> None:
+        raise TaskExecutionError("task_terminal_reconciliation_only")
