@@ -65,6 +65,49 @@ def _is_observation(name: str, args: dict) -> bool:
     return name in _SETTLEMENT_TOOLS
 
 
+def reworked_review_cas(
+    execution: TrustedTaskExecution, lane: dict | None
+) -> tuple[int, str] | None:
+    """This Run's own rework of its frozen Lane, or ``None``.
+
+    A signed review Run may move its own Lane back to ``active`` through the
+    bounded recovery surface. After that single CAS transition the Run must not
+    be locked out by its own stale cursor.
+
+    The Lane ledger records no actor, so this is a state predicate and not a
+    transition receipt. What it does prove: the Lane is still owned by this
+    Run's session and Goal (``owner_session_id`` and ``goal_id`` are fixed at
+    ``lane_open`` and are not updatable fields), it carries the very candidate
+    head this Run was signed for, and it sits exactly at -- or one version
+    ahead of -- the Run cursor. Anything else (another owner, a moved
+    candidate, a larger jump, another status) stays a hard
+    ``task_lane_cas_conflict`` in the callers.
+
+    No actor receipt is needed for safety because the branch can only narrow
+    the surface: an ``active`` Lane keeps every frozen-candidate operation
+    (delivery, new review, receipt request, rework, terminal reclaim) and every
+    shell or write denied, and it never adopts a different candidate head.
+    """
+    if not lane or lane.get("status") != "active":
+        return None
+    if (
+        lane.get("goal_id") != execution.goal_id
+        or lane.get("owner_session_id") != execution.owner_session_id
+    ):
+        return None
+    version, head = lane.get("version"), lane.get("head_sha")
+    cursor = execution.git_cas
+    if (
+        type(version) is not int
+        or not isinstance(head, str)
+        or not _SHA.fullmatch(head)
+        or head != cursor[1]
+        or version not in (cursor[0], cursor[0] + 1)
+    ):
+        return None
+    return (version, head)
+
+
 def _run_git(worktree: str, *args: str) -> subprocess.CompletedProcess[str]:
     env = _task_git_env()
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
@@ -137,16 +180,21 @@ class ReviewContinuationExecution(TrustedTaskExecution):
             return None
         # A closing continuation never adopts a different candidate head: only a
         # same-owner forward version bump on the reviewed head re-binds the cursor.
-        fenced = self._reconciled_lane_cas(
+        # After this Run's own provable rework the Lane is ``active``: the bounded
+        # review surface continues on the re-bound cursor, while every
+        # frozen-candidate operation stays closing-only.
+        reworked = reworked_review_cas(self, lane)
+        closing = reworked is None
+        fenced = reworked or self._reconciled_lane_cas(
             lane, statuses=("verifying", "merging"), allow_head_advance=False,
         )
-        if name in _DELIVERY_TOOLS:
+        if closing and name in _DELIVERY_TOOLS:
             if args.get("lane_id") != self.lane_id:
                 raise TaskExecutionError("task_review_only")
             store = self._authorize_delivery(name, args, lane, claims.resources)
             self._adopt_git_cas(previous, fenced)
             return store
-        if name in ("merge_review_start", "verify_receipt_request"):
+        if closing and name in ("merge_review_start", "verify_receipt_request"):
             if args.get("lane_id") == self.lane_id:
                 self._adopt_git_cas(previous, fenced)
                 return None
@@ -154,6 +202,21 @@ class ReviewContinuationExecution(TrustedTaskExecution):
             self._adopt_git_cas(previous, fenced)
             return None
         raise TaskExecutionError("task_review_only")
+
+    def authorize_file(self, target: str, verb: str) -> str:
+        """Read the frozen candidate; every mutation still requires an active Lane.
+
+        The review surface already admits ``read_file`` for a frozen Lane, so the
+        file layer must not contradict it with an active-only status gate. A read
+        never adopts a different candidate head and still re-verifies the signed
+        lease, the cross-lane roots, the protected roots and the physical HEAD.
+        """
+        if verb != "read":
+            return super().authorize_file(target, verb)
+        return self._authorize_file(
+            target, verb, statuses=("active", "verifying", "merging"),
+            allow_head_advance=False,
+        )
 
     def _authorize_delivery(
         self, name: str, args: dict, lane: dict, resources: tuple[CapabilityResource, ...],

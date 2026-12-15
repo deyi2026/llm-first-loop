@@ -362,6 +362,20 @@ class TrustedTaskExecution:
         FileService must still perform its own atomic write/CAS and durable
         effect journal. This check is repeated at its mutation boundary.
         """
+        return self._authorize_file(target, verb, statuses=("active",))
+
+    def _authorize_file(
+        self, target: str, verb: str, *, statuses: tuple[str, ...],
+        allow_head_advance: bool = True,
+    ) -> str:
+        """Shared file authorization for one exact path.
+
+        ``statuses``/``allow_head_advance`` only let a closing subclass admit a
+        READ of its own frozen candidate. Every other check below (identity,
+        Goal/Task state, physical HEAD, cross-lane roots, parent scope,
+        protected roots, the signed lease and the capability verdict) is
+        unchanged, and none of them is reachable from tool arguments.
+        """
         if (
             current_task_execution.get() is not self
             or current_session_id.get() != self.owner_session_id
@@ -376,7 +390,9 @@ class TrustedTaskExecution:
         if not lane:
             raise TaskExecutionError("task_lane_cas_conflict")
         worktree = os.path.realpath(str(lane.get("worktree") or ""))
-        fenced = self._reconciled_lane_cas(lane, worktree, statuses=("active",))
+        fenced = self._reconciled_lane_cas(
+            lane, worktree, statuses=statuses, allow_head_advance=allow_head_advance,
+        )
         if os.path.lexists(os.path.join(worktree, ".git")):
             env = _task_git_env(("PATH", "HOME"))
             env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
