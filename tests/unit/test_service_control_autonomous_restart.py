@@ -21,6 +21,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from datetime import UTC
 from pathlib import Path
 
@@ -867,3 +868,156 @@ def test_reap_blocked_by_unreadable_action_record(tmp_path: Path) -> None:
     results = sc.reap_orphaned_service_barriers(store)
     assert all(not r["released"] for r in results)
     assert any(r["reason"] == "unreadable_action_records" for r in results)
+
+
+# ---------------------------------------------------------------------------
+# starting 状态延迟核验：身份/进程/健康全通过 → 自动登记 succeeded 回执
+# ---------------------------------------------------------------------------
+
+
+def _make_starting_action(tmp_path: Path):
+    _git_fixture(tmp_path)
+    deployment = _publish_gen1(tmp_path)
+    store = ManagedServiceDeploymentStore(tmp_path / "data")
+    action = store.accept_restart(
+        target="all", expected_generation=deployment.generation, requester_session_id=""
+    )
+    store.update_action(
+        action.action_id,
+        status="starting",
+        detail="restart_mirror rc=3 starting_timeout (process alive; warmup over window)",
+    )
+    return store, deployment, action
+
+
+def _write_delayed_verify_evidence(
+    tmp_path: Path,
+    deployment,
+    *,
+    feishu_state: str = "connected",
+    wecom_state: str = "authenticated",
+) -> None:
+    """四服务 manifest（身份/pid/健康）+ 桥心跳健康证据；无 .env 跳过 HTTP 探针."""
+    live_pid = os.getpid()
+    runtime_dir = tmp_path / "data" / "runtime"
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+    for service in ("web", "feishu", "learning", "wecom"):
+        (runtime_dir / f"runtime_manifest.{service}.json").write_text(
+            json.dumps(
+                {
+                    "service": service,
+                    "pid": live_pid,
+                    "git_head": deployment.git_head,
+                    "started_at": sc._local_now(),
+                    "audit_write_health": {"ok": True},
+                }
+            ),
+            encoding="utf-8",
+        )
+    for bridge, state in (("feishu", feishu_state), ("wecom", wecom_state)):
+        (tmp_path / "data" / f"{bridge}_heartbeat.json").write_text(
+            json.dumps(
+                {
+                    "pid": live_pid,
+                    "state": state,
+                    "ts": time.time(),
+                    "processing_msg_id": "",
+                    "queue_depth": 0,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+
+def test_starting_delayed_reconcile_registers_real_success_receipt(tmp_path: Path) -> None:
+    """starting + 四服务身份/进程/健康通过 → succeeded 回执、四屏障释放、不重复重启."""
+    store, deployment, action = _make_starting_action(tmp_path)
+    _write_delayed_verify_evidence(tmp_path, deployment)
+    for service in ("web", "feishu", "learning", "wecom"):
+        assert store.barriers.blocked(service) is not None
+
+    result = sc.reconcile_starting_action(store, action.action_id)
+
+    assert result["status"] == "succeeded", result
+    final = store.read_action(action.action_id)
+    assert final is not None
+    assert final.status == "succeeded"
+    assert final.verify_verdict == "confirmed_ok"
+    assert "starting delayed verification confirmed_ok" in final.detail
+    assert "未重复重启" in final.detail
+    for service in ("web", "feishu", "learning", "wecom"):
+        assert f"{service}[ok" in final.verify_evidence
+        assert "health=ok" in final.verify_evidence
+        assert store.barriers.blocked(service) is None
+    # 只有一个动作记录：未派发新的 restart/worker，不改写 desired 代
+    assert len(list(store.actions_dir.glob("*.json"))) == 1
+    assert store.read().generation == deployment.generation
+    audit_text = " ".join(
+        p.read_text(encoding="utf-8")
+        for p in (tmp_path / "data" / "audit").glob("*.jsonl")
+    )
+    assert "starting_reconcile_succeeded" in audit_text
+    convergence = sc.compose_convergence_view(store)
+    assert convergence["lagging"] == []
+    assert convergence["effective_lagging"] == []
+    for service in ("web", "feishu", "learning", "wecom"):
+        assert convergence["services"][service]["converged"] is True
+
+
+def test_starting_delayed_reconcile_pending_then_succeeds_when_health_recovers(
+    tmp_path: Path,
+) -> None:
+    """健康未通过时保持 starting（不冒充成功），恢复后下一轮自动补齐回执."""
+    store, deployment, action = _make_starting_action(tmp_path)
+    _write_delayed_verify_evidence(tmp_path, deployment, feishu_state="reconnecting")
+
+    first = sc.reconcile_starting_action(store, action.action_id)
+    assert first["status"] == "pending"
+    pending = store.read_action(action.action_id)
+    assert pending is not None and pending.status == "starting"
+    assert pending.verify_verdict == ""  # 未通过不写成功证据
+    for service in ("web", "feishu", "learning", "wecom"):
+        assert store.barriers.blocked(service) is not None
+
+    _write_delayed_verify_evidence(tmp_path, deployment)
+    results = sc.reconcile_starting_actions(store)
+    assert [r["status"] for r in results] == ["succeeded"]
+    final = store.read_action(action.action_id)
+    assert final is not None and final.status == "succeeded"
+    assert store.barriers.blocked("feishu") is None
+
+
+def test_verify_acknowledge_accepts_starting_reobserve_and_auto_succeeds(
+    tmp_path: Path,
+) -> None:
+    """现有核验接口支持 starting：reobserve 延迟核验通过即自动落 succeeded."""
+    store, deployment, action = _make_starting_action(tmp_path)
+    _write_delayed_verify_evidence(tmp_path, deployment)
+
+    result = sc.acknowledge_verify(
+        store,
+        action_id=action.action_id,
+        verdict="reobserve",
+        evidence="延迟核验：四服务 manifest/心跳健康",
+        reason="starting 超窗后服务已全部就绪",
+        operator="test",
+    )
+
+    assert result["accepted"] is True, result
+    assert result["status"] == "succeeded"
+    assert result["evidence_verdict"] == "confirmed_ok"
+    assert result["healthy"] == ["feishu", "learning", "web", "wecom"]
+    final = store.read_action(action.action_id)
+    assert final is not None and final.status == "succeeded"
+    for service in ("web", "feishu", "learning", "wecom"):
+        assert store.barriers.blocked(service) is None
+
+
+def test_reconcile_cli_is_idempotent_and_reports_success(tmp_path: Path) -> None:
+    store, deployment, action = _make_starting_action(tmp_path)
+    _write_delayed_verify_evidence(tmp_path, deployment)
+    assert sc.main(["reconcile", "--data-dir", str(store.data_dir), "--action-id", action.action_id]) == 0
+    # 再次运行：动作已终态 → 跳过（幂等），不重复写回执
+    raw_before = store.action_path(action.action_id).read_text(encoding="utf-8")
+    assert sc.main(["reconcile", "--data-dir", str(store.data_dir), "--action-id", action.action_id]) == 0
+    assert store.action_path(action.action_id).read_text(encoding="utf-8") == raw_before

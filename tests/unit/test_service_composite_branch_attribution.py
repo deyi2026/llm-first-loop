@@ -321,22 +321,21 @@ def test_convergence_exposes_verified_but_not_durable(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 6) restart all 的覆盖面契约：脚本物理面=4（Owner 00:45 步骤1）；
-#    worker 核验面/归属面=3、屏障面=4（wecom 不在核验面）
+# 6) restart all 的覆盖面契约：物理面/核验面/屏障面/展示面统一为四服务
+#    （Owner 明确要求四服务身份/进程/健康通过后自动登记真实成功回执）
 # ---------------------------------------------------------------------------
 
 
-def test_restart_all_scope_excludes_wecom_by_contract() -> None:
-    """all 的核验面/归属面只有 web/feishu/learning，屏障面含四服务.
+def test_restart_all_scope_covers_four_services_by_contract() -> None:
+    """all 的核验面/归属面/屏障面/展示面均为受管四服务（含 wecom）.
 
     契约沿革：restart_mirror.sh 的 all 分支物理面已扩为四服务（Owner
-    2026-12-16 00:45 步骤1，取代旧「all 不碰 wecom」契约，脚本级锚
+    2026-12-16 00:45 步骤1，脚本级锚
     tests/wecom/test_restart_mirror_wecom.py
-    ::test_wecom_branch_in_all_batch_stop_then_start）。worker 核验面仍保留
-    3 个：wecom 对 all 回执 applies=False，wecom 的核验事实只能来自它自己的
-    动作；物理面=4/核验面=3 错位待 Owner 后续步骤显式裁决，裁决前不改。
-    历史教训：核验面按"受管服务全集"算时，wecom 每轮必判
-    git_head_mismatch/started_before_restart → all 永远 confirm_fail（实测连续 11 次）。
+    ::test_wecom_branch_in_all_batch_stop_then_start）；随后 Owner 要求
+    「四服务身份、进程和健康状态通过后，自动登记真实成功回执」，核验面/
+    回执归属面随之对齐为四服务，不再保留 wecom applies=False 的 3/4 错位。
+    历史教训：核验面与物理执行面错位会让 all 永远误判失败；现在四者同源。
     """
     from llm_loop.runtime.service_control import (
         _MANAGED_SERVICES,
@@ -346,14 +345,10 @@ def test_restart_all_scope_excludes_wecom_by_contract() -> None:
         _verify_services_for_target,
     )
 
-    assert _RESTART_ALL_BATCH == ("web", "feishu", "learning")
-    assert "wecom" in _MANAGED_SERVICES  # 仍是受管服务：status/manifest 照列四服务
-    # 三个面刻意不同源，各有其理由（改动前先读各自 docstring）：
-    #   核验面 = 3 个（wecom 对 all 回执 applies=False；3/4 错位待 Owner 裁决）
-    assert _verify_services_for_target("all") == list(_RESTART_ALL_BATCH)
-    #   屏障面 = 4 个（all 换共享代码期间不放 wecom 新进程跑在新代码上）
+    assert _RESTART_ALL_BATCH == _MANAGED_SERVICES
+    assert "wecom" in _MANAGED_SERVICES
+    assert _verify_services_for_target("all") == list(_MANAGED_SERVICES)
     assert set(_barrier_services_for_target("all")) == set(_MANAGED_SERVICES)
-    #   in_flight 展示面 = 4 个（受 all 影响的运行准入范围）
     assert _services_for_target("all") == list(_MANAGED_SERVICES)
     assert _verify_services_for_target("wecom") == ["wecom"]
     assert _barrier_services_for_target("wecom") == ("wecom",)
