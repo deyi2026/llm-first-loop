@@ -3176,8 +3176,8 @@ def reap_orphaned_service_barriers(
         if getattr(barrier, "corrupt", False):
             _keep(service, "corrupt_requires_force")
             continue
-        action = store.read_action(barrier.operation_id)
-        if action is None:
+        action, readable = _read_action_quietly(store, barrier.operation_id)
+        if not readable or action is None:
             _keep(service, "owner_record_missing_or_unreadable")
             continue
         if barrier.operation_id != action.action_id:

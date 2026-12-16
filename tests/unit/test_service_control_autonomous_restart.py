@@ -564,6 +564,71 @@ def test_reap_orphaned_releases_failed_owner_when_converged(tmp_path: Path) -> N
     assert "auto_release_orphaned_barrier" in audit_text
 
 
+def test_reap_orphaned_survives_corrupt_owner_record(tmp_path: Path) -> None:
+    """独审 P1 反例：owner action 记录 corrupt（非法 JSON）→ reaper 不得
+    外溢异常，四服务屏障 fail-closed keep（owner_record_missing_or_unreadable）。"""
+    store, deployment, action = _make_failed_keep_store(tmp_path)
+    corrupt = next(
+        p for p in store.actions_dir.glob("*.json") if action.action_id in p.name
+    )
+    corrupt.write_text("{corrupt", encoding="utf-8")
+    _write_converged_evidence(tmp_path, deployment)
+
+    results = sc.reap_orphaned_service_barriers(store)
+    assert all(not r["released"] for r in results)
+    kept_reasons = {r["service"]: r["reason"] for r in results}
+    for service in ("web", "feishu", "learning", "wecom"):
+        assert store.barriers.blocked(service) is not None
+        assert "owner_record_missing_or_unreadable" in kept_reasons[service]
+
+
+def test_reap_orphaned_corrupt_owner_then_accept_recovers(tmp_path: Path) -> None:
+    """独审 P1 后续链路：corrupt owner 残留下 reaper 保持 fail-closed、屏障
+    互斥使后续 accept 正确被拒（冲突对外为 DeploymentGenerationConflictError，
+    旧归属不受扰）；运维恢复合法 owner 记录后 reaper 正常解除、后续 accept
+    正常接管（corrupt 不毒化 store/reaper）。"""
+    store, deployment, action = _make_failed_keep_store(tmp_path)
+    corrupt = next(
+        p for p in store.actions_dir.glob("*.json") if action.action_id in p.name
+    )
+    raw = corrupt.read_text(encoding="utf-8")
+    corrupt.write_text("{corrupt", encoding="utf-8")
+    _write_converged_evidence(tmp_path, deployment)
+    results = sc.reap_orphaned_service_barriers(store)
+    assert all(not r["released"] for r in results)
+
+    # corrupt 残留 + 旧屏障持有 → 后续 accept 正确被拒（屏障互斥、旧归属不受扰）
+    # 既有契约（L210 先例）：barrier 冲突对外呈现为 DeploymentGenerationConflictError
+    with pytest.raises(sc.DeploymentGenerationConflictError):
+        store.accept_restart(
+            target="web",
+            expected_generation=deployment.generation,
+            requester_session_id="",
+        )
+    kept = store.barriers.blocked("web")
+    assert kept is not None and kept.operation_id == action.action_id
+
+    # 运维修复：恢复合法 owner 记录内容（损坏修复而非删除——删除=
+    # owner_record_missing，fail-closed keep 亦为正确行为）；真实 failed
+    # 不被冒充成功
+    corrupt.write_text(raw, encoding="utf-8")
+    restored = store.read_action(action.action_id)
+    assert restored is not None and restored.status == "failed"
+    results3 = sc.reap_orphaned_service_barriers(store)
+    released = {r["service"] for r in results3 if r["released"]}
+    assert released == {"web", "feishu", "learning", "wecom"}
+    for service in ("web", "feishu", "learning", "wecom"):
+        assert store.barriers.blocked(service) is None
+
+    # 屏障解除后后续 accept 正常接管（corrupt 不毒化后续链路）
+    action2 = store.accept_restart(
+        target="web",
+        expected_generation=deployment.generation,
+        requester_session_id="",
+    )
+    assert action2.action_id != action.action_id
+
+
 def test_reap_orphaned_fail_closed_on_guard_failures(tmp_path: Path) -> None:
     """反例矩阵：任一核验环不满足 → fail-closed keep。
 
