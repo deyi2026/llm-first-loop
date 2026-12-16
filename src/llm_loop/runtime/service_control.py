@@ -141,17 +141,22 @@ _ACTION_OPTIONAL_FIELDS = frozenset(
     }
 )
 _MANAGED_SERVICES = ("web", "feishu", "wecom", "learning")
-# restart all 的**物理执行面**：只含 web/feishu/learning。
-# 契约来源（不是本处发明）：scripts/restart_mirror.sh 的 all 分支只停/启这三个，
-# 且 tests/wecom/test_restart_mirror_wecom.py::test_wecom_branch_is_not_in_all_batch
-# 明确锁定"all 不得包含 wecom"——单机器人同一时刻只允许一个长连接，批量重启
-# web/feishu 不应连带踢掉在服的企微长连接。
-# 2026-11-02 实测代价：核验/屏障面误用 _MANAGED_SERVICES(含 wecom) 后，派单范围
-# 比执行范围大，wecom 每轮都判 git_head_mismatch/started_before_restart →
-# restart all 连续 11 次 gen363→373 全判 failed，且 wecom 屏障被 failed 单卡住。
-# 需要更新 wecom 时必须单独 restart wecom（它有自己的忙闲门禁）。
-# 注意区分三个面：执行面/核验面=本常量（3 个）；屏障面仍含四服务（换代码期间
-# 不放 wecom 新进程跑在新代码上）；status 覆盖面仍列四服务。
+# restart all 的**核验面/回执归属面**：web/feishu/learning（3 个）。
+# 契约沿革（不是本处发明）：Owner 2026-12-16 00:45 步骤1 已把
+# scripts/restart_mirror.sh 的 all 分支物理面扩为四服务（含 wecom；旧「all
+# 不含 wecom 不踢长连接」被显式取代，脚本级锚
+# tests/wecom/test_restart_mirror_wecom.py
+# ::test_wecom_branch_in_all_batch_stop_then_start；rc=3 starting 超窗按服务
+# 粒度消费回执 coverage，见 _consume_starting_receipt_per_service）。因此本
+# 常量不再是物理执行面，而是 all 动作的核验面（wecom 对 all 回执
+# applies=False，wecom 核验事实只来自它自己的动作）。物理面=4/核验面=3 的
+# 错位待 Owner 后续步骤显式裁决，裁决前不做臆测扩展。
+# 2026-11-02 实测代价（反向错位的历史教训）：核验/屏障面误用
+# _MANAGED_SERVICES(含 wecom) 后，派单范围比执行范围大，wecom 每轮都判
+# git_head_mismatch/started_before_restart → restart all 连续 11 次
+# gen363→373 全判 failed，且 wecom 屏障被 failed 单卡住。
+# 三个面：核验面/归属面=本常量（3 个）；脚本物理面=四服务（步骤1）；屏障面
+# 仍含四服务（换代码期间不放 wecom 新进程跑在新代码上）；status 覆盖面仍列四服务。
 _RESTART_ALL_BATCH = ("web", "feishu", "learning")
 _ACTION_TARGETS = ("web", "feishu", "wecom", "learning", "all")
 _ACTION_STATUSES = frozenset(

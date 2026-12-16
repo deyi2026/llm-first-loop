@@ -321,17 +321,21 @@ def test_convergence_exposes_verified_but_not_durable(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 6) restart all 的覆盖面契约：执行面 = 核验面 = 屏障面，wecom 不在 all 里
+# 6) restart all 的覆盖面契约：脚本物理面=4（Owner 00:45 步骤1）；
+#    worker 核验面/归属面=3、屏障面=4（wecom 不在核验面）
 # ---------------------------------------------------------------------------
 
 
 def test_restart_all_scope_excludes_wecom_by_contract() -> None:
-    """all 的物理执行面只有 web/feishu/learning，核验面与屏障面必须同源.
+    """all 的核验面/归属面只有 web/feishu/learning，屏障面含四服务.
 
-    契约来源：scripts/restart_mirror.sh 的 all 分支不碰 wecom（单机器人同一时刻
-    只允许一个长连接，不连带踢在服长连接），
-    tests/wecom/test_restart_mirror_wecom.py::test_wecom_branch_is_not_in_all_batch
-    锁这一点。若核验面仍按"受管服务全集"算，wecom 每轮必判
+    契约沿革：restart_mirror.sh 的 all 分支物理面已扩为四服务（Owner
+    2026-12-16 00:45 步骤1，取代旧「all 不碰 wecom」契约，脚本级锚
+    tests/wecom/test_restart_mirror_wecom.py
+    ::test_wecom_branch_in_all_batch_stop_then_start）。worker 核验面仍保留
+    3 个：wecom 对 all 回执 applies=False，wecom 的核验事实只能来自它自己的
+    动作；物理面=4/核验面=3 错位待 Owner 后续步骤显式裁决，裁决前不改。
+    历史教训：核验面按"受管服务全集"算时，wecom 每轮必判
     git_head_mismatch/started_before_restart → all 永远 confirm_fail（实测连续 11 次）。
     """
     from llm_loop.runtime.service_control import (
@@ -345,7 +349,7 @@ def test_restart_all_scope_excludes_wecom_by_contract() -> None:
     assert _RESTART_ALL_BATCH == ("web", "feishu", "learning")
     assert "wecom" in _MANAGED_SERVICES  # 仍是受管服务：status/manifest 照列四服务
     # 三个面刻意不同源，各有其理由（改动前先读各自 docstring）：
-    #   核验面 = 执行面 = 3 个（all 没重启 wecom，就不能拿它判这张单）
+    #   核验面 = 3 个（wecom 对 all 回执 applies=False；3/4 错位待 Owner 裁决）
     assert _verify_services_for_target("all") == list(_RESTART_ALL_BATCH)
     #   屏障面 = 4 个（all 换共享代码期间不放 wecom 新进程跑在新代码上）
     assert set(_barrier_services_for_target("all")) == set(_MANAGED_SERVICES)
