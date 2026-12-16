@@ -591,7 +591,10 @@ _RESTART_LOCK="$DATA_DIR/runtime/restart-in-progress.lock"
 _acquire_restart_lock() {
   mkdir -p "$DATA_DIR/runtime"
   printf '%s pid=%s argv=%s\n' "$(date -Iseconds)" "$$" "$*" > "$_RESTART_LOCK"
-  trap 'rm -f "$_RESTART_LOCK" 2>/dev/null || true' EXIT
+  # 2026-12-17 修复: 原 trap 只清 restart 锁，覆盖了 line 66 的 maintenance 清理 trap；
+  # start 阶段失败(_die)时 maintenance.lock 残留 → guard 永久 skip_maintenance
+  # （2026-12-17 00:06:03 实测复现：web 端口被占 _die 后 lock 残留，guard 停止巡检）。
+  trap '_cleanup_maintenance_lock; rm -f "$_RESTART_LOCK" 2>/dev/null || true' EXIT INT TERM
 }
 
 # ── 主入口：支持 [service] action 与全局 action ──

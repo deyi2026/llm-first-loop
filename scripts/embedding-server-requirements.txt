@@ -1,0 +1,26 @@
+# 本地 embedding 边车(127.0.0.1:8765)专用固定依赖 —— 独立于项目 .venv。
+#
+# 为什么需要独立环境（2026-12-16 实测）:
+#   plain `uv sync` 会剪掉 torch/sentence-transformers（`uv sync --dry-run` 可见），
+#   而边车由 launchd(local.llmfirstloop.embedding, KeepAlive=true) 托管，
+#   依赖缺失即崩溃重启，累计 ModuleNotFoundError 186597 次
+#   （证据: data/embedding_server.stderr.pre-isolation-20261216.log.gz）。
+#   项目 src/ 零消费者，故不在 pyproject 声明；边车用自己的 venv。
+#
+# 重建: bash scripts/embedding_venv_setup.sh
+# 版本基线: 2026-12-16 迁移时刻共享 .venv 的逐包版本（切换前后向量逐位相同已验证）。
+sentence-transformers==6.3.0
+torch==2.15.0
+transformers==5.27.1
+scikit-learn==1.10.0
+scipy==1.18.1
+safetensors==0.8.0
+huggingface-hub==2.7.0
+numpy==2.5.4
+tokenizers==0.23.3
+onnxruntime==1.31.0
+fastapi==0.141.1
+uvicorn==0.52.4
+pydantic==2.13.5
+# httpx: llm_loop.memory.embedder 模块级 import（LocalOnnxEmbedder/APIEmbedder 消费方）
+httpx==0.28.1

@@ -74,7 +74,7 @@ _check_workspace_change() {
   # 变更文件清单: 统一按 -nt（新于基线）检测（.env/providers.json 同样走检测, 不无条件列）
   local changed_files
   changed_files="$(for f in "$PROJECT_DIR/.env" "$PROJECT_DIR/data/providers.json"; do [[ "$f" -nt "$GUARD_WS_BASELINE" ]] && echo "${f#$PROJECT_DIR/}"; done; \
-    find "$PROJECT_DIR/src" "$PROJECT_DIR/skills" \( -name '*.py' -o -name 'SKILL.md' \) -newer "$GUARD_WS_BASELINE" 2>/dev/null | head -20 | sed "s|$PROJECT_DIR/||")"
+    find "$PROJECT_DIR/src" "$PROJECT_DIR/skills" \( -name '*.py' -o -name 'SKILL.md' \) -newer "$GUARD_WS_BASELINE" 2>/dev/null | sed -n '1,20p' | sed "s|$PROJECT_DIR/||")"
   python3 - "$GUARD_WS_FLAG" "$changed_files" <<'PYEOF' 2>/dev/null || true
 import json, sys
 from datetime import datetime, UTC
@@ -196,6 +196,14 @@ _service_healthy() {
 # 一活一死，死进程写的 manifest 污染观察面（面板误报 live_pid_not_running）。
 # 互斥锁：restart 脚本执行段持有 data/runtime/restart-in-progress.lock；
 # 锁新鲜（<120s）时 guard 跳过本轮 pull_up（下轮巡检自然复核），不与权威通道抢。
+# ── 只观测模式（2026-12-16）──
+# plist(com.user.llm-loop-guard) 声明"只观测，绝不拉起"并注入 GUARD_NO_RESTART=1，
+# 但本脚本此前从未读取该变量 → 声明是死配置，launchd 托管下仍会越权拉起。
+# 依据: 2026-09-24 13:08 实测双通道并发重启致双 web 抢端口、一活一死；权威通道
+# service_control 持有 generation/CAS/desired-deployment 绑定，guard 的 restart 绕过它。
+# 拉起决策归 service_control。未设置（手动 `guard_system.sh once` 应急）时保留拉起。
+GUARD_NO_RESTART="${GUARD_NO_RESTART:-0}"
+
 _RESTART_LOCK="$PROJECT_DIR/data/runtime/restart-in-progress.lock"
 _restart_lock_fresh() {
   [[ -f "$_RESTART_LOCK" ]] || return 1
@@ -261,6 +269,12 @@ _guard_once() {
   for svc in web feishu; do
     if ! _service_healthy "$svc"; then
       _log_guard "detect_fail" "$svc" "服务不健康"
+      if [[ "$GUARD_NO_RESTART" == "1" ]]; then
+        # 只观测: 不拉起、不记 recovered（防谎报恢复）、不进退避（退避语义属拉起失败）
+        _log_guard "observe_only" "$svc" "GUARD_NO_RESTART=1：只观测不拉起（重启决策归 service_control）"
+        _notify_guard "LFL guard: $svc 不健康（只观测）" "$svc 异常；重启归 service_control，guard 不拉起（data/guard.log）"
+        continue
+      fi
       _notify_guard "LFL guard: $svc 不健康" "检测到 $svc 异常，guard 自动拉起中（data/guard.log）"
       if _ensure_service "$svc"; then
         _log_guard "recovered" "$svc" "服务已恢复"
@@ -272,6 +286,20 @@ _guard_once() {
       fi
     fi
   done
+  # ── 本地 embedding 边车(127.0.0.1:8765)健康观测（2026-12-16）──
+  # 只观测不拉起: 该服务由 launchd(local.llmfirstloop.embedding, KeepAlive=true) 托管，
+  # 不在 restart_system.sh 管辖面；guard 职责已收敛为只观测，拉起归 launchd/service_control。
+  # 不计入 fail_count: 不拉起则无退避语义，避免观测项把 _guard_loop 拖入无限退避。
+  # URL 可覆盖（LFL_EMBEDDING_HEALTH_URL）以便实测异常分支而不碰生产边车。
+  local _emb_url _emb_body
+  _emb_url="${LFL_EMBEDDING_HEALTH_URL:-http://127.0.0.1:8765/healthz}"
+  _emb_body="$(curl -s -m 3 "$_emb_url" 2>/dev/null || true)"
+  if [[ "$_emb_body" == *'"ok":true'* ]]; then
+    _log_guard "embedding_ok" "embedding" "边车健康"
+  else
+    _log_guard "detect_fail" "embedding" "边车不健康（8765/healthz 无 ok:true）；重启归 launchd，guard 不拉起"
+    _notify_guard "LFL guard: embedding 边车不健康" "127.0.0.1:8765 无响应或未 warmed（data/guard.log）"
+  fi
   return "$(( fail_count > 0 ? 1 : 0 ))"
 }
 
