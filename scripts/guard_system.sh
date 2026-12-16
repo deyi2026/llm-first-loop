@@ -75,7 +75,11 @@ _check_workspace_change() {
   local changed_files
   changed_files="$(for f in "$PROJECT_DIR/.env" "$PROJECT_DIR/data/providers.json"; do [[ "$f" -nt "$GUARD_WS_BASELINE" ]] && echo "${f#$PROJECT_DIR/}"; done; \
     find "$PROJECT_DIR/src" "$PROJECT_DIR/skills" \( -name '*.py' -o -name 'SKILL.md' \) -newer "$GUARD_WS_BASELINE" 2>/dev/null | sed -n '1,20p' | sed "s|$PROJECT_DIR/||")"
-  python3 - "$GUARD_WS_FLAG" "$changed_files" <<'PYEOF' 2>/dev/null || true
+  # 写 flag 失败必须可见（2026-12-17）：原 `2>/dev/null || true` 吞掉 stderr 与退出码，
+  # 2026-12-16 实测 Python 3.9 ImportError 致 flag 长期写不出且无任何痕迹。
+  # 捕获 stderr + 退出码，失败经 _log_guard 记一条（复用下方 5 分钟去抖窗口，不刷屏）。
+  local _flag_err _flag_rc=0
+  _flag_err="$(python3 - "$GUARD_WS_FLAG" "$changed_files" <<'PYEOF' 2>&1
 import json, sys
 from datetime import datetime, timezone
 flag, changed = sys.argv[1], [x for x in sys.argv[2].splitlines() if x]
@@ -86,6 +90,7 @@ json.dump({
     "action": "bash scripts/restart_system.sh restart  # 确认后重启生效",
 }, open(flag, "w"), ensure_ascii=False, indent=2)
 PYEOF
+)" || _flag_rc=$?
   # 日志去抖（2026-08-16）：agent 长任务持续编辑文件时 guard 每轮都报 → 噪音。
   # 同一"未确认变更"5 分钟内仅记一次日志（flag 每次刷新保持 architecture_status 可见）。
   GUARD_WS_LAST_LOG="${GUARD_WS_LAST_LOG:-$DATA_DIR/guard_ws_last_log.ts}"
@@ -98,6 +103,10 @@ PYEOF
     fi
   fi
   printf '%s\n' "$now" > "$GUARD_WS_LAST_LOG"
+  if (( _flag_rc != 0 )); then
+    _log_guard "workspace_flag_write_failed" "" "rc=${_flag_rc} 写 flag 失败: $(printf '%s' "$_flag_err" | tr '\n' ' ' | cut -c1-200)"
+    return 0
+  fi
   _log_guard "workspace_changed" "" "检测到工作区变更（需重启生效）: $(echo "$changed_files" | tr '\n' ' ' | cut -c1-120)"
 }
 
