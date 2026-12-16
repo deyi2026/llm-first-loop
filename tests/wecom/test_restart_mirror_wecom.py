@@ -73,13 +73,27 @@ def test_wecom_receipt_cases_cover_wecom() -> None:
     assert script.count("web|feishu|learning|wecom|all)") >= 3
 
 
-def test_wecom_branch_is_not_in_all_batch() -> None:
-    """all 分支**不得**包含 wecom：单机器人同一时刻只允许一个长连接，
-    批量重启 web/feishu 不应连带踢掉在服的企微长连接。"""
+def test_wecom_branch_in_all_batch_stop_then_start() -> None:
+    """all 分支四服务完整覆盖（含 wecom）。
+
+    Owner 2026-12-16 00:45 步骤1 显式取代旧契约「all 不含 wecom（不连带踢
+    企微长连接）」：批量重启必须覆盖 wecom，且停止成功才启动（防双进程）；
+    rc 三态与单服务分支一致（rc=3 starting 超窗范围观察，不全局回滚，
+    EVO-20261214-e838325d）。
+    """
     script = _script_text()
     case_body = script.split("\ncase ", 1)[1]
     all_body = case_body.split("\n  all)", 1)[1].split(";;", 1)[0]
-    assert "wecom" not in all_body
+    # wecom 停止纳入 all 批量（停止成功才启动的记账前提）
+    assert "_wecom_stop && _wecom_stopped=1" in all_body
+    # 防双进程：_start_wecom 只在停止成功守卫分支触发，rc 以 if/else 捕获
+    assert 'if [[ "$_wecom_stopped" -eq 1 ]]; then' in all_body
+    assert "if _start_wecom; then _wecom_rc=0; else _wecom_rc=$?; fi" in all_body
+    # 停止失败分支只跳过启动（防双进程），且失败入账（_wecom_rc=1）
+    assert "企微桥停止失败，跳过其启动" in all_body
+    assert "_wecom_rc=1" in all_body
+    # 汇总覆盖表含 wecom（回执与实际 coverage 一致）
+    assert '"$_web_rc" "$_feishu_rc" "$_learning_rc" "$_wecom_rc"' in all_body
 
 
 def test_wecom_dry_run_writes_wecom_receipt_instead_of_default_usage(

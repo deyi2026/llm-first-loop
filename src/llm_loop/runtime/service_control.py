@@ -141,17 +141,22 @@ _ACTION_OPTIONAL_FIELDS = frozenset(
     }
 )
 _MANAGED_SERVICES = ("web", "feishu", "wecom", "learning")
-# restart all 的**物理执行面**：只含 web/feishu/learning。
-# 契约来源（不是本处发明）：scripts/restart_mirror.sh 的 all 分支只停/启这三个，
-# 且 tests/wecom/test_restart_mirror_wecom.py::test_wecom_branch_is_not_in_all_batch
-# 明确锁定"all 不得包含 wecom"——单机器人同一时刻只允许一个长连接，批量重启
-# web/feishu 不应连带踢掉在服的企微长连接。
-# 2026-11-02 实测代价：核验/屏障面误用 _MANAGED_SERVICES(含 wecom) 后，派单范围
-# 比执行范围大，wecom 每轮都判 git_head_mismatch/started_before_restart →
-# restart all 连续 11 次 gen363→373 全判 failed，且 wecom 屏障被 failed 单卡住。
-# 需要更新 wecom 时必须单独 restart wecom（它有自己的忙闲门禁）。
-# 注意区分三个面：执行面/核验面=本常量（3 个）；屏障面仍含四服务（换代码期间
-# 不放 wecom 新进程跑在新代码上）；status 覆盖面仍列四服务。
+# restart all 的**核验面/回执归属面**：web/feishu/learning（3 个）。
+# 契约沿革（不是本处发明）：Owner 2026-12-16 00:45 步骤1 已把
+# scripts/restart_mirror.sh 的 all 分支物理面扩为四服务（含 wecom；旧「all
+# 不含 wecom 不踢长连接」被显式取代，脚本级锚
+# tests/wecom/test_restart_mirror_wecom.py
+# ::test_wecom_branch_in_all_batch_stop_then_start；rc=3 starting 超窗按服务
+# 粒度消费回执 coverage，见 _consume_starting_receipt_per_service）。因此本
+# 常量不再是物理执行面，而是 all 动作的核验面（wecom 对 all 回执
+# applies=False，wecom 核验事实只来自它自己的动作）。物理面=4/核验面=3 的
+# 错位待 Owner 后续步骤显式裁决，裁决前不做臆测扩展。
+# 2026-11-02 实测代价（反向错位的历史教训）：核验/屏障面误用
+# _MANAGED_SERVICES(含 wecom) 后，派单范围比执行范围大，wecom 每轮都判
+# git_head_mismatch/started_before_restart → restart all 连续 11 次
+# gen363→373 全判 failed，且 wecom 屏障被 failed 单卡住。
+# 三个面：核验面/归属面=本常量（3 个）；脚本物理面=四服务（步骤1）；屏障面
+# 仍含四服务（换代码期间不放 wecom 新进程跑在新代码上）；status 覆盖面仍列四服务。
 _RESTART_ALL_BATCH = ("web", "feishu", "learning")
 _ACTION_TARGETS = ("web", "feishu", "wecom", "learning", "all")
 _ACTION_STATUSES = frozenset(
@@ -1600,6 +1605,13 @@ class ManagedServiceDeploymentStore:
                     f"current={deployment.generation}"
                 )
             self._reap_stale_waiting_actions_unlocked()
+            # 失效屏障自动解除（Owner 2026-12-16 00:45 步骤3）：waiting reaper
+            # 之外的三类死窗——rc!=0 fail-closed keep（终态 failed）、rc==3
+            # starting 残留、worker 死于 running 态——由
+            # reap_orphaned_service_barriers 在权威核验链（同 operation /
+            # 真实目标代 / 身份健康 / 无在途副作用）全过后自动解除；任一环
+            # 不满足 fail-closed keep，不改 action 状态（failed 不冒充成功）。
+            reap_orphaned_service_barriers(self)
             now = _local_now()
             action = ServiceControlAction(
                 schema=_ACTION_SCHEMA,
@@ -1821,6 +1833,13 @@ def _barrier_view(store: ManagedServiceDeploymentStore, service: str) -> dict[st
 
 
 _TERMINAL_ACTION_STATUSES = frozenset({"succeeded", "failed"})
+
+# worker 已 return 的记录态（EVO-202614-e838325d rc=3 语义 + design 2.1.3.4）：
+# 这些状态只在 worker 进程结束后写入，本身不携带在途副作用；guard4 判定
+# 「其他动作真正在途」时以 worker_pid 存活为唯一翻案条件（异常形态保守在途）。
+_WORKER_RETURNED_ACTION_STATUSES = frozenset(
+    {"starting", "restarted", "verify_evidence_ready"}
+)
 
 
 def _terminal_action_barrier_reason(
@@ -3053,6 +3072,213 @@ def release_admission_barrier(
     return {"released": True, "service": service, "previous_owner": owner, "force": force}
 
 
+def reap_orphaned_service_barriers(
+    store: ManagedServiceDeploymentStore,
+) -> list[dict[str, Any]]:
+    """失效屏障自动解除（Owner 2026-12-16 00:45 步骤3）。
+
+    背景：waiting reaper 只覆盖 accepted/waiting 态；以下三类屏障 keep 后若
+    owner 永不接管（模型遗忘/会话结束/worker 卡死），屏障残留成死窗——所有
+    后续动作被 admission 拒绝：
+    (a) rc!=0 且 receipt fail-closed keep → 终态 failed + keep；
+    (b) rc==3 starting 超窗 → starting（非终态，accept 拒绝接管）+ keep；
+    (c) worker 死于 running 态 → running 永不推进 + keep。
+
+    本函数对「owner 已失效 **且** 物理事实已收敛」的屏障做权威核验后自动
+    解除。核验链（全部 AND 才 release；任一环不满足 fail-closed keep）：
+      1. 同 operation：barrier.operation_id == action.action_id（记录可读；
+         记录缺失/不可读无法核验 → keep，损坏屏障留给 force release）；
+      2. owner 失效形态：status ∈ {failed, starting}，或 running 且
+         worker_pid 确死且 updated_at 超过 _STALE_PID_GRACE_S 宽限
+         （accepted/waiting/succeeded/restarted 等归各自路径管，不动）；
+      3. 真实目标代：desired deployment 存在且 deployment_id+generation 与
+         action 绑定一致——desired 已前进 = 新动作应经 accept/adopt 路径
+         接管（S4b），本路径绝不代答；
+      4. 无在途动作：不存在其他非终态 action（排队/运行中动作将自行处理
+         屏障，本路径不抢先）；
+      5. owner 无活 worker：worker_pid 为 0 或已确认死亡（活 worker = 在途
+         副作用，绝不解除）；
+      6. 身份+健康：runtime manifest 存在、pid 存活、身份键与 desired 一致
+         （manifest_identity_problems 空）、audit write ok——与
+         _verify_restart_targets 同判据。**不复用 started_after 判据**：
+         stop_failed 类残余（服务从未被停、物理早已收敛）started_at 必然
+         早于 action，但屏障纯属残余，应解除；
+      7. 服务空闲：_target_idle_state(target=service) == confirmed_idle
+         （unconfirmable ≠ idle，fail-closed keep）。
+
+    解除动作 = barriers.release（同 operation 语义，非 force）+ exit audit
+    （event=auto_release_orphaned_barrier）。**不改 action 状态、不写
+    verify**——真实失败保持 failed（不冒充成功），旧代 desired 前进场景
+    根本不进核验链（不存在旧代冒充当前健康）。
+
+    返回 per-service 处置记录供调用方/审计消费。
+    """
+    results: list[dict[str, Any]] = []
+    deployment: ManagedServiceDeployment | None
+    try:
+        deployment = store.read()
+    except (OSError, ValueError):
+        deployment = None
+    # guard4「其他动作真正在途」集合（R9 subagent_1b125721f833 P1 修复）：
+    # 旧实现把所有非终态记录（含 starting / stale-running）无差别计入——
+    # rc=3 后 action 置 starting 留在 actions 目录（观察态、永不自行终态化），
+    # 集合永非空 → reaper 在首次 rc=3 事件后永久自我失效（fail-closed 安全
+    # 但功能死）。新语义=**真正在途**（可能仍有 worker 副作用或即将接管）：
+    #   - accepted / waiting_for_requester_exit / waiting_for_idle：排队或
+    #     待接管 → 在途（worker 必然将来运行）；
+    #   - running：活 worker → 在途；worker 死/0 但 updated_at 未超
+    #     _STALE_PID_GRACE_S（或不可读）→ 保守在途（防刚退出未终态化的
+    #     重绘空窗误判）；超 grace → stale，不在途（本 reaper 的处置形态）；
+    #   - starting / restarted / verify_evidence_ready：worker 已 return 的
+    #     记录态 → 不在途；**不忽略全部 starting**——worker 仍活的异常形态
+    #     保守在途；
+    #   - succeeded / failed：终态 → 不在途。
+    # 记录不可读 = 未知 → 保守在途（unknown 不放行，单独记 unreadable）。
+    in_flight_others: set[str] = set()
+    unreadable_others = False
+    for action_path in sorted(store.actions_dir.glob("*.json")):
+        try:
+            act = ServiceControlAction.from_dict(
+                json.loads(action_path.read_text(encoding="utf-8"))
+            )
+        except (OSError, ValueError):
+            unreadable_others = True
+            continue
+        if act.status in _TERMINAL_ACTION_STATUSES:
+            continue
+        if act.status in _PRE_RESTART_STATUSES:
+            in_flight_others.add(act.action_id)
+            continue
+        if act.status in _WORKER_RETURNED_ACTION_STATUSES:
+            if act.worker_pid > 0 and not _pid_dead(act.worker_pid):
+                in_flight_others.add(act.action_id)
+            continue
+        # running 及未来新增的非终态形态（未知 → 保守）
+        if act.worker_pid > 0 and not _pid_dead(act.worker_pid):
+            in_flight_others.add(act.action_id)
+            continue
+        updated_ts = _parse_iso(act.updated_at)
+        if updated_ts is None or (
+            (system_local_now() - updated_ts).total_seconds()
+            <= _STALE_PID_GRACE_S
+        ):
+            in_flight_others.add(act.action_id)
+    for service in sorted(_MANAGED_SERVICES):
+        barrier = store.barriers.blocked(service)
+        if barrier is None:
+            continue
+
+        def _keep(service: str, reason: str) -> None:
+            results.append(
+                {"service": service, "released": False, "reason": reason}
+            )
+            _append_exit_audit(
+                store,
+                {"event": "auto_release_orphaned_barrier_skipped",
+                 "service": service, "reason": reason},
+            )
+
+        if getattr(barrier, "corrupt", False):
+            _keep(service, "corrupt_requires_force")
+            continue
+        action, readable = _read_action_quietly(store, barrier.operation_id)
+        if not readable or action is None:
+            _keep(service, "owner_record_missing_or_unreadable")
+            continue
+        if barrier.operation_id != action.action_id:
+            _keep(service, "operation_mismatch")
+            continue
+        stale_running = False
+        if (
+            action.status == "running"
+            and action.worker_pid > 0
+            and _pid_dead(action.worker_pid)
+        ):
+            updated_ts = _parse_iso(action.updated_at)
+            now_dt = system_local_now()
+            if updated_ts is not None and (
+                now_dt - updated_ts
+            ).total_seconds() > _STALE_PID_GRACE_S:
+                stale_running = True
+        if action.status not in {"failed", "starting"} and not stale_running:
+            _keep(service, f"owner_not_orphaned status={action.status}")
+            continue
+        if (
+            deployment is None
+            or action.deployment_id != deployment.deployment_id
+            or action.deployment_generation != deployment.generation
+        ):
+            _keep(service, "desired_advanced_or_missing")
+            continue
+        if unreadable_others:
+            # 存在不可读 action 记录 = 未知是否在途 → fail-closed keep。
+            _keep(service, "unreadable_action_records")
+            continue
+        if in_flight_others - {action.action_id}:
+            _keep(service, "other_actions_in_flight")
+            continue
+        if action.worker_pid > 0 and not _pid_dead(action.worker_pid):
+            _keep(service, "owner_worker_alive")
+            continue
+        raw_manifest = _read_runtime_manifest(store, service)
+        identity_note = ""
+        if raw_manifest is None:
+            identity_note = "manifest_missing"
+        else:
+            problems: list[str] = []
+            try:
+                pid = int(raw_manifest.get("pid") or 0)
+            except (TypeError, ValueError):
+                pid = 0
+            if not _pid_alive(pid):
+                problems.append(f"pid_dead:{pid or 0}")
+            if _deployment_kind(deployment) == _ARTIFACT_KIND_WHEEL:
+                problems.extend(manifest_identity_problems(raw_manifest, deployment))
+            else:
+                head = str(raw_manifest.get("git_head") or "")
+                if not head:
+                    problems.append("git_head_missing")
+                elif head != deployment.git_head:
+                    problems.append("git_head_mismatch")
+            audit = raw_manifest.get("audit_write_health")
+            if isinstance(audit, dict) and audit.get("ok") is False:
+                problems.append("audit_write_unavailable")
+            if problems:
+                identity_note = ",".join(problems)
+        if identity_note:
+            _keep(service, f"identity_unverified {identity_note}")
+            continue
+        runtime_root = deployment.runtime_root
+        idle_state, _idle_probe = _target_idle_state(
+            target=service, runtime_root=runtime_root
+        )
+        if idle_state != "confirmed_idle":
+            _keep(service, f"idle_{idle_state}")
+            continue
+        released = store.barriers.release(service, operation_id=action.action_id)
+        _append_exit_audit(
+            store,
+            {
+                "event": "auto_release_orphaned_barrier",
+                "service": service,
+                "operation_id": action.action_id,
+                "action_status": action.status,
+                "generation": deployment.generation,
+                "released": bool(released),
+            },
+        )
+        results.append(
+            {
+                "service": service,
+                "released": bool(released),
+                "reason": "orphaned_barrier_released",
+                "operation_id": action.action_id,
+                "action_status": action.status,
+            }
+        )
+    return results
+
+
 def adopt_admission_barrier(
     store: ManagedServiceDeploymentStore,
     *,
@@ -4256,7 +4482,15 @@ def _consume_restart_failure_receipt(
             action_ts = datetime.fromisoformat(action_created_at)
         except ValueError:
             rec_ts = action_ts = None  # ts 缺失/不可解析 → 走 action_id 身份判定
-        if rec_ts is not None and action_ts is not None and rec_ts.timestamp() < action_ts.timestamp():
+        # 同秒截断容忍（2026-12-16 diag 实证）：生产回执 ts 是 timespec="seconds"
+        # （秒级截断），action created_at 是微秒级——同一秒内创建动作+脚本写
+        # 回执时，截断的 rec_ts 必然"早于"微秒 created_at，但不构成陈旧证据
+        # （可能就是本次所写）。仅当回执严格早于动作创建的整秒才算陈旧。
+        if (
+            rec_ts is not None
+            and action_ts is not None
+            and rec_ts.timestamp() < action_ts.replace(microsecond=0).timestamp()
+        ):
             stripped = script_output_tail.strip()
             tail = stripped.splitlines()[-1][:160] if stripped else ""
             return False, (
@@ -4279,6 +4513,71 @@ def _consume_restart_failure_receipt(
         detail = str(rec.get("detail") or "")
         return False, f"stage_fact_absent detail={detail[:80]!r}"
     return False, f"stage_fact={stage_fact}"
+
+
+def _consume_starting_receipt_per_service(
+    runtime_root: str | os.PathLike[str],
+    *,
+    target: str,
+    rc: int,
+    action_id: str,
+    action_created_at: str = "",
+) -> dict[str, int]:
+    """rc==3（starting 超窗）时消费回执的 per-service coverage。
+
+    Owner 2026-12-16 00:45 步骤2「服务粒度恢复」：all 目标下部分服务 starting
+    不应拖拽全部屏障。回执 detail 由 restart_mirror.sh all 分支写入形如
+    ``web_rc=0 feishu_rc=3 ...`` 的覆盖表；本函数做与
+    ``_consume_restart_failure_receipt`` 完全同判据的身份校验
+    （scope/action_id/陈旧 ts/rc 一致），不一致一律返回空 dict（不可信 →
+    调用方 keep 全体，绝不按不可信凭据释放任何屏障）。可信时解析覆盖表
+    （服务名必须是受管服务，忽略未知键），返回 ``{service: rc}``；
+    空 dict 表示无可信 coverage（单服务旧回执 / 校验失败）。
+    """
+    path = Path(runtime_root).joinpath(*_RESTART_RECEIPT_REL.split("/"))
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    try:
+        rec = json.loads(raw)
+    except ValueError:
+        return {}
+    if not isinstance(rec, dict):
+        return {}
+    if not isinstance(rec.get("action"), str) or rec["action"] != target:
+        return {}
+    if action_created_at:
+        try:
+            rec_ts = datetime.fromisoformat(str(rec.get("ts") or ""))
+            action_ts = datetime.fromisoformat(action_created_at)
+        except ValueError:
+            rec_ts = action_ts = None
+        if (
+            rec_ts is not None
+            and action_ts is not None
+            # 同秒截断容忍：与 _consume_restart_failure_receipt 同判据
+            # （生产回执 ts 为秒级截断，见其注释）。
+            and rec_ts.timestamp() < action_ts.replace(microsecond=0).timestamp()
+        ):
+            return {}
+    rec_action_id = str(rec.get("action_id") or "")
+    if action_id and rec_action_id != action_id:
+        return {}
+    try:
+        rec_rc = int(rec["rc"])
+    except (KeyError, TypeError, ValueError):
+        return {}
+    if rec_rc != rc:
+        return {}
+    detail = str(rec.get("detail") or "")
+    coverage: dict[str, int] = {}
+    for match in re.finditer(r"(\w+)_rc=(\d+)", detail):
+        service = match.group(1)
+        if service not in _MANAGED_SERVICES:
+            continue
+        coverage[service] = int(match.group(2))
+    return coverage
 
 
 
@@ -5033,16 +5332,61 @@ def run_action_worker(store: ManagedServiceDeploymentStore, action_id: str) -> i
                 # starting（非 failed），屏障 keep，绝不触发全局回滚/旧版重拉；
                 # 由运行期对账（心跳/接管）继续观察。旧 pid 回执不冒充新健康；
                 # 真崩溃（rc=1）或超限仍按范围恢复。
+                # Owner 2026-12-16 00:45 步骤2「服务粒度恢复」：all 目标下部分
+                # 服务 starting 不再拖拽全部屏障——按回执 per-service coverage
+                # （身份校验同 _consume_restart_failure_receipt：scope/action_id/
+                # 陈旧 ts/rc 一致，不可信即返回空 → keep 全体）把 rc==0 的服务
+                # 直接释放准入屏障（starting 态不在 §8.3 终态释放集合内，须
+                # 显式释放+审计），rc=3/1 的服务继续 keep 待观察/恢复。
+                starting_coverage = _consume_starting_receipt_per_service(
+                    plan.env["LFL_RESTART_RUNTIME_ROOT"],
+                    target=latest.target,
+                    rc=rc,
+                    action_id=action_id,
+                    action_created_at=running.created_at,
+                )
+                coverage_note = ""
+                released_services: tuple[str, ...] = ()
+                if starting_coverage:
+                    released_services = tuple(
+                        sorted(
+                            svc for svc, svc_rc in starting_coverage.items()
+                            if svc_rc == 0
+                        )
+                    )
+                    kept_services = tuple(
+                        sorted(
+                            svc for svc, svc_rc in starting_coverage.items()
+                            if svc_rc != 0
+                        )
+                    )
+                    coverage_note = (
+                        f"; per-service coverage ready={released_services} "
+                        f"starting_or_failed_keep={kept_services}"
+                    )
                 _mark_action(
                     store,
                     running,
                     status="starting",
                     detail=(
                         f"restart_mirror rc=3 starting_timeout (process alive; "
-                        f"warmup+WS over window); log={restart_log}"
+                        f"warmup+WS over window){coverage_note}; log={restart_log}"
                     ),
                     release_barriers="keep",
                 )
+                for _svc in released_services:
+                    _svc_released = store.barriers.release(
+                        _svc, operation_id=action_id
+                    )
+                    _append_exit_audit(
+                        store,
+                        {
+                            "event": "release_service_ready_during_starting",
+                            "service": _svc,
+                            "operation_id": action_id,
+                            "released": bool(_svc_released),
+                        },
+                    )
                 return rc, desired_now, restarted_at, None
             if rc != 0:
                 # 脚本输出尾部（真因透传：脚本早崩不写回执时，stderr 尾行

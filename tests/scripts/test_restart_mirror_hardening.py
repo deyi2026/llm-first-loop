@@ -105,7 +105,10 @@ def test_all_branch_failure_compensation():
     # web 失败仍恢复 feishu：两个 start 各自独立条件触发，无 && 短路链
     assert "_start_web && _start_feishu" not in src
     assert re.search(r"_stop_web[^\n]*&&[^\n]*_web_stopped=1", body)
-    assert re.search(r"_start_feishu \|\| _rc=1", body)
+    # Owner 2026-12-16 00:45 步骤1 + EVO-20261214-e838325d：per-service rc 改为
+    # if/else 捕获形态（区分 rc=1 真失败 / rc=3 starting 超窗），取代旧
+    # `_start_feishu || _rc=1` 中止形态；停止失败仍跳过启动（防双进程）。
+    assert "if _start_feishu; then _feishu_rc=0; else _feishu_rc=$?; fi" in body
 
 
 def test_spawn_detached_replaces_bare_nohup():

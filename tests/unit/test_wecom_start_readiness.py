@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -178,3 +179,32 @@ def test_worker_rc3_excluded_from_global_rollback_anchor() -> None:
     rc_line = next(i for i, ln in enumerate(_lines) if "rc == 3" in ln)
     rec_line = next(i for i, ln in enumerate(_lines) if "_recover_failed_restart(store" in ln)
     assert rc_line < rec_line
+
+
+# ---------------------------------------------------------------------------
+# Owner 2026-12-16 00:45 步骤1：all 分支四服务完整覆盖（wecom 纳入 all）。
+# 旧设计「all 不含 wecom（不连带踢企微长连接）」被 Owner 裁决显式取代；
+# 源码锚断言锁死：all 分支必须包含 wecom 停/启（停止成功才启动）、
+# per-service rc 覆盖表与 wecom_stopped 记账（回执与实际 coverage 一致）。
+# ---------------------------------------------------------------------------
+
+
+def test_all_branch_covers_all_four_services() -> None:
+    text = SCRIPT.read_text(encoding="utf-8")
+    m = re.search(r"\n  all\)(.*?)\n  status\)", text, re.S)
+    assert m, "all branch not found in restart_mirror.sh"
+    branch = m.group(1)
+    # wecom 停止+启动纳入 all（停止成功才启动：_wecom_stop 与 _start_wecom
+    # 分别处于独立的停止/启动阶段块，且启动由 _wecom_stopped 守卫）
+    assert "_wecom_stop" in branch
+    assert "_start_wecom" in branch
+    assert '_wecom_stopped" -eq 1 ]]; then\n             if _start_wecom' in branch
+    # 回执与实际 coverage 一致：四服务 stopped 记账 + 四服务 per-service rc
+    assert "wecom_stopped=$_wecom_stopped" in branch
+    for svc in ("web", "feishu", "learning", "wecom"):
+        assert f"{svc}_rc=$_" in branch, svc
+    # 汇总语义：任一 rc=1 → 整体 1；否则任一 rc=3 → 整体 3（范围观察）
+    assert '_svc_rc" -eq 1' in branch
+    assert '_svc_rc" -eq 3' in branch
+    # stage_fact 层级纳入 wecom_stopped（零副作用判定链完整性）
+    assert 'LFL_RESTART_STAGE_FACT=wecom_stopped' in branch
