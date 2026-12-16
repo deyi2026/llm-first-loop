@@ -88,6 +88,11 @@ def main():
     hash_vecs = [he.embed(d["text"]) for d in docs]
     print(f"hash 编码完成 ({time.time()-t0:.1f}s)", flush=True)
     # semantic 批量
+    # 注意: sentence-transformers/torch 不在项目依赖内（src/ 零消费者，共享 .venv 会被
+    # plain `uv sync` 剪掉，见 2026-12-16 边车崩溃 186597 次事故）。本脚本是离线 A/B，
+    # 需在独立环境跑:
+    #   bash scripts/embedding_venv_setup.sh
+    #   ~/.cache/lfl/embedding-venv/bin/python scripts/ab_test_embedding.py
     t0=time.time()
     from sentence_transformers import SentenceTransformer
     m = SentenceTransformer("BAAI/bge-small-zh-v1.5")

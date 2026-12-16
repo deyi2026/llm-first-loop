@@ -4,7 +4,11 @@
 - 端点: POST /v1/embeddings（OpenAI 格式，供 APIEmbedder 消费）
 - 模型: BAAI/bge-small-zh-v1.5（本地缓存，中文优先，512 维）
 - 零认证（本地回环）；encode 单并发但前台 query 优先于后台 prewarm
-- 启动: .venv/bin/python scripts/embedding_server.py [--port 8765]
+- 启动: 由 launchd(local.llmfirstloop.embedding, KeepAlive) 托管，解释器指向独立 venv
+  ~/.cache/lfl/embedding-venv/bin/python（依赖清单 scripts/embedding-server-requirements.txt，
+  重建脚本 scripts/embedding_venv_setup.sh）。不可用项目 .venv: plain `uv sync` 会剪掉
+  sentence-transformers/torch，KeepAlive 下会陷入崩溃循环（2026-12-16 实测 186597 次）。
+- 手动: ~/.cache/lfl/embedding-venv/bin/python scripts/embedding_server.py [--port 8765]
 """
 
 from __future__ import annotations
