@@ -77,10 +77,10 @@ _check_workspace_change() {
     find "$PROJECT_DIR/src" "$PROJECT_DIR/skills" \( -name '*.py' -o -name 'SKILL.md' \) -newer "$GUARD_WS_BASELINE" 2>/dev/null | sed -n '1,20p' | sed "s|$PROJECT_DIR/||")"
   python3 - "$GUARD_WS_FLAG" "$changed_files" <<'PYEOF' 2>/dev/null || true
 import json, sys
-from datetime import datetime, UTC
+from datetime import datetime, timezone
 flag, changed = sys.argv[1], [x for x in sys.argv[2].splitlines() if x]
 json.dump({
-    "changed_at": datetime.now(UTC).isoformat(),
+    "changed_at": datetime.now(timezone.utc).isoformat(),
     "changed_files": changed,
     "note": "工作区代码/配置已变更，运行中进程仍是旧状态",
     "action": "bash scripts/restart_system.sh restart  # 确认后重启生效",
