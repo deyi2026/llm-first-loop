@@ -70,6 +70,9 @@ _CONTINUATION_RECHECK_S = 300.0  # 无新账本活动时的有界重查窗口（
 # 超出 24h 窗口的账本会话进入慢速有界巡检（每 tick 少量、轮转游标、小时级重查）。
 _CONTINUATION_STALE_SCAN_MAX = 5
 _CONTINUATION_STALE_RECHECK_S = 3600.0
+# starting 动作延迟核验复用同一 bounded tick（每 10s 最多扫一次，避免每 tick
+# 读全部 action 文件；不影响 tick 内其它恢复步骤）。
+_SERVICE_RECONCILE_INTERVAL_S = 10.0
 
 
 def reconcile_served_escalation_resumes(
@@ -216,6 +219,7 @@ class QueueServerFallback:
         # V12-B6：慢速有界巡检的轮转游标（久未活动会话不因观察窗口过期而静默丢失）。
         self._continuation_stale_cursor: int = 0
         self._defer_until: dict[str, float] = {}
+        self._service_reconcile_at: float = 0.0
         # M0 workspace/epoch 绑定（SA-RESUME-20261125）：派发身份=引擎工作区根
         # （engine.workspace_root，与 HumanTurnQueue 盖章同源）；缺省/空=测试
         # 注入或未显式指定 → 不启用绑定过滤（遗留行为不变）。
@@ -374,13 +378,15 @@ class QueueServerFallback:
 
     def tick_once(self) -> int:
         """单次巡检：回收孤儿插话项、认领并执行到期 queued 项；返回本轮启动的 run 数."""
+        settings = getattr(self._engine, "settings", None)
+        # starting 动作延迟核验（不依赖 runner 是否启用；复用同一 bounded tick）。
+        self._reconcile_service_control_starting(settings)
         runner = getattr(self._engine, "runner", None)
         if runner is None or not getattr(runner, "enabled", True):
             return 0
         # 孤儿回收在屏障检查之前：回滚≠派发（不启动 run），与 _load() 重启
         # 恢复同构；屏障只约束 dispatch 领取（§8.2-2）。
         self._reap_orphan_interjects(runner)
-        settings = getattr(self._engine, "settings", None)
         data_dir = str(getattr(settings, "data_dir", "./data"))
         # §8.2-2 零变化：屏障期不派发（领取只会再被屏障拒绝）
         if task_admission_barrier(data_dir, "web_queue_dispatch") is not None:
@@ -420,6 +426,44 @@ class QueueServerFallback:
         for sid, _oldest in self._due_sessions(now):
             started += self._dispatch_session_now(sid)
         return started
+
+    def _reconcile_service_control_starting(self, settings: Any) -> None:
+        """starting 动作延迟核验对账（复用同一 bounded tick，无新循环）.
+
+        只在 actions 目录存在且达到节流间隔时扫描；核验器只读 manifest/心跳/
+        web 健康端点，全部通过经标准 update_action 落 succeeded + 释放屏障。
+        """
+        now = time.time()
+        if now - self._service_reconcile_at < _SERVICE_RECONCILE_INTERVAL_S:
+            return
+        self._service_reconcile_at = now
+        from pathlib import Path
+
+        if settings is None:
+            return
+        raw_data_dir = str(getattr(settings, "data_dir", "") or "").strip()
+        if not raw_data_dir:
+            return
+        data_dir = Path(raw_data_dir)
+        if not (data_dir / "runtime" / "service-control-actions").is_dir():
+            return
+        from llm_loop.runtime.service_control import (
+            ManagedServiceDeploymentStore,
+            reconcile_starting_actions,
+        )
+
+        try:
+            results = reconcile_starting_actions(ManagedServiceDeploymentStore(data_dir))
+        except Exception:  # noqa: BLE001 — 单次巡检失败不退出循环，下一 tick 重试
+            logger.exception("service-control starting reconciliation held")
+            return
+        for result in results:
+            if result.get("status") == "succeeded":
+                logger.info(
+                    "service-control starting reconciled: action_id=%s services=%s",
+                    result.get("action_id"),
+                    ",".join(str(s) for s in (result.get("services") or [])),
+                )
 
     def _establish_direct_handoffs(self, settings: Any) -> None:
         """普通直接发送（无 queue_id）事故入口的判据（复用同一 bounded tick）。

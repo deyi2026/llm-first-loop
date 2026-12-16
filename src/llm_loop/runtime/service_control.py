@@ -141,23 +141,21 @@ _ACTION_OPTIONAL_FIELDS = frozenset(
     }
 )
 _MANAGED_SERVICES = ("web", "feishu", "wecom", "learning")
-# restart all 的**核验面/回执归属面**：web/feishu/learning（3 个）。
-# 契约沿革（不是本处发明）：Owner 2026-12-16 00:45 步骤1 已把
-# scripts/restart_mirror.sh 的 all 分支物理面扩为四服务（含 wecom；旧「all
-# 不含 wecom 不踢长连接」被显式取代，脚本级锚
-# tests/wecom/test_restart_mirror_wecom.py
-# ::test_wecom_branch_in_all_batch_stop_then_start；rc=3 starting 超窗按服务
-# 粒度消费回执 coverage，见 _consume_starting_receipt_per_service）。因此本
-# 常量不再是物理执行面，而是 all 动作的核验面（wecom 对 all 回执
-# applies=False，wecom 核验事实只来自它自己的动作）。物理面=4/核验面=3 的
-# 错位待 Owner 后续步骤显式裁决，裁决前不做臆测扩展。
-# 2026-11-02 实测代价（反向错位的历史教训）：核验/屏障面误用
-# _MANAGED_SERVICES(含 wecom) 后，派单范围比执行范围大，wecom 每轮都判
-# git_head_mismatch/started_before_restart → restart all 连续 11 次
-# gen363→373 全判 failed，且 wecom 屏障被 failed 单卡住。
-# 三个面：核验面/归属面=本常量（3 个）；脚本物理面=四服务（步骤1）；屏障面
-# 仍含四服务（换代码期间不放 wecom 新进程跑在新代码上）；status 覆盖面仍列四服务。
-_RESTART_ALL_BATCH = ("web", "feishu", "learning")
+# restart all 的**物理执行面/核验面/回执归属面**：四服务（含 wecom）。
+# 契约沿革：Owner 2026-12-16 00:45 步骤1 已把 scripts/restart_mirror.sh 的
+# all 分支物理面扩为四服务（旧「all 不含 wecom 不踢长连接」被显式取代，脚本
+# 级锚 tests/wecom/test_restart_mirror_wecom.py
+# ::test_wecom_branch_in_all_batch_stop_then_start）；随后 Owner 明确要求
+# 「四服务身份、进程和健康状态通过后自动登记真实成功回执」——核验面/回执
+# 归属面随之对齐为四服务（不再保留 wecom applies=False 的 3/4 错位）。
+# 历史教训（2026-11-02）：核验面曾与脚本执行面错位导致 all 连续 11 次
+# gen363→373 全判 failed；现在脚本物理面、核验面、屏障面、status 覆盖面统一
+# 为 `_MANAGED_SERVICES`，新增服务只改这一处即可保持一致。
+_RESTART_ALL_BATCH = _MANAGED_SERVICES
+# wheel/systemd 安装形态只管理 web/feishu/learning 三个单元（installation.py 的
+# _MANAGED_UNIT_NAMES 无 wecom）；all 在该形态下只能核验/归属这三个服务，
+# 不得把不存在的 wecom 单元认证为已重启。
+_WHEEL_RESTART_ALL_BATCH = ("web", "feishu", "learning")
 _ACTION_TARGETS = ("web", "feishu", "wecom", "learning", "all")
 _ACTION_STATUSES = frozenset(
     {
@@ -205,6 +203,10 @@ _STALE_ACCEPTED_NO_PID_GRACE_S = 120.0
 _VERIFY_POLL_S = 2.0
 _VERIFY_TIMEOUT_S = 180.0
 _VERIFY_MANIFEST_WAIT_S = 2.0
+# starting 延迟核验的健康判据参数：桥心跳超过 2 个 30s 写周期判 stale；
+# web HTTP 探针使用短超时（不阻塞 bounded tick）。
+_BRIDGE_HEARTBEAT_STALE_S = 120.0
+_HEALTH_HTTP_TIMEOUT_S = 1.5
 
 # §8.2: 准入屏障覆盖目标服务的全部入口——target=all 覆盖全部受管服务。
 _MANAGED_SERVICE_NAMES = ("web", "feishu", "wecom", "learning")
@@ -458,11 +460,10 @@ def compat_retirement_view() -> list[dict[str, str]]:
 def _barrier_services_for_target(target: str) -> tuple[str, ...]:
     """Services whose NEW-run admission a restart target must gate (§8.2).
 
-    **屏障面 ≠ 执行面**，这里刻意保留四服务：all 会换掉共享代码/运行时根，
-    期间若放 wecom 新进程起来，它会跑在新代码上而老 wecom 还连着旧代码——
-    半新半旧比停一下更糟。所以 all 期间 wecom 的新运行准入照样要卡。
-    与之相对，核验面只用 ``_RESTART_ALL_BATCH``：all 没重启 wecom 的进程，
-    就不能拿"wecom 未重启"去判这张单失败（2026-11-02 连续 11 次误判的来源）。
+    all 会换掉共享代码/运行时根，四服务的新运行准入都必须卡住（半新半旧比
+    停一下更糟）。四服务物理面/核验面/屏障面已统一为 ``_MANAGED_SERVICES``；
+    2026-11-02 曾因核验面与脚本执行面错位导致 all 连续 11 次误判，统一后
+    不再存在该错位。
     """
     if target == "all":
         return _MANAGED_SERVICE_NAMES
@@ -681,6 +682,7 @@ class ServiceControlAction:
         "running",
         "restarted",
         "verify_evidence_ready",
+        "starting",
         "succeeded",
         "failed",
     ]
@@ -1530,6 +1532,7 @@ class ManagedServiceDeploymentStore:
             "running",
             "restarted",
             "verify_evidence_ready",
+            "starting",
             "succeeded",
             "failed",
         ],
@@ -1541,6 +1544,7 @@ class ManagedServiceDeploymentStore:
         origin: str | None = None,
         next_step: str | None = None,
         acknowledged_at: str | None = None,
+        auto_verify_receipt: str | None = None,
         expected_action: ServiceControlAction | None = None,
     ) -> ServiceControlAction:
         with self.lease():
@@ -1570,6 +1574,11 @@ class ManagedServiceDeploymentStore:
                 next_step=action.next_step if next_step is None else next_step,
                 acknowledged_at=(
                     action.acknowledged_at if acknowledged_at is None else acknowledged_at
+                ),
+                auto_verify_receipt=(
+                    action.auto_verify_receipt
+                    if auto_verify_receipt is None
+                    else auto_verify_receipt
                 ),
             )
             self._write_action_unlocked(updated)
@@ -2167,16 +2176,23 @@ def _stage_facts_view(
 _IN_FLIGHT_LIMIT = 5
 
 
-def _verify_services_for_target(target: str) -> list[str]:
-    """**核验面** = 物理执行面：all 只重启 web/feishu/learning，就只核这三个.
+def _restart_all_batch_for_deployment(deployment: Any) -> tuple[str, ...]:
+    """all 动作的物理/核验覆盖面：source 四服务；wheel 安装形态三服务."""
+    if deployment is not None and _deployment_kind(deployment) == _ARTIFACT_KIND_WHEEL:
+        return _WHEEL_RESTART_ALL_BATCH
+    return _RESTART_ALL_BATCH
 
-    2026-11-02 实测：这里曾用受管服务全集，wecom 每轮必判
-    git_head_mismatch/started_before_restart，restart all 连续 11 次
-    （gen363→373）全判 failed，连带 wecom 屏障被 failed 单压住。派单范围与
-    执行范围不一致时，只能改判据范围——不能反过来改执行范围去重启 wecom
-    （契约见 ``_RESTART_ALL_BATCH``）。
+
+def _verify_services_for_target(target: str, deployment: Any = None) -> list[str]:
+    """**核验面** = 物理执行面（按部署形态区分）.
+
+    source checkout 的 restart_mirror.sh all 已覆盖四服务（含 wecom）；wheel
+    systemd 安装形态只管理 web/feishu/learning 三个单元。核验面必须与真实
+    执行面同源，否则会重现 2026-11-02 的错位误判。
     """
-    return list(_RESTART_ALL_BATCH) if target == "all" else [target]
+    if target == "all":
+        return list(_restart_all_batch_for_deployment(deployment))
+    return [target]
 
 
 def _services_for_target(target: str) -> list[str]:
@@ -2226,11 +2242,10 @@ def _in_flight_signal(
 
 
 def _restart_all_coverage_view() -> dict[str, Any]:
-    """all 物理覆盖缺口（静态设计事实，EVO-20261103-4fbe523a）。
+    """all 物理/核验/回执覆盖（四服务统一后静态缺口为空）.
 
-    企微单机器人单长连接保护（见 scripts/restart_mirror.sh all 分支注释），
-    与是否有动作在飞无关——任何时刻读 identity 都应能看到 uncovered 名单，
-    而非等收敛缺口发生后从 lagging 里反推（gen375/376 连续两代静默落后）。
+    保留字段形态供既有 status 消费方兼容：physical_batch 现为四服务，
+    uncovered_services 为空列表；不再有 skipped_by_design 的批外服务。
     """
     return {
         "physical_batch": list(_RESTART_ALL_BATCH),
@@ -2238,11 +2253,9 @@ def _restart_all_coverage_view() -> dict[str, Any]:
             s for s in _MANAGED_SERVICES if s not in _RESTART_ALL_BATCH
         ],
         "note": (
-            "restart target=all 的物理执行面仅 physical_batch；uncovered_services"
-            " 的 stage_facts 行是整单记账（skipped_by_design=True），物理收敛需"
-            " 单独 restart 该服务。该标志只反映最新回执行：若该服务此前单独"
-            " restart 成功、随后 newer 的 all 记账又成为最新行，标志会重新为"
-            " True——重建物理重启史需结合行内 verify/时间戳/generation，勿单看此标志"
+            "restart target=all 的物理执行面、核验面与回执归属面统一为四服务"
+            "（web/feishu/wecom/learning）；uncovered_services 恒为空。"
+            "历史字段形态保留以兼容既有 status 消费方。"
         ),
     }
 
@@ -2496,21 +2509,20 @@ def _receipt_stable_view(
     verify_evidence / created_at 一并带出，使回执自证"物理重启完成且已按该代
     核验过"；核验证据截断到 240 字符，完整源经 action 文件可回读。
     """
-    # 审查修复（R2 P2-2，标注式——对齐 _stage_facts_view 的 skipped_by_design
-    # 模式）：all 的物理执行面 = _RESTART_ALL_BATCH（web/feishu/learning）；
-    # 批外服务（wecom）不得把 all 回执当作本服务物理重启事实，但过滤式排除
-    # 会破坏视图契约（identity_view 既有测试断言四服务均携带 stable 回执）。
-    # 故保留回执可见性 + 显式 applies=False 标注。
+    # 回执归属面按部署形态取真实 all 覆盖：source checkout 四服务（含 wecom），
+    # wheel/systemd 三单元（无 wecom）。批外服务不得把 all 回执当作本服务物理
+    # 重启事实；保留 applies=False 标注语义。
+    batch = _restart_all_batch_for_deployment(deployment)
     candidates = [
         action
         for target, action in succeeded.items()
-        if target == service or (target == "all" and service in _RESTART_ALL_BATCH)
+        if target == service or (target == "all" and service in batch)
     ]
     receipt = max(candidates, key=lambda a: a.updated_at) if candidates else None
     if receipt is None:
         return None
     receipt_all_not_applicable = (
-        receipt.target == "all" and service not in _RESTART_ALL_BATCH
+        receipt.target == "all" and service not in batch
     )
     matches = deployment is not None and receipt.deployment_generation == deployment.generation
     stable: dict[str, Any] = {
@@ -2934,7 +2946,7 @@ def pending_gates_for_action(action: ServiceControlAction) -> tuple[str, ...]:
         return ("waiting_for_requester_exit",)
     if action.status == "waiting_for_idle":
         return ("waiting_for_idle",)
-    if action.status in {"restarted", "verify_evidence_ready"}:
+    if action.status in {"restarted", "verify_evidence_ready", "starting"}:
         return (_VERIFY_GATE,)
     if action.status == "running":
         return (*_PRECOMMIT_GATES, _VERIFY_GATE)
@@ -2947,6 +2959,7 @@ _WHEN_TEXT: dict[str, str] = {
     "running": "物理重启进行中",
     "restarted": "物理重启已完成，等待证据核验",
     "verify_evidence_ready": "证据已采集，等待模型裁决",
+    "starting": "进程存活但 warmup/健康未就绪，等待延迟核验自动对账",
     "waiting_for_requester_exit": "本轮 requester run 结束时 worker 自动接手（无固定延迟）",
     "waiting_for_idle": "目标空闲后 worker 自动接手（无固定延迟）",
 }
@@ -3489,7 +3502,14 @@ def acknowledge_verify(
     # L6/N-4（adjudication-20260922 裁定 b）：succeeded 进入可申诉集——
     # confirmed_ok 的程序判终态对模型不再不可翻转；accept 幂等、override 重开
     # 为 failed（屏障按既有转换规则处置，succeeded 起点已释放则保持释放）。
-    if action.status not in {"running", "restarted", "verify_evidence_ready", "failed", "succeeded"}:
+    if action.status not in {
+        "running",
+        "restarted",
+        "verify_evidence_ready",
+        "starting",
+        "failed",
+        "succeeded",
+    }:
         return {
             "accepted": False,
             "reason": f"action is not awaiting verify (status={action.status})",
@@ -3497,11 +3517,70 @@ def acknowledge_verify(
 
     if verdict == "reobserve":
         deployment = store.read()
-        targets = _verify_services_for_target(action.target)
-        # 纯证据三态（L6/L7）：reobserve 只重新采集，不替模型判终态。
+        targets = _verify_services_for_target(action.target, deployment)
+        is_starting = action.status == "starting"
+        # starting 的 updated_at 是 rc=3 记账时刻（晚于服务实际启动），延迟核验
+        # 基准必须用 action.created_at；同时启用健康判据（心跳/HTTP/manifest 自洽）。
         observed, summary, healthy = _verify_restart_targets(
-            store, deployment, targets, action.updated_at, action.action_id
+            store,
+            deployment,
+            targets,
+            action.created_at if is_starting else action.updated_at,
+            action.action_id,
+            wait=not is_starting,
+            require_health=is_starting,
         )
+        if is_starting and observed == "confirmed_ok":
+            updated = store.update_action(
+                action_id,
+                status="succeeded",
+                detail=f"model reobserve (starting delayed verification): {summary}",
+                verify_evidence=summary,
+                verify_verdict=observed,
+                auto_verify_receipt=_auto_verify_receipt(
+                    action, observed, converged=True, summary=summary
+                ),
+                expected_action=action,
+            )
+            _append_exit_audit(
+                store,
+                {"event": "verify_reobserve", "action_id": action_id, "operator": operator,
+                 "reason": reason, "evidence": evidence, "summary_ref": updated.reason_ref,
+                 "action_status": updated.status},
+            )
+            return {
+                "accepted": True,
+                "action_id": action_id,
+                "verdict": verdict,
+                "evidence_verdict": observed,
+                "evidence": summary,
+                "healthy": list(healthy),
+                "status": updated.status,
+            }
+        if is_starting:
+            updated = store.update_action(
+                action_id,
+                status="starting",
+                detail=f"model reobserve (starting delayed verification pending): {summary}",
+                verify_evidence=summary,
+                verify_verdict=observed,
+                expected_action=action,
+            )
+            _append_exit_audit(
+                store,
+                {"event": "verify_reobserve", "action_id": action_id, "operator": operator,
+                 "reason": reason, "evidence": evidence, "summary_ref": updated.reason_ref,
+                 "action_status": updated.status},
+            )
+            return {
+                "accepted": True,
+                "action_id": action_id,
+                "verdict": verdict,
+                "evidence_verdict": observed,
+                "evidence": summary,
+                "healthy": list(healthy),
+                "status": updated.status,
+            }
         updated = _mark_action(
             store,
             action,
@@ -4847,12 +4926,138 @@ def _concurrent_restart_covers(
     return {service: key[1] for service, key in best.items()}
 
 
+def _bridge_heartbeat_health_problems(
+    runtime_root: Path, service: str, pid: int
+) -> list[str]:
+    """桥服务健康判据：心跳 pid 与 manifest pid 一致、state 属于就绪态。
+
+    与 restart_mirror.sh 的 _start_feishu/_start_wecom 判据同源；ts 若存在
+    且明显陈旧（> _BRIDGE_HEARTBEAT_STALE_S）视为不健康。缺失/损坏均明确
+    记为健康判据缺失，不冒充通过。
+    """
+    path = runtime_root / "data" / f"{service}_heartbeat.json"
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return ["heartbeat_missing"]
+    except (OSError, ValueError, json.JSONDecodeError):
+        return ["heartbeat_unreadable"]
+    if not isinstance(raw, dict):
+        return ["heartbeat_unreadable"]
+    problems: list[str] = []
+    try:
+        hb_pid = int(raw.get("pid"))
+    except (TypeError, ValueError):
+        hb_pid = None
+    if hb_pid is None:
+        problems.append("heartbeat_pid_missing")
+    elif hb_pid != pid:
+        problems.append("heartbeat_pid_mismatch")
+    state = str(raw.get("state") or "")
+    allowed = {"connected"} if service == "feishu" else {"connected", "authenticated"}
+    if state not in allowed:
+        problems.append(f"heartbeat_state:{state or 'missing'}")
+    ts = raw.get("ts")
+    if (
+        isinstance(ts, (int, float))
+        and not isinstance(ts, bool)
+        and math.isfinite(float(ts))
+        and float(ts) > 0
+        and time.time() - float(ts) > _BRIDGE_HEARTBEAT_STALE_S
+    ):
+        problems.append("heartbeat_stale")
+    return problems
+
+
+def _web_http_endpoint(runtime_root: Path) -> tuple[str, int] | None:
+    """从 runtime_root 的 runtime.toml/.env 只读解析 web 端点（不改进程 env）."""
+    env_path = runtime_root / ".env"
+    toml_path = runtime_root / "runtime.toml"
+    values: dict[str, str] = {}
+    try:
+        from llm_loop.runtime.resolver import parse_env_file, parse_runtime_toml
+
+        if env_path.is_file():
+            values.update(parse_env_file(env_path))
+        if toml_path.is_file():
+            values.update(parse_runtime_toml(toml_path, service="web"))
+    except Exception:  # noqa: BLE001 — 配置不可解析时视为端点判据缺失
+        return None
+    raw_port = str(values.get("WEB_PORT") or "").strip()
+    if not raw_port:
+        return None
+    try:
+        port = int(raw_port)
+    except ValueError:
+        return None
+    if not (1 <= port <= 65535):
+        return None
+    host = str(values.get("WEB_HOST") or "127.0.0.1").strip() or "127.0.0.1"
+    if host in {"0.0.0.0", "::", "[::]"}:
+        host = "127.0.0.1"
+    return host, port
+
+
+def _web_http_health_problems(runtime_root: Path) -> list[str]:
+    """web 就绪/健康判据：/auth/status 200 且 /ui/v2/ 可路由（2xx/3xx）."""
+    endpoint = _web_http_endpoint(runtime_root)
+    if endpoint is None:
+        return []
+    host, port = endpoint
+    import urllib.error
+    import urllib.request
+
+    base = f"http://{host}:{port}"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    problems: list[str] = []
+    for label, path, ok_codes in (
+        ("auth_status", "/auth/status", range(200, 300)),
+        ("ui_v2", "/ui/v2/", range(200, 400)),
+    ):
+        request = urllib.request.Request(base + path, method="GET")
+        try:
+            with opener.open(request, timeout=_HEALTH_HTTP_TIMEOUT_S) as response:
+                code = int(getattr(response, "status", 0) or 0)
+        except urllib.error.HTTPError as exc:
+            code = int(exc.code)
+        except Exception:  # noqa: BLE001 — 连接失败=健康判据明确不通过
+            problems.append(f"http_{label}_unreachable")
+            continue
+        if code not in ok_codes:
+            problems.append(f"http_{label}_{code}")
+    return problems
+
+
+def _service_readiness_problems(
+    store: ManagedServiceDeploymentStore,
+    service: str,
+    manifest: Mapping[str, Any],
+    pid: int,
+) -> list[str]:
+    """服务健康判据：manifest 身份自洽 + 桥心跳 + web HTTP（可用时）."""
+    problems: list[str] = []
+    recorded_service = str(manifest.get("service") or "")
+    if recorded_service and recorded_service != service:
+        problems.append(f"manifest_service_mismatch:{recorded_service}")
+    if manifest.get("identity_ok") is False:
+        problems.append("identity_ok_false")
+    runtime_root = store.data_dir.parent
+    if service == "web":
+        problems.extend(_web_http_health_problems(runtime_root))
+    elif service in {"feishu", "wecom"}:
+        problems.extend(_bridge_heartbeat_health_problems(runtime_root, service, pid))
+    return problems
+
+
 def _verify_restart_targets(
     store: ManagedServiceDeploymentStore,
     deployment: Any,
     services: list[str],
     restarted_at: str,
     exclude_action_id: str = "",
+    *,
+    wait: bool = True,
+    require_health: bool = False,
 ) -> tuple[str, str, tuple[str, ...]]:
     """L6/L7: restart 后的**纯证据采集**（三态），不判终态、不自动重跑.
 
@@ -4865,9 +5070,11 @@ def _verify_restart_targets(
     - ``criterion_absent``: 无明确失败但判据缺失/未确认（manifest 未现）——
       **判据缺失 ≠ 失败**，不得据此否决（spec 5.4.3-1）。
 
-    healthy 为本次明确判 [ok] 的服务集，供按服务粒度屏障释放使用；
-    ``_STARTED_AT_GRACE_S`` / ``_VERIFY_MANIFEST_WAIT_S`` / ``no_manifest_skip``
-    均是**如实披露的证据参数**，不单独作为否决依据。
+    ``wait=False`` 供延迟核验单次采样（不阻塞 bounded tick）；``require_health``
+    追加服务健康判据（桥心跳 state/pid、web HTTP、manifest service/identity 自洽），
+    用于 starting → succeeded 自动对账。healthy 为本次明确判 [ok] 的服务集，
+    供按服务粒度屏障释放使用；``_STARTED_AT_GRACE_S`` / ``_VERIFY_MANIFEST_WAIT_S`` /
+    ``no_manifest_skip`` 均是**如实披露的证据参数**，不单独作为否决依据。
     """
     services = list(services)
     began = _parse_iso(restarted_at)
@@ -4926,12 +5133,17 @@ def _verify_restart_targets(
             audit = raw.get("audit_write_health")
             if isinstance(audit, dict) and audit.get("ok") is False:
                 problems.append(f"audit_write_unavailable:{audit.get('stage')}:{audit.get('errno')}")
+            if require_health:
+                problems.extend(_service_readiness_problems(store, service, raw, pid))
             if problems:
                 failed = True
                 parts.append(f"{service}[" + ",".join(problems) + "]")
             else:
                 note = f" adopted_by={adopted[service]}" if service in adopted else ""
-                parts.append(f"{service}[ok pid={pid} head={head[:12]}{note}]")
+                health_note = " health=ok" if require_health else ""
+                parts.append(
+                    f"{service}[ok pid={pid} head={head[:12]}{note}{health_note}]"
+                )
                 healthy.add(service)
         if skipped:
             parts.extend(f"{service}[no_manifest_skip]" for service in sorted(skipped))
@@ -4943,7 +5155,7 @@ def _verify_restart_targets(
         else:
             verdict = "criterion_absent"
         summary = f"verify={verdict} " + " ".join(parts)
-        if failed or not pending or now >= deadline:
+        if failed or not pending or not wait or now >= deadline:
             return verdict, summary, tuple(sorted(healthy))
         time.sleep(_VERIFY_POLL_S)
 
@@ -5425,7 +5637,7 @@ def run_action_worker(store: ManagedServiceDeploymentStore, action_id: str) -> i
     # 自核验目标（EVO-20260920-213965a1 案1）：目标全集传入，"是否受
     # manifest 管辖"由 _verify_restart_targets 的首现窗口判定（不受管辖
     # 的目标记 no_manifest_skip，见其 docstring）。
-    verify_targets = _verify_services_for_target(action.target)
+    verify_targets = _verify_services_for_target(action.target, deployment)
 
     rc, desired_now, restarted_at, failure_released = _run_physical_restart_once()
     if rc != 0 or desired_now is None:
@@ -5528,6 +5740,142 @@ def _auto_verify_receipt(
         },
         ensure_ascii=False,
     )
+
+
+def reconcile_starting_action(
+    store: ManagedServiceDeploymentStore,
+    action_id: str,
+    *,
+    operator: str = "auto-reconcile",
+) -> dict[str, Any]:
+    """对 starting 动作做一次延迟核验；四服务身份/进程/健康全通过即登记 succeeded.
+
+    设计边界：只读采集证据；任一服务未就绪/判据缺失/desired 已前进/worker 仍活
+    → 保持 starting（非终态观察），绝不改写为 succeeded/failed。仅在全部机械
+    判据 confirmed_ok 时经标准 ``update_action`` 写终态（释放全部目标屏障、发
+    terminal 事件），不重复执行任何物理重启步骤。
+    """
+    action_read = _read_action_quietly(store, action_id)
+    if not action_read[1]:
+        return {"action_id": action_id, "status": "skipped", "reason": "unreadable"}
+    action = action_read[0]
+    if action is None:
+        return {"action_id": action_id, "status": "skipped", "reason": "missing"}
+    if action.action != "restart":
+        return {"action_id": action_id, "status": "skipped", "reason": "not_restart"}
+    if action.status != "starting":
+        return {
+            "action_id": action_id,
+            "status": "skipped",
+            "reason": f"not_starting status={action.status}",
+        }
+    try:
+        deployment = store.read()
+    except (OSError, ValueError):
+        deployment = None
+    if deployment is None:
+        return {"action_id": action_id, "status": "skipped", "reason": "desired_missing"}
+    if (
+        action.deployment_id != deployment.deployment_id
+        or action.deployment_generation != deployment.generation
+    ):
+        return {
+            "action_id": action_id,
+            "status": "skipped",
+            "reason": "desired_advanced_or_mismatch",
+        }
+    if action.worker_pid > 0 and not _pid_dead(action.worker_pid):
+        return {"action_id": action_id, "status": "skipped", "reason": "worker_alive"}
+    services = _verify_services_for_target(action.target, deployment)
+    # starting 动作的物理重启开始时刻下界 = action.created_at（updated_at 是
+    # rc=3 记账时间，晚于服务实际启动时刻，不能作为 started_at 判据基准）。
+    verdict, summary, healthy = _verify_restart_targets(
+        store,
+        deployment,
+        services,
+        action.created_at,
+        action.action_id,
+        wait=False,
+        require_health=True,
+    )
+    if verdict != "confirmed_ok" or set(healthy) != set(services):
+        return {
+            "action_id": action_id,
+            "status": "pending",
+            "reason": verdict,
+            "summary": summary,
+            "healthy": list(healthy),
+            "services": list(services),
+        }
+    identity = _restart_identity(deployment)
+    detail = (
+        f"starting delayed verification confirmed_ok; {identity}; {summary}"
+        "（starting 状态延迟核验全部通过：四服务身份/进程/健康已核，"
+        "自动补齐真实成功回执；未重复重启）"
+    )
+    try:
+        updated = store.update_action(
+            action_id,
+            status="succeeded",
+            detail=detail,
+            verify_evidence=summary,
+            verify_verdict="confirmed_ok",
+            auto_verify_receipt=_auto_verify_receipt(
+                action, "confirmed_ok", converged=True, summary=summary
+            ),
+            expected_action=action,
+        )
+    except (DeploymentGenerationConflictError, FileNotFoundError, ValueError, OSError) as exc:
+        return {
+            "action_id": action_id,
+            "status": "skipped",
+            "reason": f"update_conflict: {exc}",
+        }
+    _append_exit_audit(
+        store,
+        {
+            "event": "starting_reconcile_succeeded",
+            "action_id": action_id,
+            "operator": operator,
+            "services": list(services),
+            "verify_verdict": "confirmed_ok",
+            "reason_ref": updated.reason_ref,
+        },
+    )
+    return {
+        "action_id": action_id,
+        "status": "succeeded",
+        "services": list(services),
+        "verify_evidence": summary,
+        "detail": updated.detail,
+        "reason_ref": updated.reason_ref,
+    }
+
+
+def reconcile_starting_actions(
+    store: ManagedServiceDeploymentStore,
+) -> list[dict[str, Any]]:
+    """自动对账入口：扫描所有 starting 动作并逐条做延迟核验（幂等）."""
+    results: list[dict[str, Any]] = []
+    try:
+        paths = sorted(
+            store.actions_dir.glob("*.json"),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        return results
+    for path in paths:
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, json.JSONDecodeError):
+            continue
+        if not isinstance(raw, dict) or raw.get("status") != "starting":
+            continue
+        results.append(
+            reconcile_starting_action(store, path.stem, operator="auto-reconcile")
+        )
+    return results
 
 
 def _emit_auto_verify_failed_event(
@@ -6273,6 +6621,10 @@ def main(argv: list[str] | None = None) -> int:
     worker.add_argument("--data-dir", required=True)
     worker.add_argument("--action-id", required=True)
 
+    reconcile = sub.add_parser("reconcile")
+    reconcile.add_argument("--data-dir", required=True)
+    reconcile.add_argument("--action-id", default="")
+
     restart_cmd = sub.add_parser("restart")
     restart_cmd.add_argument("--data-dir", required=True)
     restart_cmd.add_argument("--target", choices=_ACTION_TARGETS, default="all")
@@ -6465,6 +6817,27 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "worker":
         return run_action_worker(ManagedServiceDeploymentStore(args.data_dir), args.action_id)
+    if args.command == "reconcile":
+        store = ManagedServiceDeploymentStore(args.data_dir)
+        if args.action_id:
+            results = [
+                reconcile_starting_action(store, args.action_id, operator="cli-reconcile")
+            ]
+        else:
+            results = reconcile_starting_actions(store)
+        pending = [r for r in results if r.get("status") == "pending"]
+        print(
+            json.dumps(
+                {
+                    "ok": not pending,
+                    "results": results,
+                    "pending": len(pending),
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        )
+        return 3 if pending else 0
     if args.command == "restart":
         # S3（简化包 2026-09-22）：一条命令的受控重启——受理 + worker 内联。
         # 直连脚本与动作链并存是事故放大器（直连不写回执 → stable 落后、操作员

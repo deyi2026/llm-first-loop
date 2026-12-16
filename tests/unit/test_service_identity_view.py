@@ -102,7 +102,7 @@ def test_identity_view_green_when_live_matches_desired(tmp_path: Path) -> None:
     view = compose_service_identity_view(store)
     assert view["deployment"]["generation"] == 1
     assert set(view["services"]) == {"web", "feishu", "learning", "wecom"}
-    for service in ("web", "feishu", "learning"):
+    for service in ("web", "feishu", "learning", "wecom"):
         entry = view["services"][service]
         assert entry["restart_required"] is False
         assert entry["reasons"] == []
@@ -113,8 +113,7 @@ def test_identity_view_green_when_live_matches_desired(tmp_path: Path) -> None:
         assert stable["generation"] == 1
         assert stable["matches_desired_generation"] is True
         assert stable["git_head"] == HEAD_A
-    assert view["services"]["wecom"]["stable"] is None
-    assert view["services"]["wecom"]["live"]["pid_alive"] is True
+        assert stable["applies"] is True
 
 
 def test_live_generation_match_marked_inferred_with_evidence(tmp_path: Path) -> None:
@@ -580,8 +579,8 @@ def test_web_dead_manifest_pid_no_port_keeps_honest(tmp_path, monkeypatch) -> No
 # ---------------------------------------------------------------------------
 
 
-def test_convergence_view_all_leaves_wecom_uncovered(tmp_path: Path) -> None:
-    """restart all 成功只覆盖物理三服务，未执行的 WeCom 必须保留代差。"""
+def test_convergence_view_all_covers_four_services(tmp_path: Path) -> None:
+    """restart all 成功覆盖四服务（含 WeCom），不再保留 3/4 错位代差。"""
     store = _green_store(tmp_path)
     _write_receipt(
         store, action_id="svc-all-1", target="all", generation=1,
@@ -589,16 +588,18 @@ def test_convergence_view_all_leaves_wecom_uncovered(tmp_path: Path) -> None:
     )
     view = compose_convergence_view(store)
     assert view["desired_generation"] == 1
-    assert view["lagging"] == ["wecom"]
+    assert view["lagging"] == []
     assert view["read_only"] is True
     assert set(view["services"]) == {"web", "feishu", "learning", "wecom"}
-    assert all(view["services"][s]["converged"] for s in ("web", "feishu", "learning"))
-    assert view["services"]["wecom"]["stable_generation"] is None
-    assert view["services"]["wecom"]["effective_converged"] is False
+    assert all(
+        view["services"][s]["converged"] for s in ("web", "feishu", "learning", "wecom")
+    )
+    assert view["services"]["wecom"]["stable_generation"] == 1
+    assert view["services"]["wecom"]["effective_converged"] is True
 
 
-def test_wecom_explicit_stable_survives_newer_all_receipt(tmp_path: Path) -> None:
-    """A later all action cannot overwrite an older WeCom-only receipt."""
+def test_newer_all_receipt_covers_wecom_under_four_service_contract(tmp_path: Path) -> None:
+    """四服务契约下，更晚的 all 成功回执覆盖 wecom，不留下虚假代差。"""
     store = _green_store(tmp_path)
     _write_receipt(store, action_id="svc-wecom-1", target="wecom", generation=1,
                    updated_at="2026-09-18T09:00:00+00:00")
@@ -607,14 +608,15 @@ def test_wecom_explicit_stable_survives_newer_all_receipt(tmp_path: Path) -> Non
                    updated_at="2026-09-18T10:00:00+00:00")
     stable = compose_service_identity_view(store)["services"]["wecom"]["stable"]
     assert stable is not None
-    assert stable["action_id"] == "svc-wecom-1"
-    assert stable["target"] == "wecom"
-    assert stable["generation"] == 1
-    assert stable["matches_desired_generation"] is False
-    assert stable["lag_generations"] == 1
+    assert stable["action_id"] == "svc-all-2"
+    assert stable["target"] == "all"
+    assert stable["generation"] == 2
+    assert stable["matches_desired_generation"] is True
+    assert stable["lag_generations"] == 0
+    assert stable["applies"] is True
     convergence = compose_convergence_view(store)
-    assert convergence["services"]["wecom"]["converged"] is False
-    assert convergence["lagging"] == ["wecom"]
+    assert convergence["services"]["wecom"]["converged"] is True
+    assert convergence["lagging"] == []
 
 
 def test_convergence_view_flags_only_uncovered_services(tmp_path: Path) -> None:
@@ -657,17 +659,12 @@ def test_convergence_view_no_receipt_marks_all_lagging(tmp_path: Path) -> None:
 
 
 def test_identity_view_exposes_restart_all_coverage(tmp_path: Path) -> None:
-    """EVO-20261103-4fbe523a：identity（经 lifecycle 展开合入）暴露 all 物理覆盖缺口.
-
-    gen375/376 实证：restart all succeeded 回执不提 wecom，读者以为四服务全收敛，
-    实际 wecom 静默落后一代。覆盖缺口是静态设计事实（企微单长连接保护），
-    与是否有动作在飞无关，任何时刻读 identity 都应能看到。
-    """
+    """all 物理面/核验面/回执归属面统一为四服务后，静态覆盖缺口为空."""
     store = _green_store(tmp_path)
     view = compose_service_identity_view(store)
     cov = view["restart_all_coverage"]
-    assert cov["physical_batch"] == ["web", "feishu", "learning"]
-    assert cov["uncovered_services"] == ["wecom"]
+    assert cov["physical_batch"] == ["web", "feishu", "wecom", "learning"]
+    assert cov["uncovered_services"] == []
 
 
 def _receipt(generation: int, *, verdict: str = "", evidence: str = "") -> ServiceControlAction:
