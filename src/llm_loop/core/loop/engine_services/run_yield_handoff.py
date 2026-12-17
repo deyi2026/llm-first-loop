@@ -64,6 +64,11 @@ REASON_BOUNDED_PROTECTION = "bounded_protection"
 # 不靠新 run 刷新预算。
 REASON_OVERLOAD_EXHAUSTED = "overload_exhausted"
 REASON_TRUNCATION_SETTLED = "truncation_settled"
+# 自主授权（Autonomous Mandate）下 run 正常结束但 Goal 仍未收口：
+# 与让出类终态共用同一交接事实与同一可信 claim 路径。
+REASON_GOAL_UNFINISHED = "goal_unfinished"
+AUTONOMY_AUTHORIZATION = "human_ingress_mandate"
+AUTONOMY_BUDGET_SOURCE = "autonomy_mandate"
 
 TRUNCATION_EVENT = "llm.truncation_partial"
 OVERLOAD_EVENT = "overload.exhausted"
@@ -443,6 +448,24 @@ def _continuation_round_budget(
     budget = payload.get("round_budget")
     if not isinstance(budget, dict):
         return False, None, "original_round_budget_unknown", None
+    if str(budget.get("source") or "") == AUTONOMY_BUDGET_SOURCE:
+        # 自主授权：每 run 轮次预算由 mandate 签发（不沿用原 run 剩余量），
+        # 但不得高于当前授权解析出的上限。
+        raw_autonomy_limit: Any = budget.get("max_iterations")
+        try:
+            autonomy_limit = int(raw_autonomy_limit)
+        except (TypeError, ValueError):
+            return False, None, "original_round_budget_unknown", None
+        if autonomy_limit <= 0:
+            return False, None, "original_round_budget_exhausted", 0
+        if current_limit is not None:
+            try:
+                current_autonomy_int = int(current_limit)
+            except (TypeError, ValueError):
+                return False, None, "current_round_budget_unknown", autonomy_limit
+            if current_autonomy_int < autonomy_limit:
+                return True, current_autonomy_int, "autonomy_mandate_capped_by_current", autonomy_limit
+        return True, autonomy_limit, "autonomy_mandate_per_run", autonomy_limit
     status = str(budget.get("status") or "")
     if status == "no_fixed_limit":
         # 原预算不设固定硬停：不得凭空刷新出有限预算，沿用当前授权解析值。
@@ -876,6 +899,24 @@ def _handoff_facts_problem(payload: dict[str, Any]) -> str:
         )
         if not authoritative:
             return "overload_facts_not_authoritative"
+    if REASON_GOAL_UNFINISHED in reasons:
+        autonomy_raw = payload.get("autonomy")
+        autonomy: dict[str, Any] = autonomy_raw if isinstance(autonomy_raw, dict) else {}
+        per_run = autonomy.get("max_rounds_per_run")
+        runs_used = autonomy.get("runs_used")
+        max_runs = autonomy.get("max_runs")
+        authoritative = bool(
+            str(autonomy.get("status") or "") == "known"
+            and str(autonomy.get("authorization") or "") == AUTONOMY_AUTHORIZATION
+            and str(autonomy.get("mandate_id") or "")
+            and str(autonomy.get("goal_id") or "") == str(payload.get("goal_id") or "")
+            and isinstance(per_run, int) and not isinstance(per_run, bool) and int(per_run) > 0
+            and isinstance(runs_used, int) and not isinstance(runs_used, bool)
+            and isinstance(max_runs, int) and not isinstance(max_runs, bool)
+            and int(runs_used) < int(max_runs)
+        )
+        if not authoritative:
+            return "autonomy_facts_not_authoritative"
     return ""
 
 
@@ -964,12 +1005,30 @@ def build_yield_handoff(
     now: float | None = None,
     overload_facts: dict[str, Any] | None = None,
     truncation_facts: dict[str, Any] | None = None,
+    autonomy_facts: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """装配让出交接事实（纯装配，不写盘）。"""
 
     generation = _current_generation()
     identity = _goal_identity(engine, session_id)
     round_budget, task_budget = _budget_facts(engine, rounds)
+    autonomy_block: dict[str, Any] = (
+        dict(autonomy_facts)
+        if isinstance(autonomy_facts, dict)
+        else {"status": "absent", "reason": "not_provided"}
+    )
+    if str(autonomy_block.get("status") or "") == "known":
+        # 自主授权的接续轮次预算由用户签发的 mandate 决定（每 run 上限），
+        # 不沿用原 run 的剩余量；总次数仍受 mandate.max_runs 约束。
+        per_run = autonomy_block.get("max_rounds_per_run")
+        round_budget = {
+            "status": "known",
+            "max_iterations": per_run,
+            "source": AUTONOMY_BUDGET_SOURCE,
+            "rounds_used": 0,
+            "rounds_remaining": per_run,
+            "runtime_override": False,
+        }
     settlement = _settlement(engine, session_id)
     obligations = _obligations(engine, session_id)
     reasons = [str(code) for code in reason_codes if str(code)]
@@ -993,6 +1052,7 @@ def build_yield_handoff(
             if isinstance(overload_facts, dict)
             else {"status": "absent", "reason": "not_provided"}
         ),
+        "autonomy": autonomy_block,
         "truncation": (
             dict(truncation_facts)
             if isinstance(truncation_facts, dict)
@@ -1043,6 +1103,19 @@ def yield_allowed(engine: Any, session_id: str) -> tuple[bool, str]:
     return True, ""
 
 
+def yield_allowed_autonomy(engine: Any, session_id: str) -> tuple[bool, str]:
+    """自主授权闸：obligation 事实必须可读；未结算项随交接**正式移交**给接续方。
+
+    仅在用户签发的 Autonomous Mandate 交接上使用：未结算子任务身份写入交接事实，
+    接续 run 必须先收集其结果（不重放、不新建）。事实不可读仍拒绝。
+    """
+
+    obligations = _obligations(engine, session_id)
+    if obligations.get("status") != "known":
+        return False, "obligations_unknown"
+    return True, ""
+
+
 def record_yield_handoff(
     engine: Any,
     *,
@@ -1054,12 +1127,14 @@ def record_yield_handoff(
     now: float | None = None,
     overload_facts: dict[str, Any] | None = None,
     truncation_facts: dict[str, Any] | None = None,
+    autonomy_facts: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """持久化让出交接事实；``persisted=False`` 时调用方不得宣称可让出/可接续。"""
 
     payload = build_yield_handoff(
         engine,
         session_id=session_id,
+        autonomy_facts=autonomy_facts,
         rounds=rounds,
         reason_codes=reason_codes,
         progress_evidence=progress_evidence,
@@ -1191,6 +1266,57 @@ def _budget_revoked(task_budget: Any) -> bool:
     if phase in _REVOKED_BUDGET_PHASES:
         return True
     return bool(str(task_budget.get("stop_reason") or ""))
+
+
+def _autonomy_store(engine: Any) -> Any:
+    audit_dir = str(getattr(getattr(engine, "corrections", None), "audit_dir", "") or "")
+    if not audit_dir:
+        return None
+    from llm_loop.core.autonomy_mandate import AutonomyMandateStore
+
+    return AutonomyMandateStore(audit_dir)
+
+
+def _autonomy_mandate_live(
+    engine: Any, session_id: str, block: dict[str, Any]
+) -> dict[str, Any]:
+    """当前授权事实复核（只读）：不存在/跨会话/跨 Goal/非 active 一律拒绝。"""
+
+    store = _autonomy_store(engine)
+    if store is None:
+        return {"ok": False, "reason": "autonomy_mandate_store_unavailable"}
+    try:
+        record = store.get(str(block.get("mandate_id") or ""))
+    except Exception:  # noqa: BLE001 — 账本不可读即不得接续
+        return {"ok": False, "reason": "autonomy_mandate_unreadable"}
+    if (
+        record is None
+        or str(record.get("session_id") or "") != str(session_id)
+        or str(record.get("goal_id") or "") != str(block.get("goal_id") or "")
+    ):
+        return {"ok": False, "reason": "autonomy_mandate_identity_mismatch"}
+    from llm_loop.core.autonomy_mandate import effective_status
+
+    if effective_status(record) != "active":
+        return {"ok": False, "reason": "autonomy_mandate_inactive"}
+    return {"ok": True}
+
+
+def _autonomy_mandate_consume(
+    engine: Any, session_id: str, payload: dict[str, Any], block: dict[str, Any]
+) -> dict[str, Any]:
+    """消费一次接续 run（按交接幂等键幂等，不重复计数）。"""
+
+    live = _autonomy_mandate_live(engine, session_id, block)
+    if not live.get("ok"):
+        return live
+    store = _autonomy_store(engine)
+    key = str((payload.get("continuation") or {}).get("idempotency_key") or "")
+    try:
+        store.consume_run(str(block.get("mandate_id") or ""), handoff_key=key)
+    except Exception:  # noqa: BLE001 — 消费失败即不接续
+        return {"ok": False, "reason": "autonomy_mandate_consume_failed"}
+    return {"ok": True}
 
 
 def attach_pending_yield(
@@ -1355,7 +1481,14 @@ def attach_pending_yield(
         return {"attached": False, "reason": "unsettled_side_effects", "handoff_seq": handoff_seq}
 
     obligations = _obligations(engine, str(session_id))
-    if obligations.get("status") != "known" or int(obligations.get("outstanding") or 0) > 0:
+    if obligations.get("status") != "known":
+        return {"attached": False, "reason": "outstanding_obligations", "handoff_seq": handoff_seq}
+    early_autonomy = payload.get("autonomy") if isinstance(payload.get("autonomy"), dict) else {}
+    autonomy_outstanding_allowed = (
+        str(early_autonomy.get("status") or "") == "known"
+        and REASON_GOAL_UNFINISHED in {str(c) for c in (payload.get("reason_codes") or [])}
+    )
+    if int(obligations.get("outstanding") or 0) > 0 and not autonomy_outstanding_allowed:
         return {"attached": False, "reason": "outstanding_obligations", "handoff_seq": handoff_seq}
 
     # ── V12-D8：过载 / 已结算截断的权威事实复核（缺失键=旧交接事实，不适用）──
@@ -1552,6 +1685,17 @@ def attach_pending_yield(
     )
     if not budget_ok:
         return {"attached": False, "reason": budget_reason, "handoff_seq": handoff_seq}
+    autonomy_raw = payload.get("autonomy")
+    autonomy_block: dict[str, Any] = autonomy_raw if isinstance(autonomy_raw, dict) else {}
+    if str(autonomy_block.get("status") or "") == "known":
+        # 自主授权必须**此刻**仍有效（撤销/过期/耗尽/熔断一律不接续）。
+        live = _autonomy_mandate_live(engine, str(session_id), autonomy_block)
+        if not live.get("ok"):
+            return {
+                "attached": False,
+                "reason": str(live.get("reason") or "autonomy_mandate_inactive"),
+                "handoff_seq": handoff_seq,
+            }
 
     continuation_payload = {
         "schema": CONTINUATION_SCHEMA,
@@ -1581,6 +1725,8 @@ def attach_pending_yield(
         "unfinished": dict(unfinished),
         "overload": overload_facts,
         "truncation": truncation_facts,
+        "autonomy": dict(autonomy_block),
+        "pending_obligations": list(obligations.get("ids") or []),
         "progress_evidence": dict(payload.get("progress_evidence") or {}),
         "task_budget_restoration": {
             "resolution": budget_restore_reason,
@@ -1692,6 +1838,24 @@ def commit_pending_yield(
             "continuation_seq": our_seq,
         }
 
+    raw_commit_payload = commit_ctx.get("payload")
+    commit_payload: dict[str, Any] = (
+        raw_commit_payload if isinstance(raw_commit_payload, dict) else {}
+    )
+    autonomy_raw = commit_payload.get("autonomy")
+    autonomy_block: dict[str, Any] = autonomy_raw if isinstance(autonomy_raw, dict) else {}
+    if str(autonomy_block.get("status") or "") == "known":
+        # 消费一次授权（按交接幂等键幂等）；失败即不接续（fail-closed）。
+        consumed = _autonomy_mandate_consume(
+            engine, str(session_id), commit_payload, autonomy_block
+        )
+        if not consumed.get("ok"):
+            return {
+                "attached": False,
+                "reason": str(consumed.get("reason") or "autonomy_mandate_inactive"),
+                "handoff_seq": handoff_seq,
+                "continuation_seq": our_seq,
+            }
     # 预算必须真正落到本 run（否则等于刷新预算）→ 写不回即不接续（fail-closed）。
     try:
         bucket = engine._run_state()

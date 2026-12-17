@@ -77,6 +77,7 @@ from llm_loop.core.loop.engine_services.run_finalizer import RunFinalizer
 from llm_loop.core.loop.engine_services.run_state import RunStateManager
 from llm_loop.core.loop.engine_services.run_yield_handoff import (
     REASON_BOUNDED_PROTECTION,
+    REASON_GOAL_UNFINISHED,
     REASON_ROUND_BUDGET_EXHAUSTED,
     attach_pending_yield,
     commit_pending_yield,
@@ -1049,6 +1050,7 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
         *,
         overload_facts: dict[str, Any] | None = None,
         truncation_facts: dict[str, Any] | None = None,
+        autonomy_facts: dict[str, Any] | None = None,
     ) -> bool:
         """在安全轮边界写 durable 让出交接事实；未持久化/子任务未结算 → 返回 False.
 
@@ -1078,7 +1080,11 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
                 return False
         except Exception:  # noqa: BLE001 — 无活跃桶不阻断判定
             bucket = None
-        allowed, refuse_reason = _yh.yield_allowed(self, session_id)
+        if autonomy_facts is not None:
+            # 自主授权：未结算子任务随交接正式移交（身份入事实），接续方先收集。
+            allowed, refuse_reason = _yh.yield_allowed_autonomy(self, session_id)
+        else:
+            allowed, refuse_reason = _yh.yield_allowed(self, session_id)
         if not allowed:
             # 子任务未结算/未知 → 不得让出（必须先结算或由已有机制正式移交）。
             self._record_action("run.yield", "refused", f"reason={refuse_reason}")
@@ -1100,6 +1106,7 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
             sess=sess,
             overload_facts=overload_facts,
             truncation_facts=truncation_facts,
+            autonomy_facts=autonomy_facts,
         )
         if not receipt.get("persisted"):
             # 无法可靠写入证据不得宣称可让出/可接续（fail-closed）。
@@ -1118,6 +1125,221 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
             f"seq={receipt.get('seq')};reasons={','.join(reason_codes)}",
         )
         return True
+
+
+    # ── Autonomous Mandate：用户签发、有界、可撤销的跨 run 自主接续 ──
+
+    def _autonomy_audit_dir(self) -> str:
+        corrections = getattr(self, "corrections", None)
+        return str(getattr(corrections, "audit_dir", "") or "")
+
+    def _autonomy_store(self) -> Any:
+        audit_dir = self._autonomy_audit_dir()
+        if not audit_dir:
+            return None
+        from llm_loop.core.autonomy_mandate import AutonomyMandateStore
+
+        return AutonomyMandateStore(audit_dir)
+
+    def _autonomy_mandate(self, session_id: str) -> dict[str, Any] | None:
+        """本会话当前有效的自主授权；账本不可读即无授权（fail-closed）。"""
+
+        try:
+            store = self._autonomy_store()
+            return store.active_for_session(session_id) if store is not None else None
+        except Exception:  # noqa: BLE001 — 账本不可读即无授权
+            logger.warning("autonomy mandate ledger unreadable (fail-closed)", exc_info=True)
+            return None
+
+    def _autonomy_goal_facts(
+        self, session_id: str, mandate: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """授权绑定的 Goal 仍未收口的机械事实；任一不可读/不匹配即 None。"""
+
+        audit_dir = self._autonomy_audit_dir()
+        if not audit_dir:
+            return None
+        from llm_loop.core.autonomy_mandate import goal_unfinished_facts, progress_digest
+
+        goal = goal_unfinished_facts(
+            audit_dir, session_id, host=getattr(self, "corrections", None)
+        )
+        if str(goal.get("status") or "") != "known":
+            return None
+        if str(goal.get("goal_id") or "") != str(mandate.get("goal_id") or ""):
+            return None
+        if str(goal.get("goal_generation") or "") != str(mandate.get("goal_generation") or ""):
+            return None
+        if str(goal.get("goal_status") or "") != "active":
+            return None
+        digest = progress_digest(
+            audit_dir, session_id, event_store=getattr(self, "_event_store", None)
+        )
+        if digest is None:
+            return None
+        return {"goal": goal, "digest": digest}
+
+    def _autonomy_handoff_block(
+        self, mandate: dict[str, Any], goal: dict[str, Any], digest: str, session_id: str
+    ) -> dict[str, Any]:
+        return {
+            "status": "known",
+            "authorization": "human_ingress_mandate",
+            "mandate_id": str(mandate.get("mandate_id") or ""),
+            "goal_id": str(mandate.get("goal_id") or ""),
+            "goal_generation": str(mandate.get("goal_generation") or ""),
+            "max_runs": int(mandate.get("max_runs") or 0),
+            "runs_used": int(mandate.get("runs_used") or 0),
+            "max_rounds_per_run": int(mandate.get("max_rounds_per_run") or 0),
+            "no_progress_streak": int(mandate.get("no_progress_streak") or 0),
+            "progress_digest": str(digest or ""),
+            "open_count": int(goal.get("open_count") or 0),
+            "pending_obligations": self._autonomy_pending_obligations(session_id),
+        }
+
+    def _autonomy_pending_obligations(self, session_id: str) -> list[str]:
+        """本会话未结算子任务身份（只读；不可读即空列表，不伪造）。"""
+
+        try:
+            rows = list(self.registry.async_obligations(str(session_id)) or [])
+        except Exception:  # noqa: BLE001 — 事实不可读即不写身份
+            return []
+        return [
+            str(row.get("id", "") or "") for row in rows if isinstance(row, dict)
+        ][:20]
+
+    def _autonomy_close_goal(
+        self, session_id: str, mandate: dict[str, Any], goal: dict[str, Any]
+    ) -> bool:
+        """终局证据门已通过 → 程序按用户授权写 complete（门本身不放宽）。"""
+
+        audit_dir = self._autonomy_audit_dir()
+        goal_id = str(goal.get("goal_id") or "")
+        try:
+            from llm_loop.introspection.goal import GoalStore
+
+            goal_store = GoalStore(audit_dir)
+            current = goal_store.get(goal_id)
+            if not isinstance(current, dict) or str(current.get("status") or "") != "active":
+                return False
+            if str(current.get("spec_change_ref") or "").strip():
+                # 声明了 spec 吸收的 Goal 需模型按 spec 归档门收口，程序不代填。
+                return False
+            updated = goal_store.update(
+                goal_id,
+                "complete",
+                reason="autonomy_mandate: 任务图收口且终局证据门通过",
+                expected_version=int(goal.get("goal_version") or 0) or None,
+            )
+            if not updated:
+                return False
+            store = self._autonomy_store()
+            if store is not None:
+                store.mark_completed(
+                    str(mandate.get("mandate_id") or ""), reason="goal_completed"
+                )
+            self._event_append(
+                session_id,
+                "autonomy.goal_completed",
+                {
+                    "session_id": session_id,
+                    "goal_id": goal_id,
+                    "mandate_id": str(mandate.get("mandate_id") or ""),
+                    "evidence": "goal_gates.complete_gate",
+                },
+            )
+            self._record_action("autonomy.run_end", "goal_completed", f"goal={goal_id}")
+            return True
+        except Exception:  # noqa: BLE001 — 收口写入失败如实不宣称完成
+            logger.warning("autonomy goal auto-close failed", exc_info=True)
+            return False
+
+    def _autonomy_run_end(
+        self,
+        sess: Any,
+        session_id: str,
+        run_end_reason: str,
+        cancel_reason: str,
+        rounds: int,
+    ) -> None:
+        """run 末：授权在途且 Goal 未收口 → 写可接续交接事实；已收口 → 自动 complete。"""
+
+        if cancel_reason or run_end_reason == "cancelled":
+            return  # 取消不复活
+        if run_end_reason in {"nonconvergence_fuse", "truncation_receipt_not_durable"}:
+            return  # fail-closed 终态：不得宣称可接续
+        try:
+            if bool(getattr(self._run_state(), "yield_handoff_recorded", False)):
+                # 本 run 已写交接（过载/已结算截断/有界保护）→ 走既有接续管线。
+                return
+        except Exception:  # noqa: BLE001 — 桶不可读即不扩张
+            return
+        mandate = self._autonomy_mandate(session_id)
+        if mandate is None:
+            if run_end_reason == "max_iterations":
+                self._record_round_budget_exhausted_handoff(
+                    sess, rounds, self._runtime_max_iterations()
+                )
+            return
+        facts = self._autonomy_goal_facts(session_id, mandate)
+        if facts is None:
+            self._record_action(
+                "autonomy.run_end", "facts_unavailable", f"reason={run_end_reason}"
+            )
+            if run_end_reason == "max_iterations":
+                self._record_round_budget_exhausted_handoff(
+                    sess, rounds, self._runtime_max_iterations()
+                )
+            return
+        goal = facts["goal"]
+        digest = str(facts["digest"])
+        if bool(goal.get("completion_ready")):
+            self._autonomy_close_goal(session_id, mandate, goal)
+            return
+        store = self._autonomy_store()
+        if store is None:
+            return
+        try:
+            mandate = store.note_run_end(
+                str(mandate.get("mandate_id") or ""),
+                progress_digest=digest,
+                rounds=int(rounds or 0),
+            )
+        except Exception:  # noqa: BLE001 — 进展事实写不回即不接续
+            logger.warning("autonomy progress note failed (fail-closed)", exc_info=True)
+            return
+        from llm_loop.core.autonomy_mandate import effective_status
+
+        status = effective_status(mandate)
+        if status != "active":
+            self._record_action("autonomy.run_end", "not_continued", f"status={status}")
+            return
+        reasons = [REASON_GOAL_UNFINISHED]
+        if run_end_reason == "max_iterations":
+            reasons.append(REASON_ROUND_BUDGET_EXHAUSTED)
+        block = self._autonomy_handoff_block(mandate, goal, digest, session_id)
+        recorded = self._record_round_boundary_handoff(
+            sess,
+            rounds,
+            reasons,
+            {
+                "round": int(rounds or 0),
+                "goal": {
+                    "goal_id": str(goal.get("goal_id") or ""),
+                    "open_count": int(goal.get("open_count") or 0),
+                    "ready_ids": list(goal.get("ready_ids") or []),
+                    "in_progress_ids": list(goal.get("in_progress_ids") or []),
+                },
+                "progress_digest": digest,
+                "external_wait": external_wait_evidence(str(session_id), self),
+            },
+            autonomy_facts=block,
+        )
+        self._record_action(
+            "autonomy.run_end",
+            "handoff_recorded" if recorded else "handoff_not_recorded",
+            f"reason={run_end_reason};open={int(goal.get('open_count') or 0)}",
+        )
 
     def _authorized_jobs_preserved_at_run_end(
         self, session_id: str, run_end_reason: Any
@@ -1139,23 +1361,9 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
            即撤销已发生，保留会让撤销失效。两者任一出现即回落级联取消。
         """
 
-        if not preserves_authorized_jobs_on_run_end(run_end_reason):
-            return False
         generation = str(_current_run_generation.get() or "")
         if not generation or generation == str(getattr(_yh, "UNKNOWN", "unknown")):
             # 本 run 代次不可读 → 无法证明"本 run 写过交接"，fail-closed。
-            return False
-        try:
-            allowed, _refuse = _yh.yield_allowed(self, session_id)
-        except Exception:  # noqa: BLE001 — 生命周期源不可读：不得留未授权副作用
-            logger.warning("run 末 obligation 复核失败（fail-closed，级联取消）", exc_info=True)
-            return False
-        if not allowed:
-            return False
-        try:
-            if str(_background_cancel_reason(self, session_id) or ""):
-                return False
-        except Exception:  # noqa: BLE001 — 取消事实不可核验
             return False
         try:
             scan = _yh.scan_yield_handoffs(
@@ -1167,15 +1375,46 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
         if str(scan.get("status") or "") != "known":
             return False
         current_generation_handoff = False
+        autonomy_handoff = False
         for row in scan.get("handoffs") or []:
             payload = row.get("payload") if isinstance(row, dict) else None
             if not isinstance(payload, dict):
                 continue
             if str(payload.get("origin_run_generation") or "") == generation:
                 current_generation_handoff = True
+                autonomy_raw = payload.get("autonomy")
+                autonomy_block = autonomy_raw if isinstance(autonomy_raw, dict) else {}
+                if (
+                    str(autonomy_block.get("status") or "") == "known"
+                    and _yh.REASON_GOAL_UNFINISHED
+                    in {str(c) for c in (payload.get("reason_codes") or [])}
+                ):
+                    autonomy_handoff = True
                 break
         if not current_generation_handoff:
             # 只有历史代次交接 → 本 run 无权威接续依据，级联取消。
+            return False
+        if not preserves_authorized_jobs_on_run_end(run_end_reason) and not autonomy_handoff:
+            return False
+        if not autonomy_handoff:
+            try:
+                allowed, _refuse = _yh.yield_allowed(self, session_id)
+            except Exception:  # noqa: BLE001 — 生命周期源不可读：不得留未授权副作用
+                logger.warning("run 末 obligation 复核失败（fail-closed，级联取消）", exc_info=True)
+                return False
+            if not allowed:
+                return False
+        else:
+            try:
+                known, _refuse = _yh.yield_allowed_autonomy(self, session_id)
+            except Exception:  # noqa: BLE001
+                return False
+            if not known:
+                return False
+        try:
+            if str(_background_cancel_reason(self, session_id) or ""):
+                return False
+        except Exception:  # noqa: BLE001 — 取消事实不可核验
             return False
         try:
             non_preservable, source = non_preservable_inflight_job_ids(str(session_id))
@@ -2119,8 +2358,11 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
 
         接续需新 generation、不重置原预算、不重放已执行工具；未可靠落盘或子任务未结算
         → 不宣称可接续（由 ``_record_round_boundary_handoff`` 返回值判定）。
+        自主授权在途时改由 run 末 ``_autonomy_run_end`` 统一写（含授权事实与进展熔断）。
         """
 
+        if self._autonomy_mandate(str(sess.session_id)) is not None:
+            return
         self._record_round_boundary_handoff(
             sess,
             rounds,
@@ -4437,6 +4679,10 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
             final_answer=final_answer,
             provider_output_truncated=provider_output_truncated,
             run_end_reason=_run_end_reason,
+        )
+        # 自主授权：run 正常结束但 Goal 未收口 → 写可接续交接事实（跨 run 接续）。
+        self._autonomy_run_end(
+            sess, session_id, _run_end_reason, _cancel_reason, rounds
         )
 
         # 让出类终态**不得**杀掉本会话已授权的独立长任务——但**只有** ``yield_bounded_protection``

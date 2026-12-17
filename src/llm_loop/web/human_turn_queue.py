@@ -531,6 +531,31 @@ class HumanTurnQueue:
         if changed:
             self._save()
 
+    def settle_crashed_claims(self, session_id: str, *, now: float | None = None) -> int:
+        """把已证明「run 在终态前崩溃」的 stale claimed 项落终态（不重放任何内容）。
+
+        仅由自主授权的 crash recovery 在**同时**证明（正式 run lease 空闲 + 最近一代
+        无 run.end）后调用：此时 claimed 项既不会被原进程结算，也不再有在飞 run。
+        落 failed 终态只为让 FIFO 队首不再被永久占用；不启动 run、不重发原消息。
+        """
+
+        ts = float(now if now is not None else _now())
+        with self._exclusive_locked():
+            changed = 0
+            for it in self._items:
+                if it.get("session_id") != session_id or it.get("status") != "claimed":
+                    continue
+                it["status"] = "failed"
+                it["terminal_at"] = ts
+                it["reconciled_at"] = ts
+                it["reconciled_from"] = "autonomy_crash_recovery"
+                it["run_error"] = "run_incomplete:run_crashed_before_terminal"
+                self._clear_recovery_fields(it)
+                changed += 1
+            if changed:
+                self._save()
+            return changed
+
     def _active_items_locked(self, session_id: str) -> list[dict[str, Any]]:
         now = _now()
         out: list[dict[str, Any]] = []

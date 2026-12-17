@@ -14,8 +14,9 @@ from typing import Any
 
 from llm_loop.core.message import ToolResult, ToolResultStatus
 
-# T2: 工具注册拆分聚合（14 个 registry 模块，顺序即 tool_defs/execute 遍历序）
+# T2: 工具注册拆分聚合（registry 模块，顺序即 tool_defs/execute 遍历序）
 from llm_loop.introspection import (
+    registry_autonomy,
     registry_correction,
     registry_eval,
     registry_evolution,
@@ -37,6 +38,7 @@ from llm_loop.timekeeping import system_local_now
 
 _REGISTRIES = (
     registry_introspection,
+    registry_autonomy,
     registry_correction,
     registry_experience,
     registry_evolution,
