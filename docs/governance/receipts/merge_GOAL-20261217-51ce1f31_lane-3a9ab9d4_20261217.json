@@ -1,0 +1,44 @@
+{
+  "gate": "merge",
+  "rule": "RULE-AI-34",
+  "verdict": "PASS",
+  "reviewed_at": "2026-12-17",
+  "goal_id": "GOAL-20261217-51ce1f31",
+  "lane_id": "lane-3a9ab9d4",
+  "branch": "fix/push-review-batch1-f2-20261217",
+  "based_on_main": "68797ce95aefd0e51aea3dd676a9ec26d9894379",
+  "head_sha": "bebe8cd5fe1a6437d913bd82007469ec81b853dc",
+  "main_sha_after": "bebe8cd5fe1a6437d913bd82007469ec81b853dc",
+  "merged_at": "2026-12-17T22:41:13+08:00",
+  "merge_mode": "本地快进：在 .worktrees/main-checkout-20261211（检出 main、porcelain 为空）执行 git merge --ff-only fix/push-review-batch1-f2-20261217，68797ce95..bebe8cd5f；执行窗口在队列 confirm 22:40:41 与 done 22:41:13 之间；未推送 origin",
+  "conflicts_resolved": [],
+  "commits": [
+    "bebe8cd5f fix(governance): 回执 v5 归属行与解码集合对齐 + .gitignore 再包含顺序自证注释（git_push batch1 F2/P2 与 F1 盲区）"
+  ],
+  "branch_disposition": "分支 fix/push-review-batch1-f2-20261217 保留（worktree .worktrees/push-review-f2-fix-20261217 仍在 head bebe8cd5f、porcelain 为空），未删除；内容已并入 main bebe8cd5f",
+  "gates": {
+    "merge_review": "独立合并审查 PASS（child=subagent_b9730907e5b7，reviewer=glm/glm-5.3-flash，只读；base 68797ce95 head bebe8cd5f；p0=0 p1=0，无 findings）",
+    "verify_ref": "lane-3a9ab9d4:68797ce9（web 面板人工签发，request ESC-20261217-9bcd56fe，scope=local_integrate）",
+    "full_test_gate": "本次改动为 .gitignore 注释行与 ctp/receipts 文档单行口径修正，不含代码/测试/配置语义变更；未重跑全量门禁（本机全量门禁已知无法转绿：mujoco 未在 pyproject.toml/uv.lock 声明、收集阶段 ModuleNotFoundError，见 merge_GOAL-20261217-51ce1f31_lane-ef32b60f_20261217.json）。如实记录：该缺口在 verify_ref 签发前未向人工单独披露。",
+    "tests": "本次实测（lane worktree，head bebe8cd5f）：git check-ignore -v 对 ctp/probe/runs/l3_v1/probe-results.json、ctp/probe/runs/l3_v1_native/probe-results.json、ctp/probe/runs/l3_v1/README-evidence.md 三条证据路径退出码 1（均未被忽略）；对照路径 ctp/probe/runs/other/x.json 退出码 0（仍被 .gitignore:222 ctp/probe/runs/* 命中，收窄未失效）；提交钩子 git_security_scan 通过（2 个文件无敏感/错误内容）。未跑 pytest（本改动不含代码）。"
+  },
+  "merge_queue": [
+    {
+      "queue_id": "mq-7081f5ec",
+      "verify_ref": "lane-3a9ab9d4:68797ce9",
+      "s0": "4/4 pass（base_main_current、merge_tree_clean、paths_disjoint、verify_covers_base）",
+      "enqueued_at": "2026-12-17T22:40:08+08:00",
+      "confirm_at": "2026-12-17T22:40:41+08:00",
+      "done_at": "2026-12-17T22:41:13+08:00",
+      "merge_commit": "bebe8cd5fe1a6437d913bd82007469ec81b853dc"
+    }
+  ],
+  "post_merge_notes": [
+    "快进合并后 main 与候选 head 为同一提交 bebe8cd5f，合并内容与已审查候选逐字节一致。",
+    "通路：lane_open → 提交 → lane_update(verifying) → merge_review_start(start) 独立审查 PASS → verify_receipt_request 人工签发 → lane_queue_submit（4/4 机检）→ lane_queue_confirm(confirm) → git merge --ff-only → lane_queue_confirm(done)；done 后 lane 自动落终态 merged（version 3）。未使用 lane_merge_request。",
+    "修复内容：(A) ctp/receipts/20261128-b3-print-decode.md 第 26 行「index=10,11,15（115/116/120 号）仅在 v3 通过」→「在 v3 与 v5 通过」，与第 18 行 v5 解码集合 {0,2,3,4,8,9,10,11,15} 对齐（对应 git_push 分批独审批 1 的 F2/P2 属实）；(B) .gitignore 第 220 行新增顺序敏感注释，紧贴 !ctp/probe/runs/ 上方，使其落入 diff 3 行上下文，消除 F1/P1 误报的审查者盲区成因。",
+    "合并使 main head 前进（68797ce95→bebe8cd5f），此前绑定 head 68797ce95 的 25 批 PASS 资格按闸合同全部作废；push 审查须对最终 head 全量重跑。",
+    "本次只并入本地 main：未推送 origin（origin/main 仍为 00cc1a00346d1bce09e6b203fe0ce96a841ef4b2）、未发布、未重启 web 服务。"
+  ],
+  "recorded_at": "2026-12-17T22:42:12+08:00"
+}
