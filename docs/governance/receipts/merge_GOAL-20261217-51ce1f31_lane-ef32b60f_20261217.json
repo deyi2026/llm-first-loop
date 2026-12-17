@@ -1,0 +1,43 @@
+{
+  "gate": "merge",
+  "rule": "RULE-AI-34",
+  "verdict": "PASS",
+  "reviewed_at": "2026-12-17",
+  "goal_id": "GOAL-20261217-51ce1f31",
+  "lane_id": "lane-ef32b60f",
+  "branch": "fix/push-planning-cap-20261217",
+  "based_on_main": "50fb19541b145761ebe9df2bc20098a80fe6cab7",
+  "head_sha": "67bdd095a5371af22dfe89548907a97e4bb4046e",
+  "main_sha_after": "f6654ea2104ce124593cea66f02fae8ad2eddd23",
+  "merged_at": "2026-12-17T19:01:00+08:00",
+  "merge_mode": "本地合并提交：在 .worktrees/main-checkout-20261211（检出 main、porcelain 为空）执行 git merge --no-ff 67bdd095a53，父提交 50fb19541b14 + 67bdd095a53；执行窗口在队列 confirm 19:00:24 与 done 19:01:22 之间；未推送 origin",
+  "conflicts_resolved": [],
+  "commits": [
+    "67bdd095a fix(review-gate): git_push 分批规划与联合消费的全量快照改用既有 16MiB 规划帽",
+    "35d0e7be1 fix(counter-review): verify rebuttal quotes against the frozen head blob"
+  ],
+  "branch_disposition": "分支 fix/push-planning-cap-20261217 保留（worktree .worktrees/push-planning-cap-20261217 仍在 head 67bdd095a、porcelain 为空），未删除；内容已并入 main f6654ea21",
+  "gates": {
+    "merge_review": "独立合并审查 PASS（child=subagent_03eccb90f418，reviewer=glm/glm-5.3-flash，只读；base 50fb19541 head 67bdd095a；review_obligations 记录 state=pass、diff_sha256 21ae2e1e0b52b8316df3760d4fb6dca4a0c36df7bbeacfd10d7a5d0ef68156d7）",
+    "verify_ref": "lane-ef32b60f:50fb1954（web 面板人工签发，request ESC-20261217-cd19d75b，scope=local_integrate，TTL 86400s，evidence=host-review:subagent_03eccb90f418:ce9b2ace4a5a1f6595eafd2a00eb8707a605ae34f96d45198cf02c8d445f316b:request:ESC-20261217-cd19d75b:approver:web:session:578a5eb9）",
+    "full_test_gate": "计划判定（review-risk-shadow-v1）：tier=high、reason=protected_or_unclassified_path、test_scope=full_r9、full_r9=required、host_approval_required=true、scope=local_integrate。本机全量门禁无法转绿：pyproject.toml 与 uv.lock 均未声明 mujoco（uv.lock 命中 0），而 tests/embodied_m1/test_scene_physics.py、tests/embodied_m2/test_mujoco_moving_target.py 顶层 import mujoco；上一轮门禁实跑记录为 exit 2、收集阶段 ModuleNotFoundError: No module named 'mujoco'（本次合并未重跑全量门禁）。人工签发 verify_ref 前，会话已披露该缺口。",
+    "tests": "上一轮实测记录（本次合并未重跑）：tests/unit/test_review_host_admission.py 全量 373 passed；旧闸代码下 3 条新测试红（material=3122251B cap=2500000B）、新代码 4 绿；应拦实测（单批下发超静态帽、规划帽本身）新旧代码均拒且不 spawn。"
+  },
+  "merge_queue": [
+    {
+      "queue_id": "mq-1b9f9a82",
+      "verify_ref": "lane-ef32b60f:50fb1954",
+      "s0": "4/4 pass（base_main_current、merge_tree_clean、paths_disjoint、verify_covers_base）",
+      "enqueued_at": "2026-12-17T18:59:32+08:00",
+      "confirm_at": "2026-12-17T19:00:24+08:00",
+      "done_at": "2026-12-17T19:01:22+08:00",
+      "merge_commit": "f6654ea2104ce124593cea66f02fae8ad2eddd23"
+    }
+  ],
+  "post_merge_notes": [
+    "合并后 main^{tree} 与候选 head^{tree} 相同（6bc8b1a87091f8bfa22a7c6b548a5d07a0be9d6f），合并内容与已审查候选逐字节一致。",
+    "通路：lane_update(verify_ref) → lane_queue_submit（4/4 机检）→ lane_queue_confirm(confirm) → git merge --no-ff → lane_queue_confirm(done)；done 后 lane 自动落终态 merged（version 5）。未使用 lane_merge_request。",
+    "本次只并入本地 main：未推送 origin（origin/main 仍为 00cc1a00346d1bce09e6b203fe0ce96a841ef4b2）、未发布、未重启 web 服务；线上仍为旧版本 .releases/50fb19541b145761ebe9df2bc20098a80fe6cab7。"
+  ],
+  "recorded_at": "2026-12-17T19:04:30+08:00"
+}
