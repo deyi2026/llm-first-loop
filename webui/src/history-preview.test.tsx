@@ -66,4 +66,45 @@ describe("bounded history preview", () => {
     await fetchHistory("s1", 50, 0);
     expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining("limit=50&offset=0&compact=true"), expect.anything());
   });
+
+  const originalFetch = (role: string, content: string) => vi.fn(async (url: RequestInfo | URL) => new Response(JSON.stringify(String(url).includes("/messages?") ? {
+    messages: [{ role, content }], revision: "r1", verified_sha256: ref.sha256,
+  } : {}), { status: 200 }));
+
+  it("renders an expanded assistant original as a message, not a raw markdown file box", async () => {
+    sessionStore.setCurrentSession("s1");
+    const body = `## 发布结果\n\n| 场景 | 证据 |\n| - | - |\n| S8 | s8.json |\n\n${"段落".repeat(400)}\n\n尾部标记-END`;
+    vi.stubGlobal("fetch", originalFetch("assistant", body));
+    const { container } = render(<MessageItem msg={toChatMessage({ role: "assistant", content: "预览", history_preview: ref })} sessionId="s1" />);
+    fireEvent.click(screen.getByText("展开完整原文"));
+    await screen.findByRole("heading", { name: "发布结果" });
+    expect(container.querySelector(".v2-md")).toBeTruthy();
+    expect(container.querySelector("table")).toBeTruthy();
+    expect(container.querySelector("pre.v2-tool-activity-detail")).toBeNull();
+    expect(screen.getByText(/尾部标记-END/)).toBeTruthy();
+    expect(container.querySelector(".v2-msg.assistant")).toBeTruthy();
+    expect(container.querySelector(".v2-msg.user")).toBeNull();
+  });
+
+  it("keeps an expanded user original in the user row", async () => {
+    sessionStore.setCurrentSession("s1");
+    vi.stubGlobal("fetch", originalFetch("user", "**加粗**原文"));
+    const { container } = render(<MessageItem msg={preview} sessionId="s1" />);
+    fireEvent.click(screen.getByText("展开完整原文"));
+    await screen.findByText("原文");
+    expect(container.querySelector(".v2-msg.user")).toBeTruthy();
+    expect(container.querySelector(".v2-msg.assistant")).toBeNull();
+    expect(container.querySelector("strong")?.textContent).toBe("加粗");
+    expect(container.querySelector("pre.v2-tool-activity-detail")).toBeNull();
+  });
+
+  it("keeps an expanded tool receipt as plain text", async () => {
+    sessionStore.setCurrentSession("s1");
+    vi.stubGlobal("fetch", originalFetch("tool", "[状态: success] [read_file] ## 不是标题\n{\"a\": 1}"));
+    const { container } = render(<MessageItem msg={toChatMessage({ role: "tool", content: "tool preview", history_preview: ref })} sessionId="s1" />);
+    fireEvent.click(screen.getByText("展开完整原文"));
+    await screen.findByText(/\[状态: success\]/);
+    expect(container.querySelector("pre.v2-tool-activity-detail")?.textContent).toContain("## 不是标题");
+    expect(screen.queryByRole("heading")).toBeNull();
+  });
 });

@@ -631,6 +631,7 @@ function HistoryPreview({ msg, sessionId }: {
   const pending = useRef<AbortController | null>(null);
   useEffect(() => () => { pending.current?.abort(); pending.current = null; }, []);
   const ref = msg.historyPreview!;
+  const roleLabel = msg.role === "tool" ? "工具回执" : msg.role === "user" ? "用户消息" : "历史消息";
   const expand = async () => {
     if (!sessionId || pending.current) return;
     const controller = new AbortController();
@@ -652,20 +653,29 @@ function HistoryPreview({ msg, sessionId }: {
     }
   };
   if (full) return (
-    <div className="v2-msg assistant v2-history-expanded">
+    // 展开态 = 预览卡片的完整版：user/assistant 按正常消息渲染（Markdown），不退回
+    // 「MD 文件」式代码框；tool/system 回执保持纯文本，避免 JSON/路径被 Markdown 改写。
+    // 原文仍经 expected_sha256 精确核验后才显示；结构化原文（工具参数/附件）保留在下方切换。
+    <div className={`v2-msg ${msg.role} v2-history-expanded`} data-testid="history-full">
       <div className="v2-msg-body">
+        <div className="v2-msg-note">完整原文 · {Math.ceil(ref.bytes / 1024)} KB · {roleLabel}</div>
         <button type="button" className="v2-btn ghost" onClick={() => { setFull(null); setRawOpen(false); }}>收起原文</button>
-        <pre className="v2-tool-activity-detail" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{full.content}</pre>
+        {msg.role === "user" || msg.role === "assistant" ? (
+          <Markdown text={full.content} />
+        ) : (
+          <pre className="v2-tool-activity-detail" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{full.content}</pre>
+        )}
         <CopyButton text={full.content} />
         <button type="button" className="v2-btn ghost" aria-expanded={rawOpen} onClick={() => setRawOpen(value => !value)}>{rawOpen ? "收起结构化原文" : "查看完整结构化原文（含工具参数、附件等）"}</button>
         {rawOpen ? <pre className="v2-tool-activity-detail"><code>{JSON.stringify(full, null, 2)}</code></pre> : null}
+        <MessageTime ts={msg.ts} />
       </div>
     </div>
   );
   return (
     <div className={`v2-msg ${msg.role}`} data-history-row="true" data-testid="history-preview">
       <div className="v2-msg-body">
-        <div className="v2-msg-note">长消息预览 · {Math.ceil(ref.bytes / 1024)} KB · {msg.role === "tool" ? "工具回执" : msg.role === "user" ? "用户消息" : "历史消息"}</div>
+        <div className="v2-msg-note">长消息预览 · {Math.ceil(ref.bytes / 1024)} KB · {roleLabel}</div>
         <div style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{msg.content}</div>
         <button type="button" className="v2-btn ghost" disabled={busy || !sessionId} onClick={() => void expand()}>{busy ? "读取原文中…" : "展开完整原文"}</button>
         {error ? <div className="v2-panel-error" role="alert">{error}</div> : null}
