@@ -4860,6 +4860,11 @@ class HostReviewAdmission:
         full_test_base: str | None = None,
         full_test_first_push_ref: str = "",
         joint_full_test: bool = False,
+        # planning_only=True：调用方只取 identity/段落（git_push 联合消费的
+        # 覆盖判定），**绝不**把返回的 material 下发 Reviewer。此时全量快照按
+        # 既有 16MiB 规划帽（_PLANNING_MATERIAL_CAP_BYTES）计算；下发路径
+        # （start）恒为 False，2.5M 静态帽与时长预检不变。
+        planning_only: bool = False,
     ) -> tuple[str, str, str, str, dict[str, Any], list[tuple[str, int]]]:
         if kind == "article_publish":
             return _article_publish_target(target_name, capture, manuscript_path, artifact_paths)
@@ -4936,6 +4941,11 @@ class HostReviewAdmission:
                     first_push_ref=dst_ref if first_push else "",
                     scope_paths=(), tier_counts=None,
                     identity_scope="commit_set",
+                    # 规划阶段（与 full_test joint 同构）：只算 identity/段落/装箱，
+                    # f_text 仅用于 full_material_chars 与批头，**不下发 Reviewer**。
+                    # 全量增量超 2.5M 静态帽时按既有 16MiB 规划帽放行；每批下发
+                    # （下面的 scope_paths 快照）仍受静态帽与时长预检保护。
+                    allow_over_cap_for_planning=True,
                 )
                 stream_plan = _stream_push_plan(f_sections)
                 plan = stream_plan or _split_plan(f_sections)
@@ -4983,6 +4993,9 @@ class HostReviewAdmission:
                 # （push 上传的物理对象），不随共享树的并行工作区产物漂移。
                 identity_scope="commit_set",
                 extra_scope_header=tuple(batch_header),
+                # planning_only（联合消费路径）只取 identity/段落，材料不下发
+                # Reviewer；下发路径（start）恒为 False → 2.5M 静态帽不变。
+                allow_over_cap_for_planning=planning_only,
             )
             dest = _push_target(command, true_dir)
             push_extra = {"src_commit": push_head, "first_push": "1" if first_push else "",
@@ -7203,9 +7216,13 @@ class HostReviewAdmission:
         if not rows:
             return self._deny(blocked_reason) if blocked_reason else None
         try:
+            # planning_only：这里只取 target 与全量段落做覆盖判定，_text 绝不下发
+            # Reviewer；全量增量超 2.5M 静态帽时按既有 16MiB 规划帽计算（与分批
+            # 冻结的规划阶段同一口径），逐批复算仍走各自 scope 的静态帽。
             _sha, target_full, _text, _base, _extra, sections_full = self._target(
                 "git_push", workdir, command, "", None,
                 scope_paths=(), tier_counts=None,
+                planning_only=True,
             )
         except (ValueError, OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
             return self._deny(f"git_push 联合消费无法绑定当前命令:{exc}")

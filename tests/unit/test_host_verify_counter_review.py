@@ -2,7 +2,8 @@
 
 覆盖：UPHELD 翻转端到端（gate 解除 + 单元以 counter 证据结清 + 计划聚合）、
 CONFIRMED 维持义务、坏引文/坏身份 fail-closed 与每单元次数上限、证据入参校验、
-重启后「可当场重证复用 / 不可重证降级重派」两态、_observe_obligation 防复活。
+重启后「可当场重证复用 / 不可重证降级重派」两态、_observe_obligation 防复活、
+引文按冻结 head blob 校验（live worktree 隐身改写不成立、冻结引用不误伤）。
 """
 from __future__ import annotations
 
@@ -13,7 +14,11 @@ from pathlib import Path
 import pytest
 
 from llm_loop.core.run_context import current_session_id
-from llm_loop.introspection.host_verify_issuer import HostVerifyAuthority, HostVerifyError
+from llm_loop.introspection.host_verify_issuer import (
+    HostVerifyAuthority,
+    HostVerifyError,
+    _verify_rebuttal_quotes,
+)
 from llm_loop.introspection.lane import LaneStore
 from llm_loop.tools.escalation import EscalationStore
 
@@ -84,12 +89,20 @@ class CountingReviewRunner:
         facts["unit_index"] = int(task.split("unit_index=", 1)[1].split("\n", 1)[0])
         facts["full_diff_sha256"] = facts.pop("frozen_diff_sha256", "")
         code_line, quote_path = "", "src/f0.py"
+        worktree_root = Path(str(facts.get("candidate_worktree")))
         try:
             quote_path = json.loads(str(facts.get("batch_paths_json") or "[]"))[0]
-            code_line = (
-                Path(str(facts.get("candidate_worktree"))) / quote_path
-            ).read_text(encoding="utf-8").splitlines()[0]
-        except (OSError, IndexError, ValueError):
+            if self.counter_mode == "frozen_quote":
+                # 冻结绑定 reviewer 的取数方式：只看到 head_sha 的 blob。
+                code_line = subprocess.check_output(
+                    ["git", "-C", str(worktree_root), "show", f"HEAD:{quote_path}"],
+                    text=True,
+                ).splitlines()[0]
+            else:
+                code_line = (worktree_root / quote_path).read_text(
+                    encoding="utf-8"
+                ).splitlines()[0]
+        except (OSError, IndexError, ValueError, subprocess.CalledProcessError):
             code_line = ""
         if self.counter_mode == "confirmed":
             dispositions = [{"index": 0, "severity": "P1", "disposition": "ACCEPTED",
@@ -338,3 +351,96 @@ def test_observe_does_not_resurrect_flipped_unit(counter_host):
         ) == "counter_upheld"
     rows = [r for r in _ledger_rows(audit) if r.get("child_id") == victim]
     assert len(rows) == 3
+
+
+def _counter_quote_path(runner, counter_child: str) -> str:
+    task = str(runner.tasks[counter_child].get("task") or "")
+    line = next(
+        row for row in task.splitlines() if row.startswith("batch_paths_json=")
+    )
+    return json.loads(line.split("=", 1)[1])[0]
+
+
+def _hide_uncommitted_rewrite(worktree: str, quote_path: str, first_line: str) -> None:
+    """把未提交改写藏过 `git status`（assume-unchanged），模拟 lane owner 预置内容。"""
+    git(Path(worktree), "update-index", "--assume-unchanged", quote_path)
+    target = Path(worktree) / quote_path
+    target.write_text(
+        first_line + "\n" + target.read_text(encoding="utf-8"), encoding="utf-8",
+    )
+
+
+def test_counter_review_rejects_quote_matching_only_hidden_worktree_edit(counter_host):
+    """P1：引用只匹配未提交改写（对 git status 隐身）时必须 fail-closed。
+
+    修复前按 live worktree 校验，这条路径会给出 UPHELD——被审方自己定义
+    「真实代码行」。lane 清洁检查（lane_worktree_dirty）挡不住 assume-unchanged。
+    """
+    authority, runner, lane_id, repo, audit, worktree = counter_host
+    victim = _revise_first_unit(authority, runner, lane_id)
+    spawned = authority.counter_review(lane_id, victim, "factory injects record_action")
+    quote_path = _counter_quote_path(runner, spawned["counter_child_id"])
+    _hide_uncommitted_rewrite(worktree, quote_path, "FABRICATED-BY-LANE-OWNER")
+    runner.counter_settled = True
+    resolved = authority.counter_review(lane_id, victim, "factory injects record_action")
+    assert resolved["outcome"] == "failed"
+    assert "counter_review_rebuttal_mismatch" in resolved["reason"]
+    rows = [r for r in _ledger_rows(audit) if r.get("child_id") == victim]
+    assert [r["state"] for r in rows] == ["in_flight", "revise_or_fail"]
+    with pytest.raises(HostVerifyError, match="independent_review_verdict_requires_rereview"):
+        authority.start_review(lane_id)
+
+
+def test_counter_review_accepts_frozen_head_quote_while_worktree_diverges(counter_host):
+    """worktree 与冻结 head 分叉时，引用冻结 head 真实行的判决仍成立（不误伤）。"""
+    authority, runner, lane_id, repo, audit, worktree = counter_host
+    victim = _revise_first_unit(authority, runner, lane_id)
+    spawned = authority.counter_review(lane_id, victim, "factory injects record_action")
+    quote_path = _counter_quote_path(runner, spawned["counter_child_id"])
+    _hide_uncommitted_rewrite(worktree, quote_path, "OWNER-DRAFT-NOT-IN-HEAD")
+    runner.counter_mode = "frozen_quote"
+    runner.counter_settled = True
+    resolved = authority.counter_review(lane_id, victim, "factory injects record_action")
+    assert resolved["outcome"] == "upheld"
+    rows = [r for r in _ledger_rows(audit) if r.get("child_id") == victim]
+    assert [r["state"] for r in rows] == ["in_flight", "revise_or_fail", "counter_upheld"]
+
+
+def test_verify_rebuttal_quotes_reads_frozen_head_not_live_worktree(counter_host):
+    authority, runner, lane_id, repo, audit, worktree = counter_host
+    head = git(Path(worktree), "rev-parse", "HEAD")
+    target = Path(worktree) / "src/f0.py"
+    frozen_line = target.read_text(encoding="utf-8").splitlines()[0]
+    target.write_text(
+        "LIVE-ONLY\n" + target.read_text(encoding="utf-8"), encoding="utf-8",
+    )
+    _verify_rebuttal_quotes(
+        [{"index": 0, "disposition": "REJECTED",
+          "rebuttal": {"path": "src/f0.py", "line": 1, "code": frozen_line}}],
+        worktree, head,
+    )
+    with pytest.raises(HostVerifyError, match="counter_review_rebuttal_mismatch"):
+        _verify_rebuttal_quotes(
+            [{"index": 0, "disposition": "REJECTED",
+              "rebuttal": {"path": "src/f0.py", "line": 1, "code": "LIVE-ONLY"}}],
+            worktree, head,
+        )
+
+
+def test_verify_rebuttal_quotes_rejects_paths_and_heads_outside_candidate(counter_host):
+    authority, runner, lane_id, repo, audit, worktree = counter_host
+    head = git(Path(worktree), "rev-parse", "HEAD")
+    (Path(worktree) / "src/owner_only.py").write_text("FABRICATED\n", encoding="utf-8")
+    fabricated = [{"index": 0, "disposition": "REJECTED",
+                   "rebuttal": {"path": "src/owner_only.py", "line": 1,
+                                "code": "FABRICATED"}}]
+    with pytest.raises(HostVerifyError, match="counter_review_rebuttal_unverifiable"):
+        _verify_rebuttal_quotes(fabricated, worktree, head)
+    with pytest.raises(HostVerifyError, match="counter_review_rebuttal_head_invalid"):
+        _verify_rebuttal_quotes(fabricated, worktree, "not-a-sha")
+    with pytest.raises(HostVerifyError, match="counter_review_rebuttal_path_invalid"):
+        _verify_rebuttal_quotes(
+            [{"index": 0, "disposition": "REJECTED",
+              "rebuttal": {"path": "../outside.py", "line": 1, "code": "x"}}],
+            worktree, head,
+        )

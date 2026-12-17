@@ -13,7 +13,7 @@ from llm_loop.core.run_context import (
 )
 from llm_loop.tools.builtin.read_file import ReadFileTool
 from llm_loop.tools.builtin.search_files import SearchFilesTool
-from llm_loop.tools.frozen_review_read import FrozenReviewRead
+from llm_loop.tools.frozen_review_read import FrozenReadError, FrozenReviewRead
 from llm_loop.tools.registry import ToolRegistry
 
 
@@ -199,3 +199,12 @@ def test_frozen_security_denials_are_unchanged(frozen):
         assert read(path="src/code.py", snapshot=True).status == ToolResultStatus.UNAUTHORIZED
     with bound(frozen, "parent"):
         assert read(path="src/code.py").status == ToolResultStatus.UNAUTHORIZED
+
+
+def test_frozen_lines_returns_candidate_bytes_not_live_worktree(frozen):
+    # Host 侧逐字节校验引用走这条路径：只认冻结 commit 的 blob，live worktree
+    # 的未提交改写、未跟踪文件、符号链接与敏感路径一律不可用。
+    assert frozen.frozen_lines("src/code.py") == ["def original():", "    return 1"]
+    for path in ("untracked.txt", "outside", ".env", "../external.txt", "/etc/passwd"):
+        with pytest.raises(FrozenReadError):
+            frozen.frozen_lines(path)

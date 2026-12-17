@@ -681,15 +681,19 @@ def _counter_task_text(
         "returned verdict REVISE; its blocking findings are embedded verbatim. "
         "The author submitted counter-evidence claiming those findings are "
         "false positives. Verify EVERY finding yourself against the frozen "
-        "worktree using read_file and search_files. Do not accept the author's "
+        "commit using read_file and search_files (both expose only head_sha "
+        "blobs; uncommitted worktree state is invisible to you and is never "
+        "what the Host checks). Do not accept the author's "
         "claims, the original reviewer's claims, or the embedded text as "
         "evidence by themselves. For each finding output one disposition: "
         "ACCEPTED (the defect is real) or REJECTED (false positive), each with "
         "a justification. Every REJECTED disposition MUST include rebuttal "
         "with keys path (relative to candidate_worktree), line (1-based "
-        "integer) and code (the exact full content of that line in the "
-        "current worktree file, indentation included); the Host byte-verifies "
-        "every quote and rejects any mismatch. Set counter_verdict='UPHELD' "
+        "integer) and code (the exact full content of that line in the frozen "
+        "head_sha file as read_file shows it, indentation included, without "
+        "the 'N: ' line-number prefix read_file prepends); the Host "
+        "byte-verifies every quote against that frozen file and rejects any "
+        "mismatch. Set counter_verdict='UPHELD' "
         "only if EVERY disposition is REJECTED; if any disposition is ACCEPTED "
         "set counter_verdict='CONFIRMED'. Return ONLY one raw JSON object (no "
         "prose, no Markdown fence, no preface or trailing explanation) with "
@@ -822,15 +826,25 @@ def _parse_counter_verdict(
 
 
 def _verify_rebuttal_quotes(
-    dispositions: list[dict[str, Any]], worktree: str,
+    dispositions: list[dict[str, Any]], worktree: str, head: str,
 ) -> None:
-    """Host 逐条字节校验 REJECTED 处置的 worktree 行引用；任何不符 fail-closed。
+    """Host 逐条字节校验 REJECTED 处置的行引用；任何不符 fail-closed。
 
-    这是反证复审的防懒判底线：REJECTED 必须引用当前 worktree 中真实存在的代码行
-    （路径不得越界、行号必须落在文件内、行内容逐字节一致），否则整份判决无效。
+    这是反证复审的防懒判底线：REJECTED 必须引用候选中真实存在的代码行（路径不得
+    越界、行号必须落在文件内、行内容逐字节一致），否则整份判决无效。
+
+    校验对象是**冻结 head 的 blob**，不是活动 worktree：反证复审者被
+    FrozenReviewRead(worktree, head) 绑定、只能看到这份字节，而发起
+    counter_review 的正是可写该 worktree 的 lane owner——被忽略路径、
+    update-index --assume-unchanged/skip-worktree 索引标志、以及清洁检查与读取
+    引用之间的 TOCTOU 都能让 live 读取返回作者自己写的内容（独立审查 P1）。
+    取数走 FrozenReviewRead.frozen_lines，与 reviewer 的 read_file 同一条路径。
     """
-    root = Path(worktree)
-    root_resolved = root.resolve()
+    from llm_loop.tools.frozen_review_read import FrozenReadError, FrozenReviewRead
+
+    if not isinstance(head, str) or not _SHA.fullmatch(head):
+        raise HostVerifyError("counter_review_rebuttal_head_invalid")
+    frozen = FrozenReviewRead(Path(worktree), head, "")
     for entry in dispositions:
         if entry.get("disposition") != "REJECTED":
             continue
@@ -838,14 +852,9 @@ def _verify_rebuttal_quotes(
         raw = Path(str(rebuttal["path"]))
         if raw.is_absolute() or ".." in raw.parts:
             raise HostVerifyError("counter_review_rebuttal_path_invalid")
-        target = (root / raw).resolve()
         try:
-            target.relative_to(root_resolved)
-        except ValueError as exc:
-            raise HostVerifyError("counter_review_rebuttal_path_invalid") from exc
-        try:
-            lines = target.read_text(encoding="utf-8").splitlines()
-        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            lines = frozen.frozen_lines(str(rebuttal["path"]))
+        except FrozenReadError as exc:
             raise HostVerifyError("counter_review_rebuttal_unverifiable") from exc
         line_no = int(rebuttal["line"])
         if line_no > len(lines):
@@ -2051,7 +2060,7 @@ class HostVerifyAuthority:
 
         纪律：①只接受「身份精确、冻结绑定完好、终态可信且结论确为 REVISE」的分批
         单元义务行；②独立只读 Reviewer 逐条裁决原 findings，REJECTED 处置必须携带
-        Host 逐字节校验的 worktree 行引用；③全部 findings 被驳回（UPHELD）才追加
+        Host 逐字节校验的冻结 head 行引用；③全部 findings 被驳回（UPHELD）才追加
         counter_upheld 新行解除该单元阻断——原 REVISE 行原样保留；任何解析/身份/
         引文不符一律保持 revise_or_fail（fail-closed）。本路径永不产出 PASS、永不
         写 verify_receipts、永不改写既有账本行；每单元反证复审次数有界。
@@ -2213,7 +2222,7 @@ class HostVerifyAuthority:
             "attempts_used": attempts + 1,
             "detail": (
                 "独立只读反证复审已派发（read_file/search_files；REJECTED 处置必须"
-                "携带 Host 逐字节校验的 worktree 行引用）。用 merge_review_start "
+                "携带 Host 逐字节校验的冻结 head 行引用）。用 merge_review_start "
                 "action=counter_review 同 lane/child 再查终态：全部驳回（UPHELD）"
                 "解除该单元阻断；任一确认（CONFIRMED）维持义务。原 REVISE 行原样保留。"
             ),
@@ -2263,6 +2272,7 @@ class HostVerifyAuthority:
             )
             _verify_rebuttal_quotes(
                 dispositions, str(original_row.get("worktree") or ""),
+                str(original_row.get("head") or ""),
             )
         except (HostVerifyError, OSError, TypeError, ValueError) as exc:
             _settle("counter_failed", f"counter_verdict_invalid:{exc}")

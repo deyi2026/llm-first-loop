@@ -130,6 +130,22 @@ class FrozenReviewRead:
             raise FrozenReadError("sensitive_frozen_blob")
         return redact_sensitive_content(text)[0]
 
+    def frozen_lines(self, path: str) -> list[str]:
+        """Exact lines of one tracked regular file at the frozen commit.
+
+        The single read path for "what the reviewer sees": no worktree file is
+        ever opened, so a writable worktree (gitignored paths, an
+        assume-unchanged/skip-worktree index flag, or a write racing the
+        caller) cannot change the answer. Host code that byte-verifies
+        reviewer output against the candidate uses this instead of reading the
+        live worktree.
+        """
+        rel = self._relative(path)
+        oid = self._entries(rel, recursive=False).get(rel)
+        if oid is None:
+            raise FrozenReadError("not_a_frozen_regular_file")
+        return self._text(oid).splitlines()
+
     def _arg_text(self, args: dict, key: str) -> str:
         """Optional string argument: absent → "", present non-string → strict denial.
 
@@ -175,10 +191,7 @@ class FrozenReviewRead:
             return self._root_listing()
         # Exact single-path lookup: non-recursive literal-pathspec ls-tree, so
         # reading one file never depends on streaming the whole tree.
-        oid = self._entries(rel, recursive=False).get(rel)
-        if oid is None:
-            raise FrozenReadError("not_a_frozen_regular_file")
-        lines = self._text(oid).splitlines()
+        lines = self.frozen_lines(rel)
         offset = self._arg_count(args, "offset", 0, 0, _MAX_BLOB)
         limit = self._arg_count(args, "limit", 500, 1, 500)
         out = [f"Frozen commit {self.head}, {rel}, {len(lines)} lines"]

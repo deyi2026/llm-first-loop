@@ -5582,3 +5582,129 @@ def test_legacy_full_sha_line_is_not_a_format_defect():
         f"SHA256: {sha}\n"
     )
     assert rha._provable_fingerprint_format_defect(answer, sha) is False
+
+
+def _over_static_cap_push_repo(tmp_path: Path) -> Path:
+    """全量增量 > 2.5M 静态帽、< 16MiB 规划帽，且单文件 < 320K 装箱上限的仓库。
+
+    12 × 260K ≈ 3.12M（真实常量，无 monkeypatch）：整量 start 必须被静态帽拒；
+    闸自算的 split_plan 可行（无 oversized 段），批候选的规划快照按规划帽放行。
+    """
+    repo = _repo(tmp_path)
+    baseline = _git_out(repo, "rev-parse", "HEAD")
+    for i in range(12):
+        (repo / f"huge{i:02d}.txt").write_text(f"# huge{i:02d}\n" + "x" * 260_000 + "\n")
+    _git_out(repo, "add", "-A")
+    _git_out(repo, "commit", "-qm", "over static cap delta")
+    _bare_remote(repo, tmp_path, baseline)
+    return repo
+
+
+def _offline_push_plan(repo: Path, command: str) -> list[dict]:
+    """按闸自己的冻结/装箱函数离线算分批计划（规划帽），供调用方声明整批 paths。
+
+    闸在 start/consume 时会**自己重算**并要求声明 paths 精确等于某一整批
+    （push_batch_not_in_plan）；离线计划只让操作者可执行，不带任何授权力。
+    """
+    root = Path(repo)
+    remote, refspec = rha._push_refspec(command)
+    dst_ref = rha._push_dst_ref(refspec)
+    push_base, first_push = rha._push_base_commit(root, remote, dst_ref)
+    push_head = rha._push_src_commit(root, refspec)
+    _sha, _text, sections, _reviewed, _pushed = rha._source_snapshot_sections(
+        str(root), push_base=push_base, push_head=push_head,
+        first_push_ref=dst_ref if first_push else "",
+        scope_paths=(), tier_counts=None, identity_scope="commit_set",
+        allow_over_cap_for_planning=True,
+    )
+    return rha._stream_push_plan(sections) or rha._split_plan(sections)
+
+
+def test_push_batch_planning_snapshot_over_static_cap(tmp_path: Path) -> None:
+    """全量增量超 2.5M 静态帽：整量 start 仍拒；批候选的规划快照按 16MiB 规划帽放行。"""
+    repo = _over_static_cap_push_repo(tmp_path)
+    host = HostReviewAdmission(reviewer_models_raw=TEST_REVIEWER_MODELS)
+    runner = _SeqChildRunner()
+    host.attach_runner(runner)
+    command = "git push origin main"
+
+    full = host.start("author-1", "git_push", workdir=str(repo), command=command)
+    assert full["accepted"] is False
+    assert full["reason"].startswith("review_artifact_exceeds_cap"), full
+    assert runner.started == 0, "整量超静态帽必须拒且不 spawn"
+
+    plan = _offline_push_plan(repo, command)
+    assert len(plan) >= 2, plan
+    issued = host.start(
+        "author-1", "git_push", workdir=str(repo), command=command,
+        paths=list(plan[0]["paths"]),
+    )
+    assert issued["accepted"], issued
+    assert issued["push_batch"]["total"] == len(plan)
+    assert runner.started == 1
+
+
+def test_push_batch_joint_consume_over_static_cap_full_snapshot(tmp_path: Path) -> None:
+    """联合消费的全量复算在超静态帽时按规划帽进行；全部批 PASS 后一次性放行。"""
+    repo = _over_static_cap_push_repo(tmp_path)
+    host = HostReviewAdmission(reviewer_models_raw=TEST_REVIEWER_MODELS)
+    runner = _SeqChildRunner()
+    host.attach_runner(runner)
+    command = "git push origin main"
+
+    plan = _offline_push_plan(repo, command)
+    for batch in plan:
+        issued = host.start(
+            "author-1", "git_push", workdir=str(repo), command=command,
+            paths=list(batch["paths"]),
+        )
+        assert issued["accepted"], issued
+        _batch_pass(host, runner, issued)
+
+    decision = host.check_shell("author-1", command, str(repo))
+    assert decision.allowed, decision.reason
+    again = host.check_shell("author-1", command, str(repo))
+    assert not again.allowed, "联合消费必须一次性，不得残留批资格"
+
+
+def test_push_batch_dispatch_over_static_cap_still_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """[应拦实测] 规划帽只作用于规划快照；单批下发材料超静态帽仍必须拒且不 spawn。"""
+    repo = _big_push_repo(tmp_path)
+    monkeypatch.setattr(rha, "_REVIEWER_STATIC_MATERIAL_CAP_BYTES", 100_000)
+    host = HostReviewAdmission(reviewer_models_raw=TEST_REVIEWER_MODELS)
+    runner = _SeqChildRunner()
+    host.attach_runner(runner)
+    command = "git push origin main"
+
+    plan = _offline_push_plan(repo, command)
+    assert plan, plan
+    issued = host.start(
+        "author-1", "git_push", workdir=str(repo), command=command,
+        paths=list(plan[0]["paths"]),
+    )
+    assert issued["accepted"] is False
+    assert issued["reason"].startswith("review_artifact_exceeds_cap"), issued
+    assert runner.started == 0, "超帽拒绝必须先于 spawn"
+
+
+def test_push_batch_planning_cap_is_still_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """[应拦实测] 规划帽本身有限：全量快照超规划帽时批候选 start 仍必须拒。"""
+    repo = _big_push_repo(tmp_path)
+    monkeypatch.setattr(rha, "_PLANNING_MATERIAL_CAP_BYTES", 1_000)
+    host = HostReviewAdmission(reviewer_models_raw=TEST_REVIEWER_MODELS)
+    runner = _SeqChildRunner()
+    host.attach_runner(runner)
+    command = "git push origin main"
+
+    issued = host.start(
+        "author-1", "git_push", workdir=str(repo), command=command,
+        paths=["big1.txt"],
+    )
+    assert issued["accepted"] is False
+    assert issued["reason"].startswith("review_artifact_exceeds_cap"), issued
+    assert "cap=1000B" in issued["reason"]
+    assert runner.started == 0
