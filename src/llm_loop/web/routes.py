@@ -5919,6 +5919,27 @@ def _project_history_messages(
     return messages
 
 
+_COMPACT_PREVIEW_CHARS = 512
+_COMPACT_EMPTY_BODY_NOTE = "（正文为空）"
+_COMPACT_REASONING_PREVIEW_NOTE = "（正文为空 · 以下为推理摘录）"
+
+
+def _compact_preview_text(message: MessageItem) -> str:
+    """compact 预览行的显示文本：正文前缀；正文为空时退回带标签的推理摘录或占位。
+
+    进行中或仅含工具调用的 assistant 消息正文为空、推理与工具参数很大，仍会被压成
+    预览行；此时正文前缀是空串，整行只剩按钮。摘录只用于显示，完整原文仍按
+    history_preview.sha256 精确核验后取回，不受本函数影响。
+    """
+    body = message.content[:_COMPACT_PREVIEW_CHARS]
+    if body.strip():
+        return body
+    reasoning = (message.reasoning_content or "").strip()
+    if not reasoning:
+        return _COMPACT_EMPTY_BODY_NOTE
+    return f"{_COMPACT_REASONING_PREVIEW_NOTE}\n{reasoning[:_COMPACT_PREVIEW_CHARS]}"
+
+
 @router.get(
     "/api/v1/sessions/{session_id}/messages",
     response_model=SessionMessagesResponse,
@@ -6009,7 +6030,7 @@ def get_session_messages(
                 if len(raw) > 8192:
                     messages[i] = MessageItem(
                         role=message.role if message.role in {"user", "assistant", "tool", "system"} else "system",
-                        content=message.content[:512], ts=message.ts,
+                        content=_compact_preview_text(message), ts=message.ts,
                         history_preview=HistoryPreviewRef(
                             offset=total - 1 - (start + i), sha256=hashlib.sha256(raw).hexdigest(), bytes=len(raw),
                             revision=revision,
