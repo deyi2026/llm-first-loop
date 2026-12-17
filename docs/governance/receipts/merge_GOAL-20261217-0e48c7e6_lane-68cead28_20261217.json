@@ -1,0 +1,41 @@
+{
+  "gate": "merge",
+  "rule": "RULE-AI-34",
+  "verdict": "PASS",
+  "reviewed_at": "2026-12-17",
+  "goal_id": "GOAL-20261217-0e48c7e6",
+  "lane_id": "lane-68cead28",
+  "branch": "fix/web-history-preview-blank-20261217",
+  "based_on_main": "995f164e5da2bb6cbc7f8ad8a22c8d45befa21eb",
+  "head_sha": "03218a647d0cdfdc3c2cadaaa8d75860064a2583",
+  "main_sha_after": "ac3d0d128dc51f33eafbb53e83e88015bf912f7c",
+  "merged_at": "2026-12-17T20:38:30+08:00",
+  "merge_mode": "本地合并提交：在 .worktrees/main-checkout-20261211（检出 main、porcelain 为空）执行 git merge --no-ff 03218a647…，父提交 995f164e5da2 + 03218a647d0c；未推送 origin",
+  "conflicts_resolved": [],
+  "commits": [
+    "03218a647 fix(web): 无正文长消息不再压成空预览行"
+  ],
+  "gates": {
+    "merge_review": "独立合并审查 PASS（subagent_83adf38f146a，glm/glm-5.3-flash，只读；gate=merge；p0=0 p1=0；base 995f164e5 head 03218a647；findings 空）",
+    "verify_ref": "lane-68cead28:995f164e（web 面板人工签发，request ESC-20261217-a034ce20，scope=local_integrate）",
+    "full_test_gate": "未跑全量：lane_merge_request 冻结前 R9 环境预检返回 r9_env_unavailable（零写入，lane 保持 verifying）；本环境缺 mujoco 的全量门禁基线问题见 merge_GOAL-20261217-be0e85d6_lane-17f42ac0_20261217.json",
+    "tests": "合并前候选实测（本会话）：pytest 8 个相关 web 测试文件 110 passed（含新增用例）；vitest src/history-preview.test.tsx 9 passed；tsc --noEmit 干净；ruff check 通过"
+  },
+  "merge_queue": [
+    {
+      "queue_id": "mq-72378ffe",
+      "verify_ref": "lane-68cead28:995f164e",
+      "s0": "4/4 pass（base_main_current、merge_tree_clean、paths_disjoint、verify_covers_base）",
+      "enqueued_at": "2026-12-17T20:37:54+08:00",
+      "confirm_at": "2026-12-17T20:38:09+08:00",
+      "done_at": "2026-12-17T20:38:50+08:00",
+      "merge_commit": "ac3d0d128dc51f33eafbb53e83e88015bf912f7c"
+    }
+  ],
+  "post_merge_notes": [
+    "合并后 main^{tree} 与候选 head^{tree} 相同（ebb59f6e88d9c6a957e0d42ed42707f079d85332），合并内容与已审查候选逐字节一致。",
+    "lane_merge_request 返回 r9_env_unavailable（冻结前 R9 环境预检未通过，零写入），凭 Host 签发的有效 verify_ref 改走 lane_queue_submit → confirm → 合并 → done；lane 已自动落终态 merged。",
+    "本次只并入本地 main：未推送 origin；发布与重启另行执行。"
+  ],
+  "recorded_at": "2026-12-17T20:39:30+08:00"
+}
