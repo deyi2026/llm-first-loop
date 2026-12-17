@@ -107,4 +107,26 @@ describe("bounded history preview", () => {
     expect(container.querySelector("pre.v2-tool-activity-detail")?.textContent).toContain("## 不是标题");
     expect(screen.queryByRole("heading")).toBeNull();
   });
+
+  it("shows the reasoning of an expanded original whose body is empty", async () => {
+    sessionStore.setCurrentSession("s1");
+    vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL) => new Response(JSON.stringify(String(url).includes("/messages?") ? {
+      messages: [{ role: "assistant", content: "", reasoning_content: "推理原文-END" }], revision: "r1", verified_sha256: ref.sha256,
+    } : {}), { status: 200 })));
+    const row = toChatMessage({ role: "assistant", content: "（正文为空 · 以下为推理摘录）\n推理摘录", history_preview: ref });
+    const { container } = render(<MessageItem msg={row} sessionId="s1" />);
+    expect(screen.getByText(/推理摘录/)).toBeTruthy();
+    fireEvent.click(screen.getByText("展开完整原文"));
+    await screen.findByText("推理原文-END");
+    expect(container.querySelector('[data-testid="think-block"]')).toBeTruthy();
+    expect(screen.getByText("正文为空 · 以下为该消息的推理内容")).toBeTruthy();
+  });
+
+  it("states plainly that an expanded original without body or reasoning has no text", async () => {
+    sessionStore.setCurrentSession("s1");
+    vi.stubGlobal("fetch", originalFetch("assistant", ""));
+    render(<MessageItem msg={toChatMessage({ role: "assistant", content: "（正文为空）", history_preview: ref })} sessionId="s1" />);
+    fireEvent.click(screen.getByText("展开完整原文"));
+    await screen.findByText("该消息没有正文");
+  });
 });

@@ -143,3 +143,38 @@ def test_program_final_preview_expands_exact_hydrated_text(build_test_engine, tm
     assert exact.status_code == 200
     assert exact.json()["messages"][0]["content"] == text
     assert engine.session.load(sid).messages[0].content == ""
+
+
+def test_compact_blank_body_row_shows_labeled_reasoning_excerpt(build_test_engine):
+    """正文为空的长消息（进行中/仅工具调用）不再压成空预览行：给带标签的推理摘录或占位。"""
+    engine, sid, client = _seed(build_test_engine)
+    session = engine.session.load(sid)
+    session.messages = [
+        Message(role="assistant", content="", source=MessageSource.SYSTEM,
+                reasoning_content="推理内容" * 4000,
+                tool_calls=[{"id": "call", "function": {"name": "test", "arguments": "x" * 50000}}]),
+        Message(role="assistant", content="   ", source=MessageSource.SYSTEM,
+                tool_calls=[{"id": "call2", "function": {"name": "test", "arguments": "y" * 50000}}]),
+    ]
+    engine.session.save(session)
+    url = f"/api/v1/sessions/{sid}/messages"
+    full = client.get(url, params={"limit": 2}).json()
+    page = client.get(url, params={"limit": 2, "compact": True}).json()
+
+    reasoning_row = page["messages"][0]
+    assert reasoning_row["history_preview"] is not None
+    assert reasoning_row["content"].startswith("（正文为空 · 以下为推理摘录）\n推理内容")
+    assert len(reasoning_row["content"]) <= 512 + len("（正文为空 · 以下为推理摘录）\n")
+    assert reasoning_row["reasoning_content"] is None
+    # 摘录只用于显示：展开仍按 sha256 取回精确原文，正文为空、推理完整。
+    ref = reasoning_row["history_preview"]
+    exact = client.get(url, params={"limit": 1, "offset": ref["offset"],
+                                   "snapshot_revision": ref["revision"], "expected_sha256": ref["sha256"]})
+    assert exact.status_code == 200
+    assert exact.json()["messages"] == [full["messages"][0]]
+    assert exact.json()["messages"][0]["content"] == ""
+    assert exact.json()["messages"][0]["reasoning_content"] == "推理内容" * 4000
+
+    blank_row = page["messages"][1]
+    assert blank_row["history_preview"] is not None
+    assert blank_row["content"] == "（正文为空）"

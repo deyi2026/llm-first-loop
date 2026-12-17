@@ -171,10 +171,12 @@ function Markdown({
   );
 }
 
-function ThinkingBlock({ text, streaming }: { text: string; streaming?: boolean }) {
+function ThinkingBlock({ text, streaming, defaultOpen }: { text: string; streaming?: boolean; defaultOpen?: boolean }) {
   // The block mounts on the first reasoning delta. Make live reasoning visible immediately;
   // historical reasoning remains collapsed by default, and the user can still close a live block.
-  const [open, setOpen] = useState(Boolean(streaming));
+  // defaultOpen is for surfaces where the reasoning is the only readable text of the message
+  // (expanded original of a message whose body is empty).
+  const [open, setOpen] = useState(Boolean(streaming) || Boolean(defaultOpen));
   const len = text.length;
   return (
     <div className="v2-think" data-testid="think-block">
@@ -661,7 +663,18 @@ function HistoryPreview({ msg, sessionId }: {
         <div className="v2-msg-note">完整原文 · {Math.ceil(ref.bytes / 1024)} KB · {roleLabel}</div>
         <button type="button" className="v2-btn ghost" onClick={() => { setFull(null); setRawOpen(false); }}>收起原文</button>
         {msg.role === "user" || msg.role === "assistant" ? (
-          <Markdown text={full.content} />
+          full.content.trim() ? (
+            <Markdown text={full.content} />
+          ) : full.reasoning_content?.trim() ? (
+            // 正文为空（进行中或仅工具调用的 assistant 消息）时，推理是该消息唯一可读文本；
+            // 展开原文默认展开推理块，避免点开仍是一片空白。
+            <>
+              <div className="v2-msg-note">正文为空 · 以下为该消息的推理内容</div>
+              <ThinkingBlock text={full.reasoning_content} defaultOpen />
+            </>
+          ) : (
+            <div className="v2-msg-note">该消息没有正文</div>
+          )
         ) : (
           <pre className="v2-tool-activity-detail" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{full.content}</pre>
         )}
