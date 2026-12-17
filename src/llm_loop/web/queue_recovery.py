@@ -73,6 +73,9 @@ _CONTINUATION_STALE_RECHECK_S = 3600.0
 # starting 动作延迟核验复用同一 bounded tick（每 10s 最多扫一次，避免每 tick
 # 读全部 action 文件；不影响 tick 内其它恢复步骤）。
 _SERVICE_RECONCILE_INTERVAL_S = 10.0
+# stale claim 触发阈值：略大于 HumanTurnQueue.CLAIM_TIMEOUT_S（60s），
+# 避免在 reaper 判定窗口内无谓触发 dispatch_claim。
+_STALE_CLAIM_S = 75.0
 
 
 def reconcile_served_escalation_resumes(
@@ -397,6 +400,7 @@ class QueueServerFallback:
         # 再建立/提升接续项，最后有界收口未消费凭据（撤销）。
         self._settle_overload_handoffs(settings)
         self._settle_yield_continuations(settings)
+        self._settle_autonomy_crash_recovery(settings)
         self._establish_direct_handoffs(settings)
         self._reconcile_continuation_claims()
         self._settle_approval_resumes(settings)
@@ -541,6 +545,34 @@ class QueueServerFallback:
         for sid in owners:
             self.poke_session(sid)
 
+    def _audit_dir(self) -> Any:
+        """授权账本目录：与引擎/工具侧同源（corrections.audit_dir），缺省回退 data/audit。"""
+
+        from pathlib import Path
+
+        corrections = getattr(self._engine, "corrections", None)
+        audit = getattr(corrections, "audit_dir", None)
+        if audit:
+            return Path(str(audit))
+        settings = getattr(self._engine, "settings", None)
+        return Path(str(getattr(settings, "data_dir", "./data"))) / "audit"
+
+    def _autonomy_mandate_probe(self) -> Any:
+        """自主授权当前是否活动的只读探针（供接续判据；异常即未知→拒绝）。"""
+
+        def _probe(session_id: str, goal_id: str) -> bool:
+            from llm_loop.core.autonomy_mandate import AutonomyMandateStore
+
+            audit_dir = self._audit_dir()
+            return (
+                AutonomyMandateStore(audit_dir).active_for_session(
+                    session_id, goal_id=goal_id
+                )
+                is not None
+            )
+
+        return _probe
+
     def _coordinator_authorization_active(self) -> bool:
         """coordinator_light 授权是否仍在（角色 + 令牌）；仅作判据输入，不产生副作用。"""
         settings = getattr(self._engine, "settings", None)
@@ -633,6 +665,16 @@ class QueueServerFallback:
             out.append(sid)
             if len(out) >= _CONTINUATION_SCAN_MAX:
                 break
+        # 自主授权会话：重启后账本里可能还没有任何队列项，仍必须被巡检到。
+        try:
+            from llm_loop.core.autonomy_mandate import AutonomyMandateStore
+
+            for record in AutonomyMandateStore(self._audit_dir()).list_active():
+                sid = str(record.get("session_id") or "")
+                if sid and sid not in out:
+                    out.append(sid)
+        except Exception:  # noqa: BLE001 — 授权账本不可读即不扩大候选
+            logger.warning("autonomy mandate candidate scan held", exc_info=True)
         # 慢速层：轮转游标 + 小时级重查（久未活动会话不静默丢失）。
         stale_order = [sid for sid, _ts in sorted(stale.items(), key=lambda kv: kv[1])]
         if stale_order:
@@ -687,6 +729,7 @@ class QueueServerFallback:
                     event_store=event_store,
                     now=now,
                     authorization_probe=self._coordinator_authorization_active,
+                    mandate_probe=self._autonomy_mandate_probe(),
                 )
                 if receipt.get("recorded"):
                     logger.info(
@@ -700,11 +743,35 @@ class QueueServerFallback:
                 event_store=event_store,
                 now=now,
                 authorization_probe=self._coordinator_authorization_active,
+                mandate_probe=self._autonomy_mandate_probe(),
             ):
                 if row.get("decision") == "admit" and row.get("applied"):
                     self.poke_session(str(row.get("session_id") or ""))
         except Exception:  # noqa: BLE001 — 单次巡检失败不退出循环，下一 tick 重试
             logger.exception("yield continuation settlement held")
+
+    def _settle_autonomy_crash_recovery(self, settings: Any) -> None:
+        """自主授权会话在 run 中途重启（无 run.end、无在飞 run、无待派发项）→ 入队一次恢复轮次。"""
+
+        from llm_loop.web.autonomy_recovery import settle_autonomy_crash_recovery
+
+        audit_dir = self._audit_dir()
+        try:
+            rows = settle_autonomy_crash_recovery(
+                self._hq, engine=self._engine, audit_dir=audit_dir
+            )
+        except Exception:  # noqa: BLE001 — 单次巡检失败不退出循环
+            logger.exception("autonomy crash recovery held")
+            return
+        for row in rows:
+            logger.info(
+                "autonomy crash recovery: sid=%s generation=%s duplicate=%s",
+                str(row.get("session_id") or "")[:8],
+                str(row.get("generation") or "")[:12],
+                row.get("duplicate"),
+            )
+            if not row.get("duplicate"):
+                self.poke_session(str(row.get("session_id") or ""))
 
     def _reap_orphan_interjects(self, runner: Any) -> None:
         """interject_pending 孤儿回收：live run 已消失/换代的项回滚 queued.
@@ -785,10 +852,20 @@ class QueueServerFallback:
         """每会话最老的 queued 项已达龄 → (sid, oldest) 列表（去重保序）."""
         seen: dict[str, dict[str, Any]] = {}
         for it in self._hq.snapshot_items():
-            if it.get("status") != "queued":
-                continue
+            status = str(it.get("status") or "")
             sid = str(it.get("session_id") or "")
             if not sid:
+                continue
+            if status == "claimed":
+                # 进程在领取后、run 启动前消失会留下 stale claim；会话若只剩它，
+                # 没有任何路径会再触发 dispatch_claim 内的既有 reaper。此处把该会话
+                # 纳入本轮目标：reaper 按机械 run 事实核验（not_started→回滚 queued，
+                # active→不动），随后走同一原子领取路径，不新增任何重放语义。
+                claimed_at = float(it.get("claimed_at") or 0)
+                if claimed_at and now - claimed_at > _STALE_CLAIM_S:
+                    seen.setdefault(sid, it)
+                continue
+            if status != "queued":
                 continue
             created_at = float(it.get("created_at") or 0)
             if now - created_at < self._min_age_s:
@@ -874,6 +951,7 @@ class QueueServerFallback:
                     live_budget_probe=self._continuation_live_budget,
                     expected_ingress_channel="web",
                     authorization_probe=self._coordinator_authorization_active,
+                    mandate_probe=self._autonomy_mandate_probe(),
                 )
             except Exception:  # noqa: BLE001 - R9 patch c37fa5ad6489 P1-2b:
                 # 契约违规的 handoff facts 在 claim 内抛异常不得把条目永久卡在

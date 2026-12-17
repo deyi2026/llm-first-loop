@@ -110,6 +110,9 @@ RC_ABSORBED = "yield_continuation_absorbed_by_new_run"
 RC_DISPATCHABLE_CONFLICT = "yield_continuation_dispatchable_conflict"
 RC_DELEGATED_AUTHORIZATION_UNKNOWN = "yield_continuation_delegated_authorization_unknown"
 RC_DELEGATED_AUTHORIZATION_INACTIVE = "yield_continuation_delegated_authorization_inactive"
+RC_AUTONOMY_FACTS_NOT_AUTHORITATIVE = "yield_continuation_autonomy_facts_not_authoritative"
+RC_AUTONOMY_MANDATE_UNKNOWN = "yield_continuation_autonomy_mandate_unknown"
+RC_AUTONOMY_MANDATE_INACTIVE = "yield_continuation_autonomy_mandate_inactive"
 
 # V12-B7（D9 §4.5）：交接事实块（截断/过载）不权威即不得建立可派发接续项。
 RC_TRUNCATION_FACTS_NOT_AUTHORITATIVE = "yield_continuation_truncation_facts_not_authoritative"
@@ -124,6 +127,15 @@ RC_OVERLOAD_OBS_ONLY = "overload_handoff_observation_only"
 # D8 §4：过载交接事实的权威 reason_code（与 D 侧常量同值；不 import D 侧模块）。
 REASON_OVERLOAD_EXHAUSTED = "overload_exhausted"
 REASON_TRUNCATION_SETTLED = "truncation_settled"
+REASON_GOAL_UNFINISHED = "goal_unfinished"
+AUTONOMY_BUDGET_SOURCE = "autonomy_mandate"
+
+AUTONOMY_CONTINUATION_MESSAGE = (
+    "[自主接续] 目标仍未收口；本 run 由用户签发的有界自主授权自动启动。"
+    "请按 durable 状态继续未完成的工作：已结算的工具调用不得重放；"
+    "不要停下来询问用户常规决策，自主选择最优方案并直接实施；"
+    "若确需用户决策或触及授权边界，调用 update_goal(blocked) 并说明事实。"
+)
 
 # 终态 HOLD：不再自动重查（需人工处置）。其余原因按有界 recheck 重查。
 # R9 patch cf8c73a674e2 P1：RC_PENDING_TOOL_DECLARATIONS 移出本集——其恢复条件是
@@ -156,6 +168,8 @@ FINAL_HOLD_REASONS = frozenset(
         RC_MODEL_POLICY_UNKNOWN,
         RC_TRUNCATION_FACTS_NOT_AUTHORITATIVE,
         RC_OVERLOAD_FACTS_NOT_AUTHORITATIVE,
+        RC_AUTONOMY_FACTS_NOT_AUTHORITATIVE,
+        RC_AUTONOMY_MANDATE_INACTIVE,
     }
 )
 
@@ -211,6 +225,16 @@ HOLD_RECOVERY_CONDITIONS: dict[str, str] = {
     RC_OVERLOAD_FACTS_NOT_AUTHORITATIVE: (
         "交接里的过载事实不权威（状态未知、跨代、无事实序号或不可自动恢复）；"
         "不得建立可派发接续项，需人工核验事件流。"
+    ),
+    RC_AUTONOMY_FACTS_NOT_AUTHORITATIVE: (
+        "交接里的自主授权事实不权威（缺授权块、Goal 不匹配、额度不合法）；"
+        "不得建立可派发接续项。"
+    ),
+    RC_AUTONOMY_MANDATE_UNKNOWN: (
+        "自主授权当前状态不可读；可读后按同一事实重查。"
+    ),
+    RC_AUTONOMY_MANDATE_INACTIVE: (
+        "自主授权已撤销/过期/耗尽/无进展熔断；不再自动接续，需人工重新签发。"
     ),
 }
 
@@ -532,6 +556,7 @@ def yield_fact_verdict(
     expected_handoff_seq: int | None = None,
     now: float | None = None,
     authorization_probe: Any = None,
+    mandate_probe: Any = None,
 ) -> dict[str, Any]:
     """权威让出交接事实的只读判据；``admit=True`` 才可建立/提升/签发凭据。
 
@@ -562,6 +587,14 @@ def yield_fact_verdict(
     facts_problem = _handoff_facts_problem(payload, origin_generation)
     if facts_problem:
         return _reject(facts_problem, handoff_seq=seq)
+    autonomy_raw = payload.get("autonomy")
+    autonomy: dict[str, Any] = autonomy_raw if isinstance(autonomy_raw, dict) else {}
+    autonomy_status = str(autonomy.get("status") or "") if autonomy_raw is not None else ""
+    if autonomy_status not in {"", "known", "absent"}:
+        return _reject(RC_AUTONOMY_FACTS_NOT_AUTHORITATIVE, handoff_seq=seq)
+    reason_set = {str(code) for code in (payload.get("reason_codes") or [])}
+    if REASON_GOAL_UNFINISHED in reason_set and autonomy_status != "known":
+        return _reject(RC_AUTONOMY_FACTS_NOT_AUTHORITATIVE, handoff_seq=seq)
     continuation = payload.get("continuation") if isinstance(payload.get("continuation"), dict) else {}
     idempotency_key = str(continuation.get("idempotency_key") or "")
     if not idempotency_key:
@@ -589,7 +622,10 @@ def yield_fact_verdict(
     obligations = payload.get("obligations") if isinstance(payload.get("obligations"), dict) else {}
     if str(obligations.get("status") or "") != "known":
         return _reject(RC_OBLIGATIONS_UNKNOWN, handoff_seq=seq)
-    if int(obligations.get("outstanding") or 0) > 0:
+    autonomy_outstanding_allowed = (
+        autonomy_status == "known" and REASON_GOAL_UNFINISHED in reason_set
+    )
+    if int(obligations.get("outstanding") or 0) > 0 and not autonomy_outstanding_allowed:
         return _reject(RC_OBLIGATIONS_OUTSTANDING, handoff_seq=seq)
     settlement = (
         payload.get("tool_settlement") if isinstance(payload.get("tool_settlement"), dict) else {}
@@ -606,9 +642,23 @@ def yield_fact_verdict(
         used = payload.get("rounds_completed")
         if not _is_int(limit) or not _is_int(used):
             return _reject(RC_ROUND_BUDGET_UNKNOWN, handoff_seq=seq)
-        remaining = int(limit) - int(used)
-        if remaining <= 0:
-            return _reject(RC_ROUND_BUDGET_EXHAUSTED, handoff_seq=seq, remaining_budget=remaining)
+        if str(round_budget.get("source") or "") == AUTONOMY_BUDGET_SOURCE:
+            # 自主授权：每 run 预算由 mandate 签发；授权必须此刻仍活动。
+            if autonomy_status != "known" or int(limit) <= 0:
+                return _reject(RC_AUTONOMY_FACTS_NOT_AUTHORITATIVE, handoff_seq=seq)
+            if mandate_probe is None:
+                return _reject(RC_AUTONOMY_MANDATE_UNKNOWN, handoff_seq=seq)
+            try:
+                mandate_active = mandate_probe(session_id, str(autonomy.get("goal_id") or ""))
+            except Exception:  # noqa: BLE001 — 授权事实不可读即未知
+                mandate_active = None
+            if mandate_active is not True:
+                return _reject(RC_AUTONOMY_MANDATE_INACTIVE, handoff_seq=seq)
+            remaining = int(limit)
+        else:
+            remaining = int(limit) - int(used)
+            if remaining <= 0:
+                return _reject(RC_ROUND_BUDGET_EXHAUSTED, handoff_seq=seq, remaining_budget=remaining)
     elif budget_status != "no_fixed_limit":
         return _reject(RC_ROUND_BUDGET_UNKNOWN, handoff_seq=seq)
     model_policy = payload.get("model_policy") if isinstance(payload.get("model_policy"), dict) else {}
@@ -647,6 +697,7 @@ def yield_fact_verdict(
         "origin_run_generation": origin_generation,
         "ingress_channel": ingress_channel,
         "reason_codes": list(payload.get("reason_codes") or []),
+        "autonomy": dict(autonomy),
         "rounds_completed": _int_or_unknown(payload.get("rounds_completed")),
         "remaining_budget": remaining,
         "round_budget": dict(round_budget),
@@ -684,6 +735,7 @@ def _continuation_facts(verdict: dict[str, Any], *, now: float) -> dict[str, Any
         "unfinished": dict(payload.get("unfinished") or {}),
         "overload": dict(payload.get("overload") or {}),
         "truncation": dict(payload.get("truncation") or {}),
+        "autonomy": dict(verdict.get("autonomy") or {}),
         "progress_evidence": dict(payload.get("progress_evidence") or {}),
         "ingress": dict(payload.get("ingress") or {}),
         "handoff_created_at": payload.get("created_at", UNKNOWN),
@@ -705,12 +757,17 @@ def record_yield_continuation(
     workspace_epoch: int | None = None,
     now: float | None = None,
     authorization_probe: Any = None,
+    mandate_probe: Any = None,
 ) -> dict[str, Any]:
     """按权威让出事实建立唯一接续项（非活跃）；任一不确定一律零副作用拒绝。"""
 
     ts = float(now) if now is not None else time.time()
     verdict = yield_fact_verdict(
-        event_store, session_id, now=ts, authorization_probe=authorization_probe
+        event_store,
+        session_id,
+        now=ts,
+        authorization_probe=authorization_probe,
+        mandate_probe=mandate_probe,
     )
     if not verdict["admit"]:
         return {
@@ -720,10 +777,27 @@ def record_yield_continuation(
             "handoff_seq": verdict.get("handoff_seq"),
         }
     facts = _continuation_facts(verdict, now=ts)
+    reason_set = {str(c) for c in (verdict.get("reason_codes") or [])}
+    message = (
+        AUTONOMY_CONTINUATION_MESSAGE
+        if REASON_GOAL_UNFINISHED in reason_set
+        else CONTINUATION_MESSAGE
+    )
+    if REASON_GOAL_UNFINISHED in reason_set:
+        pending = [
+            str(x)
+            for x in ((verdict.get("obligations") or {}).get("ids") or [])
+            if str(x)
+        ]
+        if pending:
+            message += (
+                "上一轮移交的未结算子任务: " + ", ".join(pending[:10])
+                + "；先用 subagent_result 收集其结果再继续，不得重放已结算工具。"
+            )
     return hq.record_continuation(
         session_id=session_id,
         facts=facts,
-        message=CONTINUATION_MESSAGE,
+        message=message,
         model=model,
         reasoning_effort=reasoning_effort,
         reasoning_mode=str(reasoning_mode or "auto"),
@@ -740,6 +814,7 @@ def promote_due_continuations(
     now: float | None = None,
     recheck_s: float = 300.0,
     authorization_probe: Any = None,
+    mandate_probe: Any = None,
 ) -> list[dict[str, Any]]:
     """bounded tick 内的到期提升：只读判据 → 账本 CAS；终态 HOLD 不再自动重查。"""
 
@@ -771,6 +846,7 @@ def promote_due_continuations(
             expected_handoff_seq=int(facts.get("handoff_seq") or 0),
             now=ts,
             authorization_probe=authorization_probe,
+            mandate_probe=mandate_probe,
         )
         if verdict["admit"]:
             decision = "admit"
@@ -978,6 +1054,7 @@ def continuation_claim_for_item(
     expected_ingress_channel: str = "",
     now: float | None = None,
     authorization_probe: Any = None,
+    mandate_probe: Any = None,
     revoke_fn: Any = None,
 ) -> dict[str, Any]:
     """派发瞬间签发接续凭据：重跑权威判据 + 经 D 侧 durable 签发事实签发。
@@ -1009,6 +1086,7 @@ def continuation_claim_for_item(
         expected_handoff_seq=int(facts.get("handoff_seq") or 0),
         now=ts,
         authorization_probe=authorization_probe,
+        mandate_probe=mandate_probe,
     )
     if not verdict["admit"]:
         return {"ok": False, "reason_code": str(verdict["reason_code"] or RC_FACTS_UNAVAILABLE)}
