@@ -1513,30 +1513,56 @@ case "${1:-web}" in
               # N-1/OQ-11：停止尝试已发生且全部失败 ⇒ 副作用已产生，不得残留 not_started
               export LFL_RESTART_STAGE_FACT=stop_failed
             fi
+            # Stop checks stay serial. Independent readiness probes run together.
+            # The parent alone owns the receipt and waits for every child.
+          (
             if [[ "$_web_stopped" -eq 1 ]]; then
              if _start_web; then _web_rc=0; else _web_rc=$?; fi
             else
              _log "web 停止失败，跳过其启动（防双进程）"
              _web_rc=1
             fi
+            exit "$_web_rc"
+          ) &
+            _web_job=$!
+          (
             if [[ "$_feishu_stopped" -eq 1 ]]; then
              if _start_feishu; then _feishu_rc=0; else _feishu_rc=$?; fi
             else
              _log "feishu 停止失败，跳过其启动"
              _feishu_rc=1
             fi
+            exit "$_feishu_rc"
+          ) &
+            _feishu_job=$!
+          (
             if [[ "$_learning_stopped" -eq 1 ]]; then
              if _start_learning; then _learning_rc=0; else _learning_rc=$?; fi
             else
              _log "Learning worker 停止失败，跳过其启动"
              _learning_rc=1
             fi
+            exit "$_learning_rc"
+          ) &
+            _learning_job=$!
+          (
             if [[ "$_wecom_stopped" -eq 1 ]]; then
              if _start_wecom; then _wecom_rc=0; else _wecom_rc=$?; fi
             else
              _log "企微桥停止失败，跳过其启动（防双进程）"
              _wecom_rc=1
             fi
+            exit "$_wecom_rc"
+          ) &
+            _wecom_job=$!
+            if wait "$_web_job"; then _web_rc=0; else _web_rc=$?; fi
+            if [[ "$_web_rc" -ne 0 && "$_web_rc" -ne 3 ]]; then _web_rc=1; fi
+            if wait "$_feishu_job"; then _feishu_rc=0; else _feishu_rc=$?; fi
+            if [[ "$_feishu_rc" -ne 0 && "$_feishu_rc" -ne 3 ]]; then _feishu_rc=1; fi
+            if wait "$_learning_job"; then _learning_rc=0; else _learning_rc=$?; fi
+            if [[ "$_learning_rc" -ne 0 && "$_learning_rc" -ne 3 ]]; then _learning_rc=1; fi
+            if wait "$_wecom_job"; then _wecom_rc=0; else _wecom_rc=$?; fi
+            if [[ "$_wecom_rc" -ne 0 && "$_wecom_rc" -ne 3 ]]; then _wecom_rc=1; fi
             # 汇总（回执与实际 coverage 一致）：任一真实失败(rc=1) → 整体 1；
             # 否则任一 starting 超窗(rc=3) → 整体 3（范围观察）；否则 0。
             # per-service rc 全量写入回执 detail，供 worker 按服务粒度释放屏障。

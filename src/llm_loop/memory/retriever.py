@@ -226,6 +226,74 @@ class SemanticRetriever:
         self._rerank_cache_path = self._rerank_cache_file(directory)
         self._rerank_emb_cache = self._load_rerank_cache_file(self._rerank_cache_path)
 
+    _STARTUP_BACKOFF = (2.0, 8.0, 30.0, 60.0)
+
+    def schedule_startup_warmup(
+        self, *, memory: Any = None, experience: Any = None, method: Any = None
+    ) -> threading.Thread | None:
+        """Share persisted vectors across services without blocking readiness.
+
+        Explicit qualification calls remain synchronous. After bounded retries,
+        ordinary query and post-save workers still repair cold entries.
+        """
+        if getattr(self.embedder, "provider", "") != "api":
+            return None
+        if memory is None and experience is None and method is None:
+            return None
+
+        def run() -> None:
+            for delay in (0.0, *self._STARTUP_BACKOFF):
+                if delay:
+                    time.sleep(delay)
+                try:
+                    with self._startup_cache_lock():
+                        self._refresh_engine_caches(self._primary_engine())
+                        if self._warm_startup_once(memory, experience, method):
+                            logger.info("semantic startup vectors ready within candidate budget")
+                            return
+                except Exception:  # noqa: BLE001 - preserve keyword and incremental retrieval
+                    logger.warning("semantic startup warmup interrupted", exc_info=True)
+            logger.warning("semantic startup warmup deferred to incremental retrieval")
+
+        worker = threading.Thread(target=run, name="semantic-startup", daemon=True)
+        try:
+            worker.start()
+        except RuntimeError:
+            logger.warning("semantic startup worker unavailable", exc_info=True)
+            return None
+        return worker
+
+    @contextlib.contextmanager
+    def _startup_cache_lock(self):
+        # Only background startup workers wait here. Cache publication retains
+        # its existing per-file lock and atomic replace, including post-save.
+        path = self._mem_cache_path or self._experience_cache_path or self._method_cache_path
+        with contextlib.ExitStack() as stack:
+            if path is not None:
+                try:
+                    import fcntl
+
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    lock = stack.enter_context(path.with_suffix(".startup.lock").open("a+b"))
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+                except (ImportError, OSError):
+                    logger.warning("startup cache coordination unavailable", exc_info=True)
+            yield
+
+    def _warm_startup_once(self, memory: Any, experience: Any, method: Any) -> bool:
+        for name, store, warm in (
+            ("memory", memory, self.warm_memory_store),
+            ("experience", experience, self.warm_experience_store),
+            ("method", method, self.warm_method_store),
+        ):
+            if store is None:
+                continue
+            diag = warm(store, max_passes=1)
+            if diag.get("warmup_remaining_missing", diag["remaining_missing"]):
+                logger.warning("semantic %s incomplete, backing off: %s", name, diag)
+                return False
+        return True
+
     def warm_experience_store(self, experience: Any, *, max_passes: int = 3) -> dict[str, Any]:
         """Warm active Experience/Lesson candidate vectors before semantic enablement."""
         if (
@@ -1821,6 +1889,10 @@ class SemanticRetriever:
                 vecs = embed_batch([t for _, _, t in piece])
                 if not isinstance(vecs, list) or len(vecs) != len(piece):
                     return pre  # 结果不齐：本片作废并停止预热（循环内逐条兜底）
+                # The API returns an all-missing batch on transport failure.
+                # Stop this pass before paying another timeout per chunk.
+                if not any(vecs) and getattr(engine["embedder"], "provider", "") == "api":
+                    break
                 for (cache, key, _), vec in zip(piece, vecs, strict=True):
                     if vec:
                         cache[key] = vec
