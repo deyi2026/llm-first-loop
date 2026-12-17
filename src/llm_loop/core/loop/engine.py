@@ -2148,6 +2148,14 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
         # V12-D-03：接续 run 的有界请求变化事实每 run 归零（不继承上一 run 的降档决策）。
         bucket.output_budget_recovery_pending = False
         bucket.output_budget_recovery_effort = None
+        # 2026-12-17（git_push 分批独审 batch15 P1-1）：非收敛"本 run 至多一次有界
+        # 恢复请求"（Owner 裁决 2026-12-15）的已用标记每 run 归零——run 桶是
+        # per-session 对象，不归零会让首次触发后的每个后续 run 都按"已用掉"处理
+        # （每 run 一次退化为每 session 一次）。无活跃 run 桶时的 instance
+        # fallback 同步归零，避免跨 run 泄漏（与 truncation_receipt_undurable
+        # 同款纪律）。
+        bucket.nonconvergence_recovery_used = False
+        self._nonconvergence_recovery_used = False
         # V12-D9：最终答案截断采集回执每 run 归零（不继承上一 run 的完整源引用）。
         bucket.final_answer_truncation_capture = None
         # Phase3 G1 审查 P1-1：run 入口清空插话回执桶（per-session 桶字段跨 run
