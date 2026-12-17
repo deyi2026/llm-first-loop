@@ -1,0 +1,43 @@
+{
+  "gate": "merge",
+  "rule": "RULE-AI-34",
+  "verdict": "PASS",
+  "reviewed_at": "2026-12-17",
+  "goal_id": "GOAL-20261217-51ce1f31",
+  "lane_id": "lane-9c13dfd6",
+  "branch": "fix/nonconvergence-run-reset-20261217",
+  "based_on_main": "050d557f9db76f067b91662bf4fe34516dacc9a7",
+  "head_sha": "b630e044705705e15c3807e615c3540fee9d5a06",
+  "main_sha_after": "b630e044705705e15c3807e615c3540fee9d5a06",
+  "merged_at": "2026-12-17T20:46:24+08:00",
+  "merge_mode": "本地快进：在 .worktrees/main-checkout-20261211（检出 main、porcelain 为空）执行 git merge --ff-only fix/nonconvergence-run-reset-20261217，050d557f9..b630e0447；执行窗口在队列 confirm 20:45:26 与 done 20:46:24 之间；未推送 origin",
+  "conflicts_resolved": [],
+  "commits": [
+    "b630e0447 fix(engine): 非收敛有界恢复预算每 run 归零（git_push 分批独审 batch15 P1-1）"
+  ],
+  "branch_disposition": "分支 fix/nonconvergence-run-reset-20261217 保留（worktree .worktrees/nonconvergence-run-reset-20261217 仍在 head b630e0447、porcelain 为空），未删除；内容已并入 main b630e0447",
+  "gates": {
+    "merge_review": "独立合并审查 PASS（child=subagent_6412bf778c06，reviewer=glm/glm-5.3-flash，只读；base 050d557f9 head b630e0447；p0=0 p1=0 findings=[]）",
+    "verify_ref": "lane-9c13dfd6:050d557f（web 面板人工签发，request ESC-20261217-46d0d354，scope=local_integrate）",
+    "full_test_gate": "计划判定（review-risk-shadow-v1）：tier=high、reason=protected_or_unclassified_path、test_scope=full_r9、full_r9=required、host_approval_required=true、scope=local_integrate、release_qualified=false。本机全量门禁无法转绿（mujoco 未在 pyproject.toml/uv.lock 声明，收集阶段 ModuleNotFoundError，见 merge_GOAL-20261217-51ce1f31_lane-ef32b60f_20261217.json）；本次合并未重跑全量门禁，人工签发 verify_ref 前已披露该缺口。",
+    "tests": "本次实测（lane worktree，head b630e0447）：python -m py_compile src/llm_loop/core/loop/engine.py 通过；tests/unit/test_longrun_unified_recovery_increments.py + tests/unit/test_longrun_final_answer_truncation_contract.py 38 passed（0.64s）。"
+  },
+  "merge_queue": [
+    {
+      "queue_id": "mq-51b5fe55",
+      "verify_ref": "lane-9c13dfd6:050d557f",
+      "s0": "4/4 pass（base_main_current、merge_tree_clean、paths_disjoint、verify_covers_base）",
+      "enqueued_at": "2026-12-17T20:45:10+08:00",
+      "confirm_at": "2026-12-17T20:45:26+08:00",
+      "done_at": "2026-12-17T20:46:24+08:00",
+      "merge_commit": "b630e044705705e15c3807e615c3540fee9d5a06"
+    }
+  ],
+  "post_merge_notes": [
+    "快进合并后 main 与候选 head 为同一提交 b630e0447，合并内容与已审查候选逐字节一致。",
+    "通路：lane_open → 提交 → lane_update(verifying) → merge_review_start(start) 独立审查 PASS → verify_receipt_request 人工签发 → lane_queue_submit（4/4 机检）→ lane_queue_confirm(confirm) → git merge --ff-only → lane_queue_confirm(done)；done 后 lane 自动落终态 merged（version 4）。未使用 lane_merge_request。",
+    "修复内容：_reset_run_buckets 每 run 归零 bucket.nonconvergence_recovery_used 与 self._nonconvergence_recovery_used（+8 行），对应 git_push 分批独审批 15 的 P1-1（每 run 至多一次有界恢复请求退化为每 session 一次）。",
+    "本次只并入本地 main：未推送 origin（origin/main 仍为 00cc1a00346d1bce09e6b203fe0ce96a841ef4b2）、未发布、未重启 web 服务。"
+  ],
+  "recorded_at": "2026-12-17T20:48:00+08:00"
+}
