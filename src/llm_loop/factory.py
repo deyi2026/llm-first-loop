@@ -2144,15 +2144,6 @@ def build_engine(
             _runtime_paths.data_dir / "semantic-rerank-embeddings"
         )
         if settings.semantic_memory_enabled:
-            # Semantic enablement is explicit, so make existing memory hot before this
-            # engine can serve its first request. This startup gate is outside the
-            # foreground search path; ongoing writes are vectorized asynchronously.
-            _memory_warm = semantic_retriever.warm_memory_store(memory)
-            logger.info("semantic memory startup warmup: %s", _memory_warm)
-            if int(_memory_warm.get("remaining_missing", 0) or 0) > 0:
-                logger.warning(
-                    "semantic memory startup warmup incomplete: %s", _memory_warm
-                )
             def _memory_post_save_hook(entry: Any) -> None:
                 # fail-open observer：入队结果（bool）无消费方，显式丢弃以符合 hook 契约
                 semantic_retriever.schedule_memory_entry(entry)
@@ -2332,12 +2323,6 @@ def build_engine(
         write_guard=_knowledge_write_guard,
     )  # semantic experience is independently qualified
     if semantic_retriever is not None and settings.semantic_experience_enabled:
-        _experience_warm = semantic_retriever.warm_experience_store(experience_store)
-        logger.info("semantic experience startup warmup: %s", _experience_warm)
-        if int(_experience_warm.get("remaining_missing", 0) or 0) > 0:
-            logger.warning(
-                "semantic experience startup warmup incomplete: %s", _experience_warm
-            )
         experience_store.add_post_save_hook(
             semantic_retriever.schedule_experience_candidate
         )
@@ -2347,19 +2332,6 @@ def build_engine(
         write_guard=_knowledge_write_guard,
     )
     if semantic_retriever is not None and settings.semantic_method_enabled:
-        _method_warm = semantic_retriever.warm_method_store(method_store)
-        logger.info("semantic method startup warmup: %s", _method_warm)
-        if int(_method_warm.get("warmup_remaining_missing", 0) or 0) > 0:
-            logger.warning(
-                "semantic method startup warmup incomplete within its bounded candidate slice: %s",
-                _method_warm,
-            )
-        elif int(_method_warm.get("deferred_missing", 0) or 0) > 0:
-            logger.info(
-                "semantic method startup warmup deferred %d candidates by its bounded budget; "
-                "keyword recall remains available and vectors warm incrementally",
-                int(_method_warm.get("deferred_candidates", 0) or 0),
-            )
         def _method_post_save_hook(record: Any) -> None:
             # fail-open observer：丢弃入队结果（bool），符合 hook 契约
             semantic_retriever.schedule_method_candidate(
@@ -2367,6 +2339,12 @@ def build_engine(
             )
 
         method_store.add_post_save_hook(_method_post_save_hook)
+    if semantic_retriever is not None:
+        semantic_retriever.schedule_startup_warmup(
+            memory=memory if settings.semantic_memory_enabled else None,
+            experience=experience_store if settings.semantic_experience_enabled else None,
+            method=method_store if settings.semantic_method_enabled else None,
+        )
     # REPORT-20260924 多查询融合影子模式：mode=shadow 时旁路测量（延迟/排序差异 JSONL），主路径零行为
     multiquery_probe = None
     if (
