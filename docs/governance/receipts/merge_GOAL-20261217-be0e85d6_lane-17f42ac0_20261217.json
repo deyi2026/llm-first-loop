@@ -1,0 +1,41 @@
+{
+  "gate": "merge",
+  "rule": "RULE-AI-34",
+  "verdict": "PASS",
+  "reviewed_at": "2026-12-17",
+  "goal_id": "GOAL-20261217-be0e85d6",
+  "lane_id": "lane-17f42ac0",
+  "branch": "fix/web-history-preview-inline-20261217",
+  "based_on_main": "5f4c464ca4dfc588b2f327d971f6e2de51a66611",
+  "head_sha": "11b89dc23260319ecedefb38b49d8cc19bcc100f",
+  "main_sha_after": "b8f5bbcd223c68bedc73f67807206a340fa5bd63",
+  "merged_at": "2026-12-17T17:37:00+08:00",
+  "merge_mode": "本地合并提交：在 .worktrees/main-checkout-20261211（检出 main、porcelain 为空）执行 git merge --no-ff 11b89dc23…，父提交 5f4c464ca4df + 11b89dc2326；未推送 origin",
+  "conflicts_resolved": [],
+  "commits": [
+    "11b89dc23 fix(web): 长消息预览展开完整原文改为消息流内完整渲染，不再以 MD 文件代码框显示"
+  ],
+  "gates": {
+    "merge_review": "独立合并审查 PASS（subagent_62eee6b558ab，glm/glm-5.3-flash，只读；gate=merge；p0=0 p1=0；base 5f4c464ca head 11b89dc23）；17:30 经 merge_review_start(action=start) 复用有效 PASS",
+    "verify_ref": "lane-17f42ac0:5f4c464c（web 面板人工签发，request ESC-20261217-21d51b9b，scope=local_integrate）",
+    "full_test_gate": "官方 ci_gate.sh exit 2：pytest 收集阶段 16 个错误，全部 ModuleNotFoundError: No module named 'mujoco'（tests/embodied_m1、embodied_m2；主工作区同样报错，pyproject/uv.lock 未声明 mujoco）；门禁前端部分通过，pyright 15 分钟超时无结论。用户 2026-12-17 明确决定就此合并",
+    "tests": "合并前候选实测（本会话）：webui/src/history-preview.test.tsx 7/7、webui 全套 926 通过、类型检查通过"
+  },
+  "merge_queue": [
+    {
+      "queue_id": "mq-8690ccd7",
+      "verify_ref": "lane-17f42ac0:5f4c464c",
+      "s0": "4/4 pass（base_main_current、merge_tree_clean、paths_disjoint、verify_covers_base）",
+      "enqueued_at": "2026-12-17T17:36:40+08:00",
+      "confirm_at": "2026-12-17T17:36:45+08:00",
+      "done_at": "2026-12-17T17:37:39+08:00",
+      "merge_commit": "b8f5bbcd223c68bedc73f67807206a340fa5bd63"
+    }
+  ],
+  "post_merge_notes": [
+    "合并后 main^{tree} 与候选 head^{tree} 相同（0411810b866acfdc2b5b1a45cbfc92632f2061d5），合并内容与已审查候选逐字节一致。",
+    "lane_merge_request 在本会话返回 r9_env_unavailable（冻结前 R9 环境预检未通过；具体分支未在本会话定位），按经验卡 EXPERIENCE-20261217（lane 合并链路 fail-closed）改走 lane_queue_submit → confirm → 合并 → done；lane 当时已处于 verifying。",
+    "本次只并入本地 main：未推送 origin、未发布、未重启 web 服务；线上仍为旧版本。"
+  ],
+  "recorded_at": "2026-12-17T17:40:00+08:00"
+}
