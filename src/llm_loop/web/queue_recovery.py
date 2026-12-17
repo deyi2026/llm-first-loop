@@ -545,16 +545,25 @@ class QueueServerFallback:
         for sid in owners:
             self.poke_session(sid)
 
+    def _audit_dir(self) -> Any:
+        """授权账本目录：与引擎/工具侧同源（corrections.audit_dir），缺省回退 data/audit。"""
+
+        from pathlib import Path
+
+        corrections = getattr(self._engine, "corrections", None)
+        audit = getattr(corrections, "audit_dir", None)
+        if audit:
+            return Path(str(audit))
+        settings = getattr(self._engine, "settings", None)
+        return Path(str(getattr(settings, "data_dir", "./data"))) / "audit"
+
     def _autonomy_mandate_probe(self) -> Any:
         """自主授权当前是否活动的只读探针（供接续判据；异常即未知→拒绝）。"""
 
         def _probe(session_id: str, goal_id: str) -> bool:
-            from pathlib import Path
-
             from llm_loop.core.autonomy_mandate import AutonomyMandateStore
 
-            settings = getattr(self._engine, "settings", None)
-            audit_dir = Path(str(getattr(settings, "data_dir", "./data"))) / "audit"
+            audit_dir = self._audit_dir()
             return (
                 AutonomyMandateStore(audit_dir).active_for_session(
                     session_id, goal_id=goal_id
@@ -658,13 +667,9 @@ class QueueServerFallback:
                 break
         # 自主授权会话：重启后账本里可能还没有任何队列项，仍必须被巡检到。
         try:
-            from pathlib import Path
-
             from llm_loop.core.autonomy_mandate import AutonomyMandateStore
 
-            settings = getattr(self._engine, "settings", None)
-            audit_dir = Path(str(getattr(settings, "data_dir", "./data"))) / "audit"
-            for record in AutonomyMandateStore(audit_dir).list_active():
+            for record in AutonomyMandateStore(self._audit_dir()).list_active():
                 sid = str(record.get("session_id") or "")
                 if sid and sid not in out:
                     out.append(sid)
@@ -748,11 +753,9 @@ class QueueServerFallback:
     def _settle_autonomy_crash_recovery(self, settings: Any) -> None:
         """自主授权会话在 run 中途重启（无 run.end、无在飞 run、无待派发项）→ 入队一次恢复轮次。"""
 
-        from pathlib import Path
-
         from llm_loop.web.autonomy_recovery import settle_autonomy_crash_recovery
 
-        audit_dir = Path(str(getattr(settings, "data_dir", "./data"))) / "audit"
+        audit_dir = self._audit_dir()
         try:
             rows = settle_autonomy_crash_recovery(
                 self._hq, engine=self._engine, audit_dir=audit_dir
