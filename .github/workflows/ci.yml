@@ -64,6 +64,32 @@ jobs:
         run: |
           uv pip install --python .venv/bin/python 'mujoco==4.0.1'
           .venv/bin/python -c "from importlib.metadata import version; assert version('mujoco') == '4.0.1'"
+      # Catch runner-specific failures before spending minutes on the full gate.
+      # Always keep these nodes in the canonical full suite as well.
+      - name: Linux 环境前检（Node 信任与进程身份）
+        id: linux_probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          HOME="$(mktemp -d "$RUNNER_TEMP/lfl-probe.XXXXXXXX")"
+          export HOME
+          export PYTHONPATH="$PWD/src"
+          .venv/bin/python -m pytest -q -rs --durations=4 \
+            tests/unit/test_review_preflight_registry.py::test_preflight_uses_pinned_probe_and_actual_workdir \
+            tests/unit/test_runtime_manifest_checked_contract.py::test_live_or_unknown_holder_is_denial_not_io_failure \
+            tests/unit/test_runtime_manifest_live_guard.py::test_live_same_service_pid_not_overwritten \
+            tests/unit/test_runtime_manifest_write_authority.py::test_live_same_service_holder_blocks_both_files \
+            --junitxml="$HOME/probe.xml"
+          .venv/bin/python - "$HOME/probe.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          cases = ET.parse(sys.argv[1]).findall(".//testcase")
+          if len(cases) != 4 or any(c.find(tag) is not None for c in cases for tag in ("skipped", "failure", "error")):
+              sys.exit("Linux 前检未实际通过全部四项，停止后续门禁")
+          PY
+      - name: 标记前检失败
+        if: failure() && steps.linux_probe.outcome == 'failure'
+        run: echo 'Linux 环境前检失败，完整 R9 尚未执行。请先检查 Node 信任和进程身份测试。' >> "$GITHUB_STEP_SUMMARY"
       - name: 安装冻结 WebUI 构建依赖
         working-directory: webui
         run: npm ci --ignore-scripts
@@ -233,6 +259,26 @@ jobs:
             --pr-merge-sha "${{ github.sha }}" \
             --needs-json "$NEEDS_JSON" --bind-repo-blobs \
             | tee premerge-gate-receipt.json
+      - name: 汇总上游检查（仅展示，保留原始门禁结论）
+        if: always()
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          python - <<'PY'
+          import json, os
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
+              print("## 合并前证据核对\n", file=out)
+              print("| 依赖作业 | 状态 |\n| --- | --- |", file=out)
+              expected = ("security-scan", "test", "linux-installer", "ambient-env-gate")
+              for name in expected:
+                  result = needs.get(name, {}).get("result", "missing")
+                  print(f"| {name} | {result} |", file=out)
+              if any(needs.get(name, {}).get("result") != "success" for name in expected):
+                  print("\n先处理未通过的上游作业。单独重跑证据核对不能修复上游失败。", file=out)
+              else:
+                  print("\n上游已通过。若核对仍失败，请检查事件身份和门禁文件指纹。", file=out)
+          PY
       - name: 保存 JSON 回执 artifact
         if: always()
         uses: actions/upload-artifact@v4

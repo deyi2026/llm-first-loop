@@ -50,6 +50,7 @@ case "$*" in
         _N=$((_N + 1))
         echo "$_N" > "$_STATE/parallel_calls"
         if [ "$_N" -eq 1 ]; then
+          echo "=========================== short test summary info ============================"
           echo "FAILED tests/unit/test_flaky_sample.py::test_under_load - assert 1 == 2"
           echo "1 failed, 42 passed in 9.9s"
           exit 1
@@ -63,6 +64,104 @@ case "$*" in
 esac
 exit 0
 """
+
+# 混合 FAILED/ERROR 桩：首轮并行同时给出断言失败与 setup 错误。两类都必须进入
+# fail_files——写成两个 grep 会共用同一 stdin，前一个读到 EOF 后后一个恒空
+# （准入审查 P1，subagent_1074ccd0465f），ERROR 摘要行会被静默丢弃。
+_FAKE_PYTHON_MIXED = """#!/bin/sh
+_STATE="$(dirname "$0")/.fake-state"
+mkdir -p "$_STATE"
+case "$*" in
+  *"--tool pyright"*) echo "$FAKE_PYRIGHT_OUTPUT"; exit 0 ;;
+  *"-m pytest"*)
+    case "$*" in
+      *"--dist worksteal"*)
+        _N=$(cat "$_STATE/parallel_calls" 2>/dev/null || echo 0)
+        _N=$((_N + 1))
+        echo "$_N" > "$_STATE/parallel_calls"
+        if [ "$_N" -eq 1 ]; then
+          echo "=========================== short test summary info ============================"
+          echo "FAILED tests/unit/test_flaky_sample.py::test_under_load - assert 1 == 2"
+          echo "ERROR tests/unit/test_error_sample.py::test_setup - fixture error"
+          echo "1 failed, 1 error, 42 passed in 9.9s"
+          exit 1
+        fi
+        exit 0
+        ;;
+    esac
+    exit 0
+    ;;
+  *"-c"*) echo "$HOME"; exit 0 ;;
+esac
+exit 0
+"""
+
+# 产品日志反例桩：同一份首轮红输出里混入两行以 "ERROR " 开头的产品日志——一行在
+# short summary 段之前（应被摘要段切片排除），一行在摘要段之后（路径不存在，应被
+# 真实路径校验排除）。两者都不得被当成测试标识，否则 pytest 收到不存在的路径 →
+# no tests ran → usage error(4)，真实失败被伪装成门禁脚本错误（D-B2-09 串行复核空转）。
+_FAKE_PYTHON_PRODUCT_LOG = """#!/bin/sh
+_STATE="$(dirname "$0")/.fake-state"
+mkdir -p "$_STATE"
+case "$*" in
+  *"--tool pyright"*) echo "$FAKE_PYRIGHT_OUTPUT"; exit 0 ;;
+  *"-m pytest"*)
+    case "$*" in
+      *"--dist worksteal"*)
+        _N=$(cat "$_STATE/parallel_calls" 2>/dev/null || echo 0)
+        _N=$((_N + 1))
+        echo "$_N" > "$_STATE/parallel_calls"
+        if [ "$_N" -eq 1 ]; then
+          echo "ERROR llm_loop.runtime.manifest 摘要段之前的产品日志"
+          echo "=========================== short test summary info ============================"
+          echo "FAILED tests/unit/test_flaky_sample.py::test_under_load - assert 1 == 2"
+          echo "ERROR llm_loop.runtime.manifest 摘要段之后的产品日志"
+          echo "1 failed, 42 passed in 9.9s"
+          exit 1
+        fi
+        exit 0
+        ;;
+    esac
+    exit 0
+    ;;
+  *"-c"*) echo "$HOME"; exit 0 ;;
+esac
+exit 0
+"""
+
+
+def _read_flaky_manifest(stdout: str) -> str:
+    marker = "首轮红清单落盘："
+    manifest_line = next(ln for ln in stdout.splitlines() if marker in ln)
+    manifest = Path(manifest_line.split(marker, 1)[1].strip())
+    assert manifest.is_file(), manifest_line
+    return manifest.read_text(encoding="utf-8")
+
+
+def test_mixed_failed_and_error_summary_lines_are_both_collected(tmp_path: Path) -> None:
+    """FAILED 与 ERROR 摘要行必须同时进入 fail_files（单次 grep 的回归防线）。"""
+    result = _run_gate(tmp_path, "R9 pyright status=complete", python_script=_FAKE_PYTHON_MIXED)
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    assert "FLAKY-PASS" in result.stdout
+    assert "并行首轮 2 文件红" in result.stdout
+    body = _read_flaky_manifest(result.stdout)
+    assert "tests/unit/test_flaky_sample.py" in body
+    assert "tests/unit/test_error_sample.py" in body
+
+
+def test_product_log_error_lines_are_not_collected_as_test_ids(tmp_path: Path) -> None:
+    """产品日志的 ERROR 行不得被当成测试标识（摘要段切片 + 真实路径双防线）。"""
+    result = _run_gate(
+        tmp_path, "R9 pyright status=complete", python_script=_FAKE_PYTHON_PRODUCT_LOG
+    )
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    assert "FLAKY-PASS" in result.stdout
+    assert "并行首轮 1 文件红" in result.stdout
+    body = _read_flaky_manifest(result.stdout)
+    assert body.strip() == "tests/unit/test_flaky_sample.py"
+    assert "llm_loop.runtime.manifest" not in body
 
 
 def _make_executable(path: Path) -> None:
@@ -82,6 +181,16 @@ def _run_gate(
     root = tmp_path / "root"
     (root / "scripts").mkdir(parents=True)
     shutil.copy2(GATE_SCRIPT, root / "scripts" / "ci_gate.sh")
+
+    # 门禁只认 pytest short summary 段、且要求提取出的路径真实存在（c32496704）：
+    # 模拟工作树必须提供被引用到的测试文件，否则 fail_files 恒空 → 直接走
+    # "No failed test identifiers" fail-closed 分支，抖动/红数对账路径根本到不了。
+    for sample in ("test_flaky_sample.py", "test_error_sample.py"):
+        sample_path = root / "tests" / "unit" / sample
+        sample_path.parent.mkdir(parents=True, exist_ok=True)
+        sample_path.write_text(
+            "# simulated test file for ci_gate fail_files extraction\n", encoding="utf-8"
+        )
 
     fake_python = root / ".venv" / "bin" / "python"
     fake_python.parent.mkdir(parents=True)

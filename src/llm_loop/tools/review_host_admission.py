@@ -3572,7 +3572,12 @@ def _full_test_target_for_command(workdir: str, command: str) -> tuple[str, str]
 # 测试治理（GOAL-20261213-602f66a6 lane-757daa96）：全量并行调度 loadfile→worksteal
 # （两大 Host 文件 594 用例对照实验 337.4s→196.3s 双口径全绿；serial_signal/perf/plateau
 # 串行段与 worker 钳制不变），pin 同步更新并随本 lane 一并接受独立高风险审查。
-_OFFICIAL_R9_GATE_SHA256 = "795e70b54d49681e34f68f3320025a880d7676f2c19175f29047ab86c3121855"
+# GOAL-20261218-ae2dc2d0（lane-871ae96b）：fail_files 只认 pytest short summary 段并
+# 校验路径存在（产品日志 "ERROR <模块路径>" 行不再被当成测试标识，D-B2-09 串行复核
+# 不再因 usage error(4) 空转），pin 同步更新并随本 lane 一并接受独立审查。
+# 准入审查 P1（subagent_1074ccd0465f）：两个 grep 共用同一 stdin 会丢弃全部 ERROR
+# 摘要行，改为单次 grep -E '^(FAILED|ERROR) '；pin 随之再同步。
+_OFFICIAL_R9_GATE_SHA256 = "21dc50168bd776cd6927ebbad787025c96a3912f6c5408d29c163c5a0e28da12"
 
 
 _R9_WEBUI_PREFLIGHT_SHA256 = "1b1f0799f7737098a2498a95a298fe2e32b7d0eda98f29592903781ba3ee97d2"
