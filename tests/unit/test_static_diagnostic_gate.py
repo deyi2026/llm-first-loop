@@ -265,11 +265,12 @@ def test_ruff_wallclock_timeout_stays_hard_failure(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """D6: ruff 240s 超时保持硬失败（TimeoutExpired 直通，不走 advisory）."""
-    _install_wallclock_mocks(monkeypatch, 240, "ruff 0.16.5\n")
+    """D6: ruff 3600s 超时保持硬失败（TimeoutExpired 直通，不走 advisory）."""
+    _install_wallclock_mocks(monkeypatch, 3600, "ruff 0.16.5\n")
     monkeypatch.setattr(sys, "argv", ["check_static_diagnostics.py", "--tool", "ruff"])
-    with pytest.raises(subprocess.TimeoutExpired):
+    with pytest.raises(subprocess.TimeoutExpired) as excinfo:
         gate.main()
+    assert excinfo.value.timeout == 3600
     assert "pyright_wallclock_advisory" not in capsys.readouterr().out
 
 
@@ -286,9 +287,10 @@ def test_run_analyzer_pyright_timeout_maps_to_advisory_exception(
 def test_run_analyzer_ruff_timeout_propagates_unchanged(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _install_wallclock_mocks(monkeypatch, 240, "ruff 0.16.5\n")
-    with pytest.raises(subprocess.TimeoutExpired):
+    _install_wallclock_mocks(monkeypatch, 3600, "ruff 0.16.5\n")
+    with pytest.raises(subprocess.TimeoutExpired) as excinfo:
         gate.run_analyzer(tmp_path, sys.executable, "ruff")
+    assert excinfo.value.timeout == 3600
 
 
 def test_pyright_wallclock_advisory_denies_release_qualification(

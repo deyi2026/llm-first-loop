@@ -935,6 +935,7 @@ def test_review_rejects_duplicate_json_keys(wrapped):
     (999_000, True),
     (1_000_000, False),
     (2_600_000, False),
+    (4_200_000, False),
 ])
 def test_host_frozen_diff_has_separate_bounded_large_patch_budget(
     host, file_size, review_allowed,
@@ -950,9 +951,13 @@ def test_host_frozen_diff_has_separate_bounded_large_patch_budget(
     head = git(worktree, "rev-parse", "HEAD")
     LaneStore(audit).update(lane_id, expected_version=2, head_sha=head)
 
-    # The default cap stays strict for all unrelated Git output.
-    with pytest.raises(HostVerifyError, match="git_state_unavailable"):
-        _git(worktree, "show", "HEAD:large.txt")
+    # 默认通用上限 4M（必须高于 2M 清单上限，否则变更清单先在 _git 处 fail-closed）：
+    # 低于它的无关 git 输出现在放行，高于它仍 fail-closed。
+    if file_size + 1 > 4_000_000:
+        with pytest.raises(HostVerifyError, match="git_state_unavailable"):
+            _git(worktree, "show", "HEAD:large.txt")
+    else:
+        assert len(_git(worktree, "show", "HEAD:large.txt")) == file_size
 
     if review_allowed:
         out = authority.start_review(lane_id)

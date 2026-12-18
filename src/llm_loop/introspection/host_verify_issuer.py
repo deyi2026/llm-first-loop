@@ -191,9 +191,12 @@ class _FrozenReview:
     generation: int = 0
 
 
-_GIT_OUTPUT_LIMIT = 100_000
+_GIT_OUTPUT_LIMIT = 4_000_000
 # Host-only full frozen diff budget (Issue #76). Keep generic Git output bounded
 # separately; exceeding this cap still fails closed before reviewer admission.
+# The generic cap must stay ABOVE the 2M changed-list ceiling: `changed` is read
+# through this default limit, so a lower cap would fail closed here before the
+# manifest check ever runs.
 _FROZEN_DIFF_LIMIT = 1_000_000
 
 
