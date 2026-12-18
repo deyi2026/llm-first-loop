@@ -401,10 +401,6 @@ def test_real_b_journal_scan_tolerates_authoritative_event(generation, store):
 
 
 @pytest.mark.skipif(_b_module is None, reason=_REASON_SKIP_B)
-@pytest.mark.xfail(
-    strict=False,
-    reason="B 侧待改：直接入口仍按机械判据建立交接（V12-529-D4 回执要求只采信权威事实）",
-)
 def test_real_b_direct_establish_requires_authoritative_fact(generation, store, monkeypatch):
     """无权威事实（仅机械判据）时 B 不得建立交接项；权威事实不可恢复时亦不得建立。"""
     assert _b_module is not None  # 静态收窄：skipif 已保证（模块缺失时本用例显式 skip）
@@ -427,4 +423,7 @@ def test_real_b_direct_establish_requires_authoritative_fact(generation, store, 
         expire_direct_observation=lambda *a, **k: {"applied": True, "reason_code": "expired"},
     )
     results = _b_module.establish_direct_handoffs(hq, event_store=store, now=10_000.0)
-    assert all(row.get("decision") != "establish" for row in results)
+    assert len(results) == 1
+    assert results[0]["queue_id"] == "obs-1"
+    assert results[0]["decision"] == "expire"
+    assert results[0]["applied"] is True

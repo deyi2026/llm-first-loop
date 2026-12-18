@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -2126,6 +2128,15 @@ def test_scale51_units_across_ttl_and_restart(scale51_host):
     assert settled["global_unit_state"] == "pass"
     before = runner.counter
 
+    # 从同一次真正结清的 51 单元分叉。另用测试账本副本和独立 runner，
+    # 在发起任何审批前模拟一项终态丢失，重派不能污染后续正常重启。
+    snapshot = audit.parent / "missing-terminal" / "audit"
+    shutil.copytree(audit, snapshot)
+    _assert_restart_redispatches_only_unfinished_unit(
+        repo, snapshot, copy.deepcopy(runner), lane_id, out
+    )
+    assert runner.counter == before
+
     # 跨 1h：把所有进程内记录回拨到执行窗口之外。已完成 PASS 证据不得因此重跑。
     for child, frozen in list(authority._reviews.items()):
         authority._reviews[child] = dataclasses.replace(frozen, created=frozen.created - 3601)
@@ -2159,12 +2170,8 @@ def test_scale51_units_across_ttl_and_restart(scale51_host):
     assert reason == "" and approved["verify_receipt_id"]
 
 
-def test_scale51_restart_redispatches_only_unfinished_unit(scale51_host):
+def _assert_restart_redispatches_only_unfinished_unit(repo, audit, runner, lane_id, out):
     """重启后只有取不到真实终态的单元被重派；其余 49 个 PASS 单元原样复用。"""
-    authority, runner, _, lane_id, repo, audit = scale51_host
-    out = _drive_all_units(authority, lane_id, 50)
-    settled = authority.start_review(lane_id)
-    assert settled["global_unit_state"] == "pass"
     victim = out["resumed_pass"][0]["child_id"]
     before = runner.counter
 
