@@ -9,8 +9,21 @@ from llm_loop.tools.registry import ToolRegistry
 from llm_loop.tools.review_host_admission import HostReviewAdmission, review_preflight_args
 
 
-def test_preflight_uses_pinned_probe_and_actual_workdir():
+def test_preflight_uses_pinned_probe_and_actual_workdir(tmp_path, monkeypatch):
     root = Path(__file__).resolve().parents[2]
+    # 注入受控可信 node：本用例只验证「钉住探针 + 真实 workdir」的参数形状，不得依赖
+    # 宿主环境恰好存在可信 node。CI runner 上 node 常是组/他人可写，产品按设计必须
+    # 拒绝（见 test_preflight_node_rejects_group_writable_binary），此时直接调用会抛
+    # trusted_r9_preflight_node_unavailable，而不是返回参数——环境差异被误报成回归。
+    monkeypatch.setenv("LFL_RUNTIME_ROOT", str(tmp_path))
+    monkeypatch.delenv("LFL_HOME", raising=False)
+    monkeypatch.delenv("LFL_R9_PREFLIGHT_NODE_SHA256", raising=False)
+    # 不覆盖 PATH：review_preflight_args 还要用 git 解析 workdir 根；受管运行时候选
+    # 排在 PATH 候选之前，注入的 node 会被优先采用，无需清空 PATH。
+    node = tmp_path / ".tools/node22/bin/node"
+    node.parent.mkdir(parents=True)
+    node.write_text("#!/bin/sh\n")
+    node.chmod(0o755)
     args = review_preflight_args({"action": "start", "kind": "full_test", "workdir": str(root),
                                   "command": "bash scripts/ci_gate.sh"})
     assert args is not None
