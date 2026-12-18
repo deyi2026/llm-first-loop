@@ -194,7 +194,7 @@ class _FrozenReview:
 _GIT_OUTPUT_LIMIT = 100_000
 # Host-only full frozen diff budget (Issue #76). Keep generic Git output bounded
 # separately; exceeding this cap still fails closed before reviewer admission.
-_FROZEN_DIFF_LIMIT = 400_000
+_FROZEN_DIFF_LIMIT = 1_000_000
 
 
 def _git(
@@ -205,7 +205,7 @@ def _git(
     try:
         p = subprocess.run(
             ["git", "-C", str(cwd), *args], capture_output=True, text=True,
-            timeout=10, check=False,
+            timeout=1800, check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise HostVerifyError("git_state_unavailable") from exc
@@ -1345,7 +1345,7 @@ class HostVerifyAuthority:
         return None
 
     def _lane_for_projection(self, lane_id: str) -> dict:
-        """只读投影用：默认按既有 400K 冻结上限取候选，超限时按分批上限重取。
+        """只读投影用：默认按既有 1M 冻结上限取候选，超限时按分批上限重取。
 
         action=plan 不派发任何单一 Reviewer，其义务投影必须对大型候选可达——否则
         恰好是分批审查针对的候选拿不到真实状态与恢复入口。这不放松单次 Reviewer
@@ -2702,7 +2702,7 @@ class HostVerifyAuthority:
                 self._starting.discard(key)
 
     def _start_review_for_lane(self, lane_id: str, parent: str, lane: dict, changed: str, diff: str) -> dict:
-        if len(changed) > 12_000:
+        if len(changed) > 2_000_000:
             raise HostVerifyError("review_scope_too_large")
         base, head = str(lane["base_main_sha"]), str(lane["head_sha"])
         resumed = self._resume_terminal_review(lane, parent, diff)
@@ -3031,7 +3031,7 @@ class HostVerifyAuthority:
     def _start_batched_review_for_lane(
         self, lane_id: str, parent: str, lane: dict, changed: str, diff: str,
     ) -> dict:
-        if len(changed) > 12_000:
+        if len(changed) > 2_000_000:
             raise HostVerifyError("review_scope_too_large")
         base, head = str(lane["base_main_sha"]), str(lane["head_sha"])
         names = changed.splitlines()

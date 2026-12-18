@@ -20,7 +20,7 @@ import time
 import uuid
 import weakref
 from collections import OrderedDict
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -1133,14 +1133,15 @@ class EventStore:
     def read_after(
         self,
         session_id: str,
-        offsets: dict[str, int],
+        offsets: Mapping[str, int | list[int | str] | tuple[int, str | None]],
         *,
         predicate: Callable[[Event], bool] | None = None,
-    ) -> tuple[list[Event], dict[str, int], int] | None:
+    ) -> tuple[list[Event], dict[str, list[int | str]], int] | None:
         """增量尾读（Owner 22:34 P0：Web 活跃态 CPU 治理——seq/offset 增量索引）.
 
         语义（append-only 事实流上的安全增量）：
-        - ``offsets`` 映射 段名→上次读到的字节偏移。已知段且当前 size ≥ offset →
+        - ``offsets`` 映射 段名→[字节偏移, 段首摘要]，兼容旧版整数偏移。
+          已知段且当前 size ≥ offset →
           ``seek(offset)`` 只解析增量；未知段（新段）→ 全读；已知段 size < offset
           （轮转/截断/损坏）→ 返回 ``None``（调用方必须回退 ``read_matching`` 全量）。
         - 返回 ``(events, new_offsets, skipped_delta)``；``events`` 已按 seq 排序且
@@ -1153,7 +1154,7 @@ class EventStore:
             session_id = _validate_session_id(session_id)
         except ValueError:
             return None
-        paths: list[Path]
+        paths: list[str]
         if self._is_multi_segment(session_id):
             paths = list(self._all_segment_paths(session_id))
             if not paths and offsets:
@@ -1171,7 +1172,7 @@ class EventStore:
             paths = [p]
         events: list[Event] = []
         skipped_delta = 0
-        new_offsets: dict[str, list] = {}
+        new_offsets: dict[str, list[int | str]] = {}
         for seg_path in paths:
             path = Path(seg_path)
             name = path.name
@@ -1186,17 +1187,16 @@ class EventStore:
                     head_sha = hashlib.sha256(head_f.read(64)).hexdigest()[:16]
             except OSError:
                 return None
-            rec = offsets.get(name)
-            if rec is not None:
-                start, anchor = (rec[0], rec[1]) if isinstance(rec, (list, tuple)) else (rec, None)
-                if anchor is not None and anchor != head_sha:
-                    # 同名段内容身份不符（重建/外部重写）：增量不可信 → 全量回退。
+            rec = offsets.get(name, 0)
+            if isinstance(rec, (list, tuple)):
+                if len(rec) != 2 or rec[1] != head_sha:
+                    # 已有锚点必须与当前段匹配，否则回退全量。
                     return None
-                if start > size:
-                    # 段缩短（轮转/截断/被外部重写）：增量不可信 → 全量回退。
-                    return None
+                start = rec[0]
             else:
-                start = 0
+                start = rec
+            if isinstance(start, bool) or not isinstance(start, int) or not 0 <= start <= size:
+                return None
             try:
                 # 二进制读：readline+tell 为精确字节偏移（行迭代器缓冲 tell 会超前，
                 # R9 patch 7ea39e185f02 P2-1 实证）；撕裂尾行（无 \n）不解析、offset

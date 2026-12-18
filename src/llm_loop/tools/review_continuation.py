@@ -164,6 +164,8 @@ class ReviewContinuationExecution(TrustedTaskExecution):
         ):
             raise TaskExecutionError("task_review_lease_changed")
         lane = self.lanes.get(self.lane_id)
+        if not lane:
+            raise TaskExecutionError("task_lane_cas_conflict")
         previous = self.git_cas
         if _is_observation(name, args):
             # Zero-effect observation and knowledge settlement. The closing-lane
@@ -172,8 +174,7 @@ class ReviewContinuationExecution(TrustedTaskExecution):
             # settle its obligations. Lane ownership stays a hard gate, and every
             # effectful call below keeps its existing denial.
             if (
-                not lane
-                or lane.get("goal_id") != self.goal_id
+                lane.get("goal_id") != self.goal_id
                 or lane.get("owner_session_id") != self.owner_session_id
             ):
                 raise TaskExecutionError("task_lane_cas_conflict")
@@ -357,6 +358,8 @@ class ReviewContinuationExecution(TrustedTaskExecution):
         ):
             raise TaskExecutionError("task_review_lease_changed")
         lane = self.lanes.get(self.lane_id)
+        if not lane:
+            raise TaskExecutionError("task_lane_cas_conflict")
         previous = self.git_cas
         fenced = self._reconciled_lane_cas(
             lane, statuses=("verifying", "merging"), allow_head_advance=False,

@@ -93,6 +93,11 @@ class FakeRootOwnedTaskAuthority:
 
 @pytest.fixture
 def settle_host(tmp_path, monkeypatch):
+    # 分批机制夹具（8 路径 × 60K，冻结 diff ≈482K）：冻结上限提到 1M 后该规模在生产
+    # 配置下走单审；本夹具只测分批单元的结清/重派机制，故把阈值钉回 400K。
+    import llm_loop.introspection.host_verify_issuer as hvi
+
+    monkeypatch.setattr(hvi, "_FROZEN_DIFF_LIMIT", 400_000)
     repo = tmp_path / "repo"
     repo.mkdir()
     git(repo, "init", "-b", "main")

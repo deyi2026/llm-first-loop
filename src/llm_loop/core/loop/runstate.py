@@ -174,6 +174,7 @@ class _RunState:
     # recovery_effort 为已应用的降档目标（只作用于本 run，不跨 run 泄漏、不改模型/预算/权限）。
     output_budget_recovery_pending: bool = False
     output_budget_recovery_effort: str | None = None
+    nonconvergence_recovery_used: bool = False
     # V12-D9：最终答案截断的权威事实采集回执（run_finalizer 写入；每 run 归零）。
     final_answer_truncation_capture: dict | None = None
 

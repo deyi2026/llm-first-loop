@@ -4946,8 +4946,9 @@ def _bridge_heartbeat_health_problems(
         return ["heartbeat_unreadable"]
     problems: list[str] = []
     try:
-        hb_pid = int(raw.get("pid"))
-    except (TypeError, ValueError):
+        raw_pid = raw.get("pid")
+        hb_pid = int(raw_pid) if raw_pid is not None else None
+    except (TypeError, ValueError, OverflowError):
         hb_pid = None
     if hb_pid is None:
         problems.append("heartbeat_pid_missing")
