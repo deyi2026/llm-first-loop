@@ -25,6 +25,12 @@ from pathlib import Path
 from typing import Any, cast
 
 from llm_loop.config import Settings
+from llm_loop.core.autonomy_mandate import (
+    AutonomyMandateStore,
+    effective_status,
+    goal_unfinished_facts,
+    progress_digest,
+)
 from llm_loop.core.history import (  # noqa: F401 (history 工具)
     projection_check,
     projection_ver,
@@ -121,6 +127,7 @@ from llm_loop.core.trace_leak.invariant import (
 from llm_loop.feedback.honesty import max_iterations_feedback
 from llm_loop.feedback.validator import DeclarationValidator, build_discrepancy_feedback
 from llm_loop.introspection.corrections import CorrectionContext, CorrectionToolRegistry
+from llm_loop.introspection.goal import GoalStore
 from llm_loop.introspection.status import ArchitectureStatusProvider
 from llm_loop.llm.client import (
     GuardRequestContext,
@@ -1137,8 +1144,6 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
         audit_dir = self._autonomy_audit_dir()
         if not audit_dir:
             return None
-        from llm_loop.core.autonomy_mandate import AutonomyMandateStore
-
         return AutonomyMandateStore(audit_dir)
 
     def _autonomy_mandate(self, session_id: str) -> dict[str, Any] | None:
@@ -1159,8 +1164,6 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
         audit_dir = self._autonomy_audit_dir()
         if not audit_dir:
             return None
-        from llm_loop.core.autonomy_mandate import goal_unfinished_facts, progress_digest
-
         goal = goal_unfinished_facts(
             audit_dir, session_id, host=getattr(self, "corrections", None)
         )
@@ -1216,8 +1219,6 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
         audit_dir = self._autonomy_audit_dir()
         goal_id = str(goal.get("goal_id") or "")
         try:
-            from llm_loop.introspection.goal import GoalStore
-
             goal_store = GoalStore(audit_dir)
             current = goal_store.get(goal_id)
             if not isinstance(current, dict) or str(current.get("status") or "") != "active":
@@ -1308,8 +1309,6 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
         except Exception:  # noqa: BLE001 — 进展事实写不回即不接续
             logger.warning("autonomy progress note failed (fail-closed)", exc_info=True)
             return
-        from llm_loop.core.autonomy_mandate import effective_status
-
         status = effective_status(mandate)
         if status != "active":
             self._record_action("autonomy.run_end", "not_continued", f"status={status}")

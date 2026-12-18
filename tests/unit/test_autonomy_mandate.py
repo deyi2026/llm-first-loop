@@ -109,6 +109,7 @@ def test_expiry_exhaustion_and_idempotent_consume(tmp_path):
     # 同一交接幂等：不重复计数
     again = store.consume_run(record["mandate_id"], handoff_key="k1", now=now)
     assert again["runs_used"] == 1
+    assert again["revision"] == consumed["revision"]
     assert effective_status(again, now=now) == "exhausted"
     with pytest.raises(ValueError):
         store.consume_run(record["mandate_id"], handoff_key="k2", now=now)
@@ -239,7 +240,13 @@ def test_goal_facts_and_progress_digest(tmp_path):
 # ── 引擎接线 ────────────────────────────────────────────────────────────────
 
 
+def _required(row: dict | None) -> dict:
+    assert row is not None
+    return row
+
+
 class _Event:
+    ts: str
     def __init__(self, seq: int, type_: str, payload: dict) -> None:
         self.seq = seq
         self.type = type_
@@ -420,7 +427,7 @@ def test_autonomy_continuation_attaches_consumes_once_and_respects_revoke(tmp_pa
         current_run_generation.reset(token)
     assert out["attached"] is True, out
     assert out["effective_round_budget"] == 7
-    assert ledger.get(mandate["mandate_id"])["runs_used"] == 1
+    assert _required(ledger.get(mandate["mandate_id"]))["runs_used"] == 1
     # 同一 handoff 不得二次接续/二次消费
     token = current_run_generation.set("gen-next-2")
     try:
@@ -428,7 +435,7 @@ def test_autonomy_continuation_attaches_consumes_once_and_respects_revoke(tmp_pa
     finally:
         current_run_generation.reset(token)
     assert again["attached"] is False and again["reason"] == "already_attached"
-    assert ledger.get(mandate["mandate_id"])["runs_used"] == 1
+    assert _required(ledger.get(mandate["mandate_id"]))["runs_used"] == 1
 
 
 def test_revoked_mandate_blocks_attach(tmp_path):
@@ -482,7 +489,7 @@ def test_no_progress_fuse_stops_after_two_idle_runs(tmp_path):
     assert len(store.payloads("run.yield_handoff")) == 2
     engine.run(sid, "任务", ingress=issue_test_ingress())
     assert len(store.payloads("run.yield_handoff")) == 2
-    assert ledger.get(mandate["mandate_id"])["status"] == "stalled"
+    assert _required(ledger.get(mandate["mandate_id"]))["status"] == "stalled"
 
 
 def test_goal_auto_closes_when_completion_gate_passes(tmp_path):
@@ -500,8 +507,8 @@ def test_goal_auto_closes_when_completion_gate_passes(tmp_path):
         issuer={"channel": "web", "entry": "chat", "human": True},
     )
     engine.run(sid, "任务", ingress=issue_test_ingress())
-    assert GoalStore(tmp_path / "audit").get(gid)["status"] == "complete"
-    assert ledger.get(mandate["mandate_id"])["status"] == "completed"
+    assert _required(GoalStore(tmp_path / "audit").get(gid))["status"] == "complete"
+    assert _required(ledger.get(mandate["mandate_id"]))["status"] == "completed"
     assert store.payloads("autonomy.goal_completed")
     assert store.payloads("run.yield_handoff") == []
 
@@ -660,6 +667,9 @@ def test_crash_recovery_enqueues_once_per_crashed_generation(tmp_path):
     engine = _Engine()
     engine._event_store = store  # type: ignore[attr-defined]
     assert crashed_generation(store, "s1", now=now) == "g2"
+    bad_time = _Event(4, "provider.call.opened", {"run_generation": "g3"})
+    bad_time.ts = "invalid"
+    assert not crashed_run_identity(_CrashStore([bad_time]), "s1", now=now)
     assert crashed_run_identity(store, "s1", now=now) == "gen:g2"
     # 队列派发的用户消息已落盘、之后无 run.end（首个 provider 调用前崩溃）
     ingress_only = [
@@ -679,18 +689,167 @@ def test_crash_recovery_enqueues_once_per_crashed_generation(tmp_path):
 
     audit = tmp_path / "audit"
     ledger = AutonomyMandateStore(audit)
+    gid, gen = _seed_goal(tmp_path, "s1")
     ledger.issue(
         session_id="s1",
-        goal_id="G1",
-        goal_generation="gen-1",
+        goal_id=gid,
+        goal_generation=gen,
         issuer={"channel": "web", "entry": "chat", "human": True},
     )
     queue = _Queue()
     rows = settle_autonomy_crash_recovery(queue, engine=engine, audit_dir=audit, now=now)
     assert len(rows) == 1 and rows[0]["generation"] == "gen:g2"
     assert queue.items and queue.items[0]["status"] == "queued"
-    assert ledger.active_for_session("s1")["runs_used"] == 1
+    assert _required(ledger.active_for_session("s1"))["runs_used"] == 1
     again = settle_autonomy_crash_recovery(queue, engine=engine, audit_dir=audit, now=now)
     assert again == []
-    assert ledger.active_for_session("s1")["runs_used"] == 1
+    assert _required(ledger.active_for_session("s1"))["runs_used"] == 1
     assert RECOVERY_ORIGIN == "autonomy_recovery"
+
+
+def test_web_control_is_bound_and_model_cannot_revoke(tmp_path):
+    from llm_loop.introspection.tools_autonomy import run_autonomy_revoke
+
+    ledger = _store(tmp_path)
+    mid = _issue(ledger)["mandate_id"]
+    token = current_session_id.set("s1")
+    try:
+        result = run_autonomy_revoke(None, None, {
+            "mandate_id": mid, "confirm": True, "reason": "REVISE，节约预算",
+        })
+        assert result.status == ToolResultStatus.FAILURE
+    finally:
+        current_session_id.reset(token)
+    with pytest.raises(ValueError):
+        ledger.control(mid, "other", 1, "revoke")
+    ledger.control(mid, "s1", 1, "pause")
+    with pytest.raises(ValueError):
+        ledger.consume_run(mid, handoff_key="k")
+    with pytest.raises(ValueError):
+        ledger.control(mid, "s1", 1, "resume")
+    assert ledger.control(mid, "s1", 2, "resume")["runs_used"] == 0
+    ledger.control(mid, "s1", 3, "revoke")
+    assert ledger.mark_completed(mid, reason="late_completion")["status"] == "revoked"
+    assert ledger.note_run_end(mid, progress_digest="late", rounds=2)["revision"] == 4
+    with pytest.raises(ValueError):
+        ledger.control(mid, "s1", 4, "resume")
+
+
+def test_goal_terminal_reconciles_exact_generation_once(tmp_path):
+    from llm_loop.introspection.goal import GoalStore
+
+    goals = GoalStore(tmp_path / "audit")
+    gid, gen = _seed_goal(tmp_path, "s1", done=True)
+    ledger = _store(tmp_path)
+    wrong = _issue(ledger, goal_id=gid, goal_generation="other")
+    m = _issue(ledger, goal_id=gid, goal_generation=gen, max_runs=1)
+    ledger.consume_run(m["mandate_id"], handoff_key="last")
+    for _ in range(2):
+        goals.update(gid, "complete")
+    current = ledger.get(m["mandate_id"])
+    assert current is not None
+    assert (current["status"], current["revision"]) == ("completed", 3)
+    assert _required(ledger.get(wrong["mandate_id"]))["status"] == "active"
+
+
+def test_wait_recheck_uses_persisted_handoff_and_never_rebinds(tmp_path, monkeypatch):
+    from llm_loop.introspection.task_store import TaskStore
+    from llm_loop.web import autonomy_runtime as runtime
+    from llm_loop.web.human_turn_queue import HumanTurnQueue
+    from llm_loop.web.queue_recovery import QueueServerFallback
+    from llm_loop.web.yield_continuation import (
+        FINAL_HOLD_REASONS,
+        RC_AUTONOMY_MANDATE_INACTIVE,
+        RC_AUTONOMY_WAIT,
+        yield_fact_verdict,
+    )
+
+    events = _Store()
+    engine = _engine(tmp_path, events)
+    sid = engine.session.create()
+    gid, gen = _seed_goal(tmp_path, sid)
+    ledger = _store(tmp_path)
+    m = _issue(ledger, session_id=sid, goal_id=gid, goal_generation=gen)
+    tasks = TaskStore(tmp_path / "audit")
+    tid = tasks.list_for_goal(gid)[0].task_id
+    tasks.update(gid, tid, status="in_progress")
+    engine.run(sid, "任务", ingress=issue_test_ingress())
+    queue = HumanTurnQueue(str(tmp_path), workspace_scope=str(tmp_path))
+    fb = QueueServerFallback(engine, queue)
+
+    def verdict():
+        return yield_fact_verdict(events, sid, mandate_probe=fb._autonomy_mandate_probe())
+
+    assert RC_AUTONOMY_WAIT not in FINAL_HOLD_REASONS
+    monkeypatch.setattr(runtime, "_review_running", lambda owner: owner == sid)
+    assert verdict()["detail"] == "review"
+    for _ in range(2):
+        fb._settle_yield_continuations(engine.settings)
+    assert not queue.snapshot_items() and _required(ledger.latest(sid))["runs_used"] == 0
+    monkeypatch.setattr(runtime, "_review_running", lambda owner: False)
+    assert verdict()["admit"]
+    tasks.update(gid, tid, status="blocked", blocked_reason="upstream")
+    # Recovery must collect the completed review once, even for a blocked task.
+    assert verdict()["admit"]
+    ledger.note_run_end(m["mandate_id"], progress_digest="collected", rounds=1)
+    assert verdict()["detail"] == "dependency"
+    tasks.update(gid, tid, status="in_progress")
+    items = [{"session_id": sid, "registered_ci_wait": {"job_id": "j"}}]
+    monkeypatch.setattr(queue, "snapshot_items", lambda: items)
+    assert verdict()["detail"] == "ci"
+    items[0]["resumed_job_id"] = "j"
+    items.append({"session_id": sid, "origin": "coordinator_light_resume", "status": "queued"})
+    assert verdict()["detail"] == "event_queued"
+    items.clear()
+    ledger.control(m["mandate_id"], sid, _required(ledger.latest(sid))["revision"], "pause")
+    assert verdict()["reason_code"] == RC_AUTONOMY_WAIT
+    ledger.control(m["mandate_id"], sid, _required(ledger.latest(sid))["revision"], "resume")
+    assert verdict()["admit"]
+    ledger.revoke(m["mandate_id"], reason="user_stop")
+    _issue(ledger, session_id=sid, goal_id=gid, goal_generation=gen)
+    assert verdict()["reason_code"] == RC_AUTONOMY_MANDATE_INACTIVE
+
+
+def test_approval_reserves_exactly_one_turn_but_pending_allows_ready_work(tmp_path):
+    from llm_loop.core.run_context import current_run_generation, current_workspace_root
+    from llm_loop.introspection.goal import GoalStore
+    from llm_loop.introspection.task_store import TaskStore
+    from llm_loop.tools.builtin.escalation import EscalationWaitTool
+    from llm_loop.tools.escalation import EscalationStore, resume_enqueue_once
+    from llm_loop.web.autonomy_runtime import wait_reason
+    from llm_loop.web.human_turn_queue import HumanTurnQueue
+
+    sid = "owner-approval"
+    audit = tmp_path / "audit"
+    gid, gen = _seed_goal(tmp_path, sid)
+    record = _issue(_store(tmp_path), session_id=sid, goal_id=gid, goal_generation=gen)
+    queue = HumanTurnQueue(str(tmp_path), workspace_scope=str(tmp_path))
+    store = EscalationStore(str(audit / "escalation_requests.json"),
+                            goal_identity_getter=GoalStore(audit).active_identity)
+    session = current_session_id.set(sid)
+    root = current_workspace_root.set(str(tmp_path))
+    run = current_run_generation.set("owner-run")
+    try:
+        rid = store.create(tool_name="execute_command", command="true", justification="test",
+                           session_id=sid, requested_by="ai")["id"]
+        EscalationWaitTool(store).execute(request_id=rid, timeout_s=1)
+    finally:
+        current_run_generation.reset(run)
+        current_workspace_root.reset(root)
+        current_session_id.reset(session)
+    assert wait_reason(audit, queue, record) == ""
+    tasks = TaskStore(audit)
+    tasks.update(gid, tasks.list_for_goal(gid)[0].task_id, status="in_progress")
+    assert wait_reason(audit, queue, record) == "approval"
+    assert store.decide(rid, "approved", decided_by="human")[0]
+    assert wait_reason(audit, queue, record) == "event_pending"
+    approved = _required(store.get(rid))
+    assert resume_enqueue_once(store, queue, approved, audit_dir=str(audit)) == "enqueued"
+    assert wait_reason(audit, queue, record) == "event_queued"
+    claim = queue.dispatch_claim(sid, claimed_by="server-fallback", expected_workspace_scope=str(tmp_path))
+    assert claim and claim["origin_operation_id"] == rid
+    assert wait_reason(audit, queue, record) == "event_queued"
+    assert queue.mark_terminal(sid, claim["queue_id"], "completed")
+    assert wait_reason(audit, queue, record) == ""
+    assert resume_enqueue_once(store, queue, approved, audit_dir=str(audit)) == "duplicate"
+    assert len(queue.snapshot_items()) == 1

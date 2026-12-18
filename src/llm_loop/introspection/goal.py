@@ -450,7 +450,14 @@ class GoalStore:
                 raise self._corruption_error(malformed_lines, "update 目标未命中")
             if changed:
                 self._atomic_rewrite(out)
-            return target
+        if target:
+            try:
+                from llm_loop.core.autonomy_ledger import AutonomyMandateStore
+
+                AutonomyMandateStore(self._dir).reconcile(target, generation=self.generation_of(target))
+            except Exception:  # noqa: BLE001 — Goal 已提交，恢复巡检按同一代次重试
+                logger.exception("autonomy reconciliation deferred for %s", goal_id)
+        return target
 
     def get(
         self,

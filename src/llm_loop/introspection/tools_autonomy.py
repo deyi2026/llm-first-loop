@@ -2,8 +2,8 @@
 
 ``autonomy_grant`` is the only mint path and requires a genuine human ingress in
 the current run, exactly like ``schedule(wake=true)``. Background, delegated and
-sub-agent runs can never mint one. Revocation and status are safe in any run of
-the owning session: they never widen authority.
+sub-agent runs can never mint one. Revocation is reserved for the direct Web control.
+Model-provided text cannot represent a human stop signal.
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ AUTONOMY_GRANT_TOOL_DEF: dict = {
         "授权边界: 只能由当前真实用户输入的同会话 run 签发；后台/委派/子代理 run 一律拒绝。"
         "有界: max_runs≤200、max_rounds_per_run≤500、expires_in_days≤90、连续无进展即停。"
         "何时不用: 用户未要求自主执行，或只需一次 run 就能完成的任务。"
-        "失败对策: 先 create_goal 建立活动 Goal；已有活动授权时先 autonomy_revoke 再重签。"
+        "失败对策: 先 create_goal 建立活动 Goal；已有匹配授权时复用，不重复申请。"
     ),
     "parameters": {
         "type": "object",
@@ -75,11 +75,7 @@ AUTONOMY_GRANT_TOOL_DEF: dict = {
 
 AUTONOMY_REVOKE_TOOL_DEF: dict = {
     "name": "autonomy_revoke",
-    "description": (
-        "撤销本会话的自主授权（Autonomous Mandate）。何时用: 用户要求停止自主接续、"
-        "方向变更、或发现授权不再适用时。撤销后不再自动接续新 run；已接续的 run 不受影响。"
-        "同会话任何 run 均可撤销（撤销只收紧权限）。"
-    ),
+    "description": "兼容旧调用，仅 Web 用户可直接撤销。模型不得调用，等待或返工保留授权。",
     "parameters": {
         "type": "object",
         "properties": {
@@ -196,50 +192,18 @@ def run_autonomy_grant(ctx: Any, host: Any, args: dict) -> ToolResult:
         ToolResultStatus.SUCCESS,
         "[自主授权已签发] " + _facts_line(record)
         + "\n效果: 本 Goal 未收口时 run 结束将自动接续（不重放已结算工具、不刷新原预算）；"
-        "任务图收口且终局证据门通过时程序自动写 complete；可随时 autonomy_revoke。",
+        "任务图收口且终局证据门通过时程序自动写 complete；用户可在 Web 自主运行栏暂停或撤销。",
         "",
         "autonomy_grant",
     )
 
 
 def run_autonomy_revoke(ctx: Any, host: Any, args: dict) -> ToolResult:
-    store = _store(host)
-    if store is None:
-        return ToolResult(ToolResultStatus.FAILURE, "[自主授权不可用] audit_dir 未装配", "", "autonomy_revoke")
-    session_id = str(current_session_id.get() or "")
-    if not session_id:
-        return ToolResult(ToolResultStatus.FAILURE, "[autonomy_revoke] 无当前会话", "", "autonomy_revoke")
-    mandate_id = str(args.get("mandate_id") or "").strip()
-    try:
-        if not mandate_id:
-            active = store.active_for_session(session_id)
-            if active is None:
-                return ToolResult(
-                    ToolResultStatus.SUCCESS,
-                    "[autonomy_revoke] 本会话没有活动自主授权（幂等，无需撤销）。",
-                    "",
-                    "autonomy_revoke",
-                )
-            mandate_id = str(active.get("mandate_id") or "")
-        current = store.get(mandate_id)
-        if current is None or str(current.get("session_id") or "") != session_id:
-            return ToolResult(
-                ToolResultStatus.FAILURE,
-                f"[autonomy_revoke] 授权 {mandate_id} 不属于本会话，未撤销。",
-                "",
-                "autonomy_revoke",
-            )
-        record = store.revoke(mandate_id, reason=str(args.get("reason") or "revoked_by_model"))
-    except (KeyError, AutonomyLedgerError, OSError) as exc:
-        return ToolResult(
-            ToolResultStatus.ERROR,
-            f"[autonomy_revoke] 撤销失败: {type(exc).__name__}: {exc}",
-            "",
-            "autonomy_revoke",
-        )
+    # Model arguments (including reason or confirm) cannot attest user intent.
     return ToolResult(
-        ToolResultStatus.SUCCESS,
-        "[自主授权已撤销] " + _facts_line(record),
+        ToolResultStatus.FAILURE,
+        "[autonomy_revoke] 模型无权撤销。临时等待保留授权，继续其他可执行任务。"
+        "如需停止后续自主接续，请由用户在 Web 会话自主运行栏操作。",
         "",
         "autonomy_revoke",
     )
@@ -251,7 +215,7 @@ def run_autonomy_status(ctx: Any, host: Any, args: dict) -> ToolResult:
         return ToolResult(ToolResultStatus.FAILURE, "[自主授权不可用] audit_dir 未装配", "", "autonomy_status")
     session_id = str(current_session_id.get() or "")
     try:
-        active = store.active_for_session(session_id) if session_id else None
+        active = store.latest(session_id) if session_id else None
     except (AutonomyLedgerError, OSError) as exc:
         return ToolResult(
             ToolResultStatus.ERROR,
@@ -268,7 +232,7 @@ def run_autonomy_status(ctx: Any, host: Any, args: dict) -> ToolResult:
         )
     return ToolResult(
         ToolResultStatus.SUCCESS,
-        "[autonomy_status] " + _facts_line(active),
+        "[autonomy_status] " + _facts_line(active) + (" 自主接续已暂停" if active.get("paused") and effective_status(active) == "active" else ""),
         "",
         "autonomy_status",
     )
