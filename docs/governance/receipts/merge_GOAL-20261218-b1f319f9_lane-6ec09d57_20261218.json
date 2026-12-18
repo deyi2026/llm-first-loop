@@ -1,0 +1,45 @@
+{
+  "gate": "merge",
+  "rule": "RULE-AI-34",
+  "verdict": "PASS",
+  "reviewed_at": "2026-12-18",
+  "goal_id": "GOAL-20261218-b1f319f9",
+  "also_serves_goal_id": "GOAL-20261217-e1014511",
+  "lane_id": "lane-6ec09d57",
+  "branch": "fix/verify-autonomy-types-20261218",
+  "based_on_main": "aa08bbb2b4fa2cfc8aac49bfbc210ca448e86e6f",
+  "head_sha": "bda7b09d633543c1a64d87c926e58bdaa89b53f9",
+  "main_sha_after": "bda7b09d633543c1a64d87c926e58bdaa89b53f9",
+  "merged_at": "2026-12-18T12:25:46+08:00",
+  "merge_mode": "本地快进：在 .worktrees/main-checkout-20261211（检出 main、porcelain 为空）执行 git merge --ff-only bda7b09d633543c1a64d87c926e58bdaa89b53f9，aa08bbb2b..bda7b09d6（29 文件，+1231/-525）；执行窗口在队列 confirm 12:23:56 与 done 12:25:46 之间；未推送 origin",
+  "conflicts_resolved": [],
+  "commits": [
+    "1a280ec94 guard(r9): register the autonomous ledger and enforce bounded session continuation",
+    "bda7b09d6 fix(r9): align recovery state, continuation and event offsets with runtime contracts and verify budgets"
+  ],
+  "branch_disposition": "分支 fix/verify-autonomy-types-20261218 保留（worktree .worktrees/verify-autonomy-types-20261218 仍在 head bda7b09d6），未删除；内容已并入 main bda7b09d6",
+  "gates": {
+    "merge_review": "独立合并审查 PASS（child=subagent_609149ac9a98，只读；base aa08bbb2b head bda7b09d6；p0=0 p1=0，无 findings）。该终态由本会话前序 run 以 subagent_result 核实，本次合并 run 未重新查询。",
+    "verify_ref": "lane-6ec09d57:aa08bbb2（web 面板人工签发，request ESC-20261218-e08288bc，scope=local_merge）",
+    "full_test_gate": "按交接卡片：正式 R9 退出 0、Pyright complete 新增 0 改动 0、Web 931、pytest 19830 通过。本次合并 run 未复跑、未独立核验该 R9 结果。",
+    "tests": "本次合并 run 在 main 树（bda7b09d6）实测四个阈值的应拦/应放两侧：探针 15/15 全过——pyright 超预算仍转 advisory 且预算=3600s；ruff 仍 240s 硬失败；清单 2_000_001 字符被拦 review_scope_too_large、2_000_000 与 12_001 放行；_FROZEN_DIFF_LIMIT=1_000_000；_BATCHED_FROZEN_DIFF_LIMIT 仍 2_500_000；通用 git 输出上限仍 100_000；_git 超时 1800s 且超时仍 git_state_unavailable。"
+  },
+  "merge_queue": [
+    {
+      "queue_id": "mq-bbb7c95c",
+      "verify_ref": "lane-6ec09d57:aa08bbb2",
+      "s0": "4/4 pass（base_main_current、merge_tree_clean、paths_disjoint、verify_covers_base）",
+      "enqueued_at": "2026-12-18T12:23:04+08:00",
+      "confirm_at": "2026-12-18T12:23:56+08:00",
+      "done_at": "2026-12-18T12:25:46+08:00",
+      "merge_commit": "bda7b09d633543c1a64d87c926e58bdaa89b53f9"
+    }
+  ],
+  "post_merge_notes": [
+    "快进合并后 main 与候选 head 为同一提交 bda7b09d6，合并内容与已审查候选逐字节一致。",
+    "通路：lane_queue_submit（4/4 机检）→ lane_queue_confirm(confirm) → git merge --ff-only → lane_queue_confirm(done)；done 后 lane 自动落终态 merged（version 4，close_reason=queue.merged mq-bbb7c95c）。",
+    "授权范围（用户 2026-12-18 12:22）：lane_queue_submit → confirm → 合并 main → done → service_control 发布并重启四服务 → 核验已部署产物。",
+    "本次只并入本地 main：未推送 origin（origin/main 仍为 aa08bbb2b4fa2cfc8aac49bfbc210ca448e86e6f）。"
+  ],
+  "recorded_at": "2026-12-18T12:27:32+08:00"
+}
