@@ -1,0 +1,53 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261218-github-ci-feedback",
+  "summary": "Expose Linux runner failures early in CI, explain upstream failures and reduce per-file process launches without removing checks.",
+  "components": [
+    {
+      "component_id": "ci-feedback",
+      "paths": [
+        ".github/workflows/ci.yml",
+        "docs/governance/required-ci-checks.json",
+        "scripts/git_security_scan.sh",
+        "tests/unit/test_github_ci_feedback.py",
+        "docs/governance/submissions/20261218-github-ci-feedback.json"
+      ],
+      "control_machinery": true,
+      "declaration_id": "ci-feedback",
+      "owning_subsystem": "GitHub Actions CI and existing repository scan",
+      "disposition": "Run four Linux checks first and retain the entire R9 run. Reuse the unmodified evidence gate. Match the new workflow blob in all three affected pins. Prefilter the same tree content using the union of the existing expressions.",
+      "evidence": [
+        "Run 50281925322 had four pytest failures and a dependent need_not_success:test:failure. The full scan checked 10968 paths."
+      ],
+      "verification_level": "Workflow and pin checks, local runner probes, privacy fixtures and full-tree scan. A real protected PR is still required.",
+      "model_evidence_veto_recovery_exit": "Failures, missing probes and drift stop admission. No evidence summary grants approval.",
+      "rollback_route": "Revert the workflow, pins, scanner and tests together via a reviewed change."
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "ci-feedback",
+      "g1": {
+        "necessity": "PR 185 reached a Linux-specific test failure after 22 minutes. The sibling receipt reflected the same failure."
+      },
+      "g2": {
+        "authority_owner": "Existing required checks and independent Host",
+        "relationship": "reuse",
+        "non_duplication": "Keep all job names, workflow IDs, app identities, full test coverage and premerge predicates. No new issuer."
+      },
+      "g3": {
+        "model_evidence": [
+          "Run 50281925322 and the two failing jobs 155126925069 and 155138960350.",
+          "Check real gate exits separately from the diagnostic summary."
+        ],
+        "recovery_or_reason": "Repair failing siblings and validate the exact candidate again. No acceptance for skipped probes or untrusted pins."
+      },
+      "g4": {
+        "rollback": "Revert the full change through the protected flow.",
+        "verification": [
+          "Exercise early probe, summary, full scan and gate regressions. Confirm the exact workflow on GitHub before reporting remote success."
+        ]
+      }
+    }
+  ]
+}

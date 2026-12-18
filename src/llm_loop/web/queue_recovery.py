@@ -560,16 +560,10 @@ class QueueServerFallback:
     def _autonomy_mandate_probe(self) -> Any:
         """自主授权当前是否活动的只读探针（供接续判据；异常即未知→拒绝）。"""
 
-        def _probe(session_id: str, goal_id: str) -> bool:
-            from llm_loop.core.autonomy_mandate import AutonomyMandateStore
+        from llm_loop.web.autonomy_runtime import probe
 
-            audit_dir = self._audit_dir()
-            return (
-                AutonomyMandateStore(audit_dir).active_for_session(
-                    session_id, goal_id=goal_id
-                )
-                is not None
-            )
+        def _probe(session_id: str, goal_id: str) -> Any:
+            return probe(self._audit_dir(), self._hq, session_id, goal_id)
 
         return _probe
 
@@ -668,9 +662,17 @@ class QueueServerFallback:
         # 自主授权会话：重启后账本里可能还没有任何队列项，仍必须被巡检到。
         try:
             from llm_loop.core.autonomy_mandate import AutonomyMandateStore
+            from llm_loop.introspection.goal import GoalStore
 
-            for record in AutonomyMandateStore(self._audit_dir()).list_active():
+            ledger = AutonomyMandateStore(self._audit_dir())
+            for record in ledger.list_active():
                 sid = str(record.get("session_id") or "")
+                goal = GoalStore(self._audit_dir()).get(record["goal_id"])
+                if goal and goal.get("status") != "active":
+                    ledger.reconcile(goal, generation=GoalStore.generation_of(goal))
+                    continue
+                if record.get("paused"):
+                    continue
                 if sid and sid not in out:
                     out.append(sid)
         except Exception:  # noqa: BLE001 — 授权账本不可读即不扩大候选
@@ -731,6 +733,12 @@ class QueueServerFallback:
                     authorization_probe=self._coordinator_authorization_active,
                     mandate_probe=self._autonomy_mandate_probe(),
                 )
+                if receipt.get("waiting_id") and receipt.get("detail") in ("review", "job"):
+                    from llm_loop.core.autonomy_mandate import AutonomyMandateStore
+
+                    AutonomyMandateStore(self._audit_dir()).remember_wait(
+                        receipt["waiting_id"], receipt["waiting_rev"], receipt["detail"]
+                    )
                 if receipt.get("recorded"):
                     logger.info(
                         "yield continuation recorded: sid=%s qid=%s handoff=%s",

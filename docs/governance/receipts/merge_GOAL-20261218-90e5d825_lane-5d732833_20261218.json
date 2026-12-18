@@ -1,0 +1,81 @@
+{
+  "rule": "RULE-AI-34",
+  "gate": "merge",
+  "reviewed_at": "2026-12-18",
+  "goal_id": "GOAL-20261218-90e5d825",
+  "lane_id": "lane-5d732833",
+  "branch": "perf/github-ci-feedback-20261218",
+  "based_on_main": "b7bae04973f3e7e5270a1e5cc3ca280852020e4a",
+  "head_sha": "e41c2d1ceaba6770f6301d450f7f44e1cc22ba16",
+  "tree": "7a6f4446fb3141fb61e63e74965b33fe378bced3",
+  "main_sha_after": "e41c2d1ceaba6770f6301d450f7f44e1cc22ba16",
+  "merged_at": "2026-12-18T23:20:41.773982+08:00",
+  "merge_mode": "git merge --ff-only in .worktrees/main-checkout-20261211",
+  "conflicts_resolved": [],
+  "commits": [
+    "e41c2d1ce fix(r9): surface Linux runner failures early and streamline CI tree scans"
+  ],
+  "branch_disposition": "保留分支及工作树。本地合入，未推送。",
+  "reviewer": "subagent_3792e8b04db0",
+  "verdict": "PASS",
+  "p0": 0,
+  "p1": 0,
+  "p2": 0,
+  "scope": "local_integrate",
+  "release_qualified": false,
+  "review_history": [
+    {
+      "child": "subagent_767c87bfbbb1",
+      "verdict": "REVISE",
+      "p0": 0,
+      "p1": 1,
+      "p2": 2,
+      "head": "e41c2d1ceaba6770f6301d450f7f44e1cc22ba16",
+      "disposition": [
+        "P1 已补证。精确提交中四个函数均存在，按工作流原样执行通过。",
+        "P2 已核实 pyproject.toml 和 uv.lock 均声明 PyYAML。",
+        "P2 保留摘要写入故障可见性。写入失败仍会导致作业报错，未引入跳过错误的选项。"
+      ],
+      "evidence": "data/backups/github-ci-feedback-90e5d825/exact-probe-e41c2d1ce.json"
+    },
+    {
+      "child": "subagent_3792e8b04db0",
+      "review_sha256": "43703a9526c31e9e10767d092e8c72637eb52de593cd1014d59753670d7557f5",
+      "gate": "merge",
+      "verdict": "PASS",
+      "p0": 0,
+      "p1": 0,
+      "lane_id": "lane-5d732833",
+      "base_sha": "b7bae04973f3e7e5270a1e5cc3ca280852020e4a",
+      "head_sha": "e41c2d1ceaba6770f6301d450f7f44e1cc22ba16",
+      "findings": []
+    }
+  ],
+  "gates": {
+    "approval": "ESC-20261218-a4297333",
+    "full_test_gate": "R9 exit 0, Pyright complete new=0 changed_file_diagnostics=0, Web 931 passed, pytest 19863 passed 170 skipped 3 xfailed",
+    "log_sha256": "bc0dc3699b37558cad4186a7bd4ca2c049068909150900c31c86d65d39de3e57",
+    "acceptance": "data/backups/github-ci-feedback-90e5d825/ci-checkpoint.json",
+    "post_merge": "A.5 PASS. Required workflow pins, probe ordering and upstream summary checks, 7 passed."
+  },
+  "merge_queue": [
+    {
+      "queue_id": "mq-a218ff74",
+      "verify_ref": "lane-5d732833:b7bae049",
+      "s0": {
+        "base_main_current": "pass",
+        "merge_tree_clean": "pass",
+        "paths_disjoint": "pass",
+        "verify_covers_base": "pass"
+      },
+      "enqueued_at": "2026-12-18T23:20:41.272655+08:00",
+      "confirm_at": "2026-12-18T23:20:41.332046+08:00",
+      "done_at": "2026-12-18T23:20:41.773982+08:00",
+      "merge_commit": "e41c2d1ceaba6770f6301d450f7f44e1cc22ba16"
+    }
+  ],
+  "post_merge_notes": [
+    "仅含工作流、检查指纹、扫描器、回归及架构清单。未纳入单独的 Linux 修复分支。远端 PR 185 验收尚未执行。"
+  ],
+  "recorded_at": "2026-12-18T23:21:43.434963+08:00"
+}

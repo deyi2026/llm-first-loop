@@ -112,6 +112,7 @@ RC_DELEGATED_AUTHORIZATION_UNKNOWN = "yield_continuation_delegated_authorization
 RC_DELEGATED_AUTHORIZATION_INACTIVE = "yield_continuation_delegated_authorization_inactive"
 RC_AUTONOMY_FACTS_NOT_AUTHORITATIVE = "yield_continuation_autonomy_facts_not_authoritative"
 RC_AUTONOMY_MANDATE_UNKNOWN = "yield_continuation_autonomy_mandate_unknown"
+RC_AUTONOMY_WAIT = "yield_continuation_autonomy_wait"
 RC_AUTONOMY_MANDATE_INACTIVE = "yield_continuation_autonomy_mandate_inactive"
 
 # V12-B7（D9 §4.5）：交接事实块（截断/过载）不权威即不得建立可派发接续项。
@@ -233,6 +234,7 @@ HOLD_RECOVERY_CONDITIONS: dict[str, str] = {
     RC_AUTONOMY_MANDATE_UNKNOWN: (
         "自主授权当前状态不可读；可读后按同一事实重查。"
     ),
+    RC_AUTONOMY_WAIT: "自主授权保留，待恢复或依赖解除后按原交接重新判定。",
     RC_AUTONOMY_MANDATE_INACTIVE: (
         "自主授权已撤销/过期/耗尽/无进展熔断；不再自动接续，需人工重新签发。"
     ),
@@ -441,7 +443,7 @@ def scan_yield_facts(event_store: Any, session_id: str) -> dict[str, Any]:
                     state["facts"]["status"] = "known"
                     state["offsets"] = offsets
                     _YIELD_SCAN_STATE[cache_key] = state
-                return copy.deepcopy(state["facts"])
+                    return copy.deepcopy(state["facts"])
             # 全量（首次/回退）：skipped 全量计数判据原样；build from scratch。
             fresh: dict[str, Any] = {
                 "status": "known",
@@ -652,6 +654,17 @@ def yield_fact_verdict(
                 mandate_active = mandate_probe(session_id, str(autonomy.get("goal_id") or ""))
             except Exception:  # noqa: BLE001 — 授权事实不可读即未知
                 mandate_active = None
+            from llm_loop.web.autonomy_runtime import Decision
+
+            if isinstance(mandate_active, Decision):
+                if mandate_active.mandate_id != autonomy.get("mandate_id"):
+                    return _reject(RC_AUTONOMY_MANDATE_INACTIVE, handoff_seq=seq)
+                if mandate_active.state in ("paused", "waiting"):
+                    return _reject(RC_AUTONOMY_WAIT, handoff_seq=seq, detail=mandate_active.reason,
+                                   waiting_id=mandate_active.mandate_id, waiting_rev=mandate_active.revision)
+                mandate_active = mandate_active.state == "active"
+            if mandate_active is None:
+                return _reject(RC_AUTONOMY_MANDATE_UNKNOWN, handoff_seq=seq)
             if mandate_active is not True:
                 return _reject(RC_AUTONOMY_MANDATE_INACTIVE, handoff_seq=seq)
             remaining = int(limit)
@@ -775,6 +788,8 @@ def record_yield_continuation(
             "reason_code": str(verdict["reason_code"] or RC_FACTS_UNAVAILABLE),
             "detail": str(verdict.get("detail") or ""),
             "handoff_seq": verdict.get("handoff_seq"),
+            "waiting_id": verdict.get("waiting_id"),
+            "waiting_rev": verdict.get("waiting_rev"),
         }
     facts = _continuation_facts(verdict, now=ts)
     reason_set = {str(c) for c in (verdict.get("reason_codes") or [])}

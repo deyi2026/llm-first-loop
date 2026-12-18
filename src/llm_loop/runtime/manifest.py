@@ -315,8 +315,12 @@ def _pid_state(pid: int) -> str:
     except OSError:
         return "unknown"
     try:
+        # -ww：Linux procps 在未显式给 -w/-ww 时按默认宽度（管道下 80 列）截断
+        # command=；守卫依赖的 llm_loop 标记常在 argv 末尾，截断后丢失 → 误判
+        # alive_other → 不产生 live_holder_conflict → fail-open 覆盖存活持有者
+        # （与 2026-12-04 事故同型）。BSD/macOS ps 不截断，但同样接受 -ww。
         result = subprocess.run(
-            ["ps", "-o", "command=", "-p", str(pid)],
+            ["ps", "-ww", "-o", "command=", "-p", str(pid)],
             capture_output=True,
             text=True,
             timeout=5,

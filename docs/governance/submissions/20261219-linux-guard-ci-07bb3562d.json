@@ -1,0 +1,60 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261219-linux-guard-ci-07bb3562d",
+  "summary": "PR 185 Linux process identity, controlled Node fixture and pytest summary handling. Includes the CI and Linux merge receipts through 07bb3562d.",
+  "components": [
+    {
+      "component_id": "linux-ci-guard",
+      "paths": [
+        "docs/governance/receipts/merge_GOAL-20261218-90e5d825_lane-5d732833_20261218.json",
+        "docs/governance/receipts/merge_GOAL-20261218-ae2dc2d0_lane-871ae96b_20261219.json",
+        "docs/governance/submissions/20261219-linux-guard-ci-07bb3562d.json",
+        "scripts/ci_gate.sh",
+        "src/llm_loop/runtime/manifest.py",
+        "src/llm_loop/tools/review_host_admission.py",
+        "tests/unit/test_ci_gate_conclusion_line.py",
+        "tests/unit/test_review_host_admission.py",
+        "tests/unit/test_review_preflight_registry.py",
+        "tests/unit/test_runtime_manifest_live_guard.py"
+      ],
+      "control_machinery": true,
+      "declaration_id": "linux-ci-guard",
+      "owning_subsystem": "Runtime manifest writer and official CI retry path",
+      "disposition": "Request full process arguments, exercise Node selection with a controlled fixture and derive retry files from real pytest summary paths. Verify the official gate pin against the committed script.",
+      "evidence": [
+        "Run 50281925322 job 155126925069 lists one Node and three process identity failures. Product logging was mistaken for an additional pytest file.",
+        "Local integration record 07bb3562d reports review subagent_c980d1aaece3 and clean R9 for de550329c. CI feedback integration is recorded at 2709b6c6a."
+      ],
+      "verification_level": "Local full R9 and independent review on de550329c. Linux validation on the exact protected PR remains required.",
+      "model_evidence_veto_recovery_exit": "Do not accept partial verdicts, untrusted Node, lost ERROR lines, unidentified failures or pin drift.",
+      "rollback_route": "Use a protected revert of the gate and matching pin together."
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "linux-ci-guard",
+      "g1": {
+        "necessity": "Truncated command lines undermine live-owner detection. Logged module names must not become pytest arguments."
+      },
+      "g2": {
+        "authority_owner": "Existing runtime manifest guard, Host and CI verifier",
+        "relationship": "reuse",
+        "non_duplication": "No additional issuer, recovery authority or permanent red waiver."
+      },
+      "g3": {
+        "model_evidence": [
+          "Run 50281925322 and the three CI conclusion regressions reproduced before correcting the fixtures.",
+          "Check the merge records for e41c2d1ce and de550329c against the actual branch. Preserve the existing PR declaration."
+        ],
+        "recovery_or_reason": "Block on stale pins, unresolved review, scope conflicts or failing checks."
+      },
+      "g4": {
+        "rollback": "Revert these paths together through the protected flow.",
+        "verification": [
+          "Check for complete mixed FAILED and ERROR coverage, filtered product noise, correct live-owner detection and exact SHA binding.",
+          "Require a clean integrated candidate and actual GitHub Linux run."
+        ]
+      }
+    }
+  ]
+}

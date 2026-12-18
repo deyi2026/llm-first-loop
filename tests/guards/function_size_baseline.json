@@ -12,6 +12,15 @@
   "durability_registry": {
     "_doc": "Durable Run Contract 写入面登记：AST 扫描 src/llm_loop 中明确 filesystem 写入原语；每个候选文件必须归入一个 surface（tier=T1/T2/T3，status=conform|migrate|partial|observe）或 write_exemptions。登记只证明已分类，不自动证明符合 tier；新增登记必须走 guard(r9) 可见提交。",
     "surfaces": {
+      "autonomy_mandates": {
+        "owner": "core",
+        "paths": [
+          "src/llm_loop/core/autonomy_ledger.py"
+        ],
+        "rationale": "跨 Run 自主授权、暂停、撤销与消耗计数的持久化依据。写入受文件锁保护，私有密钥签名串联记录，追加后 fsync 并原子更新链头、同步目录。签名异常或尾部截断拒绝接续。tests/unit/test_autonomy_mandate.py 覆盖篡改、截断和重复消费。仅登记写入面，损坏后的离线修复仍需人工核验。",
+        "status": "observe",
+        "tier": "T1"
+      },
       "a2a_task_admission": {
         "owner": "web",
         "paths": [

@@ -250,13 +250,13 @@ def test_pyright_wallclock_timeout_is_advisory_not_blocking(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """D6: pyright 900s 墙钟超限 → advisory 字段落 ratchet 报告 + stderr 警告 + 不拦截."""
-    _install_wallclock_mocks(monkeypatch, 900, "pyright 1.1.411\n")
+    """D6: pyright 3600s 墙钟超限 → advisory 字段落 ratchet 报告 + stderr 警告 + 不拦截."""
+    _install_wallclock_mocks(monkeypatch, 3600, "pyright 1.1.411\n")
     monkeypatch.setattr(sys, "argv", ["check_static_diagnostics.py", "--tool", "pyright"])
     assert gate.main() == 0
     captured = capsys.readouterr()
     assert "pyright_wallclock_advisory" in captured.out
-    assert "exceeded_900s" in captured.out
+    assert "exceeded_3600s" in captured.out
     assert "count-ratchet 沿用既有 ledger" in captured.out
     assert "WARNING" in captured.err
 
@@ -265,30 +265,32 @@ def test_ruff_wallclock_timeout_stays_hard_failure(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """D6: ruff 240s 超时保持硬失败（TimeoutExpired 直通，不走 advisory）."""
-    _install_wallclock_mocks(monkeypatch, 240, "ruff 0.16.5\n")
+    """D6: ruff 3600s 超时保持硬失败（TimeoutExpired 直通，不走 advisory）."""
+    _install_wallclock_mocks(monkeypatch, 3600, "ruff 0.16.5\n")
     monkeypatch.setattr(sys, "argv", ["check_static_diagnostics.py", "--tool", "ruff"])
-    with pytest.raises(subprocess.TimeoutExpired):
+    with pytest.raises(subprocess.TimeoutExpired) as excinfo:
         gate.main()
+    assert excinfo.value.timeout == 3600
     assert "pyright_wallclock_advisory" not in capsys.readouterr().out
 
 
 def test_run_analyzer_pyright_timeout_maps_to_advisory_exception(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _install_wallclock_mocks(monkeypatch, 900, "pyright 1.1.411\n")
+    _install_wallclock_mocks(monkeypatch, 3600, "pyright 1.1.411\n")
     with pytest.raises(gate.AnalyzerWallclockExceededError) as excinfo:
         gate.run_analyzer(tmp_path, sys.executable, "pyright")
-    assert "exceeded_900s" in excinfo.value.advisory
+    assert "exceeded_3600s" in excinfo.value.advisory
     assert "本 run 无 pyright 诊断数据" in excinfo.value.advisory
 
 
 def test_run_analyzer_ruff_timeout_propagates_unchanged(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _install_wallclock_mocks(monkeypatch, 240, "ruff 0.16.5\n")
-    with pytest.raises(subprocess.TimeoutExpired):
+    _install_wallclock_mocks(monkeypatch, 3600, "ruff 0.16.5\n")
+    with pytest.raises(subprocess.TimeoutExpired) as excinfo:
         gate.run_analyzer(tmp_path, sys.executable, "ruff")
+    assert excinfo.value.timeout == 3600
 
 
 def test_pyright_wallclock_advisory_denies_release_qualification(
@@ -301,7 +303,7 @@ def test_pyright_wallclock_advisory_denies_release_qualification(
     在退出码上不可区分。本用例锁定：① status=unknown 机器可读态必现；
     ② 带 --require-complete 时 exit 3（资格不成立）；③ 不得出现 status=complete。
     """
-    _install_wallclock_mocks(monkeypatch, 900, "pyright 1.1.411\n")
+    _install_wallclock_mocks(monkeypatch, 3600, "pyright 1.1.411\n")
     monkeypatch.setattr(
         sys,
         "argv",

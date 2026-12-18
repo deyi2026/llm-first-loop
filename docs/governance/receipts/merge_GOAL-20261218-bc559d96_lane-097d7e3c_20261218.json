@@ -1,0 +1,83 @@
+{
+  "rule": "RULE-AI-34",
+  "gate": "merge",
+  "verdict": "PASS",
+  "reviewed_at": "2026-12-18",
+  "goal_id": "GOAL-20261218-bc559d96",
+  "lane_id": "lane-097d7e3c",
+  "branch": "perf/r9-feedback-20261218",
+  "based_on_main": "c5d72ace61eecd5d1b5c69ae2f26ac2545a4a73d",
+  "head_sha": "bd3ef94f142b7af718bf36fac3a882363f487520",
+  "tree": "11ad9511e61c777b4ac97b7b57d574586808b7d0",
+  "main_sha_after": "bd3ef94f142b7af718bf36fac3a882363f487520",
+  "merged_at": "2026-12-18T17:54:49.038081+08:00",
+  "merge_mode": "git merge --ff-only in .worktrees/main-checkout-20261211",
+  "conflicts_resolved": [],
+  "commits": [
+    "82c8dca06 fix(r9): bound loop type inference cost and streamline developer checks and batch fixtures",
+    "bd3ef94f1 test(r9): isolate restart snapshots and require actual expiry on missing overload evidence"
+  ],
+  "branch_disposition": "保留分支和候选工作树，已合并至本地 main。未推送。",
+  "reviewer": "subagent_de858dbd4331",
+  "p0": 0,
+  "p1": 0,
+  "p2": 0,
+  "findings": [],
+  "scope": "local_integrate",
+  "release_qualified": false,
+  "review_history": [
+    {
+      "child": "subagent_d0470edaf96b",
+      "verdict": "REVISE",
+      "p0": 0,
+      "p1": 1,
+      "p2": 3,
+      "head": "bd3ef94f142b7af718bf36fac3a882363f487520",
+      "disposition": [
+        "采纳 P1 补证要求。候选已有 overload_handoff.py 第 1268–1298 行的过期处理。test_real_b_direct_establish_requires_authoritative_fact 在正式 JUnit 和合并后定向实测均通过，保留严格断言。",
+        "采纳三项 P2 核验建议。51 单元重启及缺失终态分支通过，真实注册表三组分类通过，完整 Pyright 未报告 LLMClient 新增或改动文件诊断。无需改动候选。"
+      ],
+      "evidence": "data/backups/r9-feedback-bc559d96/review-supplement.json"
+    },
+    {
+      "child": "subagent_de858dbd4331",
+      "review_sha256": "f95a7fb8a650d2e1ab9a1cb2113a264f139fec1bf1094b1bd9c1bb0315889c67",
+      "gate": "merge",
+      "verdict": "PASS",
+      "p0": 0,
+      "p1": 0,
+      "lane_id": "lane-097d7e3c",
+      "base_sha": "c5d72ace61eecd5d1b5c69ae2f26ac2545a4a73d",
+      "head_sha": "bd3ef94f142b7af718bf36fac3a882363f487520",
+      "findings": []
+    }
+  ],
+  "gates": {
+    "merge_review": "正式独立复审 PASS，未使用本地验证替代。",
+    "approval": "ESC-20261218-ea805be0",
+    "full_test_gate": "R9 exit 0, Pyright complete new=0 changed_file_diagnostics=0, Web 931 passed, pytest 19849 passed 170 skipped 3 xfailed 0 xpassed",
+    "log_sha256": "01bb6a84279cb0d9f3994ca41c11358ce68bb79a74691187e25859447a314255",
+    "acceptance": "data/backups/r9-feedback-bc559d96/acceptance-bd3ef94f1.json",
+    "post_merge": "quick 7 Python files passed (0.08s), focused 5 passed (16.38s)"
+  },
+  "merge_queue": [
+    {
+      "queue_id": "mq-3587f486",
+      "verify_ref": "lane-097d7e3c:c5d72ace",
+      "s0": {
+        "base_main_current": "pass",
+        "merge_tree_clean": "pass",
+        "paths_disjoint": "pass",
+        "verify_covers_base": "pass"
+      },
+      "enqueued_at": "2026-12-18T17:54:30.477178+08:00",
+      "confirm_at": "2026-12-18T17:54:48.607445+08:00",
+      "done_at": "2026-12-18T17:54:49.038081+08:00",
+      "merge_commit": "bd3ef94f142b7af718bf36fac3a882363f487520"
+    }
+  ],
+  "post_merge_notes": [
+    "8 项文件与受审树一致。四服务保持 generation 539。唯一 src 改动为局部类型标注，103 个代码对象仅源码位置表有差异。"
+  ],
+  "recorded_at": "2026-12-18T17:58:39.380927+08:00"
+}

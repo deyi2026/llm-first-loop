@@ -2400,6 +2400,53 @@ def artifact_hydrate(artifact_id: str, request: Request) -> Response:
     return Response(content=data, media_type="application/octet-stream", headers=headers)
 
 
+class AutonomyControlRequest(BaseModel):
+    session_id: str = Field(min_length=1, max_length=128)
+    mandate_id: str = Field(min_length=1, max_length=128)
+    revision: int = Field(gt=0, strict=True)
+    action: str = Field(pattern="^(pause|resume|revoke)$")
+
+
+@router.get("/api/v1/chat/autonomy")
+def chat_autonomy(request: Request, session_id: str = Query(...)) -> Response:
+    from llm_loop.web.autonomy_runtime import projection
+
+    engine = _engine_from(request)
+    if not _web_session_reusable(engine, session_id):
+        return _session_ingress_mismatch_response(session_id)
+    try:
+        row = projection(engine, _human_turn_queue(request), session_id)
+        return UTF8JSONResponse(content={"autonomy": row}, headers={"Cache-Control": "no-store"})
+    except Exception:  # noqa: BLE001 — unavailable must not be displayed as stopped
+        logger.warning("autonomy projection unavailable", exc_info=True)
+        return UTF8JSONResponse(status_code=503, content={"error": "autonomy_unavailable"})
+
+
+@router.post("/api/v1/chat/autonomy")
+def control_autonomy(request: Request, payload: AutonomyControlRequest) -> Response:
+    from llm_loop.core.autonomy_mandate import AutonomyMandateStore
+    from llm_loop.introspection.goal import GoalStore
+
+    engine = _engine_from(request)
+    sid = payload.session_id
+    if not _web_session_reusable(engine, sid):
+        return _session_ingress_mismatch_response(sid)
+    try:
+        audit = engine.corrections.audit_dir
+        store = AutonomyMandateStore(audit)
+        row = store.latest(sid)
+        if (not row or row["mandate_id"] != payload.mandate_id
+                or GoalStore(audit).active_identity(sid) != (row["goal_id"], row["goal_generation"])):
+            raise ValueError("stale mandate")
+        store.control(payload.mandate_id, sid, payload.revision, payload.action)
+    except (KeyError, ValueError):
+        return UTF8JSONResponse(status_code=409, content={"error": "autonomy_changed"})
+    except Exception:  # noqa: BLE001 — re-read authoritative state before any retry
+        logger.warning("autonomy control unavailable", exc_info=True)
+        return UTF8JSONResponse(status_code=503, content={"error": "autonomy_unavailable"})
+    return UTF8JSONResponse(content={"ok": True})
+
+
 @router.get("/api/v1/chat/queue")
 def queue_list(request: Request, session_id: str = Query(..., description="会话 ID")) -> Response:
     """查看会话的活跃排队项（FIFO 序；触发 claimed 悬挂 reaper）.

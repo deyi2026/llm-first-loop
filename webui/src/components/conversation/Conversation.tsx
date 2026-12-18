@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { MessageList } from "./MessageList";
+import { AutonomyStatus } from "./AutonomyStatus";
 import { ChatQueue } from "./ChatQueue";
 import { Composer } from "./Composer";
 import { SessionStats } from "./SessionStats";
@@ -141,6 +142,7 @@ export function Conversation() {
         </>
       )}
       <MessageList historyLoading={Boolean(currentId && loadingHistoryFor === currentId)} />
+      {currentId && <AutonomyStatus key={currentId} sessionId={currentId} running={conv.streaming || !!conv.backgroundRunning} />}
       <ChatQueue />
       <Composer />
     </main>

@@ -46,7 +46,16 @@ _B_WEB_FILES = (
     "__init__.py",
     "yield_continuation.py",
     "runtime_isolation.py",
+    "autonomy_recovery.py",
+    "autonomy_runtime.py",
 )
+
+# B 的 web 队列层现在依赖 B 新增的 autonomy 模块（queue_recovery 懒加载
+# llm_loop.web.autonomy_runtime / llm_loop.web.autonomy_recovery，后者又依赖
+# llm_loop.core.autonomy_mandate → llm_loop.core.autonomy_ledger）。组合树必须带上这些
+# B 侧依赖，否则在 D 的旧 src 上会在运行期 ModuleNotFoundError（与下面带上 C 的 runtime
+# 文件同因）。
+_B_CORE_FILES = ("autonomy_mandate.py", "autonomy_ledger.py")
 
 # C4 的启动门禁事实源（authorize_manifest_write / engine_target_* / engine_data_root_warnings）
 # 只存在于 C 候选树；C4 隔离预检与 B6 启动闸都读 llm_loop.runtime，故组合树必须同时
@@ -865,6 +874,8 @@ def test_truncation_joint_e2e(tmp_path):
     )
     for name in _B_WEB_FILES:
         shutil.copy2(_B_WORKTREE / "src" / "llm_loop" / "web" / name, overlay / "web" / name)
+    for name in _B_CORE_FILES:
+        shutil.copy2(_B_WORKTREE / "src" / "llm_loop" / "core" / name, overlay / "core" / name)
     for name in _C_RUNTIME_FILES:
         shutil.copy2(_C_WORKTREE / "src" / "llm_loop" / "runtime" / name, overlay / "runtime" / name)
     (combined / "pyproject.toml").write_text("[project]\nname = 'lfl-b7-combined'\n", encoding="utf-8")

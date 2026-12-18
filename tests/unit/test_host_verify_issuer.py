@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -931,8 +933,11 @@ def test_review_rejects_duplicate_json_keys(wrapped):
     (260_000, True),
     (385_000, True),
     (399_000, True),
-    (400_000, False),
+    (400_000, True),
+    (999_000, True),
+    (1_000_000, False),
     (2_600_000, False),
+    (4_200_000, False),
 ])
 def test_host_frozen_diff_has_separate_bounded_large_patch_budget(
     host, file_size, review_allowed,
@@ -948,9 +953,13 @@ def test_host_frozen_diff_has_separate_bounded_large_patch_budget(
     head = git(worktree, "rev-parse", "HEAD")
     LaneStore(audit).update(lane_id, expected_version=2, head_sha=head)
 
-    # The default cap stays strict for all unrelated Git output.
-    with pytest.raises(HostVerifyError, match="git_state_unavailable"):
-        _git(worktree, "show", "HEAD:large.txt")
+    # 默认通用上限 4M（必须高于 2M 清单上限，否则变更清单先在 _git 处 fail-closed）：
+    # 低于它的无关 git 输出现在放行，高于它仍 fail-closed。
+    if file_size + 1 > 4_000_000:
+        with pytest.raises(HostVerifyError, match="git_state_unavailable"):
+            _git(worktree, "show", "HEAD:large.txt")
+    else:
+        assert len(_git(worktree, "show", "HEAD:large.txt")) == file_size
 
     if review_allowed:
         out = authority.start_review(lane_id)
@@ -960,12 +969,12 @@ def test_host_frozen_diff_has_separate_bounded_large_patch_budget(
         assert runner.started["required_tools"] == ["read_file", "search_files"]
         frozen_diff = _git(
             worktree, "diff", "--no-ext-diff", "--no-color",
-            lane["base_main_sha"], head, output_limit=400_000,
+            lane["base_main_sha"], head, output_limit=1_000_000,
         )
         assert f"<frozen_diff>\n{frozen_diff}\n</frozen_diff>" in runner.started["task"]
         assert f"frozen_diff_sha256={hashlib.sha256(frozen_diff.encode()).hexdigest()}" in runner.started["task"]
     else:
-        # >400K 候选现在由分批计划 fail-closed：仍 HOLD、零 Reviewer、零凭证；
+        # >1M 候选现在由分批计划 fail-closed：仍 HOLD、零 Reviewer、零凭证；
         # 拒绝码更具体（单路径超单次有界流）或仍为 review_diff_too_large（超 2.5M 全局边界）。
         with pytest.raises(
             HostVerifyError,
@@ -1446,7 +1455,18 @@ class BatchedReviewRunner:
 
 
 @pytest.fixture
-def batched_host(tmp_path):
+def batched_host(tmp_path, monkeypatch):
+    """分批机制夹具：4 路径 × 120K（冻结 diff ≈480K）。
+
+    冻结上限 2026-12-18 提到 1M 后，该规模在生产配置下走单审；本夹具只测分批
+    机制本身，故把阈值钉回 400K 保持原计划形状（pair 单元数随路径数平方增长：
+    放大到 >1M 至少要 6 路径，6 对会变成 15 对并冲掉多个循环上限）。真实新边界由
+    test_host_frozen_diff_has_separate_bounded_large_patch_budget 覆盖，>1M 真实
+    走分批由 scale51_host 覆盖。
+    """
+    import llm_loop.introspection.host_verify_issuer as hvi
+
+    monkeypatch.setattr(hvi, "_FROZEN_DIFF_LIMIT", 400_000)
     repo = tmp_path / "repo"
     repo.mkdir()
     git(repo, "init", "-b", "main")
@@ -1992,9 +2012,9 @@ def test_obligation_ledger_concurrent_appends_stay_parseable(batched_host):
             json.loads(line)
 
 
-def test_plan_projection_reaches_large_candidate(batched_host):
-    """P2-4：>400K 候选的只读投影必须可达（不放松单单元 Reviewer 材料上限）。"""
-    authority, _, _, lane_id, *_ = batched_host
+def test_plan_projection_reaches_large_candidate(scale51_host):
+    """P2-4：>1M 候选的只读投影必须可达（不放松单单元 Reviewer 材料上限）。"""
+    authority, _, _, lane_id, *_ = scale51_host
     with pytest.raises(HostVerifyError, match="review_diff_too_large"):
         authority._lane(lane_id)
     lane = authority._lane_for_projection(lane_id)
@@ -2108,6 +2128,15 @@ def test_scale51_units_across_ttl_and_restart(scale51_host):
     assert settled["global_unit_state"] == "pass"
     before = runner.counter
 
+    # 从同一次真正结清的 51 单元分叉。另用测试账本副本和独立 runner，
+    # 在发起任何审批前模拟一项终态丢失，重派不能污染后续正常重启。
+    snapshot = audit.parent / "missing-terminal" / "audit"
+    shutil.copytree(audit, snapshot)
+    _assert_restart_redispatches_only_unfinished_unit(
+        repo, snapshot, copy.deepcopy(runner), lane_id, out
+    )
+    assert runner.counter == before
+
     # 跨 1h：把所有进程内记录回拨到执行窗口之外。已完成 PASS 证据不得因此重跑。
     for child, frozen in list(authority._reviews.items()):
         authority._reviews[child] = dataclasses.replace(frozen, created=frozen.created - 3601)
@@ -2141,12 +2170,8 @@ def test_scale51_units_across_ttl_and_restart(scale51_host):
     assert reason == "" and approved["verify_receipt_id"]
 
 
-def test_scale51_restart_redispatches_only_unfinished_unit(scale51_host):
+def _assert_restart_redispatches_only_unfinished_unit(repo, audit, runner, lane_id, out):
     """重启后只有取不到真实终态的单元被重派；其余 49 个 PASS 单元原样复用。"""
-    authority, runner, _, lane_id, repo, audit = scale51_host
-    out = _drive_all_units(authority, lane_id, 50)
-    settled = authority.start_review(lane_id)
-    assert settled["global_unit_state"] == "pass"
     victim = out["resumed_pass"][0]["child_id"]
     before = runner.counter
 
@@ -2608,8 +2633,14 @@ def _wire_runner_for(shape):
 
 
 @pytest.fixture
-def dense_shard_host(tmp_path):
-    """12 路径 × 1800 行（每行都是变更声明）：契约密度高 → 全局整合必须分片（>1 片）。"""
+def dense_shard_host(tmp_path, monkeypatch):
+    """12 路径 × 1800 行（每行都是变更声明）：契约密度高 → 全局整合必须分片（>1 片）。
+
+    与 batched_host 同理：阈值钉回 400K 保持分批路径可达（真实新边界另有覆盖）。
+    """
+    import llm_loop.introspection.host_verify_issuer as hvi
+
+    monkeypatch.setattr(hvi, "_FROZEN_DIFF_LIMIT", 400_000)
     repo = tmp_path / "repo"
     repo.mkdir()
     git(repo, "init", "-b", "main")

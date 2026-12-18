@@ -9,7 +9,9 @@
   - 存活或**不可判定** → fail-closed 拒写，且 specific 与 merged 两个文件都保护；
   - 旧持有者已死 / pid 复用给非 llm_loop 进程 → 放行（真实重启不被误拦）。
 
-事实来源一律是受控假进程（真实 spawn/kill 的子进程，tag 进 argv），不伪造 ps 输出。
+事实来源一律是受控假进程（真实 spawn/kill 的子进程，tag 进 argv）。唯一例外是文末
+``test_live_holder_survives_width_limited_ps``：它**模拟**按宽度截断的 ps（Linux
+procps 平台差异），该输出不是真实 ps 事实，只用于锁定「守卫必须显式请求宽输出」。
 """
 
 from __future__ import annotations
@@ -119,6 +121,46 @@ def test_ps_failure_fails_closed(tmp_path: Path, monkeypatch) -> None:
         assert write_manifest(_writer("feishu"), tmp_path) is None
         after = {p.name: p.read_bytes() for p in rt_dir.glob("runtime_manifest*.json")}
         assert after == before
+    finally:
+        holder.kill()
+        holder.wait(timeout=10)
+
+
+def test_live_holder_survives_width_limited_ps(tmp_path: Path, monkeypatch) -> None:
+    """[应拦实测] 模拟 Linux procps 按宽度截断：存活持有者仍不得被覆盖。
+
+    procps 在未显式给 ``-w``/``-ww`` 时按默认宽度（管道下 80 列）截断 ``command=``；
+    受控假进程把 ``llm_loop`` 标记放在 argv 末尾，截断后标记丢失 → 旧实现误判
+    ``alive_other`` → 不产生 ``live_holder_conflict`` → fail-open 覆盖存活持有者
+    （与 2026-12-04 事故同型）。此处模拟该 ps 行为：仅当守卫显式请求宽输出时返回
+    完整命令行；真实进程是否存活仍由 ``os.kill(pid, 0)`` 主探针判定。
+    """
+    holder = _spawn("llm_loop.web")
+    try:
+        rt_dir = tmp_path / "runtime"
+        _seed(rt_dir, "web", holder.pid)
+        before = {p.name: p.read_bytes() for p in rt_dir.glob("runtime_manifest*.json")}
+
+        full = (
+            "/opt/hostedtoolcache/Python/3.13.18/x64/bin/python "
+            "-c 'import time; time.sleep(120)' " + "x" * 120 + " llm_loop.web"
+        )
+        assert "llm_loop" not in full[:80], "用例前提：标记必须落在截断宽度之外"
+        real_run = subprocess.run
+
+        def _width_limited_ps(argv, *args, **kwargs):
+            if argv and argv[0] == "ps":
+                wide = "-ww" in argv or argv.count("-w") >= 2
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout=(full if wide else full[:80]) + "\n", stderr=""
+                )
+            return real_run(argv, *args, **kwargs)
+
+        monkeypatch.setattr(subprocess, "run", _width_limited_ps)
+        out = write_manifest(_writer("web"), tmp_path)
+        assert out is None, "宽度受限 ps 下存活持有者仍不得被覆盖（fail-open 回归）"
+        after = {p.name: p.read_bytes() for p in rt_dir.glob("runtime_manifest*.json")}
+        assert after == before, "存活持有者的身份文件不得被覆盖"
     finally:
         holder.kill()
         holder.wait(timeout=10)

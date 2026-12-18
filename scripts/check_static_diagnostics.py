@@ -251,10 +251,10 @@ def _run_analyzer_in_own_group(
 class AnalyzerWallclockExceededError(Exception):
     """Pyright full-tree run exceeded its wall-clock budget (advisory, non-blocking).
 
-    D6（2026-10-20）：hosted runner 上 pyright 全树扫描偶发超过 900s 墙钟预算，
+    D6（2026-10-20）：hosted runner 上 pyright 全树扫描偶发超过当时 900s 的墙钟预算（现为 3600s），
     之前 TimeoutExpired 直通顶层 fail-closed（exit 2）拖挂 ci_gate。按设计书
     语义改为 advisory：本 run 无 pyright 诊断数据，count-ratchet 沿用既有
-    ledger（不拦截）；ruff 的 240s 超时保持硬失败不变。
+    ledger（不拦截）；ruff 的 3600s 超时保持硬失败不变。
     """
 
     def __init__(self, tool: str, timeout_s: int) -> None:
@@ -290,9 +290,10 @@ def run_analyzer(
     # Full-tree Pyright on this repository takes about 325s on a warm local
     # M-series; hosted GitHub runners run roughly twice as slow (observed
     # >420s on 2026-10-20, fail-closing four straight CI/Release runs without
-    # any diagnostic regression). Budget 900s keeps the ratchet meaningful on
-    # hosted runners; Ruff's timeout is unchanged.
-    analyzer_timeout = 900 if tool == "pyright" else 240
+    # any diagnostic regression). Budget 3600s keeps the ratchet meaningful on
+    # hosted runners; Ruff shares the same 3600s budget — only the budget moved,
+    # its timeout stays a hard failure (see the except branch below).
+    analyzer_timeout = 3600
     try:
         returncode, stdout, stderr = _run_analyzer_in_own_group(
             argv, cwd=root, env=env, timeout_s=analyzer_timeout

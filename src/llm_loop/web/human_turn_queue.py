@@ -584,7 +584,8 @@ class HumanTurnQueue:
         # V13 阶段2（lane-d3b05e2e）：幂等键显式提升到顶层——前端不再挖掘
         # ``handoff`` facts 深层；缺失（理论上不该发生，record_continuation 已强制）
         # 时为空串，前端据空值禁用 reapply/settle 按钮而非发出必 409 的请求。
-        _handoff_facts = it.get("handoff") if isinstance(it.get("handoff"), dict) else {}
+        raw_handoff = it.get("handoff")
+        _handoff_facts = raw_handoff if isinstance(raw_handoff, dict) else {}
         view["handoff_id"] = str(_handoff_facts.get("handoff_id") or "")
         status = str(view.get("status") or "")
         if status == "interject_denied":

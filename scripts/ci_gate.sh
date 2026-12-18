@@ -382,8 +382,17 @@ else
   # With set -euo pipefail, a zero-match grep would exit the gate before the
   # actual pytest error was surfaced. ERROR fixture/setup nodes matter just
   # as much as FAILED assertions; collect both without masking other failures.
-  fail_files="$({ grep '^FAILED ' "$GATE_OUT" || true; grep '^ERROR ' "$GATE_OUT" || true; } \
-    | sed -E 's/^(FAILED|ERROR) //' | cut -d: -f1 | sort -u)"
+  # 只认 pytest short summary 段，且提取出的路径必须真实存在：产品日志里以
+  # "ERROR " 开头的行（例如模块路径 llm_loop.runtime.manifest）不是测试标识，
+  # 混进来会让 pytest 收到不存在的路径 → no tests ran → usage error(4)，真实失败
+  # 被伪装成门禁脚本错误，D-B2-09 串行复核根本跑不起来。摘要段缺失时 fail_files
+  # 为空 → 下方 "No failed test identifiers" 分支 exit 1（fail-closed，不猜）。
+  # 单次 grep 同时匹配两类：写成两个 grep 会共用同一 stdin，前一个读到 EOF 后
+  # 后一个恒空 → ERROR 摘要行被静默丢弃（准入审查 P1，subagent_1074ccd0465f）。
+  fail_files="$({ sed -n '/^=* short test summary info =*$/,$p' "$GATE_OUT" || true; } \
+    | { grep -E '^(FAILED|ERROR) ' || true; } \
+    | sed -E 's/^(FAILED|ERROR) //' | cut -d: -f1 | sort -u \
+    | while IFS= read -r f; do if [ -f "$f" ]; then printf '%s\n' "$f"; fi; done)"
   if [ -z "$fail_files" ]; then
     echo "No failed test identifiers; evidence: $GATE_TMP" >&2
     exit 1

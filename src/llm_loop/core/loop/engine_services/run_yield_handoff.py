@@ -1792,10 +1792,10 @@ def commit_pending_yield(
             "reason": "commit_context_invalid",
             "handoff_seq": handoff_seq,
         }
-    payload = commit_ctx.get("payload") if isinstance(commit_ctx.get("payload"), dict) else {}
-    unfinished = (
-        commit_ctx.get("unfinished") if isinstance(commit_ctx.get("unfinished"), dict) else {}
-    )
+    raw_payload = commit_ctx.get("payload")
+    payload: dict[str, Any] = raw_payload if isinstance(raw_payload, dict) else {}
+    raw_unfinished = commit_ctx.get("unfinished")
+    unfinished: dict[str, Any] = raw_unfinished if isinstance(raw_unfinished, dict) else {}
     overload_facts = (
         commit_ctx.get("overload_facts")
         if isinstance(commit_ctx.get("overload_facts"), dict)

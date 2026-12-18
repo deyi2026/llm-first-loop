@@ -210,10 +210,10 @@ _privacy_only_allowed() {
 
 # macOS/Linux 兼容的 stat 大小
 _file_size() {
-  if [[ "$(uname)" == "Darwin" ]]; then
-    stat -f %z "$1" 2>/dev/null || echo 0
+  if [[ "$1" == "Darwin" ]]; then
+    stat -f %z "$2" 2>/dev/null
   else
-    stat -c %s "$1" 2>/dev/null || echo 0
+    stat -c %s -- "$2" 2>/dev/null
   fi
 }
 
@@ -345,7 +345,17 @@ main() {
   fi
   [[ ${#files[@]} -eq 0 ]] && exit 0
 
-  local f blob src path size
+  # --tree spends most of its time spawning grep per rule per clean file.
+  # Use the same EREs on the same blob as a conservative prefilter. A hit
+  # still goes through every original case/allowlist/diagnostic decision.
+  local -a tree_patterns=()
+  local f blob src path size pat rc scan_os
+  scan_os="$(uname)" || _fail "无法识别操作系统" "$MODE"
+  if [[ "$MODE" == "--tree" ]]; then
+    for pat in "${BLOCK_CONTENT_PATTERNS[@]}" "${BLOCK_ABS_PATH_PATTERNS[@]}" "${BLOCK_PRIVACY_PATTERNS[@]}"; do
+      tree_patterns+=(-e "$pat")
+    done
+  fi
   for f in "${files[@]}"; do
     # 拆复合键（range/commit 模式带"源提交<TAB>路径"；staged/tree 为裸路径）
     if [[ "$f" == *$'\t'* ]]; then src="${f%%$'\t'*}"; path="${f#*$'\t'}"; else src=""; path="$f"; fi
@@ -366,7 +376,7 @@ main() {
       (( size > MAX_FILE_BYTES )) && _fail "文件过大 (${size}B > 1MB)" "$path"
     elif [[ -z "$src" ]]; then
       [[ -f "$path" ]] || continue
-      size="$(_file_size "$path")"
+      size="$(_file_size "$scan_os" "./$path")" || _fail "文件大小读取失败" "$path"
       (( size > MAX_FILE_BYTES )) && _fail "文件过大 (${size}B > 1MB)" "$path"
     fi
 
@@ -381,9 +391,18 @@ main() {
     elif [[ "$MODE" == "--staged" ]]; then
       blob="$(git show ":$path" 2>/dev/null || cat "$path")"
     else
-      blob="$(cat "$path" 2>/dev/null)"
+      # Preserve shell-variable semantics (NUL removed, final newlines stripped).
+      blob="$(LC_ALL=C tr -d '\000' < "$path")" || _fail "工作树文件读取失败" "$path"
     fi
     [[ -z "$blob" ]] && continue
+    if [[ "$MODE" == "--tree" ]]; then
+      # -i also for case-sensitive rules can only add candidates. Only a
+      # definite no-match can skip the expensive per-rule diagnosis.
+      rc=0
+      LC_ALL=C grep -qiE "${tree_patterns[@]}" <<<"$blob" || rc=$?
+      if [[ "$rc" -eq 1 ]]; then continue; fi
+      if [[ "$rc" -ne 0 ]]; then _fail "全树内容预检失败 ($rc)" "$path"; fi
+    fi
     if ! LC_ALL=C grep -qI . <<<"$blob"; then
       continue  # 二进制
     fi

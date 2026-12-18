@@ -93,7 +93,7 @@ def crashed_run_identity(
         identity = f"ingress:{last_ingress}"
     if not identity:
         return ""
-    if last_ts and now - last_ts < grace_s:
+    if not last_ts or now - last_ts < grace_s:
         return ""  # 正常等待窗口内：可能只是慢，不是崩溃
     return identity
 
@@ -167,6 +167,14 @@ def settle_autonomy_crash_recovery(
             continue  # 正常排队/待判据项在走既有管线
         identity = crashed_run_identity(event_store, session_id, now=ts, grace_s=grace_s)
         if not identity:
+            continue
+        from llm_loop.web.autonomy_runtime import decide
+
+        try:
+            if decide(Path(audit_dir), queue, record).state != "active":
+                continue
+        except Exception:  # noqa: BLE001 — unknown ownership or waits must not revive a run
+            logger.warning("autonomy recovery decision unavailable", exc_info=True)
             continue
         generation = identity
         operation_id = f"autonomy-crash:{identity}"

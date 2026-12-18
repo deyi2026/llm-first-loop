@@ -1,0 +1,306 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261218-release-main-unified",
+  "summary": "A.5 manifest for PR release/main-20261218 against public main aa08bbb2b4fa2cfc8aac49bfbc210ca448e86e6f. The diff carries three already-merged local slices plus their merge receipts: lane-6ec09d57 (autonomous ledger and mandate, continuation contracts, verify budgets), lane-d3c43fa6 (generic git output cap and ruff hard timeout), lane-097d7e3c (loop type-inference cost bound, batch fixtures, R9 feedback tooling). The control classification below is this author's reading of module docstrings, the slice diffs and the merge receipts; the checker validates structure and exact path coverage only and reports classification_truth=not_evaluated.",
+  "components": [
+    {
+      "component_id": "verify-and-static-gate-budgets",
+      "paths": [
+        "src/llm_loop/introspection/host_verify_issuer.py",
+        "scripts/check_static_diagnostics.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "Host verify authority (merge and review gate) and static-diagnostics ratchet gate",
+      "disposition": "modify - budget and limit widening inside existing gates; no gate added, removed or re-ordered",
+      "evidence": [
+        "docs/governance/receipts/merge_GOAL-20261218-b1f319f9_lane-6ec09d57_20261218.json records a two-sided probe on main bda7b09d6: pyright over budget stays advisory at 3600s, ruff still hard-fails, manifest 2_000_001 chars blocked with review_scope_too_large while 2_000_000 and 12_001 pass, _FROZEN_DIFF_LIMIT=1_000_000, _BATCHED_FROZEN_DIFF_LIMIT unchanged at 2_500_000, _git timeout 1800s with timeout still mapped to git_state_unavailable.",
+        "The diff of scripts/check_static_diagnostics.py in this range moves analyzer_timeout to a single 3600s budget for both analyzers and states in-line that only the budget moved while the timeout stays a hard failure.",
+        "Deployed artifact .releases/c5d72ace61eecd5d1b5c69ae2f26ac2545a4a73d at generation 539 carries _FROZEN_DIFF_LIMIT = 1_000_000, _git timeout=1800 and both 2_000_000 manifest caps."
+      ],
+      "verification_level": "two-sided deterministic probe on the merged tree, independent merge review per slice, and full R9 as recorded in the slice receipts",
+      "model_evidence_veto_recovery_exit": "Widening only: every boundary that blocked before still blocks above the new limit, and no reviewer admission, receipt issuance or authorization rule is relaxed. Unknown or oversized inputs keep their existing fail-closed paths.",
+      "rollback_route": "Restore the previous constants in the same two files; no other component depends on the widened values.",
+      "declaration_id": "decl-gate-budgets"
+    },
+    {
+      "component_id": "gate-regression-tests",
+      "paths": [
+        "tests/unit/test_host_verify_issuer.py",
+        "tests/unit/test_host_verify_counter_review.py",
+        "tests/unit/test_host_verify_owner_settle.py",
+        "tests/unit/test_static_diagnostic_gate.py",
+        "tests/unit/test_review_host_admission.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "regression tests for the verify and static-diagnostics gates",
+      "disposition": "modify - boundary expectations follow the widened budgets; one batched-mechanism fixture pins the old 400K limit so the batched path stays exercised",
+      "evidence": [
+        "Slice receipts record full R9 runs: lane-6ec09d57 (R9 exit 0, Pyright complete new=0 changed_file_diagnostics=0, Web 931, pytest 19830) and lane-097d7e3c (R9 exit 0, pytest 19849 passed, 170 skipped, 3 xfailed).",
+        "Post-merge quick and focused runs recorded in the lane-097d7e3c receipt."
+      ],
+      "verification_level": "full R9 per slice plus post-merge targeted runs",
+      "model_evidence_veto_recovery_exit": "Tests create no gate, approval or authorization.",
+      "rollback_route": "Revert together with the gate constants they assert."
+    },
+    {
+      "component_id": "autonomy-authorization",
+      "paths": [
+        "src/llm_loop/core/autonomy_ledger.py",
+        "src/llm_loop/core/autonomy_mandate.py",
+        "src/llm_loop/introspection/tools_autonomy.py",
+        "src/llm_loop/tools/registry.py",
+        "src/llm_loop/web/autonomy_recovery.py",
+        "src/llm_loop/web/autonomy_runtime.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "user-signed Autonomous Mandate: mint path, durable ledger, tool surface, crash recovery and shared decision",
+      "disposition": "add ledger module and shared runtime decision; modify mandate store, tool registry and crash recovery",
+      "evidence": [
+        "tools_autonomy module contract: autonomy_grant is the only mint path and requires a genuine human ingress in the current run; background, delegated and sub-agent runs can never mint one; revocation is reserved for the direct Web control; model-provided text cannot represent a human stop signal.",
+        "autonomy_recovery module contract: at most one recovery round per crashed generation, only while the mandate is still active, consuming one quota; unsettled tool executions stay unknown until verified; any uncertainty means no action.",
+        "docs/governance/receipts/merge_GOAL-20261218-b1f319f9_lane-6ec09d57_20261218.json: independent merge review PASS (child=subagent_609149ac9a98, p0=0 p1=0), verify_ref lane-6ec09d57:aa08bbb2 signed by a human in the Web panel (ESC-20261218-e08288bc), queue mq-bbb7c95c with S0 4/4."
+      ],
+      "verification_level": "independent merge review per slice plus full R9 as recorded in the slice receipt; not re-run in this release run",
+      "model_evidence_veto_recovery_exit": "Minting stays restricted to a genuine human ingress in the current run; background, delegated and sub-agent runs cannot mint, and revocation remains reserved for direct Web control.",
+      "rollback_route": "Revert the autonomy ledger, shared decision and recovery delta; the pre-existing human-ingress requirement for schedule(wake=true) is unaffected.",
+      "declaration_id": "decl-autonomy-authorization"
+    },
+    {
+      "component_id": "autonomy-tests",
+      "paths": [
+        "tests/unit/test_autonomy_mandate.py",
+        "tests/unit/test_autonomy_type_contracts.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "regression tests for the Autonomous Mandate surface",
+      "disposition": "modify mandate tests; add type-contract tests",
+      "evidence": [
+        "Slice receipt for lane-6ec09d57 records the merge review PASS and the full R9 result covering these tests."
+      ],
+      "verification_level": "full R9 per slice",
+      "model_evidence_veto_recovery_exit": "Tests create no authority and mint no mandate.",
+      "rollback_route": "Revert with the autonomy delta."
+    },
+    {
+      "component_id": "continuation-admission",
+      "paths": [
+        "src/llm_loop/web/yield_continuation.py",
+        "src/llm_loop/core/loop/engine_services/run_yield_handoff.py",
+        "src/llm_loop/tools/review_continuation.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "continuation admission: D-side handoff fact, read-only criteria with ledger CAS and credential issuance, and review-only continuation of a signed closing lane",
+      "disposition": "modify",
+      "evidence": [
+        "yield_continuation module contract: criteria accept only durable D-side run.yield_handoff and run.yield_continuation facts; mechanical inference (terminal reason, the word continue, client fields) is never an admission basis; unknown state stays HOLD; credentials are issued only at dispatch through issue_continuation_claim.",
+        "run_yield_handoff module contract: record_yield_handoff is fail-closed (persistence failure means no yield and no continuation), yield_allowed blocks while asynchronous obligations are unsettled, attach_pending_yield is idempotent per generation and never revives cancelled or revoked state.",
+        "review_continuation module contract: review-only continuation of an existing signed closing lane; delivery tools are limited to lane_queue_submit and lane_queue_confirm.",
+        "docs/governance/receipts/merge_GOAL-20261218-bc559d96_lane-097d7e3c_20261218.json records two independent review rounds on bd3ef94f1, including the disposition of an earlier P1 about a strict assertion without a same-diff production change."
+      ],
+      "verification_level": "independent merge review (two rounds on bd3ef94f1), full R9 exit 0, and post-merge quick and focused runs",
+      "model_evidence_veto_recovery_exit": "Admission keeps accepting only authoritative durable facts; unknown, unsettled or superseded state stays HOLD, no second dispatchable item is created, and review continuation stays read-only without minting delivery authority.",
+      "rollback_route": "Revert the three modules; the handoff fact schema and the existing queue ledger remain.",
+      "declaration_id": "decl-continuation-admission"
+    },
+    {
+      "component_id": "runtime-state-and-queues",
+      "paths": [
+        "src/llm_loop/core/loop/engine.py",
+        "src/llm_loop/core/loop/runstate.py",
+        "src/llm_loop/event_log/store.py",
+        "src/llm_loop/introspection/goal.py",
+        "src/llm_loop/web/human_turn_queue.py",
+        "src/llm_loop/web/queue_recovery.py",
+        "src/llm_loop/web/routes.py",
+        "tests/unit/test_longrun_overload_exhausted_joint_contract.py",
+        "tests/unit/test_longrun_verified_external_wait.py",
+        "tests/unit/test_truncation_joint_e2e.py",
+        "tests/unit/test_yield_continuation_joint_e2e.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "loop engine run state, append-only event store, goal state machine, durable human-turn queue, server-owned queue recovery, thin web routes and their joint-contract tests",
+      "disposition": "modify",
+      "evidence": [
+        "queue_recovery module contract states both cases are recovery pipelines with no semantic adjudication gate and no text parsing.",
+        "routes module contract states the router is a thin adapter that reaches the core engine through request.app.state.engine and copies no core logic.",
+        "event store contract: append-only JSONL with flock plus O_APPEND, corrupt lines skipped and counted honestly, directory failure recorded as a write_failed sentinel.",
+        "docs/governance/receipts/merge_GOAL-20261218-bc559d96_lane-097d7e3c_20261218.json records the earlier P1 disposition: overload_handoff.py lines 1268-1298 already carry the expiry handling and the strict test passes in formal JUnit and in a post-merge targeted run."
+      ],
+      "verification_level": "independent merge review (two rounds), full R9 exit 0, and post-merge quick and focused runs",
+      "model_evidence_veto_recovery_exit": "No new gate or authorization; the queue and event layers keep their existing mechanical boundaries.",
+      "rollback_route": "Revert the delta in these files."
+    },
+    {
+      "component_id": "deployment-control-plane",
+      "paths": [
+        "src/llm_loop/runtime/service_control.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "managed service deployment control plane (publish, restart, generation CAS, admission barriers)",
+      "disposition": "modify - 5 changed lines in this range",
+      "evidence": [
+        "git diff --stat for this range shows 5 changed lines in src/llm_loop/runtime/service_control.py.",
+        "service_control status at generation 539: web, feishu, learning and wecom all verified ok on c5d72ace61ee with no admission barrier and no restart required."
+      ],
+      "verification_level": "deployment verify receipts at generation 539 for all four services",
+      "model_evidence_veto_recovery_exit": "Generation CAS, admission barriers and desired-state binding are unchanged; no new authority to publish or restart is granted, and control is never taken from PID, cwd or historical manifests.",
+      "rollback_route": "Revert the file; the deployment record and the running services keep their current generation.",
+      "declaration_id": "decl-deployment-control"
+    },
+    {
+      "component_id": "r9-feedback-tooling",
+      "paths": [
+        "scripts/r9_feedback.py",
+        "docs/r9-feedback.md",
+        "tests/unit/test_r9_feedback.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "local R9 feedback tooling",
+      "disposition": "add",
+      "evidence": [
+        "r9_feedback module contract: short local feedback only; it never creates an R9 receipt and never changes gate selection.",
+        "docs/governance/receipts/merge_GOAL-20261218-bc559d96_lane-097d7e3c_20261218.json records full R9 exit 0 for the slice that added it."
+      ],
+      "verification_level": "unit test added in the same slice plus full R9",
+      "model_evidence_veto_recovery_exit": "Explicitly creates no R9 receipt and changes no gate selection.",
+      "rollback_route": "Remove the three files."
+    },
+    {
+      "component_id": "webui-autonomy-status",
+      "paths": [
+        "webui/src/autonomy-status.test.tsx",
+        "webui/src/components/conversation/AutonomyStatus.tsx",
+        "webui/src/components/conversation/Conversation.tsx"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "Web UI autonomy status presentation",
+      "disposition": "add component and test; modify the conversation container",
+      "evidence": [
+        "Slice receipts record Web UI suites passing in full R9 (931 passed)."
+      ],
+      "verification_level": "Web UI test suite inside full R9",
+      "model_evidence_veto_recovery_exit": "Presentation only; no authorization is granted or revoked from the UI.",
+      "rollback_route": "Revert the three files."
+    },
+    {
+      "component_id": "governance-and-guard-metadata",
+      "paths": [
+        "docs/governance/receipts/merge_GOAL-20261218-b1f319f9_lane-6ec09d57_20261218.json",
+        "docs/governance/receipts/merge_GOAL-20261218-bc559d96_lane-097d7e3c_20261218.json",
+        "tests/guards/function_size_baseline.json",
+        "docs/governance/submissions/20261218-release-main-unified.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "repository governance metadata (RULE-AI-34 merge receipts, this A.5 manifest) and the function-size guard baseline data",
+      "disposition": "add receipts and manifest; modify guard baseline data (the guard logic itself is not part of this diff)",
+      "evidence": [
+        "The two receipts are the RULE-AI-34 merge-gate records for lane-6ec09d57 and lane-097d7e3c, including reviewer ids, verify refs, queue S0 results and R9 summaries.",
+        "This manifest is the A.5 declaration required by the PR check; scripts/check_architecture_submission.py validates its structure and exact path coverage."
+      ],
+      "verification_level": "mechanical exact path coverage by scripts/check_architecture_submission.py",
+      "model_evidence_veto_recovery_exit": "Metadata only; it grants no authorization and records no new gate.",
+      "rollback_route": "Remove the added files and revert the baseline data."
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "decl-gate-budgets",
+      "g1": {
+        "necessity": "Existing review and static-diagnostics gates failed closed on inputs inside the intended operating envelope: full-tree Pyright exceeded its 900s wall clock on hosted runners, review manifests above 12_000 characters and frozen diffs above 400_000 characters were rejected, a 10s git timeout aborted large repository reads, and ruff had a 240s hard timeout. The limits were raised to the measured envelope; no gate was added or removed."
+      },
+      "g2": {
+        "authority_owner": "Existing Host verify authority and static-diagnostics ratchet gate; no new authority",
+        "relationship": "reuse",
+        "non_duplication": "No new workflow, gate, schema, authorization, ledger or coordination channel is introduced."
+      },
+      "g3": {
+        "model_evidence": [
+          "Two-sided probe on the merged tree recorded in the lane-6ec09d57 receipt (15/15, covering both should-block and should-pass sides).",
+          "Independent merge review PASS per slice: subagent_609149ac9a98 for lane-6ec09d57 and subagent_30120c9bce82 for lane-d3c43fa6."
+        ],
+        "recovery_or_reason": "Fail-closed behaviour is preserved above the new limits; if a widened boundary proves wrong, the constants are reverted and the previous blocking behaviour returns."
+      },
+      "g4": {
+        "rollback": "Restore the previous constants in the same two files.",
+        "verification": [
+          "Two-sided probe covering both the should-block and the should-pass side.",
+          "Independent merge review per slice.",
+          "Full R9 as recorded in the slice receipts."
+        ]
+      }
+    },
+    {
+      "declaration_id": "decl-autonomy-authorization",
+      "g1": {
+        "necessity": "Bounded autonomous continuation needed a durable ledger for the user-signed mandate and one shared decision for Web and the continuation dispatcher; the mandate store and tool surface existed but the ledger module and the shared decision did not."
+      },
+      "g2": {
+        "authority_owner": "User-signed Autonomous Mandate; the mint path stays reserved to a genuine human ingress in the current run",
+        "relationship": "reuse",
+        "non_duplication": "No second mandate authority, no second ledger and no parallel mint path; autonomy_grant remains the only mint path and revocation stays reserved for direct Web control."
+      },
+      "g3": {
+        "model_evidence": [
+          "tools_autonomy module contract: background, delegated and sub-agent runs can never mint a mandate, and model-provided text cannot represent a human stop signal.",
+          "Independent merge review PASS (subagent_609149ac9a98) with verify_ref lane-6ec09d57:aa08bbb2 signed by a human in the Web panel (ESC-20261218-e08288bc)."
+        ],
+        "recovery_or_reason": "Any uncertainty means no action: crash recovery enqueues at most one recovery round per crashed generation and consumes one mandate quota, while unsettled tool executions stay unknown until the model verifies them."
+      },
+      "g4": {
+        "rollback": "Revert the autonomy ledger, shared decision and recovery delta; the pre-existing human-ingress requirement is unaffected.",
+        "verification": [
+          "Independent merge review per slice.",
+          "Full R9 as recorded in the slice receipt (not re-run in this release run)."
+        ]
+      }
+    },
+    {
+      "declaration_id": "decl-continuation-admission",
+      "g1": {
+        "necessity": "Continuation admission needed one authoritative D-side handoff fact and read-only criteria; without them, mechanical inference or unknown state could create a second dispatchable item or replay settled receipts."
+      },
+      "g2": {
+        "authority_owner": "D-side durable run.yield_handoff fact and the existing HumanTurnQueue ledger",
+        "relationship": "reuse",
+        "non_duplication": "No new scheduler, no new ledger and no new fact store; the existing settle and claim mechanical surface is reused."
+      },
+      "g3": {
+        "model_evidence": [
+          "Module contracts: criteria accept only durable D-side facts, mechanical inference is never an admission basis, unknown state stays HOLD, and credentials are issued only at dispatch.",
+          "Two independent review rounds on bd3ef94f1 recorded in the lane-097d7e3c receipt, including the disposition of an earlier P1 about a strict assertion without a same-diff production change."
+        ],
+        "recovery_or_reason": "Fail-closed: missing or unreadable facts, unsettled obligations, unknown budget or a non-terminal original run all mean no item is created, promoted or credentialed."
+      },
+      "g4": {
+        "rollback": "Revert the three modules; the handoff fact schema and the queue ledger remain.",
+        "verification": [
+          "Independent merge review (two rounds).",
+          "Full R9 exit 0 plus post-merge quick and focused runs recorded in the lane-097d7e3c receipt."
+        ]
+      }
+    },
+    {
+      "declaration_id": "decl-deployment-control",
+      "g1": {
+        "necessity": "The deployment control plane had to stay aligned with the runtime contracts changed in this range; the change is 5 lines in one file and adds no authority."
+      },
+      "g2": {
+        "authority_owner": "Existing managed service deployment control plane",
+        "relationship": "reuse",
+        "non_duplication": "No new publish or restart authority, no new ledger and no bypass of generation CAS."
+      },
+      "g3": {
+        "model_evidence": [
+          "service_control status at generation 539: web, feishu, learning and wecom verified ok on c5d72ace61ee with no admission barrier."
+        ],
+        "recovery_or_reason": "Unchanged fail-closed behaviour: generation conflicts return current facts, terminal failed actions leave reclaimable barriers, and control is never taken from PID, cwd or historical manifests."
+      },
+      "g4": {
+        "rollback": "Revert the file; the deployment record and the running services keep their current generation.",
+        "verification": [
+          "Deployment verify receipts at generation 539 for all four services."
+        ]
+      }
+    }
+  ]
+}
