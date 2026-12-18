@@ -3575,7 +3575,9 @@ def _full_test_target_for_command(workdir: str, command: str) -> tuple[str, str]
 # GOAL-20261218-ae2dc2d0（lane-871ae96b）：fail_files 只认 pytest short summary 段并
 # 校验路径存在（产品日志 "ERROR <模块路径>" 行不再被当成测试标识，D-B2-09 串行复核
 # 不再因 usage error(4) 空转），pin 同步更新并随本 lane 一并接受独立审查。
-_OFFICIAL_R9_GATE_SHA256 = "a87826506cabd40c34a6096a498f6c720c38ad26f0b2845bca50bf912ba759d8"
+# 准入审查 P1（subagent_1074ccd0465f）：两个 grep 共用同一 stdin 会丢弃全部 ERROR
+# 摘要行，改为单次 grep -E '^(FAILED|ERROR) '；pin 随之再同步。
+_OFFICIAL_R9_GATE_SHA256 = "21dc50168bd776cd6927ebbad787025c96a3912f6c5408d29c163c5a0e28da12"
 
 
 _R9_WEBUI_PREFLIGHT_SHA256 = "1b1f0799f7737098a2498a95a298fe2e32b7d0eda98f29592903781ba3ee97d2"
