@@ -32,8 +32,14 @@ _B_WEB_FILES = (
     "schemas.py",
     "__init__.py",
     "yield_continuation.py",
+    "autonomy_recovery.py",
+    "autonomy_runtime.py",
 )
-_B_CORE_FILES: tuple[str, ...] = ()
+# B 的 web 队列层现在依赖 B 新增的 autonomy 模块（queue_recovery 懒加载
+# llm_loop.web.autonomy_runtime / llm_loop.web.autonomy_recovery，后者又依赖
+# llm_loop.core.autonomy_mandate → llm_loop.core.autonomy_ledger）。组合树必须带上这些
+# B 侧依赖，否则在 D 的旧 src 上会在运行期 ModuleNotFoundError。
+_B_CORE_FILES: tuple[str, ...] = ("autonomy_mandate.py", "autonomy_ledger.py")
 
 _INNER = r'''
 import hashlib
@@ -532,6 +538,8 @@ def test_yield_continuation_joint_e2e(tmp_path):
     )
     for name in _B_WEB_FILES:
         shutil.copy2(_B_WORKTREE / "src" / "llm_loop" / "web" / name, overlay / "web" / name)
+    for name in _B_CORE_FILES:
+        shutil.copy2(_B_WORKTREE / "src" / "llm_loop" / "core" / name, overlay / "core" / name)
     inner = tmp_path / "inner_e2e.py"
     inner.write_text(_INNER, encoding="utf-8")
     env = dict(os.environ)
