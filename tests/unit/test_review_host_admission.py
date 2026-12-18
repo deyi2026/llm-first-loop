@@ -5440,6 +5440,24 @@ def test_candidate_gate_and_probe_pins_match_source():
     assert hashlib.sha256((root / "scripts/r9_webui_preflight.mjs").read_bytes()).hexdigest() == rha._R9_WEBUI_PREFLIGHT_SHA256
 
 
+def test_committed_gate_blob_matches_official_pin():
+    """提交态 blob 与官方 pin 的字节绑定必须有仓内覆盖（复审 P1）。
+
+    ``_direct_r9_check_evidence`` 认的是 ``git show HEAD:scripts/ci_gate.sh`` 的摘要，
+    而上面的工作树断言只覆盖未提交态；只读审查无法复算 sha256 时，提交态绑定此前
+    只有作者注释主张。无 git / 非仓库的隔离测试环境显式 skip，不伪装成通过。
+    """
+    root = Path(rha.__file__).resolve().parents[3]
+    try:
+        committed = subprocess.run(
+            ["git", "-C", str(root), "show", "HEAD:scripts/ci_gate.sh"],
+            capture_output=True, check=True,
+        ).stdout
+    except (OSError, subprocess.CalledProcessError) as exc:
+        pytest.skip(f"git 不可用或该路径不是仓库（隔离测试环境）：{exc}")
+    assert hashlib.sha256(committed).hexdigest() == rha._OFFICIAL_R9_GATE_SHA256
+
+
 def _format_probe_answer(fingerprint: str) -> str:
     return (
         "Body text with no other verdict lines.\n"
