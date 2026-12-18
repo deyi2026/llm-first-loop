@@ -2828,7 +2828,7 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
                 registry_snapshot=_round_registry,
                 default_registry_snapshot=_default_registry,
             )
-            llm_client = routing.llm_client
+            llm_client: LLMClient = routing.llm_client
             model_used = routing.model_used
             chat_model_arg = routing.chat_model_arg
             current_model_fallback_allowed.set(

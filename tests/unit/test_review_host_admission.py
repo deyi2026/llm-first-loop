@@ -4278,22 +4278,21 @@ def test_push_batch_row_never_derives_full_test_qualification(tmp_path: Path) ->
 
 
 def _wide_push_repo(tmp_path: Path) -> Path:
-    """批路径数超 _REVIEW_SCOPE_PATH_LIMIT(40) 的仓库（真实常量，无 monkeypatch）。
-
-    90 个 committed 文件 × ~5.5k chars ≈ 495k chars（est≈4950s>3600s）→ 整量
-    被 duration 预检拒；320k ceiling 装箱 → 首批 ≈58 路径 > 40，其余进第二批。
-    """
+    """First batch exceeds 40 paths at the real stream limit. Keep it splittable."""
     repo = _repo(tmp_path)
     baseline = _git_out(repo, "rev-parse", "HEAD")
-    for i in range(90):
-        (repo / f"w{i:03d}.txt").write_text(f"# w{i:03d}\n" + "x" * 5_500 + "\n")
+    for i in range(44):
+        (repo / f"w{i:03d}.txt").write_text(f"# w{i:03d}\n" + "x" * 2_800 + "\n")
+    # Exceed the full review budget without needing 90 per-path Git reads.
+    for i in range(3):
+        (repo / f"z{i}.txt").write_text("y" * 100_000 + "\n")
     _git_out(repo, "add", "-A")
     _git_out(repo, "commit", "-qm", "wide delta")
     _bare_remote(repo, tmp_path, baseline)
     return repo
 
 
-def test_push_batch_over_path_limit_is_startable(tmp_path: Path, monkeypatch) -> None:
+def test_push_batch_over_path_limit_is_startable(tmp_path: Path) -> None:
     """[回归] 闸自算批路径数可超 40——计数上限不得先于整批匹配拒绝合法批。
 
     2026-11-15 gitee 142-commit 增量实测：split_plan 首批 77 路径被
@@ -4306,9 +4305,6 @@ def test_push_batch_over_path_limit_is_startable(tmp_path: Path, monkeypatch) ->
     host.attach_runner(runner)
     command = "git push origin main"
 
-    # Gen499-F3b 后 _STREAM_REVIEW_BODY_CHARS=144K：该 wide fixture 不再自然产生
-    # >40 路径/批；monkeypatch 提至 240_000（大于真实常量）保留「计划超闸受理上限仍可执行」的回归语义。
-    monkeypatch.setattr(rha, "_STREAM_REVIEW_BODY_CHARS", 240_000)
     plan = _gate_split_plan(host, repo, command)
     sizes = [len(b["paths"]) for b in plan]
     assert any(n > rha._REVIEW_SCOPE_PATH_LIMIT for n in sizes), sizes
@@ -4324,7 +4320,7 @@ def test_push_batch_over_path_limit_is_startable(tmp_path: Path, monkeypatch) ->
     assert host.check_shell("author-1", command, str(repo)).allowed
 
 
-def test_push_batch_crafted_over_limit_paths_still_not_in_plan(tmp_path: Path, monkeypatch) -> None:
+def test_push_batch_crafted_over_limit_paths_still_not_in_plan(tmp_path: Path) -> None:
     """[应拦实测] 计数上限豁免后，自造批（>40 条非整批路径）必须仍被拒。
 
     拒绝原因是 push_batch_not_in_plan 且先于 spawn——豁免只服务闸自算批，
@@ -4336,8 +4332,6 @@ def test_push_batch_crafted_over_limit_paths_still_not_in_plan(tmp_path: Path, m
     host.attach_runner(runner)
     command = "git push origin main"
 
-    # Gen499-F3b 后 144K 预算下不再自然产生 >40 路径/批；monkeypatch 保留语义。
-    monkeypatch.setattr(rha, "_STREAM_REVIEW_BODY_CHARS", 240_000)
     plan = _gate_split_plan(host, repo, command)
     wide = next(b for b in plan if len(b["paths"]) > rha._REVIEW_SCOPE_PATH_LIMIT)
     crafted = host.start(
@@ -4372,7 +4366,7 @@ def test_push_batch_mixed_plan_versions_recover_after_re_review(tmp_path: Path) 
     的陈旧 v1 待决行被一并消费（GC），无永久残留。旧实现在混合 plan_id 上
     无条件拒绝且补救话术循环（重审也无法清退 v1 行）。
     """
-    repo = _wide_push_repo(tmp_path)
+    repo = _big_push_repo(tmp_path)
     host = HostReviewAdmission(reviewer_models_raw=TEST_REVIEWER_MODELS)
     runner = _SeqChildRunner()
     host.attach_runner(runner)
@@ -4395,6 +4389,7 @@ def test_push_batch_mixed_plan_versions_recover_after_re_review(tmp_path: Path) 
     assert host._has_pending_push_batches("author-1")  # 拒且不消费
 
     plan_v2 = _gate_split_plan(host, repo, command)
+    assert plan_v2 != plan_v1
     for batch in plan_v2:
         issued = host.start(
             "author-1", "git_push", workdir=str(repo), command=command,
@@ -4409,7 +4404,7 @@ def test_push_batch_mixed_plan_versions_recover_after_re_review(tmp_path: Path) 
 
 def test_push_batch_all_reviewers_unpassed_denies(tmp_path: Path) -> None:
     """[应拦加固] 全部批已 start 但 reviewer 未过（granted=False）⇒ 拒绝。"""
-    repo = _wide_push_repo(tmp_path)
+    repo = _big_push_repo(tmp_path)
     host = HostReviewAdmission(reviewer_models_raw=TEST_REVIEWER_MODELS)
     runner = _SeqChildRunner()
     host.attach_runner(runner)
@@ -5254,19 +5249,9 @@ def test_operator_signed_recovery_is_merge_evidence_not_execution(tmp_path, monk
         current_session_id.reset(tok)
 
 
-def test_stream_sized_push_plan_210k_joint_consumption(tmp_path: Path) -> None:
-    """Large but over the expanded stream boundary: no monolithic spawn.
-
-    Gen499-F3b/F5 后单流边界扩至 360K：210K 材料可单流直审（旧场景失效），
-    fixture 放大到 28×15KB≈420K>360K 保持「超界必须分批联合消费」语义。
-    """
-    repo = _repo(tmp_path)
-    baseline = _git_out(repo, "rev-parse", "HEAD")
-    for i in range(28):
-        (repo / f"stream-{i:02}.txt").write_text(f"# {i}\n" + "x" * 15000 + "\n")
-    _git_out(repo, "add", "-A")
-    _git_out(repo, "commit", "-qm", "stream-sized delta")
-    _bare_remote(repo, tmp_path, baseline)
+def test_stream_sized_push_plan_joint_consumption(tmp_path: Path) -> None:
+    """Reuse the 440K real delta for stream refusal, cached PASS and one-shot consumption."""
+    repo = _big_push_repo(tmp_path)
     host = HostReviewAdmission(reviewer_models_raw=TEST_REVIEWER_MODELS)
     runner = _SeqChildRunner()
     host.attach_runner(runner)
@@ -5277,7 +5262,9 @@ def test_stream_sized_push_plan_210k_joint_consumption(tmp_path: Path) -> None:
     assert not runner.tasks
     plan = refused["split_plan"]
     assert len(plan) >= 3
-    assert {p for batch in plan for p in batch["paths"]} == {"example.py", *(f"stream-{i:02}.txt" for i in range(28))}
+    assert {p for batch in plan for p in batch["paths"]} == {
+        "example.py", "big1.txt", "big2.txt", "big3.txt", "big4.txt",
+    }
     for index, batch in enumerate(plan):
         issued = host.start("author-1", "git_push", workdir=str(repo), command=command, paths=batch["paths"])
         assert issued["accepted"], issued

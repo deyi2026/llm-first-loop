@@ -513,7 +513,8 @@ def _patch_run_end_premises(
     monkeypatch.setattr(engine_mod._yh, "yield_allowed", _yield_allowed)
     monkeypatch.setattr(engine_mod._yh, "scan_yield_handoffs", _scan)
     monkeypatch.setattr(engine_mod, "_background_cancel_reason", lambda e, s: cancel)
-    monkeypatch.setattr(engine_mod, "non_preservable_inflight_job_ids", _non_durable)
+    if non_durable is not None:
+        monkeypatch.setattr(engine_mod, "non_preservable_inflight_job_ids", _non_durable)
     monkeypatch.setattr(
         engine_mod, "_current_run_generation", SimpleNamespace(get=lambda: generation)
     )
@@ -578,8 +579,18 @@ def test_run_end_fails_closed_when_current_generation_unreadable(monkeypatch):
     assert _preserve(monkeypatch, generation="") is False
 
 
-def test_run_end_fails_closed_when_inflight_job_not_durable(monkeypatch):
-    assert _preserve(monkeypatch, non_durable=frozenset({"job-1"})) is False
+@pytest.mark.parametrize(
+    ("snapshot", "preserve"),
+    [
+        pytest.param(_snap(), True, id="durable"),
+        pytest.param(_snap(state_durable=False), False, id="not-durable"),
+        pytest.param(_snap(cancel_requested=True), False, id="cancel-requested"),
+    ],
+)
+def test_run_end_checks_actual_registry_flags(monkeypatch, snapshot, preserve):
+    _patch_registry(monkeypatch, _FakeRegistry([snapshot]))
+    # Exercise the real registry classification through the run-end decision.
+    assert _preserve(monkeypatch, non_durable=None) is preserve
 
 
 def test_run_end_fails_closed_when_job_registry_unreadable(monkeypatch):
@@ -623,10 +634,6 @@ def test_non_preservable_inflight_job_ids_flags_cancel_requested(monkeypatch):
     ids, source = guard.non_preservable_inflight_job_ids("s1")
     assert source == "job_registry"
     assert ids == frozenset({"job-1"})
-
-
-def test_run_end_fails_closed_when_inflight_job_cancel_requested(monkeypatch):
-    assert _preserve(monkeypatch, non_durable=frozenset({"job-1"})) is False
 
 
 # ───────── 跨 Run 取消契约：被保留代次必须能被后续非 completed run 收掉 ─────────
