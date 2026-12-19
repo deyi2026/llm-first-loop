@@ -395,6 +395,15 @@ class QueueServerFallback:
         if task_admission_barrier(data_dir, "web_queue_dispatch") is not None:
             return 0
 
+        # 心跳巡查：补发 pending 的 help_request(wake=true)（初始忙/服务不可达/
+        # 错过事件时由同一 bounded tick 按节流重试；护栏仍在 session_wake 内强制）。
+        try:
+            from llm_loop.introspection.session_wake import patrol_pending_help_wakes
+
+            patrol_pending_help_wakes(data_dir)
+        except Exception:  # noqa: BLE001 — 单次巡查失败不退出主巡检，下一 tick 重试
+            logger.exception("help wake patrol held")
+
         self._settle_ci_waits(settings)
         # V12-B6：先观测化过载旧账本条目（唯一可派发权威 = run.yield_handoff 接续项），
         # 再建立/提升接续项，最后有界收口未消费凭据（撤销）。
