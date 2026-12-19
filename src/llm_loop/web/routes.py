@@ -6555,7 +6555,9 @@ def _prepare_upload(
 
 
 @router.post("/api/v1/upload/file", response_model=None)
-def upload_attachment_file(request: Request, file: Annotated[UploadFile, File()]) -> Response:
+def upload_attachment_file(
+    request: Request, file: Annotated[UploadFile, File()]
+) -> UploadResponse | Response:
     """Stream one file into a durable attachment (DeepSeek Harness ``saveFileStream``).
 
     No extension whitelist: the exact bytes are stored read-only and the model reads them
