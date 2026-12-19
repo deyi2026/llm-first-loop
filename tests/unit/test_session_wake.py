@@ -1,0 +1,419 @@
+"""session_wake（help_request wake=true + 心跳巡查实现层）单元测试（2026-12-20）.
+
+不触网: HTTP 入队经 monkeypatch 注入回执；活性探测/边界核验/节流记账
+全走 tmp_path 本地文件。护栏断言与 RULE-AI-35 应拦输入一致:
+广播/自唤醒/不存在会话/冷却期/日上限/CLI 边界/不可判边界。
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import time
+from pathlib import Path
+
+from llm_loop.core.message import ToolResultStatus
+from llm_loop.introspection import session_wake
+from llm_loop.introspection.help_inbox import HelpInbox
+from llm_loop.introspection.tools_help import run_help_request
+
+
+class _Host:
+    """RegistryHost 最小替身: audit_dir = <data_dir>/audit（与真实装配同构）。"""
+
+    def __init__(self, audit_dir: Path) -> None:
+        self.audit_dir = str(audit_dir)
+        self.ctx = None
+
+
+def _make_session_file(data_dir: Path, sid: str, ingress: str) -> None:
+    d = data_dir / "sessions" / "root1"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"{sid}.json").write_text(
+        json.dumps(
+            {
+                "session_id": sid,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "hi",
+                        "metadata": {"ingress_channel": ingress},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+# ---------------- 纯函数层 ----------------
+
+def test_compose_wake_message_provenance_and_antichain() -> None:
+    text = session_wake.compose_wake_message("s1", "m1", "info", "T", "B" * 2000)
+    assert "机器注入" in text and "m1" in text and "禁止链式唤醒" in text
+    assert "B" * session_wake._BODY_SUMMARY_CAP in text  # 摘要保留至截断上限
+    assert len(text) < 1500  # 截断生效
+
+
+def test_compose_wake_message_heartbeat_provenance() -> None:
+    text = session_wake.compose_wake_message(
+        "s1", "m1", "info", "T", "B", trigger="heartbeat_patrol"
+    )
+    assert "心跳巡查" in text and "机器注入" in text
+
+
+def test_web_shareable_matrix() -> None:
+    assert session_wake.web_shareable("web")
+    assert session_wake.web_shareable("feishu")
+    assert session_wake.web_shareable("web:legacy")
+    assert not session_wake.web_shareable("cli")
+    assert not session_wake.web_shareable("")
+    assert not session_wake.web_shareable("diagnostic")
+
+
+def test_cooldown_and_daily_cap() -> None:
+    ledger_now = {
+        "targets": {"t1": {"last_at": session_wake._utc_now_iso(), "days": {}}}
+    }
+    ok, reason = session_wake._cooldown_state(ledger_now, "t1")
+    assert not ok and "cooldown" in reason
+
+    today = session_wake._local_today()
+    capped = {"targets": {"t1": {"days": {today: session_wake.WAKE_DAILY_CAP}}}}
+    ok, reason = session_wake._cooldown_state(capped, "t1")
+    assert not ok and "daily_cap" in reason
+
+    ok, _ = session_wake._cooldown_state({"targets": {}}, "t2")
+    assert ok
+
+
+# ---------------- 文件探测层 ----------------
+
+def test_probe_run_lock_active_while_exclusive_held(tmp_path: Path) -> None:
+    d = tmp_path / "sessions" / "root1"
+    d.mkdir(parents=True)
+    lock = d / "sid1.run.lock"
+    lock.write_text("")
+    assert session_wake.probe_run_lock(str(tmp_path), "sid1") == "idle"
+    fd = os.open(lock, os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        assert session_wake.probe_run_lock(str(tmp_path), "sid1") == "active"
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+    assert session_wake.probe_run_lock(str(tmp_path), "sid1") == "idle"
+
+
+def test_read_origin_channel(tmp_path: Path) -> None:
+    _make_session_file(tmp_path, "sidweb", "web")
+    _make_session_file(tmp_path, "sidcli", "cli")
+    assert session_wake.read_origin_channel(str(tmp_path), "sidweb") == "web"
+    assert session_wake.read_origin_channel(str(tmp_path), "sidcli") == "cli"
+    assert session_wake.read_origin_channel(str(tmp_path), "ghost") is None
+    # glob/路径穿越注入不得命中会话文件
+    assert session_wake.read_origin_channel(str(tmp_path), "*") is None
+    assert session_wake.read_origin_channel(str(tmp_path), "../sidweb") is None
+
+
+# ---------------- attempt_wake 护栏（应拦输入） ----------------
+
+def test_attempt_wake_no_target_and_self(tmp_path: Path) -> None:
+    assert (
+        session_wake.attempt_wake(str(tmp_path), "s1", "", {"id": "m"})["status"]
+        == "wake_skipped_no_target"
+    )
+    assert (
+        session_wake.attempt_wake(str(tmp_path), "s1", "s1", {"id": "m"})["status"]
+        == "wake_skipped_self"
+    )
+
+
+def test_attempt_wake_missing_target_fails_closed(tmp_path: Path, monkeypatch) -> None:
+    seen: list = []
+
+    def _fake_enqueue(*a, **k):  # noqa: ANN002, ANN003
+        seen.append(a)
+        return {"http_status": 202}
+
+    monkeypatch.setattr(session_wake, "_enqueue", _fake_enqueue)
+    r = session_wake.attempt_wake(
+        str(tmp_path), "s1", "ghost",
+        {"id": "m1", "need": "info", "topic": "t", "body": "b"},
+    )
+    assert r["status"] == "wake_skipped_target_not_found"
+    assert not seen
+    # 非法目标（glob 元字符）同样拒，不触网
+    r2 = session_wake.attempt_wake(
+        str(tmp_path), "s1", "*",
+        {"id": "m2", "need": "info", "topic": "t", "body": "b"},
+    )
+    assert r2["status"] == "wake_skipped_target_not_found"
+    assert not seen
+
+
+def test_attempt_wake_boundary_fail_closed(tmp_path: Path, monkeypatch) -> None:
+    seen: list = []
+
+    def _fake_enqueue(*a, **k):  # noqa: ANN002, ANN003
+        seen.append(a)
+        return {"http_status": 202}
+
+    monkeypatch.setattr(session_wake, "_enqueue", _fake_enqueue)
+    # CLI 边界会话 → 拒绝且不触网
+    _make_session_file(tmp_path, "sidcli", "cli")
+    r = session_wake.attempt_wake(
+        str(tmp_path), "s1", "sidcli",
+        {"id": "m1", "need": "info", "topic": "t", "body": "b"},
+    )
+    assert r["status"] == "wake_skipped_ingress_boundary"
+    assert not seen
+    # 会话文件存在但无人类 ingress 凭据 → 边界拒绝（fail-closed，不触网）
+    d = tmp_path / "sessions" / "root1"
+    (d / "sidempty.json").write_text(
+        json.dumps({"session_id": "sidempty", "messages": []}), encoding="utf-8"
+    )
+    r = session_wake.attempt_wake(
+        str(tmp_path), "s1", "sidempty",
+        {"id": "m2", "need": "info", "topic": "t", "body": "b"},
+    )
+    assert r["status"] == "wake_skipped_ingress_boundary"
+    assert not seen
+
+
+def test_attempt_wake_enqueued_then_cooldown(tmp_path: Path, monkeypatch) -> None:
+    _make_session_file(tmp_path, "sidweb", "web")
+
+    def _fake_enqueue(*a, **k):  # noqa: ANN002, ANN003
+        return {"http_status": 202, "queue_id": "q9", "position": 0}
+
+    monkeypatch.setattr(session_wake, "_enqueue", _fake_enqueue)
+    msg = {"id": "m1", "need": "info", "topic": "t", "body": "b"}
+    r = session_wake.attempt_wake(str(tmp_path), "s1", "sidweb", msg)
+    assert r["status"] == "wake_enqueued" and r["queue_id"] == "q9"
+    ledger = session_wake.load_ledger(str(tmp_path))
+    assert ledger["targets"]["sidweb"]["last_at"]
+    # 冷却期内再次唤醒（不同 help id）→ 拒绝
+    r2 = session_wake.attempt_wake(
+        str(tmp_path), "s1", "sidweb", {"id": "m2", "need": "info", "topic": "t", "body": "b"}
+    )
+    assert r2["status"].startswith("wake_skipped_cooldown")
+
+
+def test_attempt_wake_target_not_found(tmp_path: Path, monkeypatch) -> None:
+    _make_session_file(tmp_path, "sidweb", "web")
+
+    def _fake_enqueue(*a, **k):  # noqa: ANN002, ANN003
+        return {"http_status": 404, "error_detail": "session_not_found"}
+
+    monkeypatch.setattr(session_wake, "_enqueue", _fake_enqueue)
+    r = session_wake.attempt_wake(
+        str(tmp_path), "s1", "sidweb",
+        {"id": "m", "need": "info", "topic": "t", "body": "b"},
+    )
+    assert r["status"] == "wake_failed_target_not_found"
+
+
+def test_attempt_wake_web_unreachable(tmp_path: Path, monkeypatch) -> None:
+    _make_session_file(tmp_path, "sidweb", "web")
+
+    def _fake_enqueue(*a, **k):  # noqa: ANN002, ANN003
+        return {"transport_error": "URLError: refused"}
+
+    monkeypatch.setattr(session_wake, "_enqueue", _fake_enqueue)
+    r = session_wake.attempt_wake(
+        str(tmp_path), "s1", "sidweb",
+        {"id": "m", "need": "info", "topic": "t", "body": "b"},
+    )
+    assert r["status"] == "wake_failed_web_unreachable"
+    ledger = session_wake.load_ledger(str(tmp_path))
+    assert ledger["targets"]["sidweb"]["log"][0]["status"] == "wake_failed_web_unreachable"
+
+
+# ---------------- 心跳巡查（patrol） ----------------
+
+def test_patrol_only_wake_true_targeted_and_idempotent(tmp_path: Path, monkeypatch) -> None:
+    _make_session_file(tmp_path, "sidweb", "web")
+    inbox = HelpInbox(tmp_path)
+    targeted = inbox.post(
+        topic="t1", body="b1", from_session="s1", to_session="sidweb", wake=True
+    )
+    inbox.post(topic="t2", body="b2", from_session="s1", to_session="sidweb")  # wake 缺省 false
+    inbox.post(topic="t3", body="b3", from_session="s1", wake=True)  # 广播
+    seen: list = []
+
+    def _fake_enqueue(base_url, target, message, timeout_s):  # noqa: ANN001
+        seen.append((base_url, target, message))
+        return {"http_status": 202, "queue_id": "q-patrol", "position": 1}
+
+    monkeypatch.setattr(session_wake, "_enqueue", _fake_enqueue)
+    out = session_wake.patrol_pending_help_wakes(str(tmp_path))
+    assert out["scanned"] == 3 and out["attempted"] == 1 and out["enqueued"] == 1
+    assert out["results"][0]["help_id"] == targeted["id"]
+    assert len(seen) == 1 and seen[0][1] == "sidweb"
+    assert "心跳巡查" in seen[0][2] and "禁止链式唤醒" in seen[0][2]
+    ledger = session_wake.load_ledger(str(tmp_path))
+    assert ledger["help_wakes"][targeted["id"]]["status"] == "wake_enqueued"
+    # 已 enqueued 的同一 help id 不再重复入队
+    out2 = session_wake.patrol_pending_help_wakes(str(tmp_path))
+    assert out2["attempted"] == 0 and len(seen) == 1
+
+
+def test_patrol_retries_after_target_busy(tmp_path: Path, monkeypatch) -> None:
+    _make_session_file(tmp_path, "sidweb", "web")
+    msg = HelpInbox(tmp_path).post(
+        topic="t", body="b", from_session="s1", to_session="sidweb", wake=True
+    )
+    lock_dir = tmp_path / "sessions" / "root1"
+    lock_path = lock_dir / "sidweb.run.lock"
+    lock_path.write_text("")
+    fd = os.open(lock_path, os.O_RDWR)
+    calls: list = []
+
+    def _fake_enqueue(*a, **k):  # noqa: ANN002, ANN003
+        calls.append(a)
+        return {"http_status": 202, "queue_id": "q-after-busy", "position": 0}
+
+    monkeypatch.setattr(session_wake, "_enqueue", _fake_enqueue)
+    t0 = time.time()
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        first = session_wake.patrol_pending_help_wakes(str(tmp_path), now=t0)
+        assert first["skipped"] == 1 and first["enqueued"] == 0 and not calls
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+    # 节流窗口内不重试
+    mid = session_wake.patrol_pending_help_wakes(
+        str(tmp_path), now=t0 + session_wake.WAKE_PATROL_RETRY_S - 1
+    )
+    assert mid["attempted"] == 0 and not calls
+    # 节流窗口过后且目标空闲 → 补发成功
+    later = session_wake.patrol_pending_help_wakes(
+        str(tmp_path), now=t0 + session_wake.WAKE_PATROL_RETRY_S + 1
+    )
+    assert later["enqueued"] == 1 and len(calls) == 1
+    assert msg["id"] in calls[0][2]
+
+
+def test_patrol_nonexistent_target_and_boundary_do_not_enqueue(
+    tmp_path: Path, monkeypatch
+) -> None:
+    inbox = HelpInbox(tmp_path)
+    inbox.post(topic="ghost", body="b", from_session="s1", to_session="ghost", wake=True)
+    _make_session_file(tmp_path, "sidcli", "cli")
+    inbox.post(topic="cli", body="b", from_session="s1", to_session="sidcli", wake=True)
+    calls: list = []
+
+    def _fake_enqueue(*a, **k):  # noqa: ANN002, ANN003
+        calls.append(a)
+        return {"http_status": 202}
+
+    monkeypatch.setattr(session_wake, "_enqueue", _fake_enqueue)
+    out = session_wake.patrol_pending_help_wakes(str(tmp_path))
+    assert out["attempted"] == 2 and out["skipped"] == 2 and out["enqueued"] == 0
+    assert not calls
+    statuses = {r["help_id"]: r["status"] for r in out["results"]}
+    assert "wake_skipped_target_not_found" in statuses.values()
+    assert "wake_skipped_ingress_boundary" in statuses.values()
+
+
+def test_patrol_skips_self_target(tmp_path: Path, monkeypatch) -> None:
+    _make_session_file(tmp_path, "sidweb", "web")
+    inbox = HelpInbox(tmp_path)
+    msg = inbox.post(
+        topic="self", body="b", from_session="sidweb", to_session="sidweb", wake=True
+    )
+    called: list = []
+
+    def _fake_enqueue(*a, **k):  # noqa: ANN002, ANN003
+        called.append(a)
+        return {"http_status": 202}
+
+    monkeypatch.setattr(session_wake, "_enqueue", _fake_enqueue)
+    out = session_wake.patrol_pending_help_wakes(str(tmp_path))
+    assert out["attempted"] == 0 and not called
+    assert msg["id"] not in session_wake.load_ledger(str(tmp_path)).get("help_wakes", {})
+
+
+# ---------------- 工具层挂接 ----------------
+
+def test_run_help_request_wake_broadcast_reports_no_target(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "audit")
+    result = run_help_request(
+        None, host, {"topic": "t", "body": "b", "wake": True}
+    )
+    assert result.status is ToolResultStatus.SUCCESS
+    assert "wake_skipped_no_target" in result.content
+
+
+def test_run_help_request_wake_enqueued(tmp_path: Path, monkeypatch) -> None:
+    _make_session_file(tmp_path, "sidweb", "web")
+
+    def _fake_enqueue(*a, **k):  # noqa: ANN002, ANN003
+        return {"http_status": 202, "queue_id": "q1", "position": 0}
+
+    monkeypatch.setattr(session_wake, "_enqueue", _fake_enqueue)
+    host = _Host(tmp_path / "audit")
+    result = run_help_request(
+        None, host,
+        {"topic": "t", "body": "b", "to_session": "sidweb", "wake": True},
+    )
+    assert result.status is ToolResultStatus.SUCCESS
+    payload = json.loads(result.content.split("\n", 1)[1])
+    assert payload["wake"]["status"] == "wake_enqueued"
+    assert payload["wake"]["queue_id"] == "q1"
+    # wake=true 持久化到消息，供心跳巡查补发同一事实源
+    pending = HelpInbox(tmp_path).list_pending()
+    assert len(pending) == 1 and pending[0].get("wake") is True
+
+
+def test_run_help_request_wake_default_off(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "audit")
+    result = run_help_request(None, host, {"topic": "t", "body": "b"})
+    assert result.status is ToolResultStatus.SUCCESS
+    assert '"wake"' not in result.content
+
+
+def test_immediate_enqueue_dedups_patrol_repeat(tmp_path: Path, monkeypatch) -> None:
+    """立即路径 202 成功写 help_wakes 去重：冷却过后 patrol 也不再重发同一 help id。"""
+    _make_session_file(tmp_path, "sidweb", "web")
+    msg = HelpInbox(tmp_path).post(
+        topic="t", body="b", from_session="s1", to_session="sidweb", wake=True
+    )
+    calls: list = []
+
+    def _fake_enqueue(*a, **k):  # noqa: ANN002, ANN003
+        calls.append(a)
+        return {"http_status": 202, "queue_id": "q-imm", "position": 0}
+
+    monkeypatch.setattr(session_wake, "_enqueue", _fake_enqueue)
+    r = session_wake.attempt_wake(str(tmp_path), "s1", "sidweb", msg)
+    assert r["status"] == "wake_enqueued" and len(calls) == 1
+    ledger = session_wake.load_ledger(str(tmp_path))
+    assert ledger["help_wakes"][msg["id"]]["status"] == "wake_enqueued"
+    # 冷却期过后 patrol 仍不得重发同一 help id（两条入口共用同一去重账本）
+    later = time.time() + session_wake.WAKE_MIN_INTERVAL_S + 60
+    out = session_wake.patrol_pending_help_wakes(str(tmp_path), now=later)
+    assert out["attempted"] == 0 and len(calls) == 1
+    # 直接再次 attempt_wake 同样被去重拒绝（先于冷却判断）
+    again = session_wake.attempt_wake(str(tmp_path), "s1", "sidweb", msg)
+    assert again["status"] == "wake_skipped_already_enqueued"
+
+
+def test_patrol_time_budget_stops_attempts(tmp_path: Path, monkeypatch) -> None:
+    """巡查总耗时预算：预算耗尽即停，不再发起新尝试（防心跳 tick 被拖住）。"""
+    _make_session_file(tmp_path, "sidweb", "web")
+    HelpInbox(tmp_path).post(
+        topic="t", body="b", from_session="s1", to_session="sidweb", wake=True
+    )
+    calls: list = []
+
+    def _fake_enqueue(*a, **k):  # noqa: ANN002, ANN003
+        calls.append(a)
+        return {"http_status": 202, "queue_id": "q-budget", "position": 0}
+
+    monkeypatch.setattr(session_wake, "_enqueue", _fake_enqueue)
+    out = session_wake.patrol_pending_help_wakes(str(tmp_path), time_budget_s=0.0)
+    assert out["attempted"] == 0 and not calls

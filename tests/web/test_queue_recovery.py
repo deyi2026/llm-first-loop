@@ -946,3 +946,20 @@ def test_cross_process_live_pending_takeover_stays_safe(tmp_path: Path) -> None:
     assert fb_a.tick_once() == 0
     assert runner_a.starts == []
     assert hq_a2.snapshot_items()[0]["status"] == "queued"  # 留队不删不改
+
+
+def test_tick_once_runs_heartbeat_help_wake_patrol(tmp_path: Path, monkeypatch) -> None:
+    """心跳巡查挂接：每个 bounded tick 调用 session_wake 巡查（注入桩验证）。"""
+    from llm_loop.introspection import session_wake
+
+    engine = _engine(tmp_path, _FakeRunner())
+    fb = _fallback(engine, _hq(tmp_path))
+    seen: list[str] = []
+
+    def _fake_patrol(data_dir: str, **_kw) -> dict:
+        seen.append(data_dir)
+        return {"scanned": 0, "attempted": 0, "enqueued": 0, "skipped": 0, "failed": 0}
+
+    monkeypatch.setattr(session_wake, "patrol_pending_help_wakes", _fake_patrol)
+    fb.tick_once()
+    assert seen == [str(tmp_path / "data")]

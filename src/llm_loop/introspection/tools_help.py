@@ -37,6 +37,10 @@ HELP_REQUEST_TOOL_DEF: dict = {
         "need 口径: info=要信息; block=被阻塞; review=请评审。"
         "block 的作用域（2026-11-09 起）: 填了 lane_id/to_session 只挡该 lane/会话的合并；"
         "两者都不填才是全局停工信号（会让所有 lane 合并被 S1-08 拦）——提醒某人收口用 info，别用 block。"
+        "wake=true: 投递后立即尝试经 web durable 队列唤醒显式的 to_session；目标忙/冷却/"
+        "边界不允许时如实返回 skipped/failed，pending 中的 wake=true 请求会由心跳巡查按节流补试"
+        "（仅定向、广播/自唤醒不唤醒；目标需为 Web/飞书可共享边界；同一目标 15 分钟冷却 + 每日 8 次上限）。"
+        "唤醒 ≠ 授权；被唤醒方仍须自查事实。"
         "何时不用: 只是自查可读状态（用 help_inbox）。"
         "边界: 收到请求 ≠ 获得写权; 投递即止，不自动派发（被请求方自行认领）。"
         "失败对策: need 非法换合法值重试; inbox_unavailable 表示 data 目录不可写。"
@@ -55,6 +59,13 @@ HELP_REQUEST_TOOL_DEF: dict = {
             "lane_id": {"type": "string", "description": "关联 lane（如有）"},
             "goal_id": {"type": "string", "description": "关联 goal（如有）"},
             "deadline": {"type": "string", "description": "期限（不透明字符串，建议 ISO）"},
+            "wake": {
+                "type": "boolean",
+                "description": (
+                    "投递后唤醒闲置目标会话（缺省 false）。仅显式 to_session 有效；"
+                    "立即尝试 + pending 心跳巡查补试；回执含 wake.status，入队≠已执行"
+                ),
+            },
         },
         "required": ["topic", "body"],
     },
@@ -179,6 +190,7 @@ def run_help_request(ctx: Any, host: Any, args: dict) -> ToolResult:
     if need not in HELP_NEEDS:
         return _fail(f"need 仅允许 {HELP_NEEDS}: {need!r}", "help_request", "bad_param")
 
+    wake_requested = bool(args.get("wake", False))
     try:
         msg = inbox.post(
             topic=topic,
@@ -189,23 +201,49 @@ def run_help_request(ctx: Any, host: Any, args: dict) -> ToolResult:
             lane_id=str(args.get("lane_id", "") or ""),
             goal_id=str(args.get("goal_id", "") or ""),
             deadline=str(args.get("deadline", "") or ""),
+            wake=wake_requested,
         )
     except HelpInboxError as exc:
         return _fail(str(exc), "help_request", "bad_param")
     except OSError as exc:
         return _fail(f"收件箱写入失败: {exc}", "help_request", "io_error")
 
+    wake_info: dict | None = None
+    if wake_requested:
+        try:
+            from llm_loop.introspection.session_wake import attempt_wake
+
+            wake_info = attempt_wake(
+                _data_dir(host),
+                str(msg.get("from_session") or ""),
+                str(msg.get("to_session") or ""),
+                msg,
+            )
+        except Exception as exc:  # noqa: BLE001 — 唤醒失败不影响投递事实，如实上报
+            wake_info = {
+                "target": str(msg.get("to_session") or ""),
+                "help_id": msg.get("id"),
+                "status": "wake_failed_internal",
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+
     note = (
         "\n注意: need=block 已计入阻塞——S1 第 8 条机检会因此不放行该 lane 合并。"
         if need == "block"
         else ""
     )
-    return _ok(
-        {"id": msg["id"], "path": str(inbox.pending_path(msg["id"]))},
-        "help_request",
+    payload: dict = {"id": msg["id"], "path": str(inbox.pending_path(msg["id"]))}
+    if wake_info is not None:
+        payload["wake"] = wake_info
+    summary = (
         f"[help 已投递] id={msg['id']} need={need} to={msg['to_session'] or 'any'}"
-        f" topic={msg['topic']}{note}",
+        f" topic={msg['topic']}{note}"
     )
+    if wake_info is not None:
+        summary += f" wake={wake_info.get('status')}"
+        if wake_info.get("queue_id"):
+            summary += f"(queue_id={wake_info['queue_id']})"
+    return _ok(payload, "help_request", summary)
 
 
 def run_help_inbox(ctx: Any, host: Any, args: dict) -> ToolResult:

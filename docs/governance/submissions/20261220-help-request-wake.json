@@ -1,0 +1,109 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "as-20261220-help-request-wake",
+  "summary": "N5 能力保全：实现 help_request(wake=true) 收到消息唤醒 + QueueServerFallback 心跳巡查唤醒（session_wake，含护栏矩阵）；并随本次提交归档 20261220 旧账收口方案、预检/受管迁移回执与一次性迁移脚本（docs only，不改门禁语义）。",
+  "components": [
+    {
+      "component_id": "help-wake-channel",
+      "paths": [
+        "src/llm_loop/introspection/session_wake.py",
+        "src/llm_loop/introspection/help_inbox.py",
+        "src/llm_loop/introspection/tools_help.py",
+        "src/llm_loop/web/queue_recovery.py"
+      ],
+      "control_machinery": true,
+      "declaration_id": "help-wake-channel",
+      "owning_subsystem": "会话协调（help inbox / help_request）与 web 队列恢复（QueueServerFallback）",
+      "disposition": "新增 introspection/session_wake.py 作为唤醒通道实现层：attempt_wake（help_request(wake=true) 投递成功后立即尝试）+ patrol_pending_help_wakes（心跳有界巡查补试）；help_inbox.post 持久化 wake 标记；tools_help.help_request 新增 wake 布尔参数与 wake 回执；queue_recovery.tick_once 挂接心跳巡查（异常隔离）。护栏内建且 fail-closed：仅显式 to_session；广播/自唤醒/目标不存在/不可判/非 web:feishu 边界/run.lock 活跃 均不唤醒且不触网；每目标 15 分钟冷却 + 每日 8 次上限；巡查同一 help id 成功一次后不再重复，失败/跳过按 60s 节流重试；注入消息带来源声明并明令禁止链式唤醒。",
+      "evidence": [
+        "main 8f0831b9b 只读核对：tools_help 无 wake 参数、src 无 session_wake.py；源 GOAL-20261123-01a562e5 所述 help_request wake/session_wake 不在 main 祖先链（2026-12-20 复核）。",
+        "tests/unit/test_session_wake.py（19 用例：广播/自唤醒/不存在/边界不可判/活跃 run/冷却/日上限/巡查幂等与节流/CLI 边界/安全 session id）+ tests/web/test_queue_recovery.py 心跳挂接用例。",
+        "本地定向与回归 137 passed（test_session_wake、test_queue_recovery、test_help_inbox、test_help_s1_integration、test_runtime_env_access_gate、test_arch_guards）；官方 R9 与独立 Reviewer 结果见交付回执。"
+      ],
+      "verification_level": "本地定向/回归通过 + 独立 Reviewer PASS + 官方 R9 exit 0；部署后做真实 help_request(wake=true) 应拦矩阵与 enqueued→派发核验。",
+      "model_evidence_veto_recovery_exit": "边界核验失败（不可判/非 web:feishu/会话不存在/活跃 run）一律 skipped 不触网；冷却/日上限以本地节流账本记账；异常降级为 skipped/failed 回执不抛宿主，巡查异常由 tick 捕获；证据不足不唤醒（fail-closed）。唤醒≠授权，被唤醒方仍须以当前工具回执为准。",
+      "rollback_route": "回滚本次提交：删除 session_wake.py，恢复 help_inbox.post / tools_help / queue_recovery 原样（wake 为附加通道，无存量状态依赖；wake_ledger.json 仅节流记账，可保留或删除）。"
+    },
+    {
+      "component_id": "help-wake-tests-baselines",
+      "paths": [
+        "tests/unit/test_session_wake.py",
+        "tests/web/test_queue_recovery.py",
+        "tests/fixtures/runtime_env_access_baseline.json",
+        "tests/guards/function_size_baseline.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "测试与守卫基线",
+      "disposition": "新增 session_wake 单元测试；queue_recovery 心跳挂接测试；runtime_env_access_baseline 登记 session_wake 读 WEB_PORT；function_size_baseline 登记 session_wake.py 的 write_exemptions（wake_ledger 本地节流非 SoT）。仅为新增文件的事实登记，不放宽既有阈值。",
+      "evidence": [
+        "本地 pytest：137 passed；test_runtime_env_access_gate 与 test_arch_guards 通过。"
+      ],
+      "verification_level": "本地 pytest 通过 + 官方 R9。",
+      "model_evidence_veto_recovery_exit": "基线仅新增条目，不改既有阈值与门禁判定；如守卫拒绝则按真实告警修复而不是绕过。",
+      "rollback_route": "回滚对应测试与基线行。"
+    },
+    {
+      "component_id": "goal-closure-governance-docs",
+      "paths": [
+        "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "docs/governance/receipts/20261220-goal-closure-preflight.json",
+        "docs/governance/receipts/20261220-goal-closure-managed-migration.json",
+        "docs/governance/receipts/20261220-goal-closure-managed-migration.md",
+        "scripts/migrate_goal_closure_20261220.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "governance 文档与一次性受管迁移脚本",
+      "disposition": "add 20261220 旧账收口方案、预检/受管迁移回执与一次性迁移脚本（Owner 2026-12-20 00:29 批准；Phase 0–4 已执行并留 post-verify 回执）。脚本不改状态机与门禁语义，仅做授权范围内的一次性迁移。",
+      "evidence": [
+        "回执 post-verify：可见 Goal 口径 complete=189 / active=3 / blocked=4（合计 196）；staged 与 live 最终状态等价（goals 452 行解析等价、tasks 最终状态等价、evolution 字节等价）。",
+        "docs/governance/receipts/20261220-goal-closure-managed-migration.md §Post-verify。"
+      ],
+      "verification_level": "只读回执复核；不被运行时代码引用。",
+      "model_evidence_veto_recovery_exit": "仅治理文档与一次性脚本；不授予任何授权，不改门禁/状态机。",
+      "rollback_route": "回滚删除/还原对应 docs 与脚本（不回滚已按回执落账的 data/audit 迁移本身）。"
+    },
+    {
+      "component_id": "help-wake-submission",
+      "paths": [
+        "docs/governance/submissions/20261220-help-request-wake.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "A.5 架构提交清单（本清单）",
+      "disposition": "add 本 manifest：精确覆盖本次变更路径。",
+      "evidence": [
+        "scripts/check_architecture_submission.py --base 223bbaa2217e121831bd86a9f5aa04d044a518aa --head HEAD 精确覆盖校验通过。"
+      ],
+      "verification_level": "A.5 机械覆盖检查。",
+      "model_evidence_veto_recovery_exit": "仅元数据，不授予授权、不新增门禁。",
+      "rollback_route": "删除本 manifest。"
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "help-wake-channel",
+      "g1": {
+        "necessity": "main 上 help_request 无 wake 参数且无 session_wake（2026-12-20 复核）：旧 Goal 所述能力不在 main 祖先链；Owner 指定 N5 需要真正的收到消息唤醒 + 心跳巡查唤醒，使闲置 owner 会话能醒来自行读收件箱并处理 pending 协助请求。"
+      },
+      "g2": {
+        "authority_owner": "既有 web 会话边界（web/feishu origin_channel）+ help_inbox pending 账本 + HumanTurnQueue /api/v1/chat/queue 既有入队契约 + QueueServerFallback 常驻执行器",
+        "relationship": "reuse",
+        "non_duplication": "不新增授权/审批/写权路径；唤醒只注入一条带来源声明的机器消息并沿用既有队列派发与 run.lock 活性判定；不改变任何审查/合并/lease 门禁；广播/自唤醒/边界不满足/活跃/冷却/日上限一律不唤醒。"
+      },
+      "g3": {
+        "model_evidence": [
+          "2026-12-20 对 main 8f0831b9b 只读核对：tools_help 无 wake 参数、src 无 session_wake.py。",
+          "tests/unit/test_session_wake.py 19 用例 + tests/web/test_queue_recovery.py 心跳挂接用例；本地定向与回归 137 passed。",
+          "官方 R9 与独立 Reviewer 结论随交付回执记录；部署后另做真实应拦矩阵与 enqueued→派发核验。"
+        ],
+        "recovery_or_reason": "边界核验失败/不可判一律 skipped 不触网；同 help 巡查成功一次后不再重复；异常降级为 skipped/failed 回执并隔离于 tick 主流程；证据不足不唤醒（fail-closed）。"
+      },
+      "g4": {
+        "rollback": "回滚本次提交：移除 session_wake.py 与 help_request(wake) 接线，恢复 help_inbox.post / queue_recovery tick；无存量状态依赖。",
+        "verification": [
+          "独立 Reviewer PASS + 官方 R9 exit 0。",
+          "部署后真实 help_request(wake=true) 应拦矩阵（广播/自唤醒/冷却/CLI 边界/不存在会话）与至少一次真实 enqueued→派发核验。"
+        ]
+      }
+    }
+  ]
+}

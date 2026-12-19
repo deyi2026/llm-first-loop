@@ -98,11 +98,13 @@ class HelpInbox:
         lane_id: str = "",
         goal_id: str = "",
         deadline: str = "",
+        wake: bool = False,
     ) -> dict:
         """投递一条协助请求到 pending/；返回完整消息 dict（state="pending"）。
 
         - topic 为空 / need 非法 → HelpInboxError（不静默落盘）。
         - to_session 为空 = 广播（任何会话可消费）；deadline 为不透明字符串（调用方自证格式）。
+        - wake=True 会持久化在消息上，供 help_request 立即唤醒与心跳巡查补发共享同一事实源。
         """
         topic = str(topic or "").strip()
         if not topic:
@@ -123,6 +125,8 @@ class HelpInbox:
             "deadline": str(deadline or "").strip(),
             "state": "pending",
         }
+        if wake:
+            msg["wake"] = True
         self._atomic_write_json(self.pending_path(msg["id"]), msg)
         return msg
 

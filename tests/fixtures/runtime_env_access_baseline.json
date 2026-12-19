@@ -1,13 +1,13 @@
 {
   "access_class_counts": {
     "bootstrap_os": 3,
-    "business_config": 140,
+    "business_config": 141,
     "debug_test": 12,
     "dynamic_or_bulk": 65,
     "dynamic_secret": 9,
     "secret": 9
   },
-  "access_count": 216,
+  "access_count": 217,
   "baseline_context": {
     "alias_recovered_direct_access_count": 8,
     "corrected_direct_access_count": 134,
@@ -126,7 +126,7 @@
     "dynamic_secret": 1,
     "secret": 6
   },
-  "direct_access_count": 216,
+  "direct_access_count": 217,
   "dynamic_helper_access_count": 3,
   "dynamic_secret_signatures": [
     "src/llm_loop/llm/providers.py|ProviderRegistry/client_params|read|<dynamic>",
@@ -137,9 +137,9 @@
     "src/llm_loop/web/vision.py|_pick_provider_model|read|<dynamic>",
     "src/llm_loop/wecom/config.py|load_wecom_config|read|<dynamic>"
   ],
-  "effective_access_count": 238,
-  "effective_file_count": 73,
-  "file_count": 73,
+  "effective_access_count": 239,
+  "effective_file_count": 74,
+  "file_count": 74,
   "helper_class_key_counts": {
     "business_config": 17,
     "dynamic_secret": 1
@@ -1470,10 +1470,11 @@
         "business_config"
       ],
       "files": [
+        "src/llm_loop/introspection/session_wake.py",
         "src/llm_loop/web/__init__.py"
       ],
       "module_import_reads": 0,
-      "reads": 1,
+      "reads": 2,
       "writes": 0
     },
     "WEB_SESSION_COOKIE_DOMAIN": {
@@ -1934,6 +1935,45 @@
       "parent_commit": "48f957b29ef18901c217b9f187789b0d62ba41bb",
       "reason": "attachment 准入新增 _env_int 动态读取（attachment_admission.py，lane-42c2e29a 并入 main 后首次进入扫描面）：读取 LFL_ATTACHMENT_MAX_* 限额配置，属业务配置类动态读取，无密钥值落盘；按既有 one-way ratchet 显式登记。",
       "relaxations": true
+    },
+    {
+      "added_helper_signatures": {},
+      "added_keys": [],
+      "added_module_import_signatures": {},
+      "added_signatures": {
+        "src/llm_loop/introspection/session_wake.py|web_base_urls|read|WEB_PORT": 1
+      },
+      "at": "2026-12-19T17:54:31+00:00",
+      "cap_changes": {
+        "access_count": {
+          "delta": 1,
+          "from": 216,
+          "to": 217
+        },
+        "direct_access_count": {
+          "delta": 1,
+          "from": 216,
+          "to": 217
+        },
+        "effective_access_count": {
+          "delta": 1,
+          "from": 238,
+          "to": 239
+        },
+        "effective_file_count": {
+          "delta": 1,
+          "from": 73,
+          "to": 74
+        },
+        "file_count": {
+          "delta": 1,
+          "from": 73,
+          "to": 74
+        }
+      },
+      "parent_commit": "",
+      "reason": "N5 wake/session_wake 恢复：session_wake.web_base_urls 读取 WEB_PORT（与 web/__init__.py 既有同一业务配置键，用于回环入队到本机 web 服务；非密钥、非 bulk env 继承）",
+      "relaxations": true
     }
   ],
   "schema_version": 2,
@@ -1983,6 +2023,7 @@
     "src/llm_loop/introspection/proc_version.py|_audit_dir|read|DATA_DIR": 1,
     "src/llm_loop/introspection/proc_version.py|_source_workspace|read|LFL_WORKSPACE_ROOT": 1,
     "src/llm_loop/introspection/registry_experience.py|_method_subject_binding_enabled|read|<dynamic>": 1,
+    "src/llm_loop/introspection/session_wake.py|web_base_urls|read|WEB_PORT": 1,
     "src/llm_loop/introspection/task_claim.py|_env_int|read|<dynamic>": 1,
     "src/llm_loop/introspection/task_claim.py|policy_from_env|read|LFL_CLAIM_ALLOW_UNBOUNDED": 1,
     "src/llm_loop/introspection/task_claim.py|policy_from_env|read|LFL_CLAIM_ENFORCEMENT": 1,
