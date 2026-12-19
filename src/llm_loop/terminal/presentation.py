@@ -39,7 +39,8 @@ class Presenter:
     """stdout is the selected result protocol; diagnostics always use stderr."""
 
     def __init__(self, mode: str = "text", *, stream: bool = True, plain: bool = False,
-                 width: int = 100):
+                 width: int = 100, activity_hook: Callable[[], None] | None = None,
+                 phase_hook: Callable[[str], None] | None = None):
         self.mode = mode
         self.stream = stream
         self.plain = plain or not sys.stdout.isatty() or legacy_env_snapshot().get("TERM") == "dumb"
@@ -53,7 +54,9 @@ class Presenter:
         self.generation = ""
         self.session_id = ""
         self.seq = 0
-        self.activity_hook: Callable[[], None] | None = None
+        self.activity_hook = activity_hook
+        self.phase_hook = phase_hook
+        self._phase = ""
 
     def event(self, kind: str, **values: Any) -> None:
         if self.mode != "jsonl":
@@ -67,12 +70,42 @@ class Presenter:
         self.session_id, self.generation = sid, generation
         self.event("run_started")
 
+    def _set_phase(self, label: str) -> None:
+        if label == self._phase:
+            return
+        self._phase = label
+        hook = self.phase_hook
+        if hook is not None:
+            with suppress(Exception):
+                hook(label)
+
+    def _status_line(self, kind: str, info: Any) -> None:
+        label = safe_text(getattr(info, "tool_name", "tool"))
+        if self.plain:
+            status = getattr(info, "status", "running")
+            print(f"\n[tool {label}: {safe_text(status)}]", file=sys.stderr, flush=True)
+            return
+        if kind == "tool_started":
+            print(f"\n⏺ {label}", file=sys.stderr, flush=True)
+            return
+        status = safe_text(getattr(info, "status", "done"))
+        details = []
+        duration = getattr(info, "duration_ms", None)
+        if isinstance(duration, (int, float)):
+            details.append(f"{duration:.0f}ms")
+        chars = getattr(info, "result_chars", None)
+        if isinstance(chars, int):
+            details.append(f"{chars} chars")
+        suffix = " · " + " · ".join(details) if details else ""
+        print(f"  ⎿  {label} · {status}{suffix}", file=sys.stderr, flush=True)
+
     def delta(self, delta: Any) -> None:
         hook = self.activity_hook
         if hook is not None:
             with suppress(Exception):  # UI observation must not abort a running model
                 hook()
         if delta.text:
+            self._set_phase("Writing")
             self.text += delta.text
             self.event("text_delta", text=delta.text)
             if self.mode == "text" and self.stream:
@@ -91,11 +124,13 @@ class Presenter:
                 if self.mode == "text":
                     if self._markdown is not None:
                         self._markdown.flush_before_status()
-                    label = getattr(info, "tool_name", "tool")
-                    status = getattr(info, "status", "running")
-                    print(f"\n[tool {safe_text(label)}: {safe_text(status)}]", file=sys.stderr, flush=True)
+                    self._status_line(kind, info)
+                name = getattr(info, "tool_name", "tool")
+                self._set_phase(f"tool {name}" if kind == "tool_started" else "Thinking")
         if getattr(delta, "reasoning", None):
             self.event("reasoning_activity")  # presence, never a fabricated token count
+            if not delta.text:
+                self._set_phase("Thinking")
 
     def use_raw_stream(self) -> None:
         """Compatibility runner has no idle event pump: never buffer its deltas."""

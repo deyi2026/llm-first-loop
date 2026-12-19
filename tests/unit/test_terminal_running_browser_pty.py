@@ -60,7 +60,7 @@ print('ECHO:'+input(),flush=True)
         assert needle in seen, seen.decode(errors="replace")[-1300:]
 
     try:
-        receive("你".encode())
+        receive("❯".encode())
         os.write(master, b"\x18o")  # Ctrl+X then o, in active-run preinput only
         receive(b"LFL transcript")
         receive(b"browse-only-history")

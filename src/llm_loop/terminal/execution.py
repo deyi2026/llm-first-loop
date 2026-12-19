@@ -17,6 +17,12 @@ def run_turn(
     engine: Any, sid: str, text: str, view: Presenter, approval: Any = None, *,
     interactive: bool = False, preinput: Any = None, model: str = "",
 ) -> int:
+    """Pump one interactive turn.
+
+    ``model`` is a display-only label for the next-turn draft toolbar: it is
+    forwarded only to ``preinput.start_preinput`` and never reaches
+    ``runner.start`` or model selection.
+    """
     runner = getattr(engine, "runner", None)
     if runner is None or not runner.enabled:
         return _synchronous_turn(engine, sid, text, view)

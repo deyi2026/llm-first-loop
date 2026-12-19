@@ -59,7 +59,7 @@ def test_ime_safe_explicit_newline_does_not_submit_composition(
         assert needle in output, output.decode(errors="replace")[-900:]
 
     try:
-        receive("你".encode())
+        receive("❯".encode())
         os.write(master, keys)
         receive(("RESULT:" + repr(expected)).encode())
         receive(b"COOKED>")

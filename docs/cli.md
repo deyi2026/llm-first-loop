@@ -85,6 +85,8 @@ JSONL 共有字段：`schema`、`type`、`seq`、`session_id`、`run_generation`
 `reasoning_activity`、`cancel_requested`、`result` 和 `error`。
 `reasoning_activity` 只表示观察到推理活动，不包含隐式推理正文或虚构 token 数。
 默认工具状态不展示完整参数；详情从用户显式请求的记录入口读取。
+增强 TTY 工具状态以 `⏺ 工具名` / `  ⎿ 工具名 · status · 毫秒 · 字符数` 呈现；
+纯文本/非 TTY 保持 `[tool 名称: 状态]` 线性文本，参数摘要仍不进入默认显示。
 
 最终对象保留 `final_answer`、实际 `model_used`、用量、运行不完整/截断/投影失败、
 取消原因、模型降级回执和校验说明。历史压缩本身不判为失败。
@@ -96,6 +98,13 @@ SIGKILL、断电或输出断管时，不能保证消费者收到最终对象；�
 执行 /fullscreen 或 /browse full 时才打开可随时退出的只读全屏浏览器。
 输入区随终端尺寸适配；高度小于 16 行时隐藏辅助状态行，内容不删除。
 使用 `--plain` 或 `TERM=dumb` 进入基础输入；缺少编辑组件时明确提示降级。
+
+增强 TTY 启动时显示 LFL CLI 欢迎卡片：会话 ID、模型、工作目录、主题和常用入口提示；
+输入区使用 `❯` 提示符和分隔线，底部状态行右侧显示模型、主题与 F1 帮助入口。
+输入 `/` 或 `@路径` 时补全菜单随输入显示并附带说明；命令前缀唯一或已选中补全时，
+Enter 先接受补全，完整的 `/命令` 可直接提交。运行中状态行显示阶段
+（Thinking / tool 名称 / Writing）、已用时间与 Ctrl+C 中断提示；run 到达终态后
+停止周期刷新并显示 run settled。纯文本/非 TTY 仍保持原有线性输出契约。
 
 | 动作 | 默认键 / 文字入口 |
 | --- | --- |
@@ -232,6 +241,7 @@ desired/live/stable 身份。服务 live 身份来自启动 manifest，stable �
 /model
 /model provider/model
 /model default
+/status
 /tasks
 /transcript
 /browse
@@ -274,8 +284,9 @@ desired/live/stable 身份。服务 live 身份来自启动 manifest，stable �
 
 ## 审批、取消与恢复
 
-已有 EXEC_MODE 审批回调由输入主线程接管；展示完整工具名和参数，默认拒绝，
-只有明确 y/yes 才批准这一动作。Esc/EOF/中断表示拒绝，不扩大授权。
+已有 EXEC_MODE 审批回调由输入主线程接管；以带边框的审批面板展示完整工具名和参数
+（自动换行，不截断参数内容），默认拒绝，只有明确 y/yes 才批准这一动作。
+Esc/EOF/中断表示拒绝，不扩大授权。
 自动化和非 TTY 不弹审批，也不消费管道中的 y 来批准操作。
 
 运行取消绑定 `session_id + run_generation`，旧代次不能取消后续新运行。
