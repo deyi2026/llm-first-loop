@@ -262,6 +262,8 @@ def interactive_session(engine: Any, sid: str) -> int:
                 run_exit = run_turn(engine, sid, text, view, approval, interactive=True)
             else:
                 with _preinput_signal_guard(composer) as (draft_interrupted, draft_terminated):
+                    # model is display-only: it labels the next-turn draft toolbar
+                    # (forwarded to preinput.start_preinput only; never selects a model).
                     run_exit = run_turn(
                         engine, sid, text, view, approval,
                         interactive=True, preinput=preinput, model=session.model_override or _default_model_label(engine),
