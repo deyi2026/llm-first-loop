@@ -371,3 +371,25 @@ def test_store_tracks_only_records_it_creates(build_test_engine, fake_settings) 
     assert second.ref == first.ref
     assert created == [first.ref]
 
+
+def test_batch_limits_are_enforced_before_later_members_are_read(
+    build_test_engine, fake_settings, monkeypatch
+) -> None:
+    """A count cap must refuse before a later member is examined, not after the whole batch."""
+    monkeypatch.setenv("WEB_ATTACHMENT_MAX_IMAGES_PER_MESSAGE", "1")
+    engine, _ = build_test_engine([])
+    client = _client(engine)
+
+    resp = client.post(
+        "/api/v1/upload/batch",
+        files=[
+            ("files", ("one.png", _png(4, 4), "image/png")),
+            ("files", ("two.png", _png(5, 5), "image/png")),
+            ("files", ("broken.png", b"not-an-image", "image/png")),
+        ],
+    )
+
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["error_code"] == "attachment_limit_exceeded"
+    assert _store(fake_settings).list_recent(workspace_scope=_scope(engine)) == ()
+

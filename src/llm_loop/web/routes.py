@@ -6671,8 +6671,11 @@ def upload_attachment_batch(
             filename, declared, head, data, admitted = _prepare_upload(upload, limits)
             if admitted is not None:
                 images.append(admitted)
+                # Enforce as members arrive: the count and aggregate byte caps are
+                # caller-correctable limits, so the next member must not be buffered and
+                # decoded once this batch has already exceeded them.
+                enforce_message_limits(images, limits)
             prepared.append((upload, filename, declared, head, data, admitted))
-        enforce_message_limits(images, limits)
     except AttachmentAdmissionError as exc:
         return _attachment_error_response(exc)
 

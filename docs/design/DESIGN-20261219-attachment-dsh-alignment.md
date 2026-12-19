@@ -107,17 +107,23 @@ LFL 改前现状（main `07bb3562d`）：
 
 ## 6. 验证
 
-- `tests/web/test_upload_stream.py`（新，12 例）：verbatim 二进制无白名单、同字节同名去重、
+- `tests/web/test_upload_stream.py`（新，18 例）：verbatim 二进制无白名单、同字节同名去重、
   文件名净化、超限 413 + 稳定码、图片几何事实、声明类型不一致、损坏图片、像素上限、
-  批量按序提交、批量全有或全无、批量张数上限、`read_attachment` handle。
+  批量按序提交、批量全有或全无、批量张数上限、`read_attachment` handle；另含合并审查
+  回归：图片字节跨 64KiB 头窗口逐字节保真、超大尺寸在解码前拒绝、`BM` 开头文本不被误
+  路由、批量回滚不删他请求记录、批量上限在后续成员被读取前生效。
 - 既有 `tests/web/test_upload.py`、`tests/web/test_attachment_refs.py`、
   `tests/unit/test_attachment_hydration.py` 等 108 例回归通过。
 - 前端：`vitest run` 全量 91 文件 / 931 例通过；`tsc --noEmit` 通过。
 - `ruff check`（改动文件）通过。
+- 合并审查修复后本轮复跑：`tests/web` 全量 809 passed（修复前 804）。
 
 ## 7. 后续候选（未做）
 
-- 图片直送多模态模型（需 provider 适配层与缓存/回放评估）。
+- 图片直送多模态模型：评估见 `DESIGN-20261219-image-direct-multimodal-assessment.md`
+  （结论：先做线上展开；实施前需外部核验 provider 图像限额、计费与前缀缓存）。
 - 上传取消在前端 UI 的显式入口（本批已支持 `AbortSignal`，Composer 尚未暴露按钮）。
 - 附件保留期与引用感知 GC。
+- `read_attachment` handle 暴露的绝对路径尚未核验模型侧写工具的路径策略（合并审查 P2
+  咨询项）：已知读回会重算 sha256 并 fail-closed，篡改可被发现；「只读」标签的强制力待补证。
 
