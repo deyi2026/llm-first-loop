@@ -513,3 +513,68 @@ def test_same_second_pass_does_not_settle_revise(candidate, monkeypatch):
     obligation = authority.plan_local_validation(candidate["lane_id"])["independent_review_obligation"]
     assert obligation["state"] == "revise_or_fail"
     assert obligation["child_id"] == old
+
+
+class _RestartRunner:
+    """重启后的 runner：无进程内句柄，逐 child 返回受信终态或 running 事实。"""
+
+    def __init__(self, terminals: dict[str, dict], running: str) -> None:
+        self.terminals = terminals
+        self.running = running
+        self.start_calls = 0
+
+    def start(self, **kwargs):
+        self.start_calls += 1
+        return {"accepted": True, "child_id": self.running, "model": REVIEWER}
+
+    def review_terminal_current(self, child_id, parent):
+        if parent != PARENT:
+            return None
+        return self.terminals.get(child_id)
+
+    def result_current(self, child_id, wait_seconds=0.0):
+        if child_id == self.running:
+            return True, "ok", {
+                "child_id": child_id, "parent_id": PARENT, "state": "running",
+                "local_active": True, "cancel_requested": False, "result": None,
+            }
+        if child_id not in self.terminals:
+            return False, "child handle 不存在", {}
+        return True, "ok", {
+            "child_id": child_id, "parent_id": PARENT, "state": "completed",
+            "local_active": True, "cancel_requested": False, "result": None,
+        }
+
+
+def test_later_non_pass_state_after_pass_blocks_settlement(candidate, monkeypatch):
+    """复审 P1 共存场景：PASS 之后还有更晚的非 PASS 义务态 → 不得被结清吞掉。
+
+    同一精确候选：REVISE(t0) → 独立 PASS(t1) → 重启后在途审查(t2)。修复前的结清
+    早退只看「最新 PASS 晚于最新 REVISE」，会跳过 t2 的 in_flight 并返回 pass，
+    违反 L123「阻断性结论与未知义务绝不被更新的记录覆盖」。
+    """
+    clock = review_clock(monkeypatch)
+    old, later = "subagent-old-revise", "subagent-later-pass"
+    first = build_authority(candidate, SequentialRunner({
+        old: terminal_for(candidate, "REVISE"),
+        later: terminal_for(candidate, "PASS"),
+    }))
+    assert first.start_review(candidate["lane_id"])["child_id"] == old
+    observed = first.plan_local_validation(candidate["lane_id"])["independent_review_obligation"]
+    assert observed["state"] == "revise_or_fail"
+    clock.advance(60)
+    assert first.start_review(candidate["lane_id"])["child_id"] == later
+    settled = first.plan_local_validation(candidate["lane_id"])["independent_review_obligation"]
+    assert settled["state"] == "pass"
+
+    clock.advance(60)  # t2 > t1 > t0：重启后在途审查晚于 PASS
+    restart_child = "subagent-after-restart"
+    restarted = build_authority(candidate, _RestartRunner(
+        {old: terminal_for(candidate, "REVISE"), later: terminal_for(candidate, "PASS")},
+        restart_child,
+    ))
+    assert restarted.start_review(candidate["lane_id"])["child_id"] == restart_child
+    obligation = restarted.plan_local_validation(candidate["lane_id"])["independent_review_obligation"]
+    assert obligation["state"] == "revise_or_fail"
+    assert obligation["child_id"] == old
+    assert obligation["reason_code"] == "independent_review_verdict_requires_rereview"

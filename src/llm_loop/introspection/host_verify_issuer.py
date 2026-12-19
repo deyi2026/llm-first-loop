@@ -2605,7 +2605,17 @@ class HostVerifyAuthority:
                 if state == _OBLIGATION_PASS and _settle_key(detail) > newest_revise
             ]
             if later_pass:
-                return _OBLIGATION_PASS, max(later_pass, key=lambda item: item[0])[1]
+                pass_key, pass_detail = max(later_pass, key=lambda item: item[0])
+                # 该 PASS 之后若还有非 PASS 义务态且无法证明它严格更早（更晚，或缺
+                # 时间戳/同秒并列），一律不得结清：阻断性结论与未知义务绝不被更新的
+                # 记录覆盖（L123）。回落既有最严格优先（fail-closed）。
+                blocking_later = [
+                    (state, detail) for state, detail in found
+                    if state != _OBLIGATION_PASS
+                    and not (_settle_key(detail) and _settle_key(detail) < pass_key)
+                ]
+                if not blocking_later:
+                    return _OBLIGATION_PASS, pass_detail
         for wanted in _OBLIGATION_PRECEDENCE:
             for state, detail in found:
                 if state == wanted:

@@ -25,6 +25,12 @@ _D_WORKTREE = Path(
     os.environ.get("LFL_D_WORKTREE", str(_REPO / ".worktrees" / "longrun-l01-l02-20261204"))
 )
 _B_WEB_FILES = (
+    # routes.py 直接 import .attachment_admission（main 153 附件准入）；组合树必须
+    # 带上，否则在 D 的旧 src 上 import 期 ModuleNotFoundError。
+    "attachment_admission.py",
+    # routes.py 从 .attachments 导入 AttachmentTooLargeError：web 版从
+    # memory.attachments 重导出，D 树旧版没有该异常类，必须一并覆盖。
+    "attachments.py",
     "human_turn_queue.py",
     "overload_handoff.py",
     "queue_recovery.py",
@@ -35,6 +41,9 @@ _B_WEB_FILES = (
     "autonomy_recovery.py",
     "autonomy_runtime.py",
 )
+# web/attachments.py 重导出的 AttachmentTooLargeError 定义在 memory/attachments.py
+# （B 侧新增）；只覆盖 web 会在 import 期 ImportError，故同树带上 B 的 memory 版本。
+_B_MEMORY_FILES = ("attachments.py",)
 # B 的 web 队列层现在依赖 B 新增的 autonomy 模块（queue_recovery 懒加载
 # llm_loop.web.autonomy_runtime / llm_loop.web.autonomy_recovery，后者又依赖
 # llm_loop.core.autonomy_mandate → llm_loop.core.autonomy_ledger）。组合树必须带上这些
@@ -538,6 +547,8 @@ def test_yield_continuation_joint_e2e(tmp_path):
     )
     for name in _B_WEB_FILES:
         shutil.copy2(_B_WORKTREE / "src" / "llm_loop" / "web" / name, overlay / "web" / name)
+    for name in _B_MEMORY_FILES:
+        shutil.copy2(_B_WORKTREE / "src" / "llm_loop" / "memory" / name, overlay / "memory" / name)
     for name in _B_CORE_FILES:
         shutil.copy2(_B_WORKTREE / "src" / "llm_loop" / "core" / name, overlay / "core" / name)
     inner = tmp_path / "inner_e2e.py"

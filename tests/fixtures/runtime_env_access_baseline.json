@@ -3,11 +3,11 @@
     "bootstrap_os": 3,
     "business_config": 140,
     "debug_test": 12,
-    "dynamic_or_bulk": 64,
+    "dynamic_or_bulk": 65,
     "dynamic_secret": 9,
     "secret": 9
   },
-  "access_count": 215,
+  "access_count": 216,
   "baseline_context": {
     "alias_recovered_direct_access_count": 8,
     "corrected_direct_access_count": 134,
@@ -126,7 +126,7 @@
     "dynamic_secret": 1,
     "secret": 6
   },
-  "direct_access_count": 215,
+  "direct_access_count": 216,
   "dynamic_helper_access_count": 3,
   "dynamic_secret_signatures": [
     "src/llm_loop/llm/providers.py|ProviderRegistry/client_params|read|<dynamic>",
@@ -137,9 +137,9 @@
     "src/llm_loop/web/vision.py|_pick_provider_model|read|<dynamic>",
     "src/llm_loop/wecom/config.py|load_wecom_config|read|<dynamic>"
   ],
-  "effective_access_count": 237,
-  "effective_file_count": 72,
-  "file_count": 72,
+  "effective_access_count": 238,
+  "effective_file_count": 73,
+  "file_count": 73,
   "helper_class_key_counts": {
     "business_config": 17,
     "dynamic_secret": 1
@@ -445,6 +445,7 @@
         "src/llm_loop/sealed_paths.py",
         "src/llm_loop/tools/builtin/workspace_recovery_status.py",
         "src/llm_loop/tools/review_report.py",
+        "src/llm_loop/web/attachment_admission.py",
         "src/llm_loop/web/provider_admin.py",
         "src/llm_loop/web/vision.py",
         "src/llm_loop/wecom/config.py",
@@ -452,7 +453,7 @@
         "src/llm_loop/workspace/store.py"
       ],
       "module_import_reads": 0,
-      "reads": 34,
+      "reads": 35,
       "writes": 3
     },
     "COG_RUNTIME_MODE": {
@@ -1894,6 +1895,45 @@
       "parent_commit": "e96512028c05458bdadcd7fdd2fc02ec58f66fcc",
       "reason": "CLI reentry launches the verified release with python -I and a modified child environment: it copies the process environment once to drop PYTHONPATH and PYTHONHOME and to set LFL_RUNTIME_ROOT, and reads LFL_CLI_REENTRY_ATTEMPT to allow at most one re-open per deployment generation. Both are process-launch mechanics rather than configuration reads. Registered after the original full R9 (job-2e780747088b4cd7b97d) reported them as new signatures.",
       "relaxations": true
+    },
+    {
+      "added_helper_signatures": {},
+      "added_keys": [],
+      "added_module_import_signatures": {},
+      "added_signatures": {
+        "src/llm_loop/web/attachment_admission.py|_env_int|read|<dynamic>": 1
+      },
+      "at": "2026-12-19T11:28:01+00:00",
+      "cap_changes": {
+        "access_count": {
+          "delta": 1,
+          "from": 215,
+          "to": 216
+        },
+        "direct_access_count": {
+          "delta": 1,
+          "from": 215,
+          "to": 216
+        },
+        "effective_access_count": {
+          "delta": 1,
+          "from": 237,
+          "to": 238
+        },
+        "effective_file_count": {
+          "delta": 1,
+          "from": 72,
+          "to": 73
+        },
+        "file_count": {
+          "delta": 1,
+          "from": 72,
+          "to": 73
+        }
+      },
+      "parent_commit": "48f957b29ef18901c217b9f187789b0d62ba41bb",
+      "reason": "attachment 准入新增 _env_int 动态读取（attachment_admission.py，lane-42c2e29a 并入 main 后首次进入扫描面）：读取 LFL_ATTACHMENT_MAX_* 限额配置，属业务配置类动态读取，无密钥值落盘；按既有 one-way ratchet 显式登记。",
+      "relaxations": true
     }
   ],
   "schema_version": 2,
@@ -2032,6 +2072,7 @@
     "src/llm_loop/web/__init__.py|main|read|LFL_KNOWLEDGE_SCORE_ROOT": 1,
     "src/llm_loop/web/__init__.py|main|read|WEB_HOST": 1,
     "src/llm_loop/web/__init__.py|main|read|WEB_PORT": 1,
+    "src/llm_loop/web/attachment_admission.py|_env_int|read|<dynamic>": 1,
     "src/llm_loop/web/auth.py|HostGuardMiddleware/__init__|read|LFL_WEB_TRUST_PROXY": 1,
     "src/llm_loop/web/auth.py|_env_file_path|read|LFL_ENV_FILE": 1,
     "src/llm_loop/web/auth.py|_web_api_key|read|WEB_API_KEY": 1,
