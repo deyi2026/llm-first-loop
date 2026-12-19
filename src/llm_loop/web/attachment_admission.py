@@ -164,21 +164,38 @@ _IMAGE_MAGIC_PREFIXES = (
     b"\xff\xd8\xff",
     b"GIF87a",
     b"GIF89a",
-    b"BM",
 )
+
+# BMP carries no signature beyond the two ASCII bytes "BM", which ordinary text can also
+# start with. Routing on those two bytes alone would send a plain document into image
+# admission, where it can never be admitted and is therefore permanently refused. The
+# reserved header fields plus a known DIB header size make the signature strong enough to
+# route on; a caller that declares ``image/bmp`` is still routed by the declared type.
+_BMP_DIB_HEADER_SIZES = frozenset({12, 40, 52, 56, 64, 108, 124})
+
+
+def _looks_like_bmp(head: bytes) -> bool:
+    if len(head) < 18 or head[:2] != b"BM":
+        return False
+    if head[6:10] != b"\x00\x00\x00\x00":
+        return False
+    return int.from_bytes(head[14:18], "little") in _BMP_DIB_HEADER_SIZES
 
 
 def looks_like_image(head: bytes) -> bool:
     """Whether a leading byte window carries a supported raster signature.
 
     This only routes an upload to the image admission path; the authoritative decision is
-    always made by :func:`admit_image` on the fully decoded bytes.
+    always made by :func:`admit_image` on the fully decoded bytes. A two-byte prefix is
+    never sufficient on its own: ``BM`` additionally needs a plausible BMP header.
     """
     if not head:
         return False
     if any(head.startswith(prefix) for prefix in _IMAGE_MAGIC_PREFIXES):
         return True
-    return head[:4] == b"RIFF" and head[8:12] == b"WEBP"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return True
+    return _looks_like_bmp(head)
 
 
 def _exif_orientation(image) -> int:
@@ -224,37 +241,44 @@ def admit_image(
             image_format = (image.format or "").upper()
             width, height = int(image.width), int(image.height)
             orientation = _exif_orientation(image)
+            media_type = SUPPORTED_IMAGE_MEDIA_TYPES.get(image_format)
+            if media_type is None:
+                raise AttachmentAdmissionError(
+                    "attachment_unsupported_type",
+                    f"不支持的图片格式（{image_format or '未知'}）。支持：PNG/JPEG/WebP/GIF/BMP。",
+                )
+            declared = str(declared_media_type or "").split(";", 1)[0].strip().lower()
+            supported = set(SUPPORTED_IMAGE_MEDIA_TYPES.values())
+            if declared and declared in supported and declared != media_type:
+                raise AttachmentAdmissionError(
+                    "attachment_type_mismatch",
+                    f"图片声明类型 {declared} 与实际字节类型 {media_type} 不一致。",
+                )
+            # Header facts are complete before a single pixel is decoded: refuse an
+            # oversized raster here, so a small file with huge dimensions can never be
+            # decompressed into memory before the caps are applied.
+            if width > resolved.max_image_dimension or height > resolved.max_image_dimension:
+                raise AttachmentAdmissionError(
+                    "attachment_limit_exceeded",
+                    f"图片单边 {max(width, height)} 像素超过 {resolved.max_image_dimension} 像素上限。",
+                )
+            if width * height > resolved.max_image_pixels:
+                raise AttachmentAdmissionError(
+                    "attachment_limit_exceeded",
+                    f"图片 {width}×{height} 像素超过 {resolved.max_image_pixels} 像素总量上限。",
+                )
             image.load()
     except AttachmentAdmissionError:
         raise
     except Exception as exc:  # noqa: BLE001 - undecodable bytes are caller-correctable
+        if isinstance(exc, Image.DecompressionBombError):
+            raise AttachmentAdmissionError(
+                "attachment_limit_exceeded",
+                "图片像素总量超过解码安全上限。",
+            ) from exc
         raise AttachmentAdmissionError(
             "attachment_corrupt", f"图片字节无法解码（{type(exc).__name__}）。"
         ) from exc
-
-    media_type = SUPPORTED_IMAGE_MEDIA_TYPES.get(image_format)
-    if media_type is None:
-        raise AttachmentAdmissionError(
-            "attachment_unsupported_type",
-            f"不支持的图片格式（{image_format or '未知'}）。支持：PNG/JPEG/WebP/GIF/BMP。",
-        )
-    declared = str(declared_media_type or "").split(";", 1)[0].strip().lower()
-    supported = set(SUPPORTED_IMAGE_MEDIA_TYPES.values())
-    if declared and declared in supported and declared != media_type:
-        raise AttachmentAdmissionError(
-            "attachment_type_mismatch",
-            f"图片声明类型 {declared} 与实际字节类型 {media_type} 不一致。",
-        )
-    if width > resolved.max_image_dimension or height > resolved.max_image_dimension:
-        raise AttachmentAdmissionError(
-            "attachment_limit_exceeded",
-            f"图片单边 {max(width, height)} 像素超过 {resolved.max_image_dimension} 像素上限。",
-        )
-    if width * height > resolved.max_image_pixels:
-        raise AttachmentAdmissionError(
-            "attachment_limit_exceeded",
-            f"图片 {width}×{height} 像素超过 {resolved.max_image_pixels} 像素总量上限。",
-        )
     if orientation in (5, 6, 7, 8):
         display_width, display_height = height, width
     else:

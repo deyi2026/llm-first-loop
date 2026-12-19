@@ -234,3 +234,140 @@ def test_read_attachment_returns_handle_for_verbatim_binary(build_test_engine, f
     assert "text_representation=none" in result.content
     assert "read_only_path=" in result.content
 
+
+def test_image_bytes_are_stored_verbatim_across_the_head_window(
+    build_test_engine, fake_settings
+) -> None:
+    """Stored image bytes equal the uploaded bytes below and above the 64 KiB head window."""
+    import hashlib
+    import random
+
+    from PIL import Image
+
+    engine, _ = build_test_engine([])
+    client = _client(engine)
+    store = _store(fake_settings)
+
+    large = io.BytesIO()
+    noise = random.Random(20261219).randbytes(256 * 256 * 3)
+    Image.frombytes("RGB", (256, 256), noise).save(large, format="PNG")
+    large_bytes = large.getvalue()
+    assert len(large_bytes) > 64 * 1024
+
+    for filename, payload in (("small.png", _png(8, 4)), ("large.png", large_bytes)):
+        resp = _upload(client, filename, payload, "image/png")
+
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["size_bytes"] == len(payload)
+        assert body["sha256"] == hashlib.sha256(payload).hexdigest()
+        stored = store.original_path(body["attachment_ref"], workspace_scope=_scope(engine))
+        assert stored.read_bytes() == payload
+
+
+def test_huge_dimension_image_is_refused_before_decode(build_test_engine, fake_settings) -> None:
+    """A tiny file with huge declared dimensions is refused from its header, never decoded."""
+    import struct
+    import zlib
+
+    engine, _ = build_test_engine([])
+    client = _client(engine)
+
+    def _undecodable_png(width: int, height: int) -> bytes:
+        """A structurally openable PNG whose pixel data is far too short to decode."""
+
+        def chunk(kind: bytes, payload: bytes) -> bytes:
+            body = kind + payload
+            return (
+                struct.pack(">I", len(payload))
+                + body
+                + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+            )
+
+        ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+        idat = zlib.compress(b"\x00" * 16)
+        return (
+            b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", idat)
+            + chunk(b"IEND", b"")
+        )
+
+    over_pixels = _upload(client, "bomb.png", _undecodable_png(8001, 8001), "image/png")
+    assert over_pixels.status_code == 400, over_pixels.text
+    assert over_pixels.json()["error_code"] == "attachment_limit_exceeded"
+
+    over_side = _upload(client, "wide.png", _undecodable_png(70000, 1), "image/png")
+    assert over_side.status_code == 400, over_side.text
+    assert over_side.json()["error_code"] == "attachment_limit_exceeded"
+
+    assert _store(fake_settings).list_recent(workspace_scope=_scope(engine)) == ()
+
+
+def test_bmp_lookalike_text_is_stored_verbatim(build_test_engine, fake_settings) -> None:
+    """A document that merely starts with "BM" must not be routed into image admission."""
+    engine, _ = build_test_engine([])
+    client = _client(engine)
+    payload = b"BMW is a car brand, not a bitmap.\n" * 8
+
+    resp = _upload(client, "notes.txt", payload, "text/plain")
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["content_type"] == "file"
+    stored = _store(fake_settings).original_path(body["attachment_ref"], workspace_scope=_scope(engine))
+    assert stored.read_bytes() == payload
+
+
+def test_batch_rollback_keeps_records_this_request_did_not_create(
+    build_test_engine, fake_settings, monkeypatch
+) -> None:
+    """A deduplicated member belongs to an earlier request and must survive a rollback."""
+    engine, _ = build_test_engine([])
+    client = _client(engine)
+    store = _store(fake_settings)
+    scope = _scope(engine)
+
+    kept = _upload(client, "keep.bin", b"already-durable").json()
+
+    monkeypatch.setenv("WEB_ATTACHMENT_MAX_FILE_BYTES", "16")
+    resp = client.post(
+        "/api/v1/upload/batch",
+        files=[
+            ("files", ("keep.bin", b"already-durable", "application/octet-stream")),
+            ("files", ("big.bin", b"x" * 64, "application/octet-stream")),
+        ],
+    )
+
+    assert resp.status_code == 413, resp.text
+    assert resp.json()["error_code"] == "attachment_too_large"
+    assert store.resolve(kept["attachment_ref"], workspace_scope=scope).filename == "keep.bin"
+
+
+def test_store_tracks_only_records_it_creates(build_test_engine, fake_settings) -> None:
+    """``track_created`` records a new ref once; a deduplicated hit appends nothing."""
+    engine, _ = build_test_engine([])
+    store = _store(fake_settings)
+    scope = _scope(engine)
+
+    created: list[str] = []
+    first = store.create(
+        workspace_scope=scope,
+        filename="a.bin",
+        data=b"bytes",
+        content_type="file",
+        dedup=True,
+        track_created=created,
+    )
+    second = store.create(
+        workspace_scope=scope,
+        filename="a.bin",
+        data=b"bytes",
+        content_type="file",
+        dedup=True,
+        track_created=created,
+    )
+
+    assert second.ref == first.ref
+    assert created == [first.ref]
+

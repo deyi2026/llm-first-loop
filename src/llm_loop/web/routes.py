@@ -6387,7 +6387,14 @@ def _attachment_error_response(exc: AttachmentAdmissionError) -> UTF8JSONRespons
     )
 
 
-def _iter_upload_chunks(upload: UploadFile) -> Iterator[bytes]:
+def _iter_upload_chunks(upload: UploadFile, head: bytes = b"") -> Iterator[bytes]:
+    """Yield the already-consumed head window first, then the rest of the stream.
+
+    The upload is consumed exactly once: rewinding and re-reading would duplicate the head
+    window, so the bytes handed to the store stay identical to the bytes the client sent.
+    """
+    if head:
+        yield head
     while True:
         chunk = upload.file.read(_UPLOAD_CHUNK_BYTES)
         if not chunk:
@@ -6396,7 +6403,11 @@ def _iter_upload_chunks(upload: UploadFile) -> Iterator[bytes]:
 
 
 def _read_bounded_image(upload: UploadFile, head: bytes, limits: AttachmentLimits) -> bytes:
-    """Read at most one byte past the per-image cap so an oversized source is refused."""
+    """Continue after the head window, reading at most one byte past the per-image cap.
+
+    The caller must not rewind the stream: ``head`` is the prefix already consumed, so a
+    rewind would prepend it twice and silently corrupt the stored image.
+    """
     remaining = max(0, limits.max_image_bytes - len(head) + 1)
     return head + upload.file.read(remaining)
 
@@ -6506,6 +6517,7 @@ def _store_admitted_image(
     filename: str,
     data: bytes,
     admitted: AdmittedImage,
+    track_created: list[str] | None = None,
 ) -> Any:
     return store.create(
         workspace_scope=workspace_scope,
@@ -6517,28 +6529,29 @@ def _store_admitted_image(
         image_format=admitted.image_format,
         exif_orientation=admitted.exif_orientation,
         dedup=True,
+        track_created=track_created,
     )
 
 
 def _prepare_upload(
     upload: UploadFile, limits: AttachmentLimits
-) -> tuple[str, str, bytes | None, AdmittedImage | None]:
+) -> tuple[str, str, bytes, bytes | None, AdmittedImage | None]:
     """Classify and validate one member before any write happens.
 
     Images are fully decoded and admitted here; every other file only has its leading
-    window read so the verbatim stream can be committed later without buffering.
+    window read, and that window is returned so the verbatim stream can replay it first
+    without buffering. The upload is never rewound: the head window is already consumed.
     """
     filename = sanitize_display_name(upload.filename or "")
     declared = str(upload.content_type or "")
     head = upload.file.read(_UPLOAD_HEAD_BYTES)
-    upload.file.seek(0)
     if not head:
         raise AttachmentAdmissionError("attachment_corrupt", "上传内容为空。")
     if declared.lower().startswith("image/") or looks_like_image(head):
         data = _read_bounded_image(upload, head, limits)
         admitted = admit_image(data, declared_media_type=declared, limits=limits)
-        return filename, declared, data, admitted
-    return filename, declared, None, None
+        return filename, declared, head, data, admitted
+    return filename, declared, head, None, None
 
 
 @router.post("/api/v1/upload/file", response_model=None)
@@ -6559,15 +6572,20 @@ def upload_attachment_file(request: Request, file: Annotated[UploadFile, File()]
 
     limits = attachment_limits()
     store = _attachment_store(engine)
-    started_at = time.time()
+    created: list[str] = []
     try:
-        filename, declared, data, admitted = _prepare_upload(file, limits)
+        filename, declared, head, data, admitted = _prepare_upload(file, limits)
     except AttachmentAdmissionError as exc:
         return _attachment_error_response(exc)
 
     if data is not None and admitted is not None:
         record = _store_admitted_image(
-            store, workspace_scope=scope, filename=filename, data=data, admitted=admitted
+            store,
+            workspace_scope=scope,
+            filename=filename,
+            data=data,
+            admitted=admitted,
+            track_created=created,
         )
         status, detail, vision_text = _describe_admitted_image(engine, data, admitted)
         if vision_text:
@@ -6587,17 +6605,18 @@ def upload_attachment_file(request: Request, file: Annotated[UploadFile, File()]
             status=status,
             detail=detail,
             result_text=vision_text,
-            deduplicated=record.created_at < started_at,
+            deduplicated=record.ref not in created,
         )
 
     try:
         record = store.create_from_stream(
             workspace_scope=scope,
             filename=filename,
-            chunks=_iter_upload_chunks(file),
+            chunks=_iter_upload_chunks(file, head),
             content_type="file",
             max_bytes=limits.max_file_bytes,
             dedup=True,
+            track_created=created,
         )
     except AttachmentTooLargeError as exc:
         return _attachment_error_response(
@@ -6617,7 +6636,7 @@ def upload_attachment_file(request: Request, file: Annotated[UploadFile, File()]
         detail=detail,
         result_text=result_text,
         truncated=truncated,
-        deduplicated=record.created_at < started_at,
+        deduplicated=record.ref not in created,
     )
 
 
@@ -6645,24 +6664,23 @@ def upload_attachment_batch(
             AttachmentAdmissionError("attachment_invalid_request", "批量上传未包含任何文件。")
         )
 
-    prepared: list[tuple[UploadFile, str, str, bytes | None, AdmittedImage | None]] = []
+    prepared: list[tuple[UploadFile, str, str, bytes, bytes | None, AdmittedImage | None]] = []
     images: list[AdmittedImage] = []
     try:
         for upload in files:
-            filename, declared, data, admitted = _prepare_upload(upload, limits)
+            filename, declared, head, data, admitted = _prepare_upload(upload, limits)
             if admitted is not None:
                 images.append(admitted)
-            prepared.append((upload, filename, declared, data, admitted))
+            prepared.append((upload, filename, declared, head, data, admitted))
         enforce_message_limits(images, limits)
     except AttachmentAdmissionError as exc:
         return _attachment_error_response(exc)
 
     store = _attachment_store(engine)
-    started_at = time.time()
     created: list[str] = []
     results: list[UploadResponse] = []
     try:
-        for upload, filename, _declared, data, admitted in prepared:
+        for upload, filename, _declared, head, data, admitted in prepared:
             if data is not None and admitted is not None:
                 record = _store_admitted_image(
                     store,
@@ -6670,9 +6688,8 @@ def upload_attachment_batch(
                     filename=filename,
                     data=data,
                     admitted=admitted,
+                    track_created=created,
                 )
-                if record.created_at >= started_at:
-                    created.append(record.ref)
                 status, detail, vision_text = _describe_admitted_image(engine, data, admitted)
                 if vision_text:
                     from .attachments import ATTACHMENT_EXCERPT_CHARS
@@ -6692,20 +6709,19 @@ def upload_attachment_batch(
                         status=status,
                         detail=detail,
                         result_text=vision_text,
-                        deduplicated=record.created_at < started_at,
+                        deduplicated=record.ref not in created,
                     )
                 )
                 continue
             record = store.create_from_stream(
                 workspace_scope=scope,
                 filename=filename,
-                chunks=_iter_upload_chunks(upload),
+                chunks=_iter_upload_chunks(upload, head),
                 content_type="file",
                 max_bytes=limits.max_file_bytes,
                 dedup=True,
+                track_created=created,
             )
-            if record.created_at >= started_at:
-                created.append(record.ref)
             record, status, result_text, detail, truncated = _attach_best_effort_extraction(
                 store, record, scope
             )
@@ -6716,7 +6732,7 @@ def upload_attachment_batch(
                     detail=detail,
                     result_text=result_text,
                     truncated=truncated,
-                    deduplicated=record.created_at < started_at,
+                    deduplicated=record.ref not in created,
                 )
             )
     except AttachmentTooLargeError as exc:

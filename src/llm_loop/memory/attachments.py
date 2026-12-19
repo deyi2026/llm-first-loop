@@ -255,7 +255,14 @@ class AttachmentStore:
         image_format: str = "",
         exif_orientation: int = 1,
         dedup: bool = False,
+        track_created: list[str] | None = None,
     ) -> AttachmentRecord:
+        """Persist one record from bytes.
+
+        ``track_created`` receives the new ref only when this call writes a record; a
+        deduplicated hit returns the existing record and appends nothing, so a caller that
+        rolls back its own writes never removes a record another request owns.
+        """
         sha256 = hashlib.sha256(data).hexdigest()
         if dedup:
             existing = self.find_by_sha256(
@@ -273,7 +280,7 @@ class AttachmentStore:
         with suppress(OSError):
             os.chmod(original, 0o600)
 
-        return self._write_record(
+        record = self._write_record(
             record_dir=record_dir,
             workspace_scope=workspace_scope,
             filename=filename,
@@ -292,6 +299,9 @@ class AttachmentStore:
             image_format=image_format,
             exif_orientation=exif_orientation,
         )
+        if track_created is not None:
+            track_created.append(record.ref)
+        return record
 
     def create_from_stream(
         self,
@@ -313,12 +323,15 @@ class AttachmentStore:
         image_format: str = "",
         exif_orientation: int = 1,
         dedup: bool = True,
+        track_created: list[str] | None = None,
     ) -> AttachmentRecord:
         """Persist one verbatim file from bounded chunks without holding it in memory.
 
         The byte cap is enforced while streaming: an oversized source is refused before
         any record directory exists. Identical bytes under the same display name reuse the
         existing durable record (``dedup``); the caller can disable that for audited paths.
+        ``track_created`` receives the new ref only when this call writes a record, so a
+        caller that rolls back its own writes never removes a record another request owns.
         """
         bucket = self._bucket_dir(workspace_scope)
         staging = bucket / f".staging-{uuid.uuid4().hex}.part"
@@ -354,7 +367,7 @@ class AttachmentStore:
         finally:
             with suppress(OSError):
                 staging.unlink(missing_ok=True)
-        return self._write_record(
+        record = self._write_record(
             record_dir=record_dir,
             workspace_scope=workspace_scope,
             filename=filename,
@@ -373,6 +386,9 @@ class AttachmentStore:
             image_format=image_format,
             exif_orientation=exif_orientation,
         )
+        if track_created is not None:
+            track_created.append(record.ref)
+        return record
 
     def find_by_sha256(
         self, *, workspace_scope: str, sha256: str, filename: str | None = None
