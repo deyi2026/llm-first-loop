@@ -1,13 +1,13 @@
 # LFL 安装与升级
 
-此文描述 Linux 用户级稳定发行、macOS 候选与源码/uv wheel 安装。可下载的稳定版本以 GitHub 已公开发布且包含 wheel 和 `SHA256SUMS` 的 Release 为准；Draft/Prerelease 不可安装。已有源码安装继续使用原入口。当前不承诺独立桌面客户端、自动更新、包仓库上架或 Windows 运行支持。macOS Apple Silicon `.pkg` 是否完成签名、公证并可供普通用户安装，以同版本 GitHub 公开稳定 Release 的实际资产和验收结果为准；发布前的本地候选不得分发或绕过 Gatekeeper。
+此文描述 Linux 用户级稳定发行、macOS Apple Silicon 安装包与源码/uv wheel 安装。可下载的稳定版本以 GitHub 已公开发布且包含 wheel 和 `SHA256SUMS` 的 Release 为准；Draft/Prerelease 不可安装。已有源码安装继续使用原入口。当前不承诺独立桌面客户端、自动更新、包仓库上架或 Windows 运行支持。macOS Apple Silicon `.pkg` 是否完成签名、公证并可供普通用户安装，以同版本 GitHub 公开稳定 Release 的实际资产和验收结果为准；发布前的本地候选不得分发或绕过 Gatekeeper。
 
-**发行快照（2026-11-16）**：GitHub 最新正式 Release 为 [v0.6.50](https://github.com/deyi2026/llm-first-loop/releases/tag/v0.6.50)，`v0.6.54` 仍为 Draft（macOS arm64 安装包待补齐）。当前源码声明 `0.6.54` 不意味着普通用户可以从稳定版入口安装它。请以 [实时最新正式 Release](https://github.com/deyi2026/llm-first-loop/releases/latest) 为准。
+**安装 v0.6.64**　从 [v0.6.64 发行页](https://github.com/deyi2026/llm-first-loop/releases/tag/v0.6.64) 选择对应平台的文件。也可查看 [当前最新稳定版](https://github.com/deyi2026/llm-first-loop/releases/latest)。请勿混用不同版本的安装脚本、软件包和校验清单。
 
 ## Linux 用户级安装器（稳定发行）
 
-Linux 安装器采用用户级安装，不要求 `sudo`，不创建 systemd 服务，也不改写 shell 启动文件。
-Ubuntu `x86_64/glibc` 已通过 GitHub Actions 原生安装/回滚/卸载验收；ARM64 为安装脚本支持目标，尚未通过独立的原生 runner 验收。Alpine/musl 和其他架构
+Linux 安装器采用用户级安装，不要求 `sudo`，不改写 shell 启动文件。若 systemd 用户管理器可用，安装器会准备用户级服务。使用 `--no-start` 可暂缓启动与启用服务。
+Ubuntu `x86_64` 和 `aarch64`（glibc）均有独立的 GitHub Actions 原生安装、回滚和卸载检查。Alpine/musl 和其他架构
 会在写入前拒绝。安装脚本需要系统提供 `curl`、`python3`、`getconf` 和 `sha256sum`；不要求预装
 Python 3.13 或 `uv`，缺少 `uv` 时会从官方发布下载并核验其 SHA-256，再由 `uv` 准备 Python 3.13。
 
@@ -24,6 +24,12 @@ lfl start
 和 wheel 摘要。摘要验证检查下载完整性，**不等于发布者数字签名或独立来源认证**。在仓库还没有
 公开稳定 Release 时，脚本会安全拒绝且不切换活动版本；本地候选使用 `--candidate FILE
 --expected-sha256 SHA256`，仅供维护者隔离验收，不是普通用户安装方式。
+
+### 指定版本与已有安装
+
+使用 `bash lfl-install.sh --version 0.6.64` 安装指定的公开版本。升级前请备份配置和数据，停止正在使用旧版的进程。如果已安装本地构建的 `0.6.64`，请先比对 wheel 的 SHA-256。摘要不同时保留现有版本，等待下一版本升级，避免破坏回滚目录。
+
+使用自定义 systemd 用户配置时，请检查 Web、飞书和 Learning 的 `LFL_RUNTIME_ROOT` 与受管运行目录是否一致。独立工作区可通过 `LFL_WORKSPACE_ROOT` 保留。切换前确认各服务读取的配置和数据目录符合预期。
 
 ### 弱网与断网可靠性
 
@@ -120,7 +126,7 @@ bash lfl-install.sh --enable-dev
 
 ~~~bash
 LFL_DEV_SOURCE_URL=https://github.com/deyi2026/llm-first-loop.git  # 源码仓库（https://、ssh://、git@host:path）
-LFL_DEV_SOURCE_REF=v0.6.63          # 覆盖默认 ref（tag/分支/SHA；拒绝以 - 开头或含 .. 的值）
+LFL_DEV_SOURCE_REF=v0.6.64          # 覆盖默认 ref（tag/分支/SHA；拒绝以 - 开头或含 .. 的值）
 LFL_DEV_SOURCE_ALLOW_FILE=1         # 仅在离线镜像或测试时允许 file:// 本地仓库
 ~~~
 
@@ -149,13 +155,13 @@ export PATH="$HOME/.local/bin:$PATH"
 echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
 ~~~
 卸载只删除由安装器管理的应用版本和启动入口，不删除 `.env`、`data/`、Methods、Experiences
-或 `uv` 引导工具。真实 Ubuntu x86-64 的完整安装和回滚验收已在 [GitHub Actions](https://github.com/deyi2026/llm-first-loop/actions) 完成；对 ARM64 不声称已有等价原生验证。详见 [GitHub 版本与发布流程](releasing.md)。
+或 `uv` 引导工具。[GitHub Actions](https://github.com/deyi2026/llm-first-loop/actions) 分别记录 Ubuntu x86-64 和 ARM64 的验收结果。详见 [GitHub 版本与发布流程](releasing.md)。
 
 ## 普通 macOS 用户：保持安装简单
 
-正式签名版发布后，正常用户只需要：
+在 Apple Silicon Mac 上，请从 [v0.6.64 发行页](https://github.com/deyi2026/llm-first-loop/releases/tag/v0.6.64) 安装已签名并公证的版本。
 
-1. 下载单个 `LFL-VERSION-macos-arm64.pkg`，双击打开 macOS 安装器。
+1. 下载单个 `LFL-0.6.64-macos-arm64-signed.pkg`，双击打开 macOS 安装器。
 2. 按系统安装器提示点“继续/安装”完成安装；不需要自己准备 Python、uv、Git 或 Node。
 3. 双击 `/Applications/LFL Start.command`，在终端向导中填写模型服务地址、模型名（可留空）和隐藏输入的 API Key。最后只需确认一次 `yes`；配置通过本机诊断后，向导会启动 Web。
 
@@ -334,8 +340,8 @@ web 复用原有 Web 入口、认证与生命周期清理，默认绑定本机�
 
 ~~~bash
 lfl upgrade --plan --json
-lfl upgrade --plan --candidate /absolute/private/llm_first_loop-0.6.33-py3-none-any.whl --expected-sha256 SHA256 --json
-lfl upgrade --plan --candidate /absolute/private/llm_first_loop-0.6.33-py3-none-any.whl --expected-sha256 SHA256 --require-trust --json
+lfl upgrade --plan --candidate /absolute/private/llm_first_loop-0.6.64-py3-none-any.whl --expected-sha256 SHA256 --json
+lfl upgrade --plan --candidate /absolute/private/llm_first_loop-0.6.64-py3-none-any.whl --expected-sha256 SHA256 --require-trust --json
 lfl backup --plan --json
 # 先从运行态核对并停止受影响 Web/Feishu/Learning 与其他持久化写入进程
 lfl backup --to /absolute/private/snapshots/before-upgrade --confirm-services-stopped
