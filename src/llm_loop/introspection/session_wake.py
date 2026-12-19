@@ -36,6 +36,7 @@ from __future__ import annotations
 import calendar
 import contextlib
 import fcntl
+import functools
 import json
 import os
 import re
@@ -100,6 +101,30 @@ def save_ledger(data_dir: str, ledger: dict) -> None:
     os.replace(tmp, path)
 
 
+@contextlib.contextmanager
+def _ledger_mutex(data_dir: str):
+    """跨进程互斥锁：host 工具进程 × web 巡查进程都会写 wake_ledger.json。"""
+    path = ledger_path(data_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path.with_suffix(".json.lock"), os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _commit_ledger(data_dir: str, mutate) -> None:
+    """锁内重读-修改-写回：避免并发写丢失冷却/日上限状态。"""
+    with _ledger_mutex(data_dir):
+        ledger = load_ledger(data_dir)
+        mutate(ledger)
+        save_ledger(data_dir, ledger)
+
+
 def _cooldown_state(ledger: dict, target: str) -> tuple[bool, str]:
     entry = (ledger.get("targets") or {}).get(target) or {}
     last_at = str(entry.get("last_at") or "")
@@ -128,6 +153,29 @@ def _record_wake(ledger: dict, target: str, status: str, detail: dict) -> None:
         {"at": _utc_now_iso(), "status": status, **detail}
     )
     del entry["log"][:-40]  # 只留最近 40 次尝试
+
+
+def _record_help_wake_enqueued(
+    ledger: dict, mid: str, target: str, queue_id: str
+) -> None:
+    """立即路径成功入队同样写 help_wakes 去重账本，patrol 不得对同一 help 重发。"""
+    if not mid:
+        return
+    help_wakes = ledger.setdefault("help_wakes", {})
+    entry = help_wakes.get(mid) or {}
+    entry.update(
+        {
+            "target": target,
+            "status": "wake_enqueued",
+            "queue_id": queue_id or "",
+            "last_attempt_epoch": time.time(),
+            "last_attempt_at": _utc_now_iso(),
+        }
+    )
+    help_wakes[mid] = entry
+    if len(help_wakes) > _HELP_WAKE_STATE_CAP:
+        for key in list(help_wakes)[: len(help_wakes) - _HELP_WAKE_STATE_CAP]:
+            help_wakes.pop(key, None)
 
 
 def _valid_sid(sid: str) -> bool:
@@ -290,14 +338,22 @@ def attempt_wake(
         return {**base, "status": "wake_skipped_boundary_unverified"}
 
     ledger = load_ledger(data_dir)
+    mid = str(msg.get("id") or "")
+    known = (ledger.get("help_wakes") or {}).get(mid) if mid else None
+    if isinstance(known, dict) and known.get("status") == "wake_enqueued":
+        return {**base, "status": "wake_skipped_already_enqueued"}
     allowed, reason = _cooldown_state(ledger, target)
     if not allowed:
         return {**base, "status": reason}
 
     run_state = probe_run_lock(data_dir, target)
     if run_state == "active":
-        _record_wake(ledger, target, "wake_skipped_active", {"help_id": msg.get("id")})
-        save_ledger(data_dir, ledger)
+        _commit_ledger(
+            data_dir,
+            lambda lg: _record_wake(
+                lg, target, "wake_skipped_active", {"help_id": msg.get("id")}
+            ),
+        )
         return {**base, "status": "wake_skipped_active"}
 
     origin = read_origin_channel(data_dir, target)
@@ -321,19 +377,26 @@ def attempt_wake(
         if outcome.get("transport_error") is None:
             break  # 到达服务端（无论 2xx/4xx/5xx）即以该回执为准
     if "transport_error" in outcome:
-        _record_wake(
-            ledger, target, "wake_failed_web_unreachable",
-            {"help_id": msg.get("id"), **outcome},
+        _commit_ledger(
+            data_dir,
+            lambda lg: _record_wake(
+                lg, target, "wake_failed_web_unreachable",
+                {"help_id": msg.get("id"), **outcome},
+            ),
         )
-        save_ledger(data_dir, ledger)
         return {**base, "status": "wake_failed_web_unreachable", "detail": outcome}
     status_code = outcome.get("http_status")
     if status_code == 202:
-        _record_wake(
-            ledger, target, "wake_enqueued",
-            {"help_id": msg.get("id"), "queue_id": outcome.get("queue_id")},
-        )
-        save_ledger(data_dir, ledger)
+        qid = str(outcome.get("queue_id") or "")
+
+        def _mark_enqueued(lg: dict) -> None:
+            _record_wake(
+                lg, target, "wake_enqueued",
+                {"help_id": msg.get("id"), "queue_id": outcome.get("queue_id")},
+            )
+            _record_help_wake_enqueued(lg, mid, target, qid)
+
+        _commit_ledger(data_dir, _mark_enqueued)
         return {
             **base,
             "status": "wake_enqueued",
@@ -342,21 +405,29 @@ def attempt_wake(
             "note": "web 服务 fallback 线程将在目标空闲时无头派发（项龄>60s，15s tick）",
         }
     if status_code == 404:
-        _record_wake(
-            ledger, target, "wake_failed_target_not_found",
-            {"help_id": msg.get("id")},
+        _commit_ledger(
+            data_dir,
+            lambda lg: _record_wake(
+                lg, target, "wake_failed_target_not_found",
+                {"help_id": msg.get("id")},
+            ),
         )
-        save_ledger(data_dir, ledger)
         return {**base, "status": "wake_failed_target_not_found"}
     if status_code == 503 and "session_busy" in str(outcome.get("error_detail")):
-        _record_wake(ledger, target, "wake_skipped_active", {"help_id": msg.get("id")})
-        save_ledger(data_dir, ledger)
+        _commit_ledger(
+            data_dir,
+            lambda lg: _record_wake(
+                lg, target, "wake_skipped_active", {"help_id": msg.get("id")}
+            ),
+        )
         return {**base, "status": "wake_skipped_active(server)"}
-    _record_wake(
-        ledger, target, f"wake_failed_http_{status_code}",
-        {"help_id": msg.get("id"), "detail": str(outcome)[:400]},
+    _commit_ledger(
+        data_dir,
+        lambda lg: _record_wake(
+            lg, target, f"wake_failed_http_{status_code}",
+            {"help_id": msg.get("id"), "detail": str(outcome)[:400]},
+        ),
     )
-    save_ledger(data_dir, ledger)
     return {
         **base,
         "status": f"wake_failed_http_{status_code}",
@@ -379,19 +450,46 @@ def _prune_help_wakes(help_wakes: dict, pending_ids: set[str]) -> None:
         help_wakes.pop(key, None)
 
 
+def _set_help_wake_state(
+    ledger: dict,
+    *,
+    mid: str,
+    target: str,
+    status: str,
+    attempts: int,
+    now_epoch: float,
+    queue_id: str,
+    pending_ids: set[str],
+) -> None:
+    """写入 patrol 的逐 help id 尝试态（供下一 tick 去重/节流）。"""
+    help_wakes = ledger.setdefault("help_wakes", {})
+    help_wakes[mid] = {
+        "target": target,
+        "status": status,
+        "attempts": attempts,
+        "last_attempt_epoch": now_epoch,
+        "last_attempt_at": _utc_now_iso(),
+        "queue_id": queue_id,
+    }
+    _prune_help_wakes(help_wakes, pending_ids)
+
+
 def patrol_pending_help_wakes(
     data_dir: str,
     *,
     limit: int = WAKE_PATROL_LIMIT,
     timeout_s: float = 5.0,
     now: float | None = None,
+    time_budget_s: float = 8.0,
 ) -> dict:
     """心跳巡查：扫描 pending 的定向 wake=true 请求并补发唤醒（有界 + 节流）.
 
     - 只处理 `to_session` 非空、`wake=true`、from != target 的 pending 请求；
       广播请求永不唤醒。
-    - 同一 help id 已经 `wake_enqueued` 的跳过（一次成功入队足够，durable queue 负责后续派发）；
+    - 同一 help id 已经 `wake_enqueued` 的跳过（立即路径成功同样写 help_wakes 去重；
+      一次成功入队足够，durable queue 负责后续派发）；
       失败/跳过的按 WAKE_PATROL_RETRY_S 节流重试；目标冷却/日上限继续由 attempt_wake 强制。
+    - 总耗时受 time_budget_s 约束（默认 8s），单个心跳 tick 不会被慢/不可达端口拖住。
     - 返回如实计数与逐项 status 列表；异常由调用方（tick）捕获并记录。
     """
     from llm_loop.introspection.help_inbox import HelpInbox
@@ -403,8 +501,11 @@ def patrol_pending_help_wakes(
     help_wakes = ledger.setdefault("help_wakes", {})
     results: list[dict] = []
     enqueued = skipped = failed = 0
+    loop_start = time.time()
     for msg in pending:
         if len(results) >= max(1, int(limit)):
+            break
+        if time.time() - loop_start >= time_budget_s:
             break
         mid = str(msg.get("id") or "")
         target = str(msg.get("to_session") or "").strip()
@@ -418,6 +519,7 @@ def patrol_pending_help_wakes(
         last = state.get("last_attempt_epoch")
         if isinstance(last, (int, float)) and now_epoch - float(last) < WAKE_PATROL_RETRY_S:
             continue
+        prior_attempts = int(state.get("attempts") or 0)
         outcome = attempt_wake(
             data_dir,
             str(msg.get("from_session") or ""),
@@ -426,20 +528,22 @@ def patrol_pending_help_wakes(
             timeout_s=timeout_s,
             trigger="heartbeat_patrol",
         )
+        status = str(outcome.get("status") or "unknown")
+        _commit_ledger(
+            data_dir,
+            functools.partial(
+                _set_help_wake_state,
+                mid=mid,
+                target=target,
+                status=status,
+                attempts=prior_attempts + 1,
+                now_epoch=now_epoch,
+                queue_id=str(outcome.get("queue_id") or ""),
+                pending_ids=pending_ids,
+            ),
+        )
         ledger = load_ledger(data_dir)
         help_wakes = ledger.setdefault("help_wakes", {})
-        prev = help_wakes.get(mid) or {}
-        status = str(outcome.get("status") or "unknown")
-        help_wakes[mid] = {
-            "target": target,
-            "status": status,
-            "attempts": int(prev.get("attempts") or 0) + 1,
-            "last_attempt_epoch": now_epoch,
-            "last_attempt_at": _utc_now_iso(),
-            "queue_id": outcome.get("queue_id") or "",
-        }
-        _prune_help_wakes(help_wakes, pending_ids)
-        save_ledger(data_dir, ledger)
         if status == "wake_enqueued":
             enqueued += 1
         elif status.startswith("wake_skipped"):

@@ -956,7 +956,7 @@ def test_tick_once_runs_heartbeat_help_wake_patrol(tmp_path: Path, monkeypatch) 
     fb = _fallback(engine, _hq(tmp_path))
     seen: list[str] = []
 
-    def _fake_patrol(data_dir: str) -> dict:
+    def _fake_patrol(data_dir: str, **_kw) -> dict:
         seen.append(data_dir)
         return {"scanned": 0, "attempted": 0, "enqueued": 0, "skipped": 0, "failed": 0}
 

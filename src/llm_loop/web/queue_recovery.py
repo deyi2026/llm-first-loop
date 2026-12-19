@@ -397,10 +397,11 @@ class QueueServerFallback:
 
         # 心跳巡查：补发 pending 的 help_request(wake=true)（初始忙/服务不可达/
         # 错过事件时由同一 bounded tick 按节流重试；护栏仍在 session_wake 内强制）。
+        # 有界预算：短超时 + 总耗时上限，单个 tick 不被慢端口拖住。
         try:
             from llm_loop.introspection.session_wake import patrol_pending_help_wakes
 
-            patrol_pending_help_wakes(data_dir)
+            patrol_pending_help_wakes(data_dir, timeout_s=2.0, time_budget_s=5.0)
         except Exception:  # noqa: BLE001 — 单次巡查失败不退出主巡检，下一 tick 重试
             logger.exception("help wake patrol held")
 

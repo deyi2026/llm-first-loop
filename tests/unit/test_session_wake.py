@@ -194,8 +194,10 @@ def test_attempt_wake_enqueued_then_cooldown(tmp_path: Path, monkeypatch) -> Non
     assert r["status"] == "wake_enqueued" and r["queue_id"] == "q9"
     ledger = session_wake.load_ledger(str(tmp_path))
     assert ledger["targets"]["sidweb"]["last_at"]
-    # 冷却期内再次唤醒 → 拒绝
-    r2 = session_wake.attempt_wake(str(tmp_path), "s1", "sidweb", msg)
+    # 冷却期内再次唤醒（不同 help id）→ 拒绝
+    r2 = session_wake.attempt_wake(
+        str(tmp_path), "s1", "sidweb", {"id": "m2", "need": "info", "topic": "t", "body": "b"}
+    )
     assert r2["status"].startswith("wake_skipped_cooldown")
 
 
@@ -372,3 +374,46 @@ def test_run_help_request_wake_default_off(tmp_path: Path) -> None:
     result = run_help_request(None, host, {"topic": "t", "body": "b"})
     assert result.status is ToolResultStatus.SUCCESS
     assert '"wake"' not in result.content
+
+
+def test_immediate_enqueue_dedups_patrol_repeat(tmp_path: Path, monkeypatch) -> None:
+    """立即路径 202 成功写 help_wakes 去重：冷却过后 patrol 也不再重发同一 help id。"""
+    _make_session_file(tmp_path, "sidweb", "web")
+    msg = HelpInbox(tmp_path).post(
+        topic="t", body="b", from_session="s1", to_session="sidweb", wake=True
+    )
+    calls: list = []
+
+    def _fake_enqueue(*a, **k):  # noqa: ANN002, ANN003
+        calls.append(a)
+        return {"http_status": 202, "queue_id": "q-imm", "position": 0}
+
+    monkeypatch.setattr(session_wake, "_enqueue", _fake_enqueue)
+    r = session_wake.attempt_wake(str(tmp_path), "s1", "sidweb", msg)
+    assert r["status"] == "wake_enqueued" and len(calls) == 1
+    ledger = session_wake.load_ledger(str(tmp_path))
+    assert ledger["help_wakes"][msg["id"]]["status"] == "wake_enqueued"
+    # 冷却期过后 patrol 仍不得重发同一 help id（两条入口共用同一去重账本）
+    later = time.time() + session_wake.WAKE_MIN_INTERVAL_S + 60
+    out = session_wake.patrol_pending_help_wakes(str(tmp_path), now=later)
+    assert out["attempted"] == 0 and len(calls) == 1
+    # 直接再次 attempt_wake 同样被去重拒绝（先于冷却判断）
+    again = session_wake.attempt_wake(str(tmp_path), "s1", "sidweb", msg)
+    assert again["status"] == "wake_skipped_already_enqueued"
+
+
+def test_patrol_time_budget_stops_attempts(tmp_path: Path, monkeypatch) -> None:
+    """巡查总耗时预算：预算耗尽即停，不再发起新尝试（防心跳 tick 被拖住）。"""
+    _make_session_file(tmp_path, "sidweb", "web")
+    HelpInbox(tmp_path).post(
+        topic="t", body="b", from_session="s1", to_session="sidweb", wake=True
+    )
+    calls: list = []
+
+    def _fake_enqueue(*a, **k):  # noqa: ANN002, ANN003
+        calls.append(a)
+        return {"http_status": 202, "queue_id": "q-budget", "position": 0}
+
+    monkeypatch.setattr(session_wake, "_enqueue", _fake_enqueue)
+    out = session_wake.patrol_pending_help_wakes(str(tmp_path), time_budget_s=0.0)
+    assert out["attempted"] == 0 and not calls
