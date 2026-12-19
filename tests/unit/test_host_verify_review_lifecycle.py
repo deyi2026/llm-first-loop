@@ -9,6 +9,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import subprocess
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -401,3 +402,114 @@ def test_new_candidate_head_has_no_inherited_obligation(candidate):
     )
     out = authority.start_local_validation(candidate["lane_id"])
     assert out["local_validation_only"] is True
+
+
+class SequentialRunner:
+    """两轮独立审查：按序发放不同 child id，每个 child 各有自己的受信终态。
+
+    真实账本样本：同一候选上 subagent_d0470edaf96b 判 REVISE（p1=1），随后
+    subagent_de858dbd4331 判 PASS（p0=0/p1=0）。
+    """
+
+    def __init__(self, terminals: dict[str, dict]) -> None:
+        self.terminals = terminals
+        self.order = list(terminals)
+        self.start_calls = 0
+
+    def start(self, **kwargs):
+        child = self.order[min(self.start_calls, len(self.order) - 1)]
+        self.start_calls += 1
+        return {"accepted": True, "child_id": child, "model": REVIEWER}
+
+    def review_terminal_current(self, child_id, parent):
+        if parent != PARENT:
+            return None
+        return self.terminals.get(child_id)
+
+    def result_current(self, child_id, wait_seconds=0.0):
+        if child_id not in self.terminals:
+            return False, "child handle 不存在", {}
+        return True, "ok", {
+            "child_id": child_id, "parent_id": PARENT, "state": "completed",
+            "local_active": True, "cancel_requested": False, "result": None,
+        }
+
+
+def review_clock(monkeypatch):
+    """受控宿主墙钟：recorded_at 排序是待测对象本身。"""
+    import llm_loop.introspection.host_verify_issuer as hvi
+
+    class Clock:
+        def __init__(self) -> None:
+            self.now = datetime(2026, 12, 18, 10, 0, 0)
+
+        def __call__(self):
+            return self.now
+
+        def advance(self, seconds: int) -> None:
+            self.now = self.now + timedelta(seconds=seconds)
+
+    clock = Clock()
+    monkeypatch.setattr(hvi, "system_local_now", clock)
+    return clock
+
+
+def test_later_trusted_pass_settles_earlier_revise_on_same_candidate(candidate, monkeypatch):
+    """应放：同一精确候选先 REVISE 后独立 PASS → 义务按更晚的 PASS 结清。
+
+    修复前 ``_OBLIGATION_PRECEDENCE`` 把 revise_or_fail 排在最前，账本里更晚的
+    独立 PASS 永远压不过历史 REVISE → plan 仍返回 revise_or_fail 且 child_id
+    指向旧的 REVISE 子代理。
+    """
+    clock = review_clock(monkeypatch)
+    old, later = "subagent-old-revise", "subagent-later-pass"
+    runner = SequentialRunner({
+        old: terminal_for(candidate, "REVISE"),
+        later: terminal_for(candidate, "PASS"),
+    })
+    authority = build_authority(candidate, runner)
+    first = authority.start_review(candidate["lane_id"])
+    assert first["child_id"] == old
+    stale = authority.plan_local_validation(candidate["lane_id"])["independent_review_obligation"]
+    assert stale["state"] == "revise_or_fail"
+    assert stale["child_id"] == old
+    clock.advance(60)
+    second = authority.start_review(candidate["lane_id"])
+    assert second["child_id"] == later
+    obligation = authority.plan_local_validation(candidate["lane_id"])["independent_review_obligation"]
+    assert obligation["state"] == "pass"
+    assert obligation["child_id"] == later
+    assert obligation["reason_code"] == "independent_review_pass_use_trusted_reuse"
+
+
+def test_unsettled_revise_without_later_pass_still_blocks(candidate, monkeypatch):
+    """应拦（RULE-AI-35 双向）：真实未结清的 REVISE（无后续可信 PASS）仍拦。"""
+    review_clock(monkeypatch)
+    only = "subagent-only-revise"
+    authority = build_authority(
+        candidate, SequentialRunner({only: terminal_for(candidate, "REVISE")}),
+    )
+    authority.start_review(candidate["lane_id"])
+    obligation = authority.plan_local_validation(candidate["lane_id"])["independent_review_obligation"]
+    assert obligation["state"] == "revise_or_fail"
+    assert obligation["child_id"] == only
+    assert obligation["reason_code"] == "independent_review_verdict_requires_rereview"
+    with pytest.raises(HostVerifyError, match="independent_review_verdict_requires_rereview"):
+        authority.start_local_validation(candidate["lane_id"])
+
+
+def test_same_second_pass_does_not_settle_revise(candidate, monkeypatch):
+    """同秒并列无法证明「更晚」→ 退回既有最严格优先（fail-closed，不得结清）。"""
+    review_clock(monkeypatch)  # 不推进时钟：两次观测共用同一 recorded_at
+    old, later = "subagent-old-revise", "subagent-later-pass"
+    runner = SequentialRunner({
+        old: terminal_for(candidate, "REVISE"),
+        later: terminal_for(candidate, "PASS"),
+    })
+    authority = build_authority(candidate, runner)
+    authority.start_review(candidate["lane_id"])
+    authority.plan_local_validation(candidate["lane_id"])
+    authority.start_review(candidate["lane_id"])
+    obligation = authority.plan_local_validation(candidate["lane_id"])["independent_review_obligation"]
+    assert obligation["state"] == "revise_or_fail"
+    assert obligation["child_id"] == old
