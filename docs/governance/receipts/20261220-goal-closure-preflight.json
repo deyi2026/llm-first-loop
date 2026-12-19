@@ -1,0 +1,2107 @@
+{
+  "schema": "lfl.goal-closure-preflight/v1",
+  "created_at": "2026-12-20T01:06:43+08:00",
+  "owner_approval": "Owner 2026-12-20 00:29 批准（方案 §9.1）；当前指令要求 Phase 0 → 受管迁移 dry-run → Phase 1–4 → N5",
+  "plan_doc": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+  "plan_doc_sha256": "d22a914e4dc88ef63e1631eaa068828da232a42dc3ef025f04c4e5660ccbea58",
+  "ledger_hashes": {
+    "data/audit/goals.jsonl": "08e63850b0abe8d6977a63e0b1cd8b69d7d1b605d536e611f3605c2df958bff2",
+    "data/audit/tasks/GOAL-20261220-10c9004a.jsonl": "ad0ea60cf8e404cfa58ceef5cf735f6e0320b9ed70552810807fa3b5177def4f"
+  },
+  "visible_counts": {
+    "complete": 127,
+    "active": 65,
+    "blocked": 4
+  },
+  "target_goal_count": 66,
+  "blocked_goal_count": 4,
+  "active_plan_goal_count": 62,
+  "reclassifications": {
+    "GOAL-20261102-378b0956": {
+      "from": "A",
+      "to": "B",
+      "carry": "TASK-10c9004a-007",
+      "reason": "cp(2026-11-02T11:07) 明载原 objective ④命令净检 payload 误判与 ⑤publish rehearsal 模式仍未做；当前 main 无 publish rehearsal 实现，不能按“仅缺证据”硬收口。"
+    },
+    "GOAL-20261116-6127c9ca": {
+      "from": "A",
+      "to": "B",
+      "carry": "TASK-10c9004a-007",
+      "reason": "cp(2026-11-23T17:58) 明载 M0-A 候选 v3 终态 REVISE（P0-新1/P1-新1 未关），lane closed 但 Goal 保持 active 待用户裁决；不能按“已交付”收口。"
+    },
+    "GOAL-20261126-7aa7ee3e": {
+      "from": "A",
+      "to": "B",
+      "carry": "TASK-10c9004a-007",
+      "reason": "cp(2026-11-27T04:09) 明载 EVO-20261125-120c7dd9 第2–5项未实施、Goal 保持 active、不登记 evolution_complete；当前源码缺 review_no_verdict/frozen_commits 等，残余迁 N7。"
+    },
+    "GOAL-20261218-3fb84f38": {
+      "from": "A",
+      "to": "B",
+      "carry": "TASK-10c9004a-007",
+      "reason": "cp(2026-12-18) 明载原 objective 第3处门槛“分批冻结 diff 2.5M（与 Host 审查材料硬上限同源，需先判定可行性）”本轮未动仍待判定；不能按“只缺自报证据”收口。"
+    }
+  },
+  "carry_task_creation": {
+    "goal_id": "GOAL-20261220-10c9004a",
+    "task_id_expected": "TASK-10c9004a-007",
+    "title": "N7（补吸纳）Phase 0 复核发现的 A 类残余：EVO-120c7dd9 项2–5 / publish rehearsal / M0-A REVISE 残余 / 分批冻结 2.5M 判定",
+    "acceptance": [
+      "GOAL-20261126-7aa7ee3e（EVO-20261125-120c7dd9）残余：按源 objective/checkpoint 逐项补齐——(a) 任务书按 RULE-AI-34 第5条写明分工与手段边界、“核验不了”列入 unverified 而非 P0/P1、给收敛时刻明确契约；(b) 任务书补 Host 计算的提交清单与 lane 声明路径；(c) 空白结论归类 review_no_verdict；(d) 审查员模型与未核验项写入人工审批说明；(e) 合并部署后真实 merge_review_start 端到端复核（改配置后新审查用新候选；非法配置保留旧链且不阻断；未配置即拒绝）。未实施项不得静默略过。",
+      "GOAL-20261102-378b0956 残余：完成原 objective ⑤ publish rehearsal 模式（只落 release 目录、不切 desired）或记录被后续 service_control publish/update 语义取代的充分可核验依据；复核原 objective ④ 命令净检按解析后可执行段判定是否仍有 payload 文本误拦，有则补修。",
+      "GOAL-20261116-6127c9ca 残余：对 M0-A 候选 v3 终态 REVISE 的 P0-新1（apply_place 未知托盘 world_changed=True 假成功通道）与 P1-新1（全局 verify() 仅抓未放时误真）给出用户裁决下的第二轮最小补修并重审，或记录不继续的 Owner 裁决并关闭候选；knowledge_flush 待 live lane 释放后补执行并留回执。",
+      "GOAL-20261218-3fb84f38 残余：对“分批冻结 diff 2.5M 上限（与 Host 审查材料硬上限同源）”给出可行性判定与处理：可行则调高/分批并部署验证，不可行则写明依据并确认保持现帽；不得只留未决表述。"
+    ],
+    "done_when": [
+      "上述 4 项逐项有可核验回执或明确的 Owner 不适用裁决",
+      "涉及代码/门禁的适用项经独立审查/R9/受管合并并部署（若实施）"
+    ],
+    "evidence_required": true
+  },
+  "evolution_completions": [
+    {
+      "suggestion_id": "EVO-20261125-86a9864e",
+      "owner_session_id": "a01b2fac-e88d-4664-9a09-bf7e0c1c9ee1",
+      "goal_id": "GOAL-20261125-40677ea1",
+      "note": "受管收口代登记（Owner 2026-12-20 授权一次性迁移）：实现为 PR #130 / merge 0056babfc（review_host_admission/review_gate 继承与反引号网修正），已核为 main 8f0831b9b 与部署 gen542/686a163a8 祖先；既有代码闸/全量门禁与 RULE-AI-35 双向回执见 docs/governance/receipts/full-test-gate-evo-86a9864e-20261125.json 与 evo-86a9864e-rule35-bidirectional-20261125.md（回执原文注明本地实测；部署后真实入口活体验证未在本次迁移内重跑，如实标注为未重验）。",
+      "evidence_refs": [
+        "evidence://v1/54213d1252cb9c9329fa232bc2198b92a09a882def4d7258e43dcd50c24db18d",
+        "evidence://v1/47f3048d1fb8e043b37ba02706b6deb60c686f16bc02791c3c23962291b9d578"
+      ]
+    },
+    {
+      "suggestion_id": "EVO-20261125-20eace3f",
+      "owner_session_id": "a01b2fac-e88d-4664-9a09-bf7e0c1c9ee1",
+      "goal_id": "GOAL-20261125-3817b87b",
+      "note": "受管收口代登记（Owner 2026-12-20 授权一次性迁移）：实现为 commit b6897c622（TaskEvidenceVerifier 失败回执携带 failing_ref 与 reason，ref_unknown 隐藏他人引用），已核为 main 8f0831b9b 与部署 gen542/686a163a8 祖先；取舍按目标：①裁决项实施、②账本无写入不一致调查结案、③抽样最近 N 条 evidence 不实施。部署后真实入口复测未在本次迁移内重跑，如实标注为未重验。",
+      "evidence_refs": [
+        "evidence://v1/1360c975aa870fdd1759d8885b6285732e618d9ac3823645928364bd3cfede15",
+        "evidence://v1/e5c0fe396dbecef4898543c5638e1383d5d0592fec23866a5333080070333f4a"
+      ]
+    },
+    {
+      "suggestion_id": "EVO-20261125-dd29a9e1",
+      "owner_session_id": "a01b2fac-e88d-4664-9a09-bf7e0c1c9ee1",
+      "goal_id": "GOAL-20261125-6b4c49e9",
+      "note": "受管收口代登记（Owner 2026-12-20 授权一次性迁移）：实现已由 main commit 44bde9dc8（含 lane_main_write_guard wrapper/fd 重定向修复与单测 tests/unit/test_lane_main_write_guard.py）承接，已核为 main 8f0831b9b 与部署 gen542/686a163a8 祖先；原 lane 提交 fd7654233 等未直接合入但等价实现已在 main。部署后真实入口复测未在本次迁移内重跑，如实标注为未重验。",
+      "evidence_refs": [
+        "evidence://v1/17196a2a03f430ec625aba333a03153abcc6dfbcb93ec277833e0144e745bd58",
+        "evidence://v1/616ad2ce4a350184e0d332768fee0bad9d3f1264a6e75d0612c827fb8f75ec26"
+      ]
+    },
+    {
+      "suggestion_id": "EVO-20261127-dd37be50",
+      "owner_session_id": "edeb7b39-7953-4aa2-86e7-4f6d737a6cac",
+      "goal_id": "GOAL-20261127-d199799b",
+      "note": "受管收口代登记（Owner 2026-12-20 授权一次性迁移）：PR #144 / merge a2888ff7f 与 PR #128 / merge 9b6986a05 已合入 main 8f0831b9b 且为部署 gen542/686a163a8 祖先；代码闸/全量门禁回执见 docs/governance/receipts/code-gate-evo-dd37be50-verify-receipt-issue-failed-20261127.json 与 full-test-gate-evo-dd37be50-verify-receipt-issue-failed-20261127.json。可选项 C 未实施（设计说明）；本次仅以现货部署+既有回执为验证层级，未重新执行 Web 审批流真实入口复现（如实标注 unverified 部分）。",
+      "evidence_refs": [
+        "evidence://v1/e83975279e0be0ca53b7c2786bb7037535bd527d252765e3ea79afb193d06d81",
+        "evidence://v1/b5c150b32fb0fbde08445de2dd1421dbd09f87d40146e424fc0113e815d2b12c"
+      ]
+    }
+  ],
+  "actions": {
+    "GOAL-20261030-58720fba": {
+      "goal_id": "GOAL-20261030-58720fba",
+      "disposition": "D",
+      "plan_disposition": "D",
+      "reclassified": null,
+      "session_id": "cab051cc-c0ca-4a09-b848-6d4a00ec0ffe",
+      "expected_status": "active",
+      "expected_version": 1,
+      "spec_change_ref": "",
+      "tasks_baseline": {
+        "TASK-58720fba-001": "done",
+        "TASK-58720fba-002": "done"
+      },
+      "done_tasks": {},
+      "cancel_tasks": {},
+      "self_evidence_refs": [],
+      "checkpoint": {
+        "what": "ARCHIVE-CLOSE: 按 Owner 2026-12-20 批准方案归档结束跟踪（complete=结束跟踪，非交付成功）。依据：10-30 受限子代理命令通道改动旧单；已被后续 guard 体系覆盖。（Phase 0 现值复核：status=active，version=1，session=cab051cc-c0ca-4a09-b848-6d4a00ec0ffe）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：10-30 受限子代理命令通道改动旧单；已被后续 guard 体系覆盖；owner evidence_refs: evidence://v1/fda8a3b739f7819aed5a6dceff871c23b2047aa0183427d23a137934e6f85b3c, evidence://v1/a66fcd077e2b1114a7cda64fd7cba5edc85909931c2f2182b8fdbee43580393d",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261030-6b1e292a": {
+      "goal_id": "GOAL-20261030-6b1e292a",
+      "disposition": "D",
+      "plan_disposition": "D",
+      "reclassified": null,
+      "session_id": "831d550a-d9e7-4dc0-8324-20496745d212",
+      "expected_status": "active",
+      "expected_version": 1,
+      "spec_change_ref": "",
+      "tasks_baseline": {},
+      "done_tasks": {},
+      "cancel_tasks": {},
+      "self_evidence_refs": [
+        "evidence://v1/1172dfd2225fa070d490fb313eea448579e5f8475218dde2e85c5e9211606949"
+      ],
+      "checkpoint": {
+        "what": "ARCHIVE-CLOSE: 按 Owner 2026-12-20 批准方案归档结束跟踪（complete=结束跟踪，非交付成功）。依据：10-30 write-scope 旧修复；无 cp 无后续。（Phase 0 现值复核：status=active，version=1，session=831d550a-d9e7-4dc0-8324-20496745d212）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：10-30 write-scope 旧修复；无 cp 无后续；owner evidence_refs: evidence://v1/1172dfd2225fa070d490fb313eea448579e5f8475218dde2e85c5e9211606949；自报 evidence_refs: evidence://v1/1172dfd2225fa070d490fb313eea448579e5f8475218dde2e85c5e9211606949",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261031-3352b7f7": {
+      "goal_id": "GOAL-20261031-3352b7f7",
+      "disposition": "D",
+      "plan_disposition": "D",
+      "reclassified": null,
+      "session_id": "c70ac3c2-9b73-442c-9a37-94a9ff1bb6f7",
+      "expected_status": "active",
+      "expected_version": 1,
+      "spec_change_ref": "",
+      "tasks_baseline": {
+        "TASK-3352b7f7-001": "in_progress",
+        "TASK-3352b7f7-002": "pending",
+        "TASK-3352b7f7-003": "pending",
+        "TASK-3352b7f7-004": "pending"
+      },
+      "done_tasks": {},
+      "cancel_tasks": {
+        "TASK-3352b7f7-001": "ARCHIVE-CLOSE: Owner 2026-12-20 批准归档结束跟踪（complete=结束跟踪，非交付成功）；证据/文档/失败回执保留，不删除。",
+        "TASK-3352b7f7-002": "ARCHIVE-CLOSE: Owner 2026-12-20 批准归档结束跟踪（complete=结束跟踪，非交付成功）；证据/文档/失败回执保留，不删除。",
+        "TASK-3352b7f7-003": "ARCHIVE-CLOSE: Owner 2026-12-20 批准归档结束跟踪（complete=结束跟踪，非交付成功）；证据/文档/失败回执保留，不删除。",
+        "TASK-3352b7f7-004": "ARCHIVE-CLOSE: Owner 2026-12-20 批准归档结束跟踪（complete=结束跟踪，非交付成功）；证据/文档/失败回执保留，不删除。"
+      },
+      "self_evidence_refs": [
+        "evidence://v1/1c672bc5cb6ed33365ce6faa175620d483b2fc160539e25c7a6458033bf22dc7",
+        "evidence://v1/4cb10c074c335278fea315b7cbdaf16f020753093f89a56c88fe2030e9fbf715"
+      ],
+      "checkpoint": {
+        "what": "ARCHIVE-CLOSE: 按 Owner 2026-12-20 批准方案归档结束跟踪（complete=结束跟踪，非交付成功）。依据：10-31 旧 EVO + 3 建议；无后续。（Phase 0 现值复核：status=active，version=1，session=c70ac3c2-9b73-442c-9a37-94a9ff1bb6f7）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：10-31 旧 EVO + 3 建议；无后续；owner evidence_refs: evidence://v1/1c672bc5cb6ed33365ce6faa175620d483b2fc160539e25c7a6458033bf22dc7, evidence://v1/4cb10c074c335278fea315b7cbdaf16f020753093f89a56c88fe2030e9fbf715；自报 evidence_refs: evidence://v1/1c672bc5cb6ed33365ce6faa175620d483b2fc160539e25c7a6458033bf22dc7, evidence://v1/4cb10c074c335278fea315b7cbdaf16f020753093f89a56c88fe2030e9fbf715；cancelled tasks: TASK-3352b7f7-001, TASK-3352b7f7-002, TASK-3352b7f7-003, TASK-3352b7f7-004",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261031-c5421218": {
+      "goal_id": "GOAL-20261031-c5421218",
+      "disposition": "D",
+      "plan_disposition": "D",
+      "reclassified": null,
+      "session_id": "fb9d2fd4-22ec-46f0-9f10-3dd3f2341da5",
+      "expected_status": "active",
+      "expected_version": 1,
+      "spec_change_ref": "",
+      "tasks_baseline": {},
+      "done_tasks": {},
+      "cancel_tasks": {},
+      "self_evidence_refs": [
+        "evidence://v1/0e0ac5e92eac428ec17de2ff7d349d423f12de278fc491e3adce3c5eba32a846",
+        "evidence://v1/c008e3a16624fc0eca3491fc83b39ea9724586eb145afc305fe7ad04de06b855"
+      ],
+      "checkpoint": {
+        "what": "ARCHIVE-CLOSE: 按 Owner 2026-12-20 批准方案归档结束跟踪（complete=结束跟踪，非交付成功）。依据：10-31 整合推送/合规旧单；7 周无后续。（Phase 0 现值复核：status=active，version=1，session=fb9d2fd4-22ec-46f0-9f10-3dd3f2341da5）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：10-31 整合推送/合规旧单；7 周无后续；owner evidence_refs: evidence://v1/0e0ac5e92eac428ec17de2ff7d349d423f12de278fc491e3adce3c5eba32a846, evidence://v1/c008e3a16624fc0eca3491fc83b39ea9724586eb145afc305fe7ad04de06b855；自报 evidence_refs: evidence://v1/0e0ac5e92eac428ec17de2ff7d349d423f12de278fc491e3adce3c5eba32a846, evidence://v1/c008e3a16624fc0eca3491fc83b39ea9724586eb145afc305fe7ad04de06b855",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261101-53b9286c": {
+      "goal_id": "GOAL-20261101-53b9286c",
+      "disposition": "A",
+      "plan_disposition": "A",
+      "reclassified": null,
+      "session_id": "bc422278-b7a4-4c97-9380-4dc56a6da24f",
+      "expected_status": "active",
+      "expected_version": 2,
+      "spec_change_ref": "",
+      "tasks_baseline": {},
+      "done_tasks": {},
+      "cancel_tasks": {},
+      "self_evidence_refs": [
+        "evidence://v1/0fbf24c15f3bcaf141fc5dffe18afeb95c08de0182bb06cbe6afa48e4071f670",
+        "evidence://v1/553c98523924f8f285d85048f939827fb861fb9afcb74db2851fca1d93a0b7d9"
+      ],
+      "checkpoint": {
+        "what": "CLOSEOUT: 按 Owner 2026-12-20 批准方案 A 收口：以「六项实现部署 gen361 + PASS」回执补证收口。（Phase 0 现值复核：status=active，version=2，session=bc422278-b7a4-4c97-9380-4dc56a6da24f）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：cp 自述：E1-E6 全部实现部署；evolution 已登记 executed；owner evidence_refs: evidence://v1/0fbf24c15f3bcaf141fc5dffe18afeb95c08de0182bb06cbe6afa48e4071f670, evidence://v1/553c98523924f8f285d85048f939827fb861fb9afcb74db2851fca1d93a0b7d9；自报 evidence_refs: evidence://v1/0fbf24c15f3bcaf141fc5dffe18afeb95c08de0182bb06cbe6afa48e4071f670, evidence://v1/553c98523924f8f285d85048f939827fb861fb9afcb74db2851fca1d93a0b7d9",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态收口）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261102-378b0956": {
+      "goal_id": "GOAL-20261102-378b0956",
+      "disposition": "B",
+      "plan_disposition": "A",
+      "reclassified": {
+        "from": "A",
+        "to": "B",
+        "carry": "TASK-10c9004a-007",
+        "reason": "cp(2026-11-02T11:07) 明载原 objective ④命令净检 payload 误判与 ⑤publish rehearsal 模式仍未做；当前 main 无 publish rehearsal 实现，不能按“仅缺证据”硬收口。"
+      },
+      "session_id": "bc422278-b7a4-4c97-9380-4dc56a6da24f",
+      "expected_status": "active",
+      "expected_version": 2,
+      "spec_change_ref": "",
+      "tasks_baseline": {},
+      "done_tasks": {},
+      "cancel_tasks": {},
+      "self_evidence_refs": [
+        "evidence://v1/616cfa0507b832c08bac6da34ed5d757173d61bf95184e168526ac9fdec223ca",
+        "evidence://v1/34898d0460de6363e2c74d7f47eedfea8fc22aaba405dd0c88aaa5b14ea80732"
+      ],
+      "checkpoint": {
+        "what": "MIGRATION-CLOSEOUT: 未终态 Task 迁入承接 Goal GOAL-20261220-10c9004a（N1–N7），原 Goal 收口。承接映射：TASK-10c9004a-007（N7，新增补吸纳）；原因：cp(2026-11-02T11:07) 明载原 objective ④命令净检 payload 误判与 ⑤publish rehearsal 模式仍未做；当前 main 无 publish rehearsal 实现，不能按“仅缺证据”硬收口。（Phase 0 现值复核：status=active，version=2，session=bc422278-b7a4-4c97-9380-4dc56a6da24f）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：抽查：committed_projection 代码在 main；cp 自称项④落地；其余项需抽查后收口；owner evidence_refs: evidence://v1/616cfa0507b832c08bac6da34ed5d757173d61bf95184e168526ac9fdec223ca, evidence://v1/34898d0460de6363e2c74d7f47eedfea8fc22aaba405dd0c88aaa5b14ea80732；自报 evidence_refs: evidence://v1/616cfa0507b832c08bac6da34ed5d757173d61bf95184e168526ac9fdec223ca, evidence://v1/34898d0460de6363e2c74d7f47eedfea8fc22aaba405dd0c88aaa5b14ea80732",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261102-50b679be": {
+      "goal_id": "GOAL-20261102-50b679be",
+      "disposition": "A",
+      "plan_disposition": "A",
+      "reclassified": null,
+      "session_id": "bc422278-b7a4-4c97-9380-4dc56a6da24f",
+      "expected_status": "active",
+      "expected_version": 2,
+      "spec_change_ref": "",
+      "tasks_baseline": {},
+      "done_tasks": {},
+      "cancel_tasks": {},
+      "self_evidence_refs": [
+        "evidence://v1/9bd54103f9050c72233ef21a5d95a95b0a7647fd2cb4e5543860f505e4490202",
+        "evidence://v1/549d14572eb8ad5a690423db27a13e1750d30d27fffe79f7d91e59240b221ecb"
+      ],
+      "checkpoint": {
+        "what": "CLOSEOUT: 按 Owner 2026-12-20 批准方案 A 收口：以「4 项全部落地并部署 gen364」回执补证收口。（Phase 0 现值复核：status=active，version=2，session=bc422278-b7a4-4c97-9380-4dc56a6da24f）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：cp 自述：4 项全部落地部署；账本无任务图，需自报 evidence_refs；owner evidence_refs: evidence://v1/9bd54103f9050c72233ef21a5d95a95b0a7647fd2cb4e5543860f505e4490202, evidence://v1/549d14572eb8ad5a690423db27a13e1750d30d27fffe79f7d91e59240b221ecb；自报 evidence_refs: evidence://v1/9bd54103f9050c72233ef21a5d95a95b0a7647fd2cb4e5543860f505e4490202, evidence://v1/549d14572eb8ad5a690423db27a13e1750d30d27fffe79f7d91e59240b221ecb",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态收口）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261102-fff09257": {
+      "goal_id": "GOAL-20261102-fff09257",
+      "disposition": "D",
+      "plan_disposition": "D",
+      "reclassified": null,
+      "session_id": "bc422278-b7a4-4c97-9380-4dc56a6da24f",
+      "expected_status": "active",
+      "expected_version": 1,
+      "spec_change_ref": "",
+      "tasks_baseline": {},
+      "done_tasks": {},
+      "cancel_tasks": {},
+      "self_evidence_refs": [
+        "evidence://v1/a469cad64341ed9958dce1b0c1918147e35125e103a389306d1c86d0d77be3ee",
+        "evidence://v1/0c990860ddbc98850b7a36eb3a57d657403367559a967dad51b7b093c7a66ae3"
+      ],
+      "checkpoint": {
+        "what": "ARCHIVE-CLOSE: 按 Owner 2026-12-20 批准方案归档结束跟踪（complete=结束跟踪，非交付成功）。依据：11-02 gen368 确认；现部署 gen542，目标被后续代际覆盖。（Phase 0 现值复核：status=active，version=1，session=bc422278-b7a4-4c97-9380-4dc56a6da24f）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：11-02 gen368 确认；现部署 gen542，目标被后续代际覆盖；owner evidence_refs: evidence://v1/a469cad64341ed9958dce1b0c1918147e35125e103a389306d1c86d0d77be3ee, evidence://v1/0c990860ddbc98850b7a36eb3a57d657403367559a967dad51b7b093c7a66ae3；自报 evidence_refs: evidence://v1/a469cad64341ed9958dce1b0c1918147e35125e103a389306d1c86d0d77be3ee, evidence://v1/0c990860ddbc98850b7a36eb3a57d657403367559a967dad51b7b093c7a66ae3",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261106-4fcb90bc": {
+      "goal_id": "GOAL-20261106-4fcb90bc",
+      "disposition": "D",
+      "plan_disposition": "D",
+      "reclassified": null,
+      "session_id": "2e452d37-c246-40c6-9df5-b263eefb9cbb",
+      "expected_status": "active",
+      "expected_version": 1,
+      "spec_change_ref": "",
+      "tasks_baseline": {},
+      "done_tasks": {},
+      "cancel_tasks": {},
+      "self_evidence_refs": [
+        "evidence://v1/52bb35235230d8d4243f3c2d407662896398514b42d930e3b8e3c0557cd7e382",
+        "evidence://v1/e6d73baa7bfac68ec9cd7aaf054db51b11df18834ff24edd0a4bde4b00798a64"
+      ],
+      "checkpoint": {
+        "what": "ARCHIVE-CLOSE: 按 Owner 2026-12-20 批准方案归档结束跟踪（complete=结束跟踪，非交付成功）。依据：11-06 Linux 主机部署收口；已被后续多次部署覆盖。（Phase 0 现值复核：status=active，version=1，session=2e452d37-c246-40c6-9df5-b263eefb9cbb）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：11-06 Linux 主机部署收口；已被后续多次部署覆盖；owner evidence_refs: evidence://v1/52bb35235230d8d4243f3c2d407662896398514b42d930e3b8e3c0557cd7e382, evidence://v1/e6d73baa7bfac68ec9cd7aaf054db51b11df18834ff24edd0a4bde4b00798a64；自报 evidence_refs: evidence://v1/52bb35235230d8d4243f3c2d407662896398514b42d930e3b8e3c0557cd7e382, evidence://v1/e6d73baa7bfac68ec9cd7aaf054db51b11df18834ff24edd0a4bde4b00798a64",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261106-6ea8061d": {
+      "goal_id": "GOAL-20261106-6ea8061d",
+      "disposition": "D",
+      "plan_disposition": "D",
+      "reclassified": null,
+      "session_id": "2e452d37-c246-40c6-9df5-b263eefb9cbb",
+      "expected_status": "active",
+      "expected_version": 1,
+      "spec_change_ref": "",
+      "tasks_baseline": {},
+      "done_tasks": {},
+      "cancel_tasks": {},
+      "self_evidence_refs": [
+        "evidence://v1/52bb35235230d8d4243f3c2d407662896398514b42d930e3b8e3c0557cd7e382",
+        "evidence://v1/52b723bc586bb0342886aa13bd8dc756593598fed992af4bf5e417b631f2063e"
+      ],
+      "checkpoint": {
+        "what": "ARCHIVE-CLOSE: 按 Owner 2026-12-20 批准方案归档结束跟踪（complete=结束跟踪，非交付成功）。依据：11-06 Linux 部署收口（与 4fcb90bc 重叠）。（Phase 0 现值复核：status=active，version=1，session=2e452d37-c246-40c6-9df5-b263eefb9cbb）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：11-06 Linux 部署收口（与 4fcb90bc 重叠）；owner evidence_refs: evidence://v1/52bb35235230d8d4243f3c2d407662896398514b42d930e3b8e3c0557cd7e382, evidence://v1/52b723bc586bb0342886aa13bd8dc756593598fed992af4bf5e417b631f2063e；自报 evidence_refs: evidence://v1/52bb35235230d8d4243f3c2d407662896398514b42d930e3b8e3c0557cd7e382, evidence://v1/52b723bc586bb0342886aa13bd8dc756593598fed992af4bf5e417b631f2063e",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261107-59104e61": {
+      "goal_id": "GOAL-20261107-59104e61",
+      "disposition": "D",
+      "plan_disposition": "D",
+      "reclassified": null,
+      "session_id": "6b58eeb0-73eb-421f-ace1-50ae51782327",
+      "expected_status": "active",
+      "expected_version": 59,
+      "spec_change_ref": "",
+      "tasks_baseline": {},
+      "done_tasks": {},
+      "cancel_tasks": {},
+      "self_evidence_refs": [
+        "evidence://v1/6e42fcb9c0eda1fdd2f470503dc14ee4c82c3f12b08cf34016e9104ca169b8f5",
+        "evidence://v1/533f4b1795aa136aa40efd825bd6aeeaf064faab13648a5c8bdb0126ee415f5a"
+      ],
+      "checkpoint": {
+        "what": "ARCHIVE-CLOSE: 按 Owner 2026-12-20 批准方案归档结束跟踪（complete=结束跟踪，非交付成功）。依据：Deepin 六阶段设计已由后续 0.6.58+ 升级迭代覆盖；11-09 后无更新。（Phase 0 现值复核：status=active，version=59，session=6b58eeb0-73eb-421f-ace1-50ae51782327）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：Deepin 六阶段设计已由后续 0.6.58+ 升级迭代覆盖；11-09 后无更新；owner evidence_refs: evidence://v1/6e42fcb9c0eda1fdd2f470503dc14ee4c82c3f12b08cf34016e9104ca169b8f5, evidence://v1/533f4b1795aa136aa40efd825bd6aeeaf064faab13648a5c8bdb0126ee415f5a；自报 evidence_refs: evidence://v1/6e42fcb9c0eda1fdd2f470503dc14ee4c82c3f12b08cf34016e9104ca169b8f5, evidence://v1/533f4b1795aa136aa40efd825bd6aeeaf064faab13648a5c8bdb0126ee415f5a",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261108-6144b502": {
+      "goal_id": "GOAL-20261108-6144b502",
+      "disposition": "D",
+      "plan_disposition": "D",
+      "reclassified": null,
+      "session_id": "862ceac0-762d-413c-90a6-0b7f6520994d",
+      "expected_status": "active",
+      "expected_version": 1,
+      "spec_change_ref": "",
+      "tasks_baseline": {},
+      "done_tasks": {},
+      "cancel_tasks": {},
+      "self_evidence_refs": [
+        "evidence://v1/1fccf1d8af43f028d9a96b820ffdf0dc51f571b362d8eba77c6b6be537f6f223"
+      ],
+      "checkpoint": {
+        "what": "ARCHIVE-CLOSE: 按 Owner 2026-12-20 批准方案归档结束跟踪（complete=结束跟踪，非交付成功）。依据：11-08 一次性早班推广 d70。（Phase 0 现值复核：status=active，version=1，session=862ceac0-762d-413c-90a6-0b7f6520994d）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：11-08 一次性早班推广 d70；owner evidence_refs: evidence://v1/1fccf1d8af43f028d9a96b820ffdf0dc51f571b362d8eba77c6b6be537f6f223；自报 evidence_refs: evidence://v1/1fccf1d8af43f028d9a96b820ffdf0dc51f571b362d8eba77c6b6be537f6f223",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261111-0597c978": {
+      "goal_id": "GOAL-20261111-0597c978",
+      "disposition": "D",
+      "plan_disposition": "D",
+      "reclassified": null,
+      "session_id": "fccde128-941d-4be5-8a29-5785817c9b0a",
+      "expected_status": "active",
+      "expected_version": 1,
+      "spec_change_ref": "",
+      "tasks_baseline": {},
+      "done_tasks": {},
+      "cancel_tasks": {},
+      "self_evidence_refs": [
+        "evidence://v1/112871e7b7ade7caa7e13639f2ae40aa578608a3f1904234de32835d136a722c",
+        "evidence://v1/460d4319f6a58b591201763c04e446963366022dca9174b948692340b09df7f4"
+      ],
+      "checkpoint": {
+        "what": "ARCHIVE-CLOSE: 按 Owner 2026-12-20 批准方案归档结束跟踪（complete=结束跟踪，非交付成功）。依据：11-11 一次性三平台推广。（Phase 0 现值复核：status=active，version=1，session=fccde128-941d-4be5-8a29-5785817c9b0a）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：11-11 一次性三平台推广；owner evidence_refs: evidence://v1/112871e7b7ade7caa7e13639f2ae40aa578608a3f1904234de32835d136a722c, evidence://v1/460d4319f6a58b591201763c04e446963366022dca9174b948692340b09df7f4；自报 evidence_refs: evidence://v1/112871e7b7ade7caa7e13639f2ae40aa578608a3f1904234de32835d136a722c, evidence://v1/460d4319f6a58b591201763c04e446963366022dca9174b948692340b09df7f4",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261111-1e19d24f": {
+      "goal_id": "GOAL-20261111-1e19d24f",
+      "disposition": "A",
+      "plan_disposition": "A",
+      "reclassified": null,
+      "session_id": "7a1eba9c-28e8-4047-95ed-06f3488d1728",
+      "expected_status": "active",
+      "expected_version": 1,
+      "spec_change_ref": "",
+      "tasks_baseline": {},
+      "done_tasks": {},
+      "cancel_tasks": {},
+      "self_evidence_refs": [
+        "evidence://v1/86ca8cb7027b533bd8685c0dffa3921027d17b2eb992b0f0de6102f9a35e7568",
+        "evidence://v1/5299c9cc72261b05a8c22f48f2d74bb1ceb233921776ab4a542d48aca95829c9"
+      ],
+      "checkpoint": {
+        "what": "CLOSEOUT: 按 Owner 2026-12-20 批准方案 A 收口：以 a2b0ba3ad 在 main 证据收口。（Phase 0 现值复核：status=active，version=1，session=7a1eba9c-28e8-4047-95ed-06f3488d1728）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：抽查：ci_gate.sh 已有 FLAKY-PASS 三态输出；a2b0ba3ad 在 main；owner evidence_refs: evidence://v1/86ca8cb7027b533bd8685c0dffa3921027d17b2eb992b0f0de6102f9a35e7568, evidence://v1/5299c9cc72261b05a8c22f48f2d74bb1ceb233921776ab4a542d48aca95829c9；自报 evidence_refs: evidence://v1/86ca8cb7027b533bd8685c0dffa3921027d17b2eb992b0f0de6102f9a35e7568, evidence://v1/5299c9cc72261b05a8c22f48f2d74bb1ceb233921776ab4a542d48aca95829c9",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态收口）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261111-cf875a50": {
+      "goal_id": "GOAL-20261111-cf875a50",
+      "disposition": "A",
+      "plan_disposition": "A",
+      "reclassified": null,
+      "session_id": "9eecb62d-2512-4672-8ab8-7d335dfa7967",
+      "expected_status": "active",
+      "expected_version": 2,
+      "spec_change_ref": "",
+      "tasks_baseline": {},
+      "done_tasks": {},
+      "cancel_tasks": {},
+      "self_evidence_refs": [
+        "evidence://v1/87d7616e6d1f1c05996be73261ce8538f3aabb6cb79bb11f5310528b51ff6b79",
+        "evidence://v1/7970ad810ccd084b69e51f5306bc11061e99c2931ce5aa30d38cb909d7e33c7c"
+      ],
+      "checkpoint": {
+        "what": "CLOSEOUT: 按 Owner 2026-12-20 批准方案 A 收口：以 e2bbaf3a0 在 main 证据收口。（Phase 0 现值复核：status=active，version=2，session=9eecb62d-2512-4672-8ab8-7d335dfa7967）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：抽查：e2bbaf3a0 在 main；排程修复已随历史部署生效；owner evidence_refs: evidence://v1/87d7616e6d1f1c05996be73261ce8538f3aabb6cb79bb11f5310528b51ff6b79, evidence://v1/7970ad810ccd084b69e51f5306bc11061e99c2931ce5aa30d38cb909d7e33c7c；自报 evidence_refs: evidence://v1/87d7616e6d1f1c05996be73261ce8538f3aabb6cb79bb11f5310528b51ff6b79, evidence://v1/7970ad810ccd084b69e51f5306bc11061e99c2931ce5aa30d38cb909d7e33c7c",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态收口）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261112-8288c11b": {
+      "goal_id": "GOAL-20261112-8288c11b",
+      "disposition": "A",
+      "plan_disposition": "A",
+      "reclassified": null,
+      "session_id": "99422477-1a5b-47d7-bbdf-9fe9483f2c46",
+      "expected_status": "active",
+      "expected_version": 2,
+      "spec_change_ref": "",
+      "tasks_baseline": {},
+      "done_tasks": {},
+      "cancel_tasks": {},
+      "self_evidence_refs": [
+        "evidence://v1/e12d570c5dce78f5cc3b14c70fd4d4f63df7754c36f73f1dd1b5af1549227085",
+        "evidence://v1/d71ae60904defc12994f7137a2113db13cd1dcbcec38f4393d43f50c7ae20489"
+      ],
+      "checkpoint": {
+        "what": "CLOSEOUT: 按 Owner 2026-12-20 批准方案 A 收口：以收盘回执（CLOSEOUT_VERDICT=PASS）收口。（Phase 0 现值复核：status=active，version=2，session=99422477-1a5b-47d7-bbdf-9fe9483f2c46）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：账本 cp：发布/公网验收/STATUS/教训入库均完成；owner evidence_refs: evidence://v1/e12d570c5dce78f5cc3b14c70fd4d4f63df7754c36f73f1dd1b5af1549227085, evidence://v1/d71ae60904defc12994f7137a2113db13cd1dcbcec38f4393d43f50c7ae20489；自报 evidence_refs: evidence://v1/e12d570c5dce78f5cc3b14c70fd4d4f63df7754c36f73f1dd1b5af1549227085, evidence://v1/d71ae60904defc12994f7137a2113db13cd1dcbcec38f4393d43f50c7ae20489",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态收口）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261112-82e4668f": {
+      "goal_id": "GOAL-20261112-82e4668f",
+      "disposition": "D",
+      "plan_disposition": "D",
+      "reclassified": null,
+      "session_id": "9d6fa5ef-aebe-4139-9dc8-362769390812",
+      "expected_status": "active",
+      "expected_version": 1,
+      "spec_change_ref": "",
+      "tasks_baseline": {},
+      "done_tasks": {},
+      "cancel_tasks": {},
+      "self_evidence_refs": [
+        "evidence://v1/e060740b65b1991b30cc43cda7b791a83a18745151dbe20adfbf836a75f23e89"
+      ],
+      "checkpoint": {
+        "what": "ARCHIVE-CLOSE: 按 Owner 2026-12-20 批准方案归档结束跟踪（complete=结束跟踪，非交付成功）。依据：11-12 一次性早班推广（无 cp，证据按运营台账）。（Phase 0 现值复核：status=active，version=1，session=9d6fa5ef-aebe-4139-9dc8-362769390812）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：11-12 一次性早班推广（无 cp，证据按运营台账）；owner evidence_refs: evidence://v1/e060740b65b1991b30cc43cda7b791a83a18745151dbe20adfbf836a75f23e89；自报 evidence_refs: evidence://v1/e060740b65b1991b30cc43cda7b791a83a18745151dbe20adfbf836a75f23e89",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261113-b6d17fa0": {
+      "goal_id": "GOAL-20261113-b6d17fa0",
+      "disposition": "D",
+      "plan_disposition": "D",
+      "reclassified": null,
+      "session_id": "59d664ee-98e2-4f7f-bf0b-79cdb910e980",
+      "expected_status": "active",
+      "expected_version": 16,
+      "spec_change_ref": "",
+      "tasks_baseline": {
+        "TASK-b6d17fa0-001": "done",
+        "TASK-b6d17fa0-002": "done",
+        "TASK-b6d17fa0-003": "done",
+        "TASK-b6d17fa0-004": "in_progress"
+      },
+      "done_tasks": {},
+      "cancel_tasks": {
+        "TASK-b6d17fa0-004": "ARCHIVE-CLOSE: Owner 2026-12-20 批准归档结束跟踪（complete=结束跟踪，非交付成功）；证据/文档/失败回执保留，不删除。"
+      },
+      "self_evidence_refs": [],
+      "checkpoint": {
+        "what": "ARCHIVE-CLOSE: 按 Owner 2026-12-20 批准方案归档结束跟踪（complete=结束跟踪，非交付成功）。依据：生产级能力 v1.2 长跑停在预算 hard stop（11-13），后续 V13 取代。（Phase 0 现值复核：status=active，version=16，session=59d664ee-98e2-4f7f-bf0b-79cdb910e980）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：生产级能力 v1.2 长跑停在预算 hard stop（11-13），后续 V13 取代；owner evidence_refs: evidence://v1/c7289346cff502b787e62044c8b33b46d7f9bdf9efbeb9617f7393686757f963, evidence://v1/0ddc72b6a88c0b426197ea489779fc962491e49db76a060bcb828d203e9ae190；cancelled tasks: TASK-b6d17fa0-004",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261115-8c6aa258": {
+      "goal_id": "GOAL-20261115-8c6aa258",
+      "disposition": "A",
+      "plan_disposition": "A",
+      "reclassified": null,
+      "session_id": "a43dc767-17c2-429a-82f3-1dd9d4aa5558",
+      "expected_status": "active",
+      "expected_version": 19,
+      "spec_change_ref": "",
+      "tasks_baseline": {},
+      "done_tasks": {},
+      "cancel_tasks": {},
+      "self_evidence_refs": [
+        "evidence://v1/0c64dd61506fc437a4f7339fbeb08018c1dcdd7badb9bd521497e496b5b03a75",
+        "evidence://v1/8a7cb40c60badbaff37a971774a1d7485917d572f3c084c3f7840dd749aa2a9f"
+      ],
+      "checkpoint": {
+        "what": "CLOSEOUT: 按 Owner 2026-12-20 批准方案 A 收口：以 PR#36/7ecc0c4e3 + v0.6.54 tag 证据收口。（Phase 0 现值复核：status=active，version=19，session=a43dc767-17c2-429a-82f3-1dd9d4aa5558）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：抽查：7ecc0c4e3 在 main；v0.6.54 tag 存在；发布 draft 状态按 tag/release 记录复核；owner evidence_refs: evidence://v1/0c64dd61506fc437a4f7339fbeb08018c1dcdd7badb9bd521497e496b5b03a75, evidence://v1/8a7cb40c60badbaff37a971774a1d7485917d572f3c084c3f7840dd749aa2a9f；自报 evidence_refs: evidence://v1/0c64dd61506fc437a4f7339fbeb08018c1dcdd7badb9bd521497e496b5b03a75, evidence://v1/8a7cb40c60badbaff37a971774a1d7485917d572f3c084c3f7840dd749aa2a9f",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态收口）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261116-6127c9ca": {
+      "goal_id": "GOAL-20261116-6127c9ca",
+      "disposition": "B",
+      "plan_disposition": "A",
+      "reclassified": {
+        "from": "A",
+        "to": "B",
+        "carry": "TASK-10c9004a-007",
+        "reason": "cp(2026-11-23T17:58) 明载 M0-A 候选 v3 终态 REVISE（P0-新1/P1-新1 未关），lane closed 但 Goal 保持 active 待用户裁决；不能按“已交付”收口。"
+      },
+      "session_id": "05ecbc76-3104-4268-a086-48b692b09a85",
+      "expected_status": "active",
+      "expected_version": 5,
+      "spec_change_ref": "",
+      "tasks_baseline": {},
+      "done_tasks": {},
+      "cancel_tasks": {},
+      "self_evidence_refs": [
+        "evidence://v1/07b302f6c4d1254955dd8ebec43c67c9930ee8eef4cb69fba9f3fa5b6eb0dd34",
+        "evidence://v1/cdf9fff4fb2b6a96f875ba61620862267cdbe92795a95f8da2b5298bb2987d5a"
+      ],
+      "checkpoint": {
+        "what": "MIGRATION-CLOSEOUT: 未终态 Task 迁入承接 Goal GOAL-20261220-10c9004a（N1–N7），原 Goal 收口。承接映射：TASK-10c9004a-007（N7，新增补吸纳）；原因：cp(2026-11-23T17:58) 明载 M0-A 候选 v3 终态 REVISE（P0-新1/P1-新1 未关），lane closed 但 Goal 保持 active 待用户裁决；不能按“已交付”收口。（Phase 0 现值复核：status=active，version=5，session=05ecbc76-3104-4268-a086-48b692b09a85）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：账本：cp 2026-11-23 明载 M0-A Goal 收口落账，仅未改状态；owner evidence_refs: evidence://v1/07b302f6c4d1254955dd8ebec43c67c9930ee8eef4cb69fba9f3fa5b6eb0dd34, evidence://v1/cdf9fff4fb2b6a96f875ba61620862267cdbe92795a95f8da2b5298bb2987d5a；自报 evidence_refs: evidence://v1/07b302f6c4d1254955dd8ebec43c67c9930ee8eef4cb69fba9f3fa5b6eb0dd34, evidence://v1/cdf9fff4fb2b6a96f875ba61620862267cdbe92795a95f8da2b5298bb2987d5a",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261116-a16212ac": {
+      "goal_id": "GOAL-20261116-a16212ac",
+      "disposition": "D",
+      "plan_disposition": "D",
+      "reclassified": null,
+      "session_id": "309389f9-6869-492c-8f55-24651d57e01b",
+      "expected_status": "active",
+      "expected_version": 10,
+      "spec_change_ref": "docs/design/DESIGN-20261116-review-loop-measurement-and-convergence-v1.1.md@6c25a1eb0571d2d8a26d1d1fe1303c24e8c4065f",
+      "tasks_baseline": {
+        "TASK-a16212ac-001": "in_progress",
+        "TASK-a16212ac-002": "pending",
+        "TASK-a16212ac-003": "pending",
+        "TASK-a16212ac-004": "pending",
+        "TASK-a16212ac-005": "pending",
+        "TASK-a16212ac-006": "pending",
+        "TASK-a16212ac-007": "done"
+      },
+      "done_tasks": {},
+      "cancel_tasks": {
+        "TASK-a16212ac-001": "迁入承接 Goal GOAL-20261220-10c9004a / TASK-10c9004a-006（N6 承接 lane-492d8ed9 与源 Task 001..006 的处置）；ARCHIVE-CLOSE: 保留唯一副本、设计文档与失败回执，不宣称交付成功。",
+        "TASK-a16212ac-002": "迁入承接 Goal GOAL-20261220-10c9004a / TASK-10c9004a-006（N6 承接 lane-492d8ed9 与源 Task 001..006 的处置）；ARCHIVE-CLOSE: 保留唯一副本、设计文档与失败回执，不宣称交付成功。",
+        "TASK-a16212ac-003": "迁入承接 Goal GOAL-20261220-10c9004a / TASK-10c9004a-006（N6 承接 lane-492d8ed9 与源 Task 001..006 的处置）；ARCHIVE-CLOSE: 保留唯一副本、设计文档与失败回执，不宣称交付成功。",
+        "TASK-a16212ac-004": "迁入承接 Goal GOAL-20261220-10c9004a / TASK-10c9004a-006（N6 承接 lane-492d8ed9 与源 Task 001..006 的处置）；ARCHIVE-CLOSE: 保留唯一副本、设计文档与失败回执，不宣称交付成功。",
+        "TASK-a16212ac-005": "迁入承接 Goal GOAL-20261220-10c9004a / TASK-10c9004a-006（N6 承接 lane-492d8ed9 与源 Task 001..006 的处置）；ARCHIVE-CLOSE: 保留唯一副本、设计文档与失败回执，不宣称交付成功。",
+        "TASK-a16212ac-006": "迁入承接 Goal GOAL-20261220-10c9004a / TASK-10c9004a-006（N6 承接 lane-492d8ed9 与源 Task 001..006 的处置）；ARCHIVE-CLOSE: 保留唯一副本、设计文档与失败回执，不宣称交付成功。"
+      },
+      "self_evidence_refs": [],
+      "checkpoint": {
+        "what": "ARCHIVE-CLOSE: 按 Owner 2026-12-20 批准方案归档结束跟踪（complete=结束跟踪，非交付成功）。依据：11-23 后停滞；M1-A 之外未推进；旧审读度量诉求已被新治理演进覆盖。 承接映射：TASK-a16212ac-001..006 与 lane-492d8ed9 → TASK-10c9004a-006；spec_change_ref=docs/design/DESIGN-20261116-review-loop-measurement-and-convergence-v1.1.md@6c25a1eb0571d2d8a26d1d1fe1303c24e8c4065f，本 Goal 归档不宣称 spec 交付完成。（Phase 0 现值复核：status=active，version=10，session=309389f9-6869-492c-8f55-24651d57e01b）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：11-23 后停滞；M1-A 之外未推进；旧审读度量诉求已被新治理演进覆盖；owner evidence_refs: evidence://v1/c576062d059e96cc1617fed94073fa2575e47b02423c8b101efdf5df3eb4cf37, evidence://v1/9ec95f4c9a3d65b50c25c7e1ba2a3412e9afd80c45c03a154e88db8db3c9e841；cancelled tasks: TASK-a16212ac-001, TASK-a16212ac-002, TASK-a16212ac-003, TASK-a16212ac-004, TASK-a16212ac-005, TASK-a16212ac-006",
+        "path": "docs/design/DESIGN-20261116-review-loop-measurement-and-convergence-v1.1.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": {
+        "applicable": false,
+        "reason": "按 Owner 2026-12-20 批准方案归档结束跟踪（非交付成功）：Goal 未完成 spec 落地，残余 lane-492d8ed9 与 TASK-a16212ac-001..006 已迁 GOAL-20261220-10c9004a / TASK-10c9004a-006（N6）；设计文档与候选原样保留，不宣称 spec 已吸收。",
+        "result_doc": "",
+        "merged_docs": [],
+        "pending_verification": false
+      }
+    },
+    "GOAL-20261116-f0858d99": {
+      "goal_id": "GOAL-20261116-f0858d99",
+      "disposition": "D",
+      "plan_disposition": "D",
+      "reclassified": null,
+      "session_id": "4ea6a78e-8253-4002-b27b-26c495af4605",
+      "expected_status": "active",
+      "expected_version": 49,
+      "spec_change_ref": "",
+      "tasks_baseline": {
+        "TASK-f0858d99-001": "done",
+        "TASK-f0858d99-002": "pending",
+        "TASK-f0858d99-003": "in_progress",
+        "TASK-f0858d99-004": "pending",
+        "TASK-f0858d99-005": "pending",
+        "TASK-f0858d99-006": "pending",
+        "TASK-f0858d99-007": "pending",
+        "TASK-f0858d99-008": "done",
+        "TASK-f0858d99-009": "in_progress",
+        "TASK-f0858d99-010": "in_progress",
+        "TASK-f0858d99-011": "done",
+        "TASK-f0858d99-012": "done",
+        "TASK-f0858d99-013": "pending",
+        "TASK-f0858d99-014": "pending",
+        "TASK-f0858d99-015": "pending",
+        "TASK-f0858d99-016": "in_progress",
+        "TASK-f0858d99-017": "in_progress",
+        "TASK-f0858d99-018": "blocked",
+        "TASK-f0858d99-019": "done"
+      },
+      "done_tasks": {},
+      "cancel_tasks": {
+        "TASK-f0858d99-002": "ARCHIVE-CLOSE: Owner 2026-12-20 批准归档结束跟踪（complete=结束跟踪，非交付成功）；证据/文档/失败回执保留，不删除。",
+        "TASK-f0858d99-003": "ARCHIVE-CLOSE: Owner 2026-12-20 批准归档结束跟踪（complete=结束跟踪，非交付成功）；证据/文档/失败回执保留，不删除。",
+        "TASK-f0858d99-004": "ARCHIVE-CLOSE: Owner 2026-12-20 批准归档结束跟踪（complete=结束跟踪，非交付成功）；证据/文档/失败回执保留，不删除。",
+        "TASK-f0858d99-005": "ARCHIVE-CLOSE: Owner 2026-12-20 批准归档结束跟踪（complete=结束跟踪，非交付成功）；证据/文档/失败回执保留，不删除。",
+        "TASK-f0858d99-006": "ARCHIVE-CLOSE: Owner 2026-12-20 批准归档结束跟踪（complete=结束跟踪，非交付成功）；证据/文档/失败回执保留，不删除。",
+        "TASK-f0858d99-007": "ARCHIVE-CLOSE: Owner 2026-12-20 批准归档结束跟踪（complete=结束跟踪，非交付成功）；证据/文档/失败回执保留，不删除。",
+        "TASK-f0858d99-009": "ARCHIVE-CLOSE: Owner 2026-12-20 批准归档结束跟踪（complete=结束跟踪，非交付成功）；证据/文档/失败回执保留，不删除。",
+        "TASK-f0858d99-010": "ARCHIVE-CLOSE: Owner 2026-12-20 批准归档结束跟踪（complete=结束跟踪，非交付成功）；证据/文档/失败回执保留，不删除。",
+        "TASK-f0858d99-013": "ARCHIVE-CLOSE: Owner 2026-12-20 批准归档结束跟踪（complete=结束跟踪，非交付成功）；证据/文档/失败回执保留，不删除。",
+        "TASK-f0858d99-014": "ARCHIVE-CLOSE: Owner 2026-12-20 批准归档结束跟踪（complete=结束跟踪，非交付成功）；证据/文档/失败回执保留，不删除。",
+        "TASK-f0858d99-015": "ARCHIVE-CLOSE: Owner 2026-12-20 批准归档结束跟踪（complete=结束跟踪，非交付成功）；证据/文档/失败回执保留，不删除。",
+        "TASK-f0858d99-016": "ARCHIVE-CLOSE: Owner 2026-12-20 批准归档结束跟踪（complete=结束跟踪，非交付成功）；证据/文档/失败回执保留，不删除。",
+        "TASK-f0858d99-017": "ARCHIVE-CLOSE: Owner 2026-12-20 批准归档结束跟踪（complete=结束跟踪，非交付成功）；证据/文档/失败回执保留，不删除。",
+        "TASK-f0858d99-018": "ARCHIVE-CLOSE: Owner 2026-12-20 批准归档结束跟踪（complete=结束跟踪，非交付成功）；证据/文档/失败回执保留，不删除。"
+      },
+      "self_evidence_refs": [],
+      "checkpoint": {
+        "what": "ARCHIVE-CLOSE: 按 Owner 2026-12-20 批准方案归档结束跟踪（complete=结束跟踪，非交付成功）。依据：知识自改进 v1.3 大计划停在 PR#63 HOLD；14 open/19；后续知识治理专项已做。（Phase 0 现值复核：status=active，version=49，session=4ea6a78e-8253-4002-b27b-26c495af4605）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：知识自改进 v1.3 大计划停在 PR#63 HOLD；14 open/19；后续知识治理专项已做；owner evidence_refs: evidence://v1/598ef3b9b243e992eb0acc832f54dc4dfc06d58c98deab5c9eb9d8056ce291ef, evidence://v1/05d69a265bd099882089241c1e19385a3147921447b989c0b3e247607e79c0eb；cancelled tasks: TASK-f0858d99-002, TASK-f0858d99-003, TASK-f0858d99-004, TASK-f0858d99-005, TASK-f0858d99-006, TASK-f0858d99-007, TASK-f0858d99-009, TASK-f0858d99-010, TASK-f0858d99-013, TASK-f0858d99-014, TASK-f0858d99-015, TASK-f0858d99-016, TASK-f0858d99-017, TASK-f0858d99-018",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261117-94401f33": {
+      "goal_id": "GOAL-20261117-94401f33",
+      "disposition": "D",
+      "plan_disposition": "D",
+      "reclassified": null,
+      "session_id": "896a6dce-fd3a-4d45-94ed-29019d767556",
+      "expected_status": "active",
+      "expected_version": 11,
+      "spec_change_ref": "",
+      "tasks_baseline": {},
+      "done_tasks": {},
+      "cancel_tasks": {},
+      "self_evidence_refs": [
+        "evidence://v1/24e1601811e3aef5e4b44eeb3af3ee901d657d2f4a9a8c454cc4c52f3766d477",
+        "evidence://v1/bcac6dd8de246279cfd1390f1aecad8161c97599708adf051e6dee7e8eb87c4e"
+      ],
+      "checkpoint": {
+        "what": "ARCHIVE-CLOSE: 按 Owner 2026-12-20 批准方案归档结束跟踪（complete=结束跟踪，非交付成功）。依据：11-22 后无更新；旧多 Agent 冻结 v1.9 协调线。（Phase 0 现值复核：status=active，version=11，session=896a6dce-fd3a-4d45-94ed-29019d767556）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：11-22 后无更新；旧多 Agent 冻结 v1.9 协调线；owner evidence_refs: evidence://v1/24e1601811e3aef5e4b44eeb3af3ee901d657d2f4a9a8c454cc4c52f3766d477, evidence://v1/bcac6dd8de246279cfd1390f1aecad8161c97599708adf051e6dee7e8eb87c4e；自报 evidence_refs: evidence://v1/24e1601811e3aef5e4b44eeb3af3ee901d657d2f4a9a8c454cc4c52f3766d477, evidence://v1/bcac6dd8de246279cfd1390f1aecad8161c97599708adf051e6dee7e8eb87c4e",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261118-2b167d44": {
+      "goal_id": "GOAL-20261118-2b167d44",
+      "disposition": "D",
+      "plan_disposition": "D",
+      "reclassified": null,
+      "session_id": "cd1bede8-99f5-4c8d-855c-878604a9af84",
+      "expected_status": "active",
+      "expected_version": 10,
+      "spec_change_ref": "",
+      "tasks_baseline": {},
+      "done_tasks": {},
+      "cancel_tasks": {},
+      "self_evidence_refs": [
+        "evidence://v1/b0b5ed8492d60695cc6cf7c94d3fe71eb36754bfea9337cd97a7736d3f6257f7",
+        "evidence://v1/7e586285b16a43ee7edc6a329ed09afda2058a7e4d5f1044334edc589658e16a"
+      ],
+      "checkpoint": {
+        "what": "ARCHIVE-CLOSE: 按 Owner 2026-12-20 批准方案归档结束跟踪（complete=结束跟踪，非交付成功）。依据：11-18 PR61 host gate 升级协调；未标完成的只有流程口径，已被后续取代。（Phase 0 现值复核：status=active，version=10，session=cd1bede8-99f5-4c8d-855c-878604a9af84）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：11-18 PR61 host gate 升级协调；未标完成的只有流程口径，已被后续取代；owner evidence_refs: evidence://v1/b0b5ed8492d60695cc6cf7c94d3fe71eb36754bfea9337cd97a7736d3f6257f7, evidence://v1/7e586285b16a43ee7edc6a329ed09afda2058a7e4d5f1044334edc589658e16a；自报 evidence_refs: evidence://v1/b0b5ed8492d60695cc6cf7c94d3fe71eb36754bfea9337cd97a7736d3f6257f7, evidence://v1/7e586285b16a43ee7edc6a329ed09afda2058a7e4d5f1044334edc589658e16a",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261118-c7c2d01d": {
+      "goal_id": "GOAL-20261118-c7c2d01d",
+      "disposition": "D",
+      "plan_disposition": "D",
+      "reclassified": null,
+      "session_id": "f09fb710-b935-4766-86e3-64c9c6a4d3a4",
+      "expected_status": "active",
+      "expected_version": 1,
+      "spec_change_ref": "",
+      "tasks_baseline": {},
+      "done_tasks": {},
+      "cancel_tasks": {},
+      "self_evidence_refs": [
+        "evidence://v1/f61f21386fa1125a149a00cd5a801dceb88d5a39efc3a988f00d3ea2f5292bab"
+      ],
+      "checkpoint": {
+        "what": "ARCHIVE-CLOSE: 按 Owner 2026-12-20 批准方案归档结束跟踪（complete=结束跟踪，非交付成功）。依据：11-18 一次性早班推广 d96。（Phase 0 现值复核：status=active，version=1，session=f09fb710-b935-4766-86e3-64c9c6a4d3a4）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：11-18 一次性早班推广 d96；owner evidence_refs: evidence://v1/f61f21386fa1125a149a00cd5a801dceb88d5a39efc3a988f00d3ea2f5292bab；自报 evidence_refs: evidence://v1/f61f21386fa1125a149a00cd5a801dceb88d5a39efc3a988f00d3ea2f5292bab",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261119-93c0a1b3": {
+      "goal_id": "GOAL-20261119-93c0a1b3",
+      "disposition": "D",
+      "plan_disposition": "D",
+      "reclassified": null,
+      "session_id": "15bc7221-a2f4-4a1b-ac51-b7cb5588aba1",
+      "expected_status": "active",
+      "expected_version": 2,
+      "spec_change_ref": "",
+      "tasks_baseline": {},
+      "done_tasks": {},
+      "cancel_tasks": {},
+      "self_evidence_refs": [
+        "evidence://v1/105b53b6bfd2964093db399c695289d9229a8f4d0a39147093df3c7231da91a6",
+        "evidence://v1/42f7c5130a7de36a465306a950648a21c13691cc943edf0300844956b294d284"
+      ],
+      "checkpoint": {
+        "what": "ARCHIVE-CLOSE: 按 Owner 2026-12-20 批准方案归档结束跟踪（complete=结束跟踪，非交付成功）。依据：11-19 周度入库批被 live lane 挡住后无后续。（Phase 0 现值复核：status=active，version=2，session=15bc7221-a2f4-4a1b-ac51-b7cb5588aba1）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：11-19 周度入库批被 live lane 挡住后无后续；owner evidence_refs: evidence://v1/105b53b6bfd2964093db399c695289d9229a8f4d0a39147093df3c7231da91a6, evidence://v1/42f7c5130a7de36a465306a950648a21c13691cc943edf0300844956b294d284；自报 evidence_refs: evidence://v1/105b53b6bfd2964093db399c695289d9229a8f4d0a39147093df3c7231da91a6, evidence://v1/42f7c5130a7de36a465306a950648a21c13691cc943edf0300844956b294d284",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261120-71ebeca1": {
+      "goal_id": "GOAL-20261120-71ebeca1",
+      "disposition": "D",
+      "plan_disposition": "D",
+      "reclassified": null,
+      "session_id": "d24ffc8b-f80b-4443-ad45-b1f71ccff1a7",
+      "expected_status": "active",
+      "expected_version": 2,
+      "spec_change_ref": "",
+      "tasks_baseline": {
+        "TASK-71ebeca1-001": "done",
+        "TASK-71ebeca1-002": "done",
+        "TASK-71ebeca1-003": "done",
+        "TASK-71ebeca1-004": "done",
+        "TASK-71ebeca1-005": "done",
+        "TASK-71ebeca1-006": "blocked"
+      },
+      "done_tasks": {},
+      "cancel_tasks": {
+        "TASK-71ebeca1-006": "ARCHIVE-CLOSE: Owner 2026-12-20 批准归档结束跟踪（complete=结束跟踪，非交付成功）；证据/文档/失败回执保留，不删除。"
+      },
+      "self_evidence_refs": [],
+      "checkpoint": {
+        "what": "ARCHIVE-CLOSE: 按 Owner 2026-12-20 批准方案归档结束跟踪（complete=结束跟踪，非交付成功）。依据：11-20 一次性推广 d101 已提交头条，公网验收被审核阻塞。（Phase 0 现值复核：status=active，version=2，session=d24ffc8b-f80b-4443-ad45-b1f71ccff1a7）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：11-20 一次性推广 d101 已提交头条，公网验收被审核阻塞；owner evidence_refs: evidence://v1/17aafa14d9fbe7032ccb85815d1f932e10a00a7b168a17f26f1db03130620a0e, evidence://v1/dad082ffd204e703b87d8224e806c9463edc147e876e5440378e9867cf684445；cancelled tasks: TASK-71ebeca1-006",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261120-e22142cf": {
+      "goal_id": "GOAL-20261120-e22142cf",
+      "disposition": "D",
+      "plan_disposition": "D",
+      "reclassified": null,
+      "session_id": "572b2443-0aea-4f81-bde6-e697dc7ddd2f",
+      "expected_status": "active",
+      "expected_version": 3,
+      "spec_change_ref": "",
+      "tasks_baseline": {
+        "TASK-e22142cf-001": "in_progress",
+        "TASK-e22142cf-002": "pending",
+        "TASK-e22142cf-003": "pending",
+        "TASK-e22142cf-004": "pending",
+        "TASK-e22142cf-005": "pending",
+        "TASK-e22142cf-006": "pending"
+      },
+      "done_tasks": {},
+      "cancel_tasks": {
+        "TASK-e22142cf-001": "ARCHIVE-CLOSE: Owner 2026-12-20 批准归档结束跟踪（complete=结束跟踪，非交付成功）；证据/文档/失败回执保留，不删除。",
+        "TASK-e22142cf-002": "ARCHIVE-CLOSE: Owner 2026-12-20 批准归档结束跟踪（complete=结束跟踪，非交付成功）；证据/文档/失败回执保留，不删除。",
+        "TASK-e22142cf-003": "ARCHIVE-CLOSE: Owner 2026-12-20 批准归档结束跟踪（complete=结束跟踪，非交付成功）；证据/文档/失败回执保留，不删除。",
+        "TASK-e22142cf-004": "ARCHIVE-CLOSE: Owner 2026-12-20 批准归档结束跟踪（complete=结束跟踪，非交付成功）；证据/文档/失败回执保留，不删除。",
+        "TASK-e22142cf-005": "ARCHIVE-CLOSE: Owner 2026-12-20 批准归档结束跟踪（complete=结束跟踪，非交付成功）；证据/文档/失败回执保留，不删除。",
+        "TASK-e22142cf-006": "ARCHIVE-CLOSE: Owner 2026-12-20 批准归档结束跟踪（complete=结束跟踪，非交付成功）；证据/文档/失败回执保留，不删除。"
+      },
+      "self_evidence_refs": [
+        "evidence://v1/6f8f0a98e9b0cd6780c32e20e449942c1c5e8e158182e0c7af0fdd39e1eeec84",
+        "evidence://v1/e2351372f5bf36f14c33e1f1d8620b6575c049c72311d0fe514f1353b733e9b6"
+      ],
+      "checkpoint": {
+        "what": "ARCHIVE-CLOSE: 按 Owner 2026-12-20 批准方案归档结束跟踪（complete=结束跟踪，非交付成功）。依据：11-20 PR#75 独立 Host 门禁旧线；后续门禁体系已演进。（Phase 0 现值复核：status=active，version=3，session=572b2443-0aea-4f81-bde6-e697dc7ddd2f）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：11-20 PR#75 独立 Host 门禁旧线；后续门禁体系已演进；owner evidence_refs: evidence://v1/6f8f0a98e9b0cd6780c32e20e449942c1c5e8e158182e0c7af0fdd39e1eeec84, evidence://v1/e2351372f5bf36f14c33e1f1d8620b6575c049c72311d0fe514f1353b733e9b6；自报 evidence_refs: evidence://v1/6f8f0a98e9b0cd6780c32e20e449942c1c5e8e158182e0c7af0fdd39e1eeec84, evidence://v1/e2351372f5bf36f14c33e1f1d8620b6575c049c72311d0fe514f1353b733e9b6；cancelled tasks: TASK-e22142cf-001, TASK-e22142cf-002, TASK-e22142cf-003, TASK-e22142cf-004, TASK-e22142cf-005, TASK-e22142cf-006",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261123-01a562e5": {
+      "goal_id": "GOAL-20261123-01a562e5",
+      "disposition": "B",
+      "plan_disposition": "B",
+      "reclassified": null,
+      "session_id": "a484c204-7e0d-4e10-941c-f35f39065118",
+      "expected_status": "active",
+      "expected_version": 4,
+      "spec_change_ref": "",
+      "tasks_baseline": {
+        "TASK-01a562e5-001": "done",
+        "TASK-01a562e5-002": "done",
+        "TASK-01a562e5-003": "done",
+        "TASK-01a562e5-004": "pending",
+        "TASK-01a562e5-005": "in_progress"
+      },
+      "done_tasks": {},
+      "cancel_tasks": {
+        "TASK-01a562e5-004": "迁入承接 Goal GOAL-20261220-10c9004a / TASK-10c9004a-001（N 承接 Task 保留源验收原文，不缩水）；按 Owner 2026-12-20 批准方案 B 收口原 Goal。",
+        "TASK-01a562e5-005": "迁入承接 Goal GOAL-20261220-10c9004a / TASK-10c9004a-001（N 承接 Task 保留源验收原文，不缩水）；按 Owner 2026-12-20 批准方案 B 收口原 Goal。"
+      },
+      "self_evidence_refs": [],
+      "checkpoint": {
+        "what": "MIGRATION-CLOSEOUT: 未终态 Task 迁入承接 Goal GOAL-20261220-10c9004a（N1–N7），原 Goal 收口。承接映射：TASK-01a562e5-004 → TASK-10c9004a-001；TASK-01a562e5-005 → TASK-10c9004a-001（Phase 0 现值复核：status=active，version=4，session=a484c204-7e0d-4e10-941c-f35f39065118）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：抽查：d2fee20f0/ee28970f1 不在当前 main；src 无 session_wake.py；rest 子项 done；owner evidence_refs: evidence://v1/bef5b1c14e22395126a7d30bd651d7a5c610510240b3579f5b017f748b85f50c, evidence://v1/9737f495d2e7a4537758e1479d6f611d724e1237d981fd422b56038d26c64fcd；cancelled tasks: TASK-01a562e5-004, TASK-01a562e5-005",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261123-e9f14fe1": {
+      "goal_id": "GOAL-20261123-e9f14fe1",
+      "disposition": "D",
+      "plan_disposition": "D",
+      "reclassified": null,
+      "session_id": "620199be-d88c-42d0-bb4d-f5763486d08d",
+      "expected_status": "active",
+      "expected_version": 10,
+      "spec_change_ref": "",
+      "tasks_baseline": {
+        "TASK-e9f14fe1-001": "done",
+        "TASK-e9f14fe1-002": "done",
+        "TASK-e9f14fe1-003": "done",
+        "TASK-e9f14fe1-004": "done",
+        "TASK-e9f14fe1-005": "done",
+        "TASK-e9f14fe1-006": "done",
+        "TASK-e9f14fe1-007": "pending",
+        "TASK-e9f14fe1-008": "done",
+        "TASK-e9f14fe1-009": "done",
+        "TASK-e9f14fe1-010": "blocked",
+        "TASK-e9f14fe1-011": "done",
+        "TASK-e9f14fe1-012": "pending"
+      },
+      "done_tasks": {},
+      "cancel_tasks": {
+        "TASK-e9f14fe1-007": "ARCHIVE-CLOSE: Owner 2026-12-20 批准归档结束跟踪（complete=结束跟踪，非交付成功）；证据/文档/失败回执保留，不删除。",
+        "TASK-e9f14fe1-010": "ARCHIVE-CLOSE: Owner 2026-12-20 批准归档结束跟踪（complete=结束跟踪，非交付成功）；证据/文档/失败回执保留，不删除。",
+        "TASK-e9f14fe1-012": "ARCHIVE-CLOSE: Owner 2026-12-20 批准归档结束跟踪（complete=结束跟踪，非交付成功）；证据/文档/失败回执保留，不删除。"
+      },
+      "self_evidence_refs": [],
+      "checkpoint": {
+        "what": "ARCHIVE-CLOSE: 按 Owner 2026-12-20 批准方案归档结束跟踪（complete=结束跟踪，非交付成功）。依据：CTP 研究专项：9 done, 1 blocked, 2 pending；11-28 后停。（Phase 0 现值复核：status=active，version=10，session=620199be-d88c-42d0-bb4d-f5763486d08d）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：CTP 研究专项：9 done, 1 blocked, 2 pending；11-28 后停；owner evidence_refs: evidence://v1/b3ad50a53a14c87dbd6ddcbc73af7a84ed8e3454c40e52ba7f9034e8fc6cdc83, evidence://v1/81acfd984f5e83e4c15f5cbfece3a2d0e7d49aeed030367852d67f2c1ea52534；cancelled tasks: TASK-e9f14fe1-007, TASK-e9f14fe1-010, TASK-e9f14fe1-012",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261124-b30ca19b": {
+      "goal_id": "GOAL-20261124-b30ca19b",
+      "disposition": "D",
+      "plan_disposition": "D",
+      "reclassified": null,
+      "session_id": "60178c68-fce2-4139-ab20-8de4cd35fa3c",
+      "expected_status": "active",
+      "expected_version": 68,
+      "spec_change_ref": "",
+      "tasks_baseline": {
+        "TASK-b30ca19b-001": "in_progress",
+        "TASK-b30ca19b-002": "in_progress",
+        "TASK-b30ca19b-003": "pending",
+        "TASK-b30ca19b-004": "done",
+        "TASK-b30ca19b-005": "pending",
+        "TASK-b30ca19b-006": "done",
+        "TASK-b30ca19b-007": "pending",
+        "TASK-b30ca19b-008": "in_progress"
+      },
+      "done_tasks": {},
+      "cancel_tasks": {
+        "TASK-b30ca19b-001": "ARCHIVE-CLOSE: Owner 2026-12-20 批准归档结束跟踪（complete=结束跟踪，非交付成功）；证据/文档/失败回执保留，不删除。",
+        "TASK-b30ca19b-002": "ARCHIVE-CLOSE: Owner 2026-12-20 批准归档结束跟踪（complete=结束跟踪，非交付成功）；证据/文档/失败回执保留，不删除。",
+        "TASK-b30ca19b-003": "ARCHIVE-CLOSE: Owner 2026-12-20 批准归档结束跟踪（complete=结束跟踪，非交付成功）；证据/文档/失败回执保留，不删除。",
+        "TASK-b30ca19b-005": "ARCHIVE-CLOSE: Owner 2026-12-20 批准归档结束跟踪（complete=结束跟踪，非交付成功）；证据/文档/失败回执保留，不删除。",
+        "TASK-b30ca19b-007": "ARCHIVE-CLOSE: Owner 2026-12-20 批准归档结束跟踪（complete=结束跟踪，非交付成功）；证据/文档/失败回执保留，不删除。",
+        "TASK-b30ca19b-008": "ARCHIVE-CLOSE: Owner 2026-12-20 批准归档结束跟踪（complete=结束跟踪，非交付成功）；证据/文档/失败回执保留，不删除。"
+      },
+      "self_evidence_refs": [],
+      "checkpoint": {
+        "what": "ARCHIVE-CLOSE: 按 Owner 2026-12-20 批准方案归档结束跟踪（complete=结束跟踪，非交付成功）。依据：11-24 统筹总账；子项已转交/完成/被后续覆盖；12-04 后再无更新。（Phase 0 现值复核：status=active，version=68，session=60178c68-fce2-4139-ab20-8de4cd35fa3c）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：11-24 统筹总账；子项已转交/完成/被后续覆盖；12-04 后再无更新；owner evidence_refs: evidence://v1/3b34769b9f813babc553e5307077bc0e546cf08878148e0b9d03b25c327729ee, evidence://v1/e3076f1e7ada53890d46d9d772b73a972d3e7cf68e74ad87453c53ab080b2c04；cancelled tasks: TASK-b30ca19b-001, TASK-b30ca19b-002, TASK-b30ca19b-003, TASK-b30ca19b-005, TASK-b30ca19b-007, TASK-b30ca19b-008",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261125-0f6d9a2b": {
+      "goal_id": "GOAL-20261125-0f6d9a2b",
+      "disposition": "A",
+      "plan_disposition": "A",
+      "reclassified": null,
+      "session_id": "a01b2fac-e88d-4664-9a09-bf7e0c1c9ee1",
+      "expected_status": "active",
+      "expected_version": 2,
+      "spec_change_ref": "",
+      "tasks_baseline": {
+        "TASK-0f6d9a2b-001": "done",
+        "TASK-0f6d9a2b-002": "done",
+        "TASK-0f6d9a2b-003": "blocked",
+        "TASK-0f6d9a2b-004": "pending"
+      },
+      "done_tasks": {
+        "TASK-0f6d9a2b-003": {
+          "old_status": "blocked",
+          "evidence_required": true,
+          "evidence_refs": [
+            "evidence://v1/07fe488f9f096e46cd70dd15f8d5d074c3ccacd6227cf48f3c5915a2acbc5cfd",
+            "evidence://v1/f5bf6c0d4ad51e2dd62a749f4b55daec5062336adf870abf43d24ac4ed636898"
+          ],
+          "why": "按 Owner 2026-12-20 批准收口方案；owner-scope evidence_refs 经真实 TaskEvidenceVerifier 校验。"
+        },
+        "TASK-0f6d9a2b-004": {
+          "old_status": "pending",
+          "evidence_required": true,
+          "evidence_refs": [
+            "evidence://v1/07fe488f9f096e46cd70dd15f8d5d074c3ccacd6227cf48f3c5915a2acbc5cfd",
+            "evidence://v1/f5bf6c0d4ad51e2dd62a749f4b55daec5062336adf870abf43d24ac4ed636898"
+          ],
+          "why": "按 Owner 2026-12-20 批准收口方案；owner-scope evidence_refs 经真实 TaskEvidenceVerifier 校验。"
+        }
+      },
+      "cancel_tasks": {},
+      "self_evidence_refs": [],
+      "checkpoint": {
+        "what": "CLOSEOUT: 按 Owner 2026-12-20 批准方案 A 收口：以 PR#132 2f1d68096 在 main+部署 收口。（Phase 0 现值复核：status=active，version=2，session=a01b2fac-e88d-4664-9a09-bf7e0c1c9ee1）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：抽查：2f1d68096 与 heredoc 修复在 main+部署；旧知识闸阻塞已解除；owner evidence_refs: evidence://v1/07fe488f9f096e46cd70dd15f8d5d074c3ccacd6227cf48f3c5915a2acbc5cfd, evidence://v1/f5bf6c0d4ad51e2dd62a749f4b55daec5062336adf870abf43d24ac4ed636898；done tasks: TASK-0f6d9a2b-003, TASK-0f6d9a2b-004",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态收口）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261125-2fe844f0": {
+      "goal_id": "GOAL-20261125-2fe844f0",
+      "disposition": "B",
+      "plan_disposition": "B",
+      "reclassified": null,
+      "session_id": "a01b2fac-e88d-4664-9a09-bf7e0c1c9ee1",
+      "expected_status": "active",
+      "expected_version": 2,
+      "spec_change_ref": "",
+      "tasks_baseline": {
+        "TASK-2fe844f0-001": "done",
+        "TASK-2fe844f0-002": "done",
+        "TASK-2fe844f0-003": "blocked",
+        "TASK-2fe844f0-004": "pending"
+      },
+      "done_tasks": {},
+      "cancel_tasks": {
+        "TASK-2fe844f0-003": "迁入承接 Goal GOAL-20261220-10c9004a / TASK-10c9004a-005（N 承接 Task 保留源验收原文，不缩水）；按 Owner 2026-12-20 批准方案 B 收口原 Goal。",
+        "TASK-2fe844f0-004": "迁入承接 Goal GOAL-20261220-10c9004a / TASK-10c9004a-005（N 承接 Task 保留源验收原文，不缩水）；按 Owner 2026-12-20 批准方案 B 收口原 Goal。"
+      },
+      "self_evidence_refs": [],
+      "checkpoint": {
+        "what": "MIGRATION-CLOSEOUT: 未终态 Task 迁入承接 Goal GOAL-20261220-10c9004a（N1–N7），原 Goal 收口。承接映射：TASK-2fe844f0-003 → TASK-10c9004a-005；TASK-2fe844f0-004 → TASK-10c9004a-005（Phase 0 现值复核：status=active，version=2，session=a01b2fac-e88d-4664-9a09-bf7e0c1c9ee1）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：抽查：fc89c61be 不在 main；代码/回执在分支；旧知识闸阻塞已消失；owner evidence_refs: evidence://v1/17196a2a03f430ec625aba333a03153abcc6dfbcb93ec277833e0144e745bd58, evidence://v1/616ad2ce4a350184e0d332768fee0bad9d3f1264a6e75d0612c827fb8f75ec26；cancelled tasks: TASK-2fe844f0-003, TASK-2fe844f0-004",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261125-3817b87b": {
+      "goal_id": "GOAL-20261125-3817b87b",
+      "disposition": "A",
+      "plan_disposition": "A",
+      "reclassified": null,
+      "session_id": "a01b2fac-e88d-4664-9a09-bf7e0c1c9ee1",
+      "expected_status": "active",
+      "expected_version": 4,
+      "spec_change_ref": "",
+      "tasks_baseline": {
+        "TASK-3817b87b-001": "done",
+        "TASK-3817b87b-002": "done",
+        "TASK-3817b87b-003": "blocked",
+        "TASK-3817b87b-004": "pending"
+      },
+      "done_tasks": {
+        "TASK-3817b87b-003": {
+          "old_status": "blocked",
+          "evidence_required": true,
+          "evidence_refs": [
+            "evidence://v1/1360c975aa870fdd1759d8885b6285732e618d9ac3823645928364bd3cfede15",
+            "evidence://v1/e5c0fe396dbecef4898543c5638e1383d5d0592fec23866a5333080070333f4a"
+          ],
+          "why": "按 Owner 2026-12-20 批准收口方案；owner-scope evidence_refs 经真实 TaskEvidenceVerifier 校验。"
+        },
+        "TASK-3817b87b-004": {
+          "old_status": "pending",
+          "evidence_required": true,
+          "evidence_refs": [
+            "evidence://v1/1360c975aa870fdd1759d8885b6285732e618d9ac3823645928364bd3cfede15",
+            "evidence://v1/e5c0fe396dbecef4898543c5638e1383d5d0592fec23866a5333080070333f4a"
+          ],
+          "why": "按 Owner 2026-12-20 批准收口方案；owner-scope evidence_refs 经真实 TaskEvidenceVerifier 校验。"
+        }
+      },
+      "cancel_tasks": {},
+      "self_evidence_refs": [],
+      "checkpoint": {
+        "what": "CLOSEOUT: 按 Owner 2026-12-20 批准方案 A 收口：以主证据 b6897c622 关闭 F3/F4；补 evolution_complete 后 complete。（Phase 0 现值复核：status=active，version=4，session=a01b2fac-e88d-4664-9a09-bf7e0c1c9ee1）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：抽查：failing_ref 实现在 main（b6897c622 从 lane-cbd95165 移植）；原 F3 旧知识闸阻塞已消失；owner evidence_refs: evidence://v1/1360c975aa870fdd1759d8885b6285732e618d9ac3823645928364bd3cfede15, evidence://v1/e5c0fe396dbecef4898543c5638e1383d5d0592fec23866a5333080070333f4a；done tasks: TASK-3817b87b-003, TASK-3817b87b-004",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态收口）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261125-40677ea1": {
+      "goal_id": "GOAL-20261125-40677ea1",
+      "disposition": "A",
+      "plan_disposition": "A",
+      "reclassified": null,
+      "session_id": "a01b2fac-e88d-4664-9a09-bf7e0c1c9ee1",
+      "expected_status": "active",
+      "expected_version": 2,
+      "spec_change_ref": "",
+      "tasks_baseline": {
+        "TASK-40677ea1-001": "done",
+        "TASK-40677ea1-002": "done",
+        "TASK-40677ea1-003": "blocked",
+        "TASK-40677ea1-004": "pending"
+      },
+      "done_tasks": {
+        "TASK-40677ea1-003": {
+          "old_status": "blocked",
+          "evidence_required": true,
+          "evidence_refs": [
+            "evidence://v1/54213d1252cb9c9329fa232bc2198b92a09a882def4d7258e43dcd50c24db18d",
+            "evidence://v1/47f3048d1fb8e043b37ba02706b6deb60c686f16bc02791c3c23962291b9d578"
+          ],
+          "why": "按 Owner 2026-12-20 批准收口方案；owner-scope evidence_refs 经真实 TaskEvidenceVerifier 校验。"
+        },
+        "TASK-40677ea1-004": {
+          "old_status": "pending",
+          "evidence_required": true,
+          "evidence_refs": [
+            "evidence://v1/54213d1252cb9c9329fa232bc2198b92a09a882def4d7258e43dcd50c24db18d",
+            "evidence://v1/47f3048d1fb8e043b37ba02706b6deb60c686f16bc02791c3c23962291b9d578"
+          ],
+          "why": "按 Owner 2026-12-20 批准收口方案；owner-scope evidence_refs 经真实 TaskEvidenceVerifier 校验。"
+        }
+      },
+      "cancel_tasks": {},
+      "self_evidence_refs": [],
+      "checkpoint": {
+        "what": "CLOSEOUT: 按 Owner 2026-12-20 批准方案 A 收口：以 PR#130 0056babfc 在 main+部署 收口。（Phase 0 现值复核：status=active，version=2，session=a01b2fac-e88d-4664-9a09-bf7e0c1c9ee1）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：抽查：0056babfc 与 EVO-86a9864e 代码在 main+部署；旧知识闸阻塞已解除；owner evidence_refs: evidence://v1/54213d1252cb9c9329fa232bc2198b92a09a882def4d7258e43dcd50c24db18d, evidence://v1/47f3048d1fb8e043b37ba02706b6deb60c686f16bc02791c3c23962291b9d578；done tasks: TASK-40677ea1-003, TASK-40677ea1-004",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态收口）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261125-563d91e0": {
+      "goal_id": "GOAL-20261125-563d91e0",
+      "disposition": "B",
+      "plan_disposition": "B",
+      "reclassified": null,
+      "session_id": "a01b2fac-e88d-4664-9a09-bf7e0c1c9ee1",
+      "expected_status": "active",
+      "expected_version": 4,
+      "spec_change_ref": "",
+      "tasks_baseline": {
+        "TASK-563d91e0-001": "pending"
+      },
+      "done_tasks": {},
+      "cancel_tasks": {
+        "TASK-563d91e0-001": "迁入承接 Goal GOAL-20261220-10c9004a / TASK-10c9004a-005（N 承接 Task 保留源验收原文，不缩水）；按 Owner 2026-12-20 批准方案 B 收口原 Goal。"
+      },
+      "self_evidence_refs": [
+        "evidence://v1/7e27eab0bef34a552545bbe93834f59baf2492b41591a8bc6c3343f002570aa8",
+        "evidence://v1/4cbc1276fdf0366c5d2611d1584a62bc3fee87a6d5a713f99dbd388668174ca9"
+      ],
+      "checkpoint": {
+        "what": "MIGRATION-CLOSEOUT: 未终态 Task 迁入承接 Goal GOAL-20261220-10c9004a（N1–N7），原 Goal 收口。承接映射：TASK-563d91e0-001 → TASK-10c9004a-005（Phase 0 现值复核：status=active，version=4，session=a01b2fac-e88d-4664-9a09-bf7e0c1c9ee1）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：抽查：PR#123 0d58b6d67 在 main；TASK-001 超时告警待做；owner evidence_refs: evidence://v1/7e27eab0bef34a552545bbe93834f59baf2492b41591a8bc6c3343f002570aa8, evidence://v1/4cbc1276fdf0366c5d2611d1584a62bc3fee87a6d5a713f99dbd388668174ca9；自报 evidence_refs: evidence://v1/7e27eab0bef34a552545bbe93834f59baf2492b41591a8bc6c3343f002570aa8, evidence://v1/4cbc1276fdf0366c5d2611d1584a62bc3fee87a6d5a713f99dbd388668174ca9；cancelled tasks: TASK-563d91e0-001",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261125-6b4c49e9": {
+      "goal_id": "GOAL-20261125-6b4c49e9",
+      "disposition": "A",
+      "plan_disposition": "A",
+      "reclassified": null,
+      "session_id": "a01b2fac-e88d-4664-9a09-bf7e0c1c9ee1",
+      "expected_status": "active",
+      "expected_version": 2,
+      "spec_change_ref": "",
+      "tasks_baseline": {
+        "TASK-6b4c49e9-001": "done",
+        "TASK-6b4c49e9-002": "done",
+        "TASK-6b4c49e9-003": "blocked",
+        "TASK-6b4c49e9-004": "pending"
+      },
+      "done_tasks": {
+        "TASK-6b4c49e9-003": {
+          "old_status": "blocked",
+          "evidence_required": true,
+          "evidence_refs": [
+            "evidence://v1/17196a2a03f430ec625aba333a03153abcc6dfbcb93ec277833e0144e745bd58",
+            "evidence://v1/616ad2ce4a350184e0d332768fee0bad9d3f1264a6e75d0612c827fb8f75ec26"
+          ],
+          "why": "按 Owner 2026-12-20 批准收口方案；owner-scope evidence_refs 经真实 TaskEvidenceVerifier 校验。"
+        },
+        "TASK-6b4c49e9-004": {
+          "old_status": "pending",
+          "evidence_required": true,
+          "evidence_refs": [
+            "evidence://v1/17196a2a03f430ec625aba333a03153abcc6dfbcb93ec277833e0144e745bd58",
+            "evidence://v1/616ad2ce4a350184e0d332768fee0bad9d3f1264a6e75d0612c827fb8f75ec26"
+          ],
+          "why": "按 Owner 2026-12-20 批准收口方案；owner-scope evidence_refs 经真实 TaskEvidenceVerifier 校验。"
+        }
+      },
+      "cancel_tasks": {},
+      "self_evidence_refs": [],
+      "checkpoint": {
+        "what": "CLOSEOUT: 按 Owner 2026-12-20 批准方案 A 收口：以 EVO-dd29a9e1 实现在 main（lane_main_write_guard.py）收口。（Phase 0 现值复核：status=active，version=2，session=a01b2fac-e88d-4664-9a09-bf7e0c1c9ee1）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：抽查：main 代码含 EVO-dd29a9e1 修复（wrapper/fd 重定向）；旧知识闸阻塞已解除；owner evidence_refs: evidence://v1/17196a2a03f430ec625aba333a03153abcc6dfbcb93ec277833e0144e745bd58, evidence://v1/616ad2ce4a350184e0d332768fee0bad9d3f1264a6e75d0612c827fb8f75ec26；done tasks: TASK-6b4c49e9-003, TASK-6b4c49e9-004",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态收口）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261126-7aa7ee3e": {
+      "goal_id": "GOAL-20261126-7aa7ee3e",
+      "disposition": "B",
+      "plan_disposition": "A",
+      "reclassified": {
+        "from": "A",
+        "to": "B",
+        "carry": "TASK-10c9004a-007",
+        "reason": "cp(2026-11-27T04:09) 明载 EVO-20261125-120c7dd9 第2–5项未实施、Goal 保持 active、不登记 evolution_complete；当前源码缺 review_no_verdict/frozen_commits 等，残余迁 N7。"
+      },
+      "session_id": "edeb7b39-7953-4aa2-86e7-4f6d737a6cac",
+      "expected_status": "active",
+      "expected_version": 3,
+      "spec_change_ref": "",
+      "tasks_baseline": {},
+      "done_tasks": {},
+      "cancel_tasks": {},
+      "self_evidence_refs": [
+        "evidence://v1/781955b1ef0c47c8e09cc743e57fb6abdb81e689011b349074d0783548e1af2e",
+        "evidence://v1/bda9b63f800983e4b8929a0aecbd142aa4da99c0f1a54661c0dee916274735df"
+      ],
+      "checkpoint": {
+        "what": "MIGRATION-CLOSEOUT: 未终态 Task 迁入承接 Goal GOAL-20261220-10c9004a（N1–N7），原 Goal 收口。承接映射：TASK-10c9004a-007（N7，新增补吸纳）；原因：cp(2026-11-27T04:09) 明载 EVO-20261125-120c7dd9 第2–5项未实施、Goal 保持 active、不登记 evolution_complete；当前源码缺 review_no_verdict/frozen_commits 等，残余迁 N7。（Phase 0 现值复核：status=active，version=3，session=edeb7b39-7953-4aa2-86e7-4f6d737a6cac）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：抽查：fb6f6b8f7 在 main；11-27 后无新活动；owner evidence_refs: evidence://v1/781955b1ef0c47c8e09cc743e57fb6abdb81e689011b349074d0783548e1af2e, evidence://v1/bda9b63f800983e4b8929a0aecbd142aa4da99c0f1a54661c0dee916274735df；自报 evidence_refs: evidence://v1/781955b1ef0c47c8e09cc743e57fb6abdb81e689011b349074d0783548e1af2e, evidence://v1/bda9b63f800983e4b8929a0aecbd142aa4da99c0f1a54661c0dee916274735df",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261126-f5186702": {
+      "goal_id": "GOAL-20261126-f5186702",
+      "disposition": "A",
+      "plan_disposition": "A",
+      "reclassified": null,
+      "session_id": "e9269691-b09a-44e7-ad22-5c1fe4997231",
+      "expected_status": "active",
+      "expected_version": 11,
+      "spec_change_ref": "",
+      "tasks_baseline": {
+        "TASK-f5186702-001": "done",
+        "TASK-f5186702-002": "pending",
+        "TASK-f5186702-003": "done",
+        "TASK-f5186702-004": "pending"
+      },
+      "done_tasks": {},
+      "cancel_tasks": {
+        "TASK-f5186702-002": "按 Owner 2026-12-20 批准方案 A 收口（§6 #21）：由后续 perf/442e 系列覆盖/无需单独；主交付 facb01060 已合入 main 并部署 gen542。",
+        "TASK-f5186702-004": "按 Owner 2026-12-20 批准方案 A 收口（§6 #21）：审查/合并/部署已由 PR #187+#188 及统一部署 gen542 覆盖；不再单独执行本 pending Task。"
+      },
+      "self_evidence_refs": [],
+      "checkpoint": {
+        "what": "CLOSEOUT: 按 Owner 2026-12-20 批准方案 A 收口：以 facb01060 合并+在 main 证据收口（002/004 标明已由后续覆盖或无需单独）。后续覆盖：TASK-f5186702-002/004 由后续 perf/442e 系列与 PR#187/#188+gen542 覆盖；主交付 facb01060 在 main+gen542。（Phase 0 现值复核：status=active，version=11，session=e9269691-b09a-44e7-ad22-5c1fe4997231）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：抽查：lane-b3fd94f7 合并 facb01060 在 main；后续 perf/442e 系列继续；owner evidence_refs: evidence://v1/21b9f90c9d2d7a5ba12a4f04465566d37b8a9211e46d3d39a052c3d2f9a5dd92, evidence://v1/37e607e58d6209e47a28d833450ce83baa1ea9b685295fd44bd5c9f87c393d5a；cancelled tasks: TASK-f5186702-002, TASK-f5186702-004",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态收口）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261127-d199799b": {
+      "goal_id": "GOAL-20261127-d199799b",
+      "disposition": "A",
+      "plan_disposition": "A",
+      "reclassified": null,
+      "session_id": "edeb7b39-7953-4aa2-86e7-4f6d737a6cac",
+      "expected_status": "active",
+      "expected_version": 6,
+      "spec_change_ref": "",
+      "tasks_baseline": {
+        "TASK-d199799b-001": "done",
+        "TASK-d199799b-002": "done",
+        "TASK-d199799b-003": "done",
+        "TASK-d199799b-004": "done",
+        "TASK-d199799b-005": "done",
+        "TASK-d199799b-006": "done",
+        "TASK-d199799b-007": "done",
+        "TASK-d199799b-008": "pending"
+      },
+      "done_tasks": {
+        "TASK-d199799b-008": {
+          "old_status": "pending",
+          "evidence_required": true,
+          "evidence_refs": [
+            "evidence://v1/e83975279e0be0ca53b7c2786bb7037535bd527d252765e3ea79afb193d06d81",
+            "evidence://v1/b5c150b32fb0fbde08445de2dd1421dbd09f87d40146e424fc0113e815d2b12c"
+          ],
+          "why": "按 Owner 2026-12-20 批准收口方案；owner-scope evidence_refs 经真实 TaskEvidenceVerifier 校验。"
+        }
+      },
+      "cancel_tasks": {},
+      "self_evidence_refs": [],
+      "checkpoint": {
+        "what": "CLOSEOUT: 按 Owner 2026-12-20 批准方案 A 收口：以 PR144+PR128 在 main 证据关闭 008 → complete。（Phase 0 现值复核：status=active，version=6，session=edeb7b39-7953-4aa2-86e7-4f6d737a6cac）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：抽查：PR144 a2888ff7f / PR128 9b6986a05 均在 main+部署；活体验证由 gen542 补证；owner evidence_refs: evidence://v1/e83975279e0be0ca53b7c2786bb7037535bd527d252765e3ea79afb193d06d81, evidence://v1/b5c150b32fb0fbde08445de2dd1421dbd09f87d40146e424fc0113e815d2b12c；done tasks: TASK-d199799b-008",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态收口）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261129-b96aa6b4": {
+      "goal_id": "GOAL-20261129-b96aa6b4",
+      "disposition": "D",
+      "plan_disposition": "D",
+      "reclassified": null,
+      "session_id": "6aad9d83-5beb-41e2-873f-e148e7a1ef6b",
+      "expected_status": "active",
+      "expected_version": 10,
+      "spec_change_ref": "",
+      "tasks_baseline": {
+        "TASK-b96aa6b4-001": "done"
+      },
+      "done_tasks": {},
+      "cancel_tasks": {},
+      "self_evidence_refs": [],
+      "checkpoint": {
+        "what": "ARCHIVE-CLOSE: 按 Owner 2026-12-20 批准方案归档结束跟踪（complete=结束跟踪，非交付成功）。依据：12-02 停 HOLD 后无进展；后续审查/R9 机制已演进。（Phase 0 现值复核：status=active，version=10，session=6aad9d83-5beb-41e2-873f-e148e7a1ef6b）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：12-02 停 HOLD 后无进展；后续审查/R9 机制已演进；owner evidence_refs: evidence://v1/f9d789c277e9869f25a08b2428285e8fae73d2c8d6c18f504cfa455e5272ba64, evidence://v1/3907a1c9d518dbe4e7278dcb08b93a1be69e4ba37b09f85a47242ce5744dfb68",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261201-65487f48": {
+      "goal_id": "GOAL-20261201-65487f48",
+      "disposition": "A",
+      "plan_disposition": "A",
+      "reclassified": null,
+      "session_id": "83179e63-a587-4572-b471-aab9a38ce37e",
+      "expected_status": "active",
+      "expected_version": 3,
+      "spec_change_ref": "",
+      "tasks_baseline": {},
+      "done_tasks": {},
+      "cancel_tasks": {},
+      "self_evidence_refs": [
+        "evidence://v1/03323f61aa95388d35a502664f5853d79d7fab1cdedec7cd590760aeccf2b497",
+        "evidence://v1/5e4049ca8dcb76e3c5deba9c2d8b3be03b851fcf78cd69fbbc6e92c99c1a09e9"
+      ],
+      "checkpoint": {
+        "what": "CLOSEOUT: 按 Owner 2026-12-20 批准方案 A 收口：以 354a54f98 在 main+部署 收口（Router预算/热重载/跟进）。（Phase 0 现值复核：status=active，version=3，session=83179e63-a587-4572-b471-aab9a38ce37e）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：抽查：LFL_ROUTER_BUDGET_S 与 task_center followup 代码在 main；354a54f98 在部署树；owner evidence_refs: evidence://v1/03323f61aa95388d35a502664f5853d79d7fab1cdedec7cd590760aeccf2b497, evidence://v1/5e4049ca8dcb76e3c5deba9c2d8b3be03b851fcf78cd69fbbc6e92c99c1a09e9；自报 evidence_refs: evidence://v1/03323f61aa95388d35a502664f5853d79d7fab1cdedec7cd590760aeccf2b497, evidence://v1/5e4049ca8dcb76e3c5deba9c2d8b3be03b851fcf78cd69fbbc6e92c99c1a09e9",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态收口）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261201-f4721292": {
+      "goal_id": "GOAL-20261201-f4721292",
+      "disposition": "A",
+      "plan_disposition": "A",
+      "reclassified": null,
+      "session_id": "a880e99e-9067-4ac2-9159-0f4fa3fb97ee",
+      "expected_status": "active",
+      "expected_version": 8,
+      "spec_change_ref": "",
+      "tasks_baseline": {},
+      "done_tasks": {},
+      "cancel_tasks": {},
+      "self_evidence_refs": [
+        "evidence://v1/2e490353a229f4b8107df91d1e073660281e9861f4d8e2ae7f5bb034132e82eb",
+        "evidence://v1/2249ce9e3de70be740812fc082a1bb1c8c7a45f1dc4a3225bc1b0b76a7284b4b"
+      ],
+      "checkpoint": {
+        "what": "CLOSEOUT: 按 Owner 2026-12-20 批准方案 A 收口：以 PR182/1ff0e43b 在 main 证据收口。（Phase 0 现值复核：status=active，version=8，session=a880e99e-9067-4ac2-9159-0f4fa3fb97ee）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：抽查：1ff0e43b 在 main；PR182 本地 main 集成回执在案；owner evidence_refs: evidence://v1/2e490353a229f4b8107df91d1e073660281e9861f4d8e2ae7f5bb034132e82eb, evidence://v1/2249ce9e3de70be740812fc082a1bb1c8c7a45f1dc4a3225bc1b0b76a7284b4b；自报 evidence_refs: evidence://v1/2e490353a229f4b8107df91d1e073660281e9861f4d8e2ae7f5bb034132e82eb, evidence://v1/2249ce9e3de70be740812fc082a1bb1c8c7a45f1dc4a3225bc1b0b76a7284b4b",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态收口）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261203-504b615f": {
+      "goal_id": "GOAL-20261203-504b615f",
+      "disposition": "A",
+      "plan_disposition": "A",
+      "reclassified": null,
+      "session_id": "07398327-6b66-4b42-87fe-cbd3de33685a",
+      "expected_status": "active",
+      "expected_version": 17,
+      "spec_change_ref": "",
+      "tasks_baseline": {
+        "TASK-504b615f-001": "in_progress"
+      },
+      "done_tasks": {
+        "TASK-504b615f-001": {
+          "old_status": "in_progress",
+          "evidence_required": true,
+          "evidence_refs": [
+            "evidence://v1/1ce01144a29136d435cf023a1595a90210c446be4a69e2783c7c847cbbbf3cc3",
+            "evidence://v1/bfade614899d20584888909cbc84ca21ca4443cc048b48280b5e29917fd00b9a"
+          ],
+          "why": "按 Owner 2026-12-20 批准收口方案；owner-scope evidence_refs 经真实 TaskEvidenceVerifier 校验。"
+        }
+      },
+      "cancel_tasks": {},
+      "self_evidence_refs": [],
+      "checkpoint": {
+        "what": "CLOSEOUT: 按 Owner 2026-12-20 批准方案 A 收口：以 9c60603bb/c18d92794 在 main+部署 收口 TASK-001 → complete。（Phase 0 现值复核：status=active，version=17，session=07398327-6b66-4b42-87fe-cbd3de33685a）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：抽查：CI observer 两合并提交在 main+部署 gen542；PR#181 旧失败不构成阻塞；owner evidence_refs: evidence://v1/1ce01144a29136d435cf023a1595a90210c446be4a69e2783c7c847cbbbf3cc3, evidence://v1/bfade614899d20584888909cbc84ca21ca4443cc048b48280b5e29917fd00b9a；done tasks: TASK-504b615f-001",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态收口）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261204-6c6cca3e": {
+      "goal_id": "GOAL-20261204-6c6cca3e",
+      "disposition": "D",
+      "plan_disposition": "D",
+      "reclassified": null,
+      "session_id": "abad92e4-a3c8-4d61-b885-457cc461a56e",
+      "expected_status": "active",
+      "expected_version": 13,
+      "spec_change_ref": "",
+      "tasks_baseline": {
+        "TASK-6c6cca3e-001": "done",
+        "TASK-6c6cca3e-002": "done",
+        "TASK-6c6cca3e-003": "done",
+        "TASK-6c6cca3e-004": "blocked",
+        "TASK-6c6cca3e-005": "done",
+        "TASK-6c6cca3e-006": "blocked"
+      },
+      "done_tasks": {},
+      "cancel_tasks": {
+        "TASK-6c6cca3e-004": "ARCHIVE-CLOSE: Owner 2026-12-20 批准归档结束跟踪（complete=结束跟踪，非交付成功）；证据/文档/失败回执保留，不删除。",
+        "TASK-6c6cca3e-006": "ARCHIVE-CLOSE: Owner 2026-12-20 批准归档结束跟踪（complete=结束跟踪，非交付成功）；证据/文档/失败回执保留，不删除。"
+      },
+      "self_evidence_refs": [],
+      "checkpoint": {
+        "what": "ARCHIVE-CLOSE: 按 Owner 2026-12-20 批准方案归档结束跟踪（complete=结束跟踪，非交付成功）。依据：12-04 V12-D2 UI 验证线；隔离 ISO/候选已过期，后续 UI 已迭代；保留覆盖矩阵。（Phase 0 现值复核：status=active，version=13，session=abad92e4-a3c8-4d61-b885-457cc461a56e）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：12-04 V12-D2 UI 验证线；隔离 ISO/候选已过期，后续 UI 已迭代；保留覆盖矩阵；owner evidence_refs: evidence://v1/93e3e8e03e5442486561a00e666827512db1564628a2d0775a1bf9ced6742a58, evidence://v1/ae4345a071f027403dadc51d624b46c4cb43ef22b0df90618ead193b7c2e1630；cancelled tasks: TASK-6c6cca3e-004, TASK-6c6cca3e-006",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261204-b81fa931": {
+      "goal_id": "GOAL-20261204-b81fa931",
+      "disposition": "B",
+      "plan_disposition": "B",
+      "reclassified": null,
+      "session_id": "edb5895a-15dd-4903-bba6-4b9850b0ccd5",
+      "expected_status": "active",
+      "expected_version": 27,
+      "spec_change_ref": "",
+      "tasks_baseline": {
+        "TASK-b81fa931-001": "done",
+        "TASK-b81fa931-002": "done",
+        "TASK-b81fa931-003": "done",
+        "TASK-b81fa931-004": "done",
+        "TASK-b81fa931-005": "done",
+        "TASK-b81fa931-006": "done",
+        "TASK-b81fa931-007": "in_progress",
+        "TASK-b81fa931-008": "done",
+        "TASK-b81fa931-009": "done",
+        "TASK-b81fa931-010": "in_progress",
+        "TASK-b81fa931-011": "done",
+        "TASK-b81fa931-012": "in_progress"
+      },
+      "done_tasks": {},
+      "cancel_tasks": {
+        "TASK-b81fa931-007": "迁入承接 Goal GOAL-20261220-10c9004a / TASK-10c9004a-005（N 承接 Task 保留源验收原文，不缩水）；按 Owner 2026-12-20 批准方案 B 收口原 Goal。",
+        "TASK-b81fa931-010": "迁入承接 Goal GOAL-20261220-10c9004a / TASK-10c9004a-005（N 承接 Task 保留源验收原文，不缩水）；按 Owner 2026-12-20 批准方案 B 收口原 Goal。",
+        "TASK-b81fa931-012": "迁入承接 Goal GOAL-20261220-10c9004a / TASK-10c9004a-005（N 承接 Task 保留源验收原文，不缩水）；按 Owner 2026-12-20 批准方案 B 收口原 Goal。"
+      },
+      "self_evidence_refs": [],
+      "checkpoint": {
+        "what": "MIGRATION-CLOSEOUT: 未终态 Task 迁入承接 Goal GOAL-20261220-10c9004a（N1–N7），原 Goal 收口。承接映射：TASK-b81fa931-007 → TASK-10c9004a-005；TASK-b81fa931-010 → TASK-10c9004a-005；TASK-b81fa931-012 → TASK-10c9004a-005（Phase 0 现值复核：status=active，version=27，session=edb5895a-15dd-4903-bba6-4b9850b0ccd5）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：账本：9 done, 3 in_progress（M2 激活/B40/frozen_review_read）；owner evidence_refs: evidence://v1/03b06882c33a00a572aea77eb1529ef4303982eb64dac69886bb05c5d96b8453, evidence://v1/dd5356906348926d7dfa920c1e9d6616adaeb603700e195471179c10812ed457；cancelled tasks: TASK-b81fa931-007, TASK-b81fa931-010, TASK-b81fa931-012",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261204-c45efff2": {
+      "goal_id": "GOAL-20261204-c45efff2",
+      "disposition": "B",
+      "plan_disposition": "B",
+      "reclassified": null,
+      "session_id": "df5fc59a-8e70-4a5d-b161-72c252c3bc7f",
+      "expected_status": "active",
+      "expected_version": 30,
+      "spec_change_ref": "",
+      "tasks_baseline": {
+        "TASK-c45efff2-001": "done",
+        "TASK-c45efff2-002": "in_progress",
+        "TASK-c45efff2-003": "in_progress",
+        "TASK-c45efff2-004": "in_progress"
+      },
+      "done_tasks": {},
+      "cancel_tasks": {
+        "TASK-c45efff2-002": "迁入承接 Goal GOAL-20261220-10c9004a / TASK-10c9004a-004（N 承接 Task 保留源验收原文，不缩水）；按 Owner 2026-12-20 批准方案 B 收口原 Goal。",
+        "TASK-c45efff2-003": "迁入承接 Goal GOAL-20261220-10c9004a / TASK-10c9004a-004（N 承接 Task 保留源验收原文，不缩水）；按 Owner 2026-12-20 批准方案 B 收口原 Goal。",
+        "TASK-c45efff2-004": "迁入承接 Goal GOAL-20261220-10c9004a / TASK-10c9004a-004（N 承接 Task 保留源验收原文，不缩水）；按 Owner 2026-12-20 批准方案 B 收口原 Goal。"
+      },
+      "self_evidence_refs": [],
+      "checkpoint": {
+        "what": "MIGRATION-CLOSEOUT: 未终态 Task 迁入承接 Goal GOAL-20261220-10c9004a（N1–N7），原 Goal 收口。承接映射：TASK-c45efff2-002 → TASK-10c9004a-004；TASK-c45efff2-003 → TASK-10c9004a-004；TASK-c45efff2-004 → TASK-10c9004a-004（Phase 0 现值复核：status=active，version=30，session=df5fc59a-8e70-4a5d-b161-72c252c3bc7f）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：抽查：e17b063ed(D-P0) 已在 main+部署；逐 task 未全部收口；owner evidence_refs: evidence://v1/46149ea894871d7e264be3424dea4e0d207cf601631fca90b277481c51688be4, evidence://v1/83bab7ef563f287108fcbb6885a24fa12bfa2a1eca333e4945bd9fd532d2d437；cancelled tasks: TASK-c45efff2-002, TASK-c45efff2-003, TASK-c45efff2-004",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261204-d8868f9a": {
+      "goal_id": "GOAL-20261204-d8868f9a",
+      "disposition": "B",
+      "plan_disposition": "B",
+      "reclassified": null,
+      "session_id": "1ab6939c-2820-4ab4-85fa-118232e1787e",
+      "expected_status": "active",
+      "expected_version": 44,
+      "spec_change_ref": "",
+      "tasks_baseline": {
+        "TASK-d8868f9a-001": "done",
+        "TASK-d8868f9a-002": "done",
+        "TASK-d8868f9a-003": "done",
+        "TASK-d8868f9a-004": "in_progress",
+        "TASK-d8868f9a-005": "done",
+        "TASK-d8868f9a-006": "done"
+      },
+      "done_tasks": {},
+      "cancel_tasks": {
+        "TASK-d8868f9a-004": "迁入承接 Goal GOAL-20261220-10c9004a / TASK-10c9004a-005（N 承接 Task 保留源验收原文，不缩水）；按 Owner 2026-12-20 批准方案 B 收口原 Goal。"
+      },
+      "self_evidence_refs": [],
+      "checkpoint": {
+        "what": "MIGRATION-CLOSEOUT: 未终态 Task 迁入承接 Goal GOAL-20261220-10c9004a（N1–N7），原 Goal 收口。承接映射：TASK-d8868f9a-004 → TASK-10c9004a-005（Phase 0 现值复核：status=active，version=44，session=1ab6939c-2820-4ab4-85fa-118232e1787e）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：账本：5 done, 1 in_progress；后续评审门禁已多次演进；owner evidence_refs: evidence://v1/c89c3a69fa63d0eee4b96539fceed42893fa31f01bbb6ed19fad0ccfcd338db0, evidence://v1/4301d4cb770a4d422af0866a8bbbd49d3d2f427a6c20a4780cfb7dd6a4dbb990；cancelled tasks: TASK-d8868f9a-004",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261205-75c4c59c": {
+      "goal_id": "GOAL-20261205-75c4c59c",
+      "disposition": "A",
+      "plan_disposition": "A",
+      "reclassified": null,
+      "session_id": "b1b4c701-deed-4ab9-a568-4081ef5bd884",
+      "expected_status": "active",
+      "expected_version": 14,
+      "spec_change_ref": "",
+      "tasks_baseline": {
+        "TASK-75c4c59c-001": "done",
+        "TASK-75c4c59c-002": "done",
+        "TASK-75c4c59c-003": "done",
+        "TASK-75c4c59c-004": "done",
+        "TASK-75c4c59c-005": "blocked",
+        "TASK-75c4c59c-006": "done",
+        "TASK-75c4c59c-007": "blocked"
+      },
+      "done_tasks": {},
+      "cancel_tasks": {
+        "TASK-75c4c59c-005": "Owner 2026-12-06 裁决“发文章产生的相关文件不用审核也不用 push”，A31 批次已迁移至 data/promotion/receipts/，lane-358192b6 已 closed；按 2026-12-20 收口方案归档（complete=结束跟踪），不宣称该 Task 交付成功。",
+        "TASK-75c4c59c-007": "A32 文章回执落点规则纠偏被后续 Owner 裁决/收口方案归档（§6 #18）；候选与证据保留，取消跟踪，不宣称交付成功。"
+      },
+      "self_evidence_refs": [],
+      "checkpoint": {
+        "what": "CLOSEOUT: 按 Owner 2026-12-20 批准方案 A 收口：弱网安装修复已落地证据收口；A31/A32 文章回执项按 Owner 裁决归档（见下）。A31/A32 已按 Owner 2026-12-06 裁决归档；本 Goal 以 5ba4804cf 弱网修复已在 main+gen542 收口。（Phase 0 现值复核：status=active，version=14，session=b1b4c701-deed-4ab9-a568-4081ef5bd884）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：抽查：5ba4804cf 弱网修复在 main+部署，v0.6.64 已列；A31 已完成迁移；A32 规则纠偏项被后续裁决覆盖；owner evidence_refs: evidence://v1/344fd9ea0db5153ea2ffc12c0200eeac9ed67fceb7afb662f80e98b06d05edbc, evidence://v1/db95f7813d673ab456f52f8671dade2594ca7e22a3f0ed20ff027c5c932f00d9；cancelled tasks: TASK-75c4c59c-005, TASK-75c4c59c-007",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态收口）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261206-5f9fcaa8": {
+      "goal_id": "GOAL-20261206-5f9fcaa8",
+      "disposition": "B",
+      "plan_disposition": "B",
+      "reclassified": null,
+      "session_id": "d1fee8e0-a62f-4807-a41f-df2e865fe8b6",
+      "expected_status": "active",
+      "expected_version": 54,
+      "spec_change_ref": "",
+      "tasks_baseline": {
+        "TASK-5f9fcaa8-001": "in_progress"
+      },
+      "done_tasks": {},
+      "cancel_tasks": {
+        "TASK-5f9fcaa8-001": "迁入承接 Goal GOAL-20261220-10c9004a / TASK-10c9004a-002（N 承接 Task 保留源验收原文，不缩水）；按 Owner 2026-12-20 批准方案 B 收口原 Goal。"
+      },
+      "self_evidence_refs": [
+        "evidence://v1/2910d24e4197e1c9b7984e085aecff8006e8fc960493a67f7eab60724c1206fa",
+        "evidence://v1/bc3cf2862a1d0125e498c0467a2a51e01d62da84d341d770b65bb176a9bb5247"
+      ],
+      "checkpoint": {
+        "what": "MIGRATION-CLOSEOUT: 未终态 Task 迁入承接 Goal GOAL-20261220-10c9004a（N1–N7），原 Goal 收口。承接映射：TASK-5f9fcaa8-001 → TASK-10c9004a-002（Phase 0 现值复核：status=active，version=54，session=d1fee8e0-a62f-4807-a41f-df2e865fe8b6）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：账本：53 cps；shadow 合同未交付完，CAS 阻塞；V13 核心资产不得丢；owner evidence_refs: evidence://v1/2910d24e4197e1c9b7984e085aecff8006e8fc960493a67f7eab60724c1206fa, evidence://v1/bc3cf2862a1d0125e498c0467a2a51e01d62da84d341d770b65bb176a9bb5247；自报 evidence_refs: evidence://v1/2910d24e4197e1c9b7984e085aecff8006e8fc960493a67f7eab60724c1206fa, evidence://v1/bc3cf2862a1d0125e498c0467a2a51e01d62da84d341d770b65bb176a9bb5247；cancelled tasks: TASK-5f9fcaa8-001",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261206-e9faa4cc": {
+      "goal_id": "GOAL-20261206-e9faa4cc",
+      "disposition": "B",
+      "plan_disposition": "B",
+      "reclassified": null,
+      "session_id": "0a77ee6a-5b4d-4951-b14e-42c0d556a1ae",
+      "expected_status": "active",
+      "expected_version": 4,
+      "spec_change_ref": "",
+      "tasks_baseline": {
+        "TASK-e9faa4cc-001": "done",
+        "TASK-e9faa4cc-002": "pending"
+      },
+      "done_tasks": {},
+      "cancel_tasks": {
+        "TASK-e9faa4cc-002": "迁入承接 Goal GOAL-20261220-10c9004a / TASK-10c9004a-002（N 承接 Task 保留源验收原文，不缩水）；按 Owner 2026-12-20 批准方案 B 收口原 Goal。"
+      },
+      "self_evidence_refs": [],
+      "checkpoint": {
+        "what": "MIGRATION-CLOSEOUT: 未终态 Task 迁入承接 Goal GOAL-20261220-10c9004a（N1–N7），原 Goal 收口。承接映射：TASK-e9faa4cc-002 → TASK-10c9004a-002（Phase 0 现值复核：status=active，version=4，session=0a77ee6a-5b4d-4951-b14e-42c0d556a1ae）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：本轮由 C 改 B：P0-1 有 8 条具体 acceptance，不能以“V13 系列接管”一句带过；owner evidence_refs: evidence://v1/5c6d33cefd16513808a43aa489da81ef85994cde8bb554468dc728c6233c98c3, evidence://v1/bb660acd54613bd719cffc6a51b51019128e203db4068dc94ee3d2c876acbebe；cancelled tasks: TASK-e9faa4cc-002",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261207-3559855f": {
+      "goal_id": "GOAL-20261207-3559855f",
+      "disposition": "A",
+      "plan_disposition": "A",
+      "reclassified": null,
+      "session_id": "b1b4c701-deed-4ab9-a568-4081ef5bd884",
+      "expected_status": "active",
+      "expected_version": 5,
+      "spec_change_ref": "",
+      "tasks_baseline": {
+        "TASK-3559855f-001": "done",
+        "TASK-3559855f-002": "done",
+        "TASK-3559855f-003": "done",
+        "TASK-3559855f-004": "in_progress"
+      },
+      "done_tasks": {
+        "TASK-3559855f-004": {
+          "old_status": "in_progress",
+          "evidence_required": false,
+          "evidence_refs": [],
+          "why": "按 Owner 2026-12-20 批准收口方案；owner-scope evidence_refs 经真实 TaskEvidenceVerifier 校验。"
+        }
+      },
+      "cancel_tasks": {},
+      "self_evidence_refs": [],
+      "checkpoint": {
+        "what": "CLOSEOUT: 按 Owner 2026-12-20 批准方案 A 收口：owner=b1b4c701 以实现+发行证据关闭 TASK-004 → complete。（Phase 0 现值复核：status=active，version=5，session=b1b4c701-deed-4ab9-a568-4081ef5bd884）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：抽查：--dev/--enable-dev 实现提交 154d0c094 在 main；v0.6.64 CHANGELOG 已列；owner evidence_refs: evidence://v1/3ce3e1ea77db4a00f9ec9461dd6b35ec2d79ace475e2c771a86d60dfec39a4cd, evidence://v1/96d68729d4cfdb1bf0a1e01992fdc67cece7c7342edf2d2e620497f659d57b9c；done tasks: TASK-3559855f-004",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态收口）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261207-6546fb4f": {
+      "goal_id": "GOAL-20261207-6546fb4f",
+      "disposition": "B",
+      "plan_disposition": "B",
+      "reclassified": null,
+      "session_id": "2c0393c3-4281-4adc-b6fe-130c19cad63f",
+      "expected_status": "active",
+      "expected_version": 8,
+      "spec_change_ref": "",
+      "tasks_baseline": {
+        "TASK-6546fb4f-001": "done",
+        "TASK-6546fb4f-002": "done",
+        "TASK-6546fb4f-003": "done",
+        "TASK-6546fb4f-004": "done",
+        "TASK-6546fb4f-005": "blocked",
+        "TASK-6546fb4f-006": "pending",
+        "TASK-6546fb4f-007": "pending"
+      },
+      "done_tasks": {},
+      "cancel_tasks": {
+        "TASK-6546fb4f-005": "迁入承接 Goal GOAL-20261220-10c9004a / TASK-10c9004a-002（N 承接 Task 保留源验收原文，不缩水）；按 Owner 2026-12-20 批准方案 B 收口原 Goal。",
+        "TASK-6546fb4f-006": "迁入承接 Goal GOAL-20261220-10c9004a / TASK-10c9004a-002（N 承接 Task 保留源验收原文，不缩水）；按 Owner 2026-12-20 批准方案 B 收口原 Goal。",
+        "TASK-6546fb4f-007": "迁入承接 Goal GOAL-20261220-10c9004a / TASK-10c9004a-002（N 承接 Task 保留源验收原文，不缩水）；按 Owner 2026-12-20 批准方案 B 收口原 Goal。"
+      },
+      "self_evidence_refs": [],
+      "checkpoint": {
+        "what": "MIGRATION-CLOSEOUT: 未终态 Task 迁入承接 Goal GOAL-20261220-10c9004a（N1–N7），原 Goal 收口。承接映射：TASK-6546fb4f-005 → TASK-10c9004a-002；TASK-6546fb4f-006 → TASK-10c9004a-002；TASK-6546fb4f-007 → TASK-10c9004a-002（Phase 0 现值复核：status=active，version=8，session=2c0393c3-4281-4adc-b6fe-130c19cad63f）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：账本：4 done；旧阻塞路径占用已随 12 月合并释放；见证代码部分已在 escalation.py；owner evidence_refs: evidence://v1/f679b4c77c10d27e4bee73a64430467c9dab0fd8a1f5b6240be3a663fcf5ad16, evidence://v1/b8e892d87ea913bfe97c49e40f55268ff87706e66689b2c66a7f434677089ad4；cancelled tasks: TASK-6546fb4f-005, TASK-6546fb4f-006, TASK-6546fb4f-007",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261209-593475cd": {
+      "goal_id": "GOAL-20261209-593475cd",
+      "disposition": "B",
+      "plan_disposition": "B",
+      "reclassified": null,
+      "session_id": "4d443578-66bf-4154-b0ef-0dd286411702",
+      "expected_status": "active",
+      "expected_version": 8,
+      "spec_change_ref": "",
+      "tasks_baseline": {
+        "TASK-593475cd-001": "done",
+        "TASK-593475cd-002": "done",
+        "TASK-593475cd-003": "blocked",
+        "TASK-593475cd-004": "in_progress"
+      },
+      "done_tasks": {},
+      "cancel_tasks": {
+        "TASK-593475cd-003": "迁入承接 Goal GOAL-20261220-10c9004a / TASK-10c9004a-002（N 承接 Task 保留源验收原文，不缩水）；按 Owner 2026-12-20 批准方案 B 收口原 Goal。",
+        "TASK-593475cd-004": "迁入承接 Goal GOAL-20261220-10c9004a / TASK-10c9004a-002（N 承接 Task 保留源验收原文，不缩水）；按 Owner 2026-12-20 批准方案 B 收口原 Goal。"
+      },
+      "self_evidence_refs": [],
+      "checkpoint": {
+        "what": "MIGRATION-CLOSEOUT: 未终态 Task 迁入承接 Goal GOAL-20261220-10c9004a（N1–N7），原 Goal 收口。承接映射：TASK-593475cd-003 → TASK-10c9004a-002；TASK-593475cd-004 → TASK-10c9004a-002（Phase 0 现值复核：status=active，version=8，session=4d443578-66bf-4154-b0ef-0dd286411702）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：抽查：counter_review 与 obligation_settle 代码在 main；TASK-003 blocked 为旧代 495 实测残留；owner evidence_refs: evidence://v1/b2992289e67835a54f9de9bb2dd529f4968c3c46d31b78d0296e72e0dd9baa57, evidence://v1/f708709a3b7de207d859945c452ceadb699f99c4b1c88ebda98b81769206b9b1；cancelled tasks: TASK-593475cd-003, TASK-593475cd-004",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261210-e45cd68b": {
+      "goal_id": "GOAL-20261210-e45cd68b",
+      "disposition": "B",
+      "plan_disposition": "B",
+      "reclassified": null,
+      "session_id": "4d443578-66bf-4154-b0ef-0dd286411702",
+      "expected_status": "active",
+      "expected_version": 34,
+      "spec_change_ref": "",
+      "tasks_baseline": {
+        "TASK-e45cd68b-001": "done",
+        "TASK-e45cd68b-002": "done",
+        "TASK-e45cd68b-003": "done",
+        "TASK-e45cd68b-004": "done",
+        "TASK-e45cd68b-005": "done",
+        "TASK-e45cd68b-006": "in_progress",
+        "TASK-e45cd68b-007": "done",
+        "TASK-e45cd68b-008": "pending",
+        "TASK-e45cd68b-009": "pending",
+        "TASK-e45cd68b-010": "in_progress"
+      },
+      "done_tasks": {},
+      "cancel_tasks": {
+        "TASK-e45cd68b-006": "迁入承接 Goal GOAL-20261220-10c9004a / TASK-10c9004a-004（N 承接 Task 保留源验收原文，不缩水）；按 Owner 2026-12-20 批准方案 B 收口原 Goal。",
+        "TASK-e45cd68b-008": "迁入承接 Goal GOAL-20261220-10c9004a / TASK-10c9004a-003（N 承接 Task 保留源验收原文，不缩水）；按 Owner 2026-12-20 批准方案 B 收口原 Goal。",
+        "TASK-e45cd68b-009": "迁入承接 Goal GOAL-20261220-10c9004a / TASK-10c9004a-003（N 承接 Task 保留源验收原文，不缩水）；按 Owner 2026-12-20 批准方案 B 收口原 Goal。",
+        "TASK-e45cd68b-010": "迁入承接 Goal GOAL-20261220-10c9004a / TASK-10c9004a-003（N 承接 Task 保留源验收原文，不缩水）；按 Owner 2026-12-20 批准方案 B 收口原 Goal。"
+      },
+      "self_evidence_refs": [],
+      "checkpoint": {
+        "what": "MIGRATION-CLOSEOUT: 未终态 Task 迁入承接 Goal GOAL-20261220-10c9004a（N1–N7），原 Goal 收口。承接映射：TASK-e45cd68b-006 → TASK-10c9004a-004；TASK-e45cd68b-008 → TASK-10c9004a-003；TASK-e45cd68b-009 → TASK-10c9004a-003；TASK-e45cd68b-010 → TASK-10c9004a-003（Phase 0 现值复核：status=active，version=34，session=4d443578-66bf-4154-b0ef-0dd286411702）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：账本：6 done, 2 in_progress, 2 pending；阶段1 checkpoint 自称全部收口；objective 名与内容已漂移；owner evidence_refs: evidence://v1/a9eab7529611b6d3583cc7fa2c835bf4c2e94771f1b14fa50af10af89d0453e3, evidence://v1/37024367d7c88c87d22465d73edccd60fc75cee343990150caf76a95ecf20b93；cancelled tasks: TASK-e45cd68b-006, TASK-e45cd68b-008, TASK-e45cd68b-009, TASK-e45cd68b-010",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261213-602f66a6": {
+      "goal_id": "GOAL-20261213-602f66a6",
+      "disposition": "B",
+      "plan_disposition": "B",
+      "reclassified": null,
+      "session_id": "c01dbd22-1efb-4f75-ab5f-86a22bedca3e",
+      "expected_status": "active",
+      "expected_version": 9,
+      "spec_change_ref": "",
+      "tasks_baseline": {
+        "TASK-602f66a6-001": "pending",
+        "TASK-602f66a6-002": "in_progress",
+        "TASK-602f66a6-003": "pending",
+        "TASK-602f66a6-004": "in_progress",
+        "TASK-602f66a6-005": "done"
+      },
+      "done_tasks": {},
+      "cancel_tasks": {
+        "TASK-602f66a6-001": "迁入承接 Goal GOAL-20261220-10c9004a / TASK-10c9004a-003（N 承接 Task 保留源验收原文，不缩水）；按 Owner 2026-12-20 批准方案 B 收口原 Goal。",
+        "TASK-602f66a6-002": "迁入承接 Goal GOAL-20261220-10c9004a / TASK-10c9004a-003（N 承接 Task 保留源验收原文，不缩水）；按 Owner 2026-12-20 批准方案 B 收口原 Goal。",
+        "TASK-602f66a6-003": "迁入承接 Goal GOAL-20261220-10c9004a / TASK-10c9004a-003（N 承接 Task 保留源验收原文，不缩水）；按 Owner 2026-12-20 批准方案 B 收口原 Goal。",
+        "TASK-602f66a6-004": "迁入承接 Goal GOAL-20261220-10c9004a / TASK-10c9004a-003（N 承接 Task 保留源验收原文，不缩水）；按 Owner 2026-12-20 批准方案 B 收口原 Goal。"
+      },
+      "self_evidence_refs": [],
+      "checkpoint": {
+        "what": "MIGRATION-CLOSEOUT: 未终态 Task 迁入承接 Goal GOAL-20261220-10c9004a（N1–N7），原 Goal 收口。承接映射：TASK-602f66a6-001 → TASK-10c9004a-003；TASK-602f66a6-002 → TASK-10c9004a-003；TASK-602f66a6-003 → TASK-10c9004a-003；TASK-602f66a6-004 → TASK-10c9004a-003（Phase 0 现值复核：status=active，version=9，session=c01dbd22-1efb-4f75-ab5f-86a22bedca3e）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：账本：P0-a/b/c/Gen514 未收口；与 e45cd68b 008/009 重叠需去重；owner evidence_refs: evidence://v1/1448e674a0c7d204d6da4e4c42a18ffda777e5c8c7fda5d6f6a296caedac00f1, evidence://v1/2fb5a4b1c0a725ad1f6e0834a7fb2c0fa1a240cec1f0f8f57b179cd51e29b53d；cancelled tasks: TASK-602f66a6-001, TASK-602f66a6-002, TASK-602f66a6-003, TASK-602f66a6-004",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261215-490c0642": {
+      "goal_id": "GOAL-20261215-490c0642",
+      "disposition": "C",
+      "plan_disposition": "C",
+      "reclassified": null,
+      "session_id": "df5fc59a-8e70-4a5d-b161-72c252c3bc7f",
+      "expected_status": "active",
+      "expected_version": 1,
+      "spec_change_ref": "",
+      "tasks_baseline": {
+        "TASK-490c0642-001": "pending"
+      },
+      "done_tasks": {},
+      "cancel_tasks": {
+        "TASK-490c0642-001": "被 GOAL-20261215-7660f060 / TASK-7660f060-001 正式接替（合并 97d1f5b05 已入 main 并部署 gen542）；源 pending Task 取消后收口。"
+      },
+      "self_evidence_refs": [
+        "evidence://v1/f5bc66f67f41a4b70afb94a602b50e0cec5dc90295b29d7260e56717897a6754",
+        "evidence://v1/24aa648d1f54297913c6989b74dac4d0fad597710e996298e2165518dd47f471"
+      ],
+      "checkpoint": {
+        "what": "SUCCESSOR-CLOSEOUT: 承接映射：TASK-490c0642-001 → GOAL-20261215-7660f060 / TASK-7660f060-001（97d1f5b05 已在 main+gen542）。（Phase 0 现值复核：status=active，version=1，session=df5fc59a-8e70-4a5d-b161-72c252c3bc7f）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：被 GOAL-7660f060 正式接替；后者代码已部署 gen542；owner evidence_refs: evidence://v1/f5bc66f67f41a4b70afb94a602b50e0cec5dc90295b29d7260e56717897a6754, evidence://v1/24aa648d1f54297913c6989b74dac4d0fad597710e996298e2165518dd47f471；自报 evidence_refs: evidence://v1/f5bc66f67f41a4b70afb94a602b50e0cec5dc90295b29d7260e56717897a6754, evidence://v1/24aa648d1f54297913c6989b74dac4d0fad597710e996298e2165518dd47f471；cancelled tasks: TASK-490c0642-001",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261215-6949dc14": {
+      "goal_id": "GOAL-20261215-6949dc14",
+      "disposition": "B",
+      "plan_disposition": "B",
+      "reclassified": null,
+      "session_id": "b34de70d-a1b6-42a1-8232-6530367f02e1",
+      "expected_status": "active",
+      "expected_version": 6,
+      "spec_change_ref": "",
+      "tasks_baseline": {
+        "TASK-6949dc14-001": "in_progress",
+        "TASK-6949dc14-002": "pending"
+      },
+      "done_tasks": {
+        "TASK-6949dc14-001": {
+          "old_status": "in_progress",
+          "evidence_required": true,
+          "evidence_refs": [
+            "evidence://v1/d2b511863dbaf6244166de7a273a03fe87049b5917ed1afd8a2af2ece0bdb7f5",
+            "evidence://v1/0d7466a0b910500165e49080bd4c4cc96c49b3e651026c3bee0c906f5710596f"
+          ],
+          "why": "按 Owner 2026-12-20 批准收口方案；owner-scope evidence_refs 经真实 TaskEvidenceVerifier 校验。"
+        }
+      },
+      "cancel_tasks": {
+        "TASK-6949dc14-002": "迁入承接 Goal GOAL-20261220-10c9004a / TASK-10c9004a-004（N 承接 Task 保留源验收原文，不缩水）；按 Owner 2026-12-20 批准方案 B 收口原 Goal。"
+      },
+      "self_evidence_refs": [],
+      "checkpoint": {
+        "what": "MIGRATION-CLOSEOUT: 未终态 Task 迁入承接 Goal GOAL-20261220-10c9004a（N1–N7），原 Goal 收口。承接映射：TASK-6949dc14-002 → TASK-10c9004a-004（Phase 0 现值复核：status=active，version=6，session=b34de70d-a1b6-42a1-8232-6530367f02e1）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：抽查：startup warmup 合并在 main+部署 gen542；TASK-002 Pyright 测量专项仍未做；owner evidence_refs: evidence://v1/d2b511863dbaf6244166de7a273a03fe87049b5917ed1afd8a2af2ece0bdb7f5, evidence://v1/0d7466a0b910500165e49080bd4c4cc96c49b3e651026c3bee0c906f5710596f；done tasks: TASK-6949dc14-001；cancelled tasks: TASK-6949dc14-002",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261215-7660f060": {
+      "goal_id": "GOAL-20261215-7660f060",
+      "disposition": "A",
+      "plan_disposition": "A",
+      "reclassified": null,
+      "session_id": "41fb7eb9-cc20-4b1d-a26a-7f120a971dfc",
+      "expected_status": "active",
+      "expected_version": 11,
+      "spec_change_ref": "",
+      "tasks_baseline": {
+        "TASK-7660f060-001": "in_progress"
+      },
+      "done_tasks": {
+        "TASK-7660f060-001": {
+          "old_status": "in_progress",
+          "evidence_required": true,
+          "evidence_refs": [
+            "evidence://v1/05648d152b73e7d4dbac21f9b80a7f63fd900e36980af25bb8afe7d50ad653aa",
+            "evidence://v1/f036c9571c6ca34339a674e93952b4aa7aabbb1144eb40c4d8f23d2cd444bab5"
+          ],
+          "why": "按 Owner 2026-12-20 批准收口方案；owner-scope evidence_refs 经真实 TaskEvidenceVerifier 校验。"
+        }
+      },
+      "cancel_tasks": {},
+      "self_evidence_refs": [],
+      "checkpoint": {
+        "what": "CLOSEOUT: 按 Owner 2026-12-20 批准方案 A 收口：owner=41fb7eb9 将 TASK-7660f060-001 标 done → complete。（Phase 0 现值复核：status=active，version=11，session=41fb7eb9-cc20-4b1d-a26a-7f120a971dfc）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：抽查：合并 97d1f5b05（lane-3d5940f3）已在 main+部署 gen542；owner evidence_refs: evidence://v1/05648d152b73e7d4dbac21f9b80a7f63fd900e36980af25bb8afe7d50ad653aa, evidence://v1/f036c9571c6ca34339a674e93952b4aa7aabbb1144eb40c4d8f23d2cd444bab5；done tasks: TASK-7660f060-001",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态收口）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261217-0e48c7e6": {
+      "goal_id": "GOAL-20261217-0e48c7e6",
+      "disposition": "A",
+      "plan_disposition": "A",
+      "reclassified": null,
+      "session_id": "199b94b0-bbf2-469a-8088-fe7524aadc6c",
+      "expected_status": "active",
+      "expected_version": 5,
+      "spec_change_ref": "",
+      "tasks_baseline": {
+        "TASK-0e48c7e6-001": "done",
+        "TASK-0e48c7e6-002": "done",
+        "TASK-0e48c7e6-003": "done",
+        "TASK-0e48c7e6-004": "blocked"
+      },
+      "done_tasks": {
+        "TASK-0e48c7e6-004": {
+          "old_status": "blocked",
+          "evidence_required": false,
+          "evidence_refs": [],
+          "why": "按 Owner 2026-12-20 批准收口方案；owner-scope evidence_refs 经真实 TaskEvidenceVerifier 校验。"
+        }
+      },
+      "cancel_tasks": {},
+      "self_evidence_refs": [],
+      "checkpoint": {
+        "what": "CLOSEOUT: 按 Owner 2026-12-20 批准方案 A 收口：owner=199b94b0 将 TASK-004 标 done → complete。（Phase 0 现值复核：status=active，version=5，session=199b94b0-bbf2-469a-8088-fe7524aadc6c）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：抽查：03218a647/ac3d0d128 已在 main+部署 gen542；旧 blocked(web仍535)已失效；owner evidence_refs: evidence://v1/85dae441e6535a1bfacd8ba60bc757f2a0c33118247fc211efa7f13b78ced57b, evidence://v1/17a67f28643e71b62890b58dfadf7f2744fb8393e5697dc8d96105f783fb4108；done tasks: TASK-0e48c7e6-004",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态收口）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261217-be0e85d6": {
+      "goal_id": "GOAL-20261217-be0e85d6",
+      "disposition": "A",
+      "plan_disposition": "A",
+      "reclassified": null,
+      "session_id": "199b94b0-bbf2-469a-8088-fe7524aadc6c",
+      "expected_status": "active",
+      "expected_version": 8,
+      "spec_change_ref": "",
+      "tasks_baseline": {
+        "TASK-be0e85d6-001": "done",
+        "TASK-be0e85d6-002": "in_progress"
+      },
+      "done_tasks": {
+        "TASK-be0e85d6-002": {
+          "old_status": "in_progress",
+          "evidence_required": true,
+          "evidence_refs": [
+            "evidence://v1/d6fc374b7d8c0fa4fdbd28a8e4252afc13589dfae0fd5e7a1716036fbe68da60",
+            "evidence://v1/527ea055d8705fdc6d0832c85bfe35ec4d679df9dd8f4758b4883ed3b50a0265"
+          ],
+          "why": "按 Owner 2026-12-20 批准收口方案；owner-scope evidence_refs 经真实 TaskEvidenceVerifier 校验。"
+        }
+      },
+      "cancel_tasks": {},
+      "self_evidence_refs": [],
+      "checkpoint": {
+        "what": "CLOSEOUT: 按 Owner 2026-12-20 批准方案 A 收口：owner=199b94b0 完成 TASK-002 → complete。（Phase 0 现值复核：status=active，version=8，session=199b94b0-bbf2-469a-8088-fe7524aadc6c）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：抽查：11b89dc23/b8f5bbcd2 已在 main+部署 gen542；用户已确认折叠正常，实机点击验证如实标注；owner evidence_refs: evidence://v1/d6fc374b7d8c0fa4fdbd28a8e4252afc13589dfae0fd5e7a1716036fbe68da60, evidence://v1/527ea055d8705fdc6d0832c85bfe35ec4d679df9dd8f4758b4883ed3b50a0265；done tasks: TASK-be0e85d6-002",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态收口）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261218-3fb84f38": {
+      "goal_id": "GOAL-20261218-3fb84f38",
+      "disposition": "B",
+      "plan_disposition": "A",
+      "reclassified": {
+        "from": "A",
+        "to": "B",
+        "carry": "TASK-10c9004a-007",
+        "reason": "cp(2026-12-18) 明载原 objective 第3处门槛“分批冻结 diff 2.5M（与 Host 审查材料硬上限同源，需先判定可行性）”本轮未动仍待判定；不能按“只缺自报证据”收口。"
+      },
+      "session_id": "b5319fe8-3ce7-43bb-a8c5-fee0e6300d80",
+      "expected_status": "active",
+      "expected_version": 2,
+      "spec_change_ref": "",
+      "tasks_baseline": {},
+      "done_tasks": {},
+      "cancel_tasks": {},
+      "self_evidence_refs": [
+        "evidence://v1/0d5c792982d32b3be9bc65e360773f535d5be0e0ee85e8f848fe711b15227fcb",
+        "evidence://v1/379f292c2817fb54a7b506f5d9bb3ddc5fe1e800b14967f54c04eb9b5651eb32"
+      ],
+      "checkpoint": {
+        "what": "MIGRATION-CLOSEOUT: 未终态 Task 迁入承接 Goal GOAL-20261220-10c9004a（N1–N7），原 Goal 收口。承接映射：TASK-10c9004a-007（N7，新增补吸纳）；原因：cp(2026-12-18) 明载原 objective 第3处门槛“分批冻结 diff 2.5M（与 Host 审查材料硬上限同源，需先判定可行性）”本轮未动仍待判定；不能按“只缺自报证据”收口。（Phase 0 现值复核：status=active，version=2，session=b5319fe8-3ce7-43bb-a8c5-fee0e6300d80）",
+        "evidence": "方案：docs/analysis/PLAN-20261219-super-agent-goal-closure.md；依据：抽查：c5d72ace6 已在 main 且部署 gen542（686a163a8）；空任务图仅缺自报证据；owner evidence_refs: evidence://v1/0d5c792982d32b3be9bc65e360773f535d5be0e0ee85e8f848fe711b15227fcb, evidence://v1/379f292c2817fb54a7b506f5d9bb3ddc5fe1e800b14967f54c04eb9b5651eb32；自报 evidence_refs: evidence://v1/0d5c792982d32b3be9bc65e360773f535d5be0e0ee85e8f848fe711b15227fcb, evidence://v1/379f292c2817fb54a7b506f5d9bb3ddc5fe1e800b14967f54c04eb9b5651eb32",
+        "path": "docs/analysis/PLAN-20261219-super-agent-goal-closure.md",
+        "next": "none（终态；残余验收见承接 Task）"
+      },
+      "spec_archive": null
+    },
+    "GOAL-20261102-77b6b33b": {
+      "goal_id": "GOAL-20261102-77b6b33b",
+      "disposition": "BLOCKED_NO_ACTION",
+      "plan_disposition": "C",
+      "expected_status": "blocked",
+      "expected_version": 2,
+      "note": "blocked 终态不可逆；与 GOAL-20261102-a0b18b27 重复，无动作，仅回执登记。",
+      "session_id": "bc422278-b7a4-4c97-9380-4dc56a6da24f"
+    },
+    "GOAL-20261125-f4c500e1": {
+      "goal_id": "GOAL-20261125-f4c500e1",
+      "disposition": "BLOCKED_NO_ACTION",
+      "plan_disposition": "A",
+      "expected_status": "blocked",
+      "expected_version": 3,
+      "note": "blocked 终态不可逆；PR#128 9b6986a05 已在 main+gen542，仅回执登记不追改。",
+      "session_id": "edeb7b39-7953-4aa2-86e7-4f6d737a6cac"
+    },
+    "GOAL-20261126-be8d2942": {
+      "goal_id": "GOAL-20261126-be8d2942",
+      "disposition": "BLOCKED_NO_ACTION",
+      "plan_disposition": "B",
+      "expected_status": "blocked",
+      "expected_version": 3,
+      "note": "blocked 终态不可逆；剩余“实机空闲/1h 观察”验收已在 N3 GOAL-20261220-10c9004a/TASK-10c9004a-004 承接。",
+      "session_id": "60178c68-fce2-4139-ab20-8de4cd35fa3c"
+    },
+    "GOAL-20261201-30a7409d": {
+      "goal_id": "GOAL-20261201-30a7409d",
+      "disposition": "BLOCKED_NO_ACTION",
+      "plan_disposition": "C",
+      "expected_status": "blocked",
+      "expected_version": 7,
+      "note": "blocked 终态不可逆；已交接会话 5eaa8400 的 GOAL-20261201-6e1dde33，无动作。",
+      "session_id": "71f9cd02-d7fd-4b43-bcdb-2973cce75204"
+    }
+  },
+  "blocked_goals": [
+    "GOAL-20261102-77b6b33b",
+    "GOAL-20261125-f4c500e1",
+    "GOAL-20261126-be8d2942",
+    "GOAL-20261201-30a7409d"
+  ],
+  "untouched_active_goals": [
+    "GOAL-20260829-afd095ab",
+    "GOAL-20260908-40cb2992",
+    "GOAL-20260908-09785d5d",
+    "GOAL-20260909-a2bc8b45",
+    "GOAL-20260909-c25e350a",
+    "GOAL-20260909-662267cb",
+    "GOAL-20260909-c7d91992",
+    "GOAL-20260910-2e34c4db",
+    "GOAL-20260911-7ce08ad4",
+    "GOAL-20260914-5f5987fa",
+    "GOAL-20260915-d8d9e382",
+    "GOAL-20260916-f1028cbd",
+    "GOAL-20260916-3e7af0dd",
+    "GOAL-20260918-345cec71",
+    "GOAL-20260918-877622e3",
+    "GOAL-20260919-c2c7c06c",
+    "GOAL-20260919-dfc218e0",
+    "GOAL-20260920-d09f8d13",
+    "GOAL-20260923-a796b723",
+    "GOAL-20260925-143d74e3",
+    "GOAL-20260926-b7bd1408",
+    "GOAL-20260926-b1ad1d9a",
+    "GOAL-20261006-de91b65f",
+    "GOAL-20261006-44d29552",
+    "GOAL-20261007-2a2de38d",
+    "GOAL-20261009-c6149863",
+    "GOAL-20261010-7179b6c5",
+    "GOAL-20261013-43a0244b",
+    "GOAL-20261013-39595046",
+    "GOAL-20261014-adb4ed20",
+    "GOAL-20261014-9377455f",
+    "GOAL-20261014-b49faacb",
+    "GOAL-20261015-f7e2c780",
+    "GOAL-20261017-c2459b57",
+    "GOAL-20261018-e5538676",
+    "GOAL-20261018-98c7f7ab",
+    "GOAL-20261018-b91f5a85",
+    "GOAL-20261019-c6f24157",
+    "GOAL-20261019-567041e0",
+    "GOAL-20261019-c48b6251",
+    "GOAL-20261020-02907f67",
+    "GOAL-20261020-7b9c2c6d",
+    "GOAL-20261020-863c2b07",
+    "GOAL-20261021-da2e42aa",
+    "GOAL-20261023-55851a58",
+    "GOAL-20261023-35449fcf",
+    "GOAL-20261025-3614367f",
+    "GOAL-20261025-87d510ad",
+    "GOAL-20261026-3453bd34",
+    "GOAL-20261027-34f10cdc",
+    "GOAL-20261028-7649eb94",
+    "GOAL-20261101-ec2ca24b",
+    "GOAL-20261106-9dce9455",
+    "GOAL-20261106-ac0514aa",
+    "GOAL-20261107-efc99544",
+    "GOAL-20261119-e6f2f767",
+    "GOAL-20261119-023a9f7d",
+    "GOAL-20261120-ce44ede6",
+    "GOAL-20261120-f1201b40",
+    "GOAL-20261122-7581f4e7",
+    "GOAL-20261123-f2e5888a",
+    "GOAL-20261123-9e3d88ad",
+    "GOAL-20261125-67ef073b",
+    "GOAL-20261127-f1a838d5",
+    "GOAL-20261128-4d766113",
+    "GOAL-20261128-f7e54cfe",
+    "GOAL-20261128-6d692337",
+    "GOAL-20261201-6e1dde33",
+    "GOAL-20261201-87f5d048",
+    "GOAL-20261204-927d031f",
+    "GOAL-20261204-e63c4c16",
+    "GOAL-20261207-0caee5e4",
+    "GOAL-20261220-0b619b4d",
+    "GOAL-20261220-10c9004a",
+    "GOAL-20261220-96cfffd2"
+  ],
+  "global_counts": {
+    "complete": 304,
+    "active": 137,
+    "blocked": 11
+  }
+}
