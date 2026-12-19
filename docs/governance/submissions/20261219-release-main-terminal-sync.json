@@ -1,0 +1,125 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "as-20261219-release-main-terminal-sync",
+  "summary": "把 local main 的 terminal CLI 对齐提交（4273aa3be、686a163a8）与 origin/main 的 PR #187 合并，收敛 main↔origin/main 的 2/2 分叉；本清单覆盖 terminal 显示层对齐（欢迎卡片/输入区/状态行/工具行/审批面板）、受影响的 PTY/IME 测试、docs/cli.md 与对比分析文档。",
+  "components": [
+    {
+      "component_id": "terminal-welcome-and-editor",
+      "paths": [
+        "src/llm_loop/terminal/chrome.py",
+        "src/llm_loop/terminal/editor.py",
+        "src/llm_loop/terminal/shell.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "LFL CLI 终端显示层（terminal.chrome / terminal.editor / terminal.shell）",
+      "disposition": "add chrome.py（TTY 欢迎卡片：宽屏双列、窄屏单列；NO_COLOR/--plain/非 TTY/TERM=dumb 回退原一行契约）；modify editor.py（❯ 提示符+分隔线、状态行左右对齐、/ 与 @ 随输入显示带说明补全、Enter 对唯一或选中斜杠命令先补全再提交、运行阶段 Thinking/tool/Writing/settled 与已用时间、250ms ticker 仅 run active 时刷新）；modify shell.py（启动调用欢迎卡片、接入 phase_hook、新增 /status 文本命令）",
+      "evidence": [
+        "docs/analysis/ANALYSIS-20261219-hermes-claude-terminal-modes.md §2 对比矩阵与 §3 落地清单。",
+        "tests/unit/test_terminal_claude_alignment.py 7 项（plain 回退、欢迎卡片、阶段状态行、phase hook、/status 等）通过。",
+        "终端相关 17 个测试文件 238 passed / 1 skipped；ruff check src/llm_loop/terminal/ 通过；tests/unit/test_arch_guards.py 53 passed（function_lines 棘轮 interactive_session 181 行）；真 PTY tmux 截屏复核。"
+      ],
+      "verification_level": "lane-fa89bafc 并入 main（fast-forward f64012f48→686a163a8，GOAL-20261219-a173ef15，21:12）＋ 终端测试 238 passed / 1 skipped ＋ ruff ＋ arch guards 53 passed",
+      "model_evidence_veto_recovery_exit": "仅 TTY 显示层；plain/非 TTY/TERM=dumb 保持原有线性输出契约；不新增授权、门禁或协议字段。",
+      "rollback_route": "回滚 chrome.py / editor.py / shell.py 的增量；shell.py 新增 /status 可单独回滚。"
+    },
+    {
+      "component_id": "terminal-tool-status-lines",
+      "paths": [
+        "src/llm_loop/terminal/presentation.py",
+        "src/llm_loop/terminal/execution.py",
+        "docs/cli.md"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "终端呈现（terminal.presentation / execution）与 CLI 文档",
+      "disposition": "modify presentation.py（新增可选 phase_hook 与 TTY 工具状态行 ⏺/⎿：仅工具名、状态、耗时、字符数，仍不打印 args_summary，JSONL 协议不变）；modify execution.py（仅补 docstring：run_turn 的 model 是底栏显示标签，只转发给 preinput.start_preinput，不进入 runner.start 或模型选择）；modify docs/cli.md（同步增强 TTY 契约、工具状态行、/status 与审批面板说明）",
+      "evidence": [
+        "tests/unit/test_terminal_claude_alignment.py 含 TTY 工具行不泄参数用例。",
+        "docs/cli.md 新增 TTY 工具状态行与 /status 说明；docs/analysis §3 记录 presentation.py 变更。"
+      ],
+      "verification_level": "同 terminal-welcome-and-editor：lane-fa89bafc 合并 ＋ 终端测试 238 passed / 1 skipped ＋ ruff",
+      "model_evidence_veto_recovery_exit": "仅显示层；args_summary 仍不进入默认显示；JSONL 协议与模型选择不变。",
+      "rollback_route": "回滚 presentation.py / execution.py / docs/cli.md 的增量。"
+    },
+    {
+      "component_id": "terminal-approval-panel",
+      "paths": [
+        "src/llm_loop/terminal/approval.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "EXEC_MODE 审批回调的终端呈现（terminal.approval.ApprovalBridge）",
+      "disposition": "modify approval.py：新增 _print_approval，用带边框黄色面板完整展示工具名与参数（自动换行不截断；rich 缺失回退既有纯文本）；提示文案改为 Do you want to proceed with this exact action? [y/N]；审批语义不变（默认拒绝，仅 y/yes 批准，Esc/EOF/中断拒绝，非 TTY 不弹审批）",
+      "evidence": [
+        "tests/unit/test_terminal_claude_alignment.py 审批面板用例（完整参数不截断、默认拒绝语义）通过。",
+        "docs/cli.md 审批段同步说明；docs/analysis §3 记录 approval.py 变更。"
+      ],
+      "verification_level": "lane-fa89bafc 合并 ＋ 终端测试 238 passed / 1 skipped ＋ 真 PTY tmux 审批面板截屏",
+      "model_evidence_veto_recovery_exit": "rich 导入失败回退纯文本；Esc/EOF/中断一律拒绝；不扩权、不持久化授权。",
+      "rollback_route": "回滚 approval.py 增量。",
+      "declaration_id": "decl-terminal-approval-panel"
+    },
+    {
+      "component_id": "terminal-tests",
+      "paths": [
+        "tests/unit/test_terminal_claude_alignment.py",
+        "tests/unit/test_terminal_ime_explicit_send.py",
+        "tests/unit/test_terminal_ime_fallback_pty.py",
+        "tests/unit/test_terminal_pty.py",
+        "tests/unit/test_terminal_running_browser_pty.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "终端测试（PTY/IME 串行信号与显示对齐回归）",
+      "disposition": "add test_terminal_claude_alignment.py（7 项锁显示对齐与审批面板）；modify 4 个既有 PTY/IME 测试适配新提示符/状态行文本。",
+      "evidence": [
+        "新增 7 项通过；终端相关 17 文件 238 passed / 1 skipped（docs/analysis §5）。"
+      ],
+      "verification_level": "终端测试 238 passed / 1 skipped ＋ arch guards 53 passed",
+      "model_evidence_veto_recovery_exit": "仅测试；不放宽既有断言。",
+      "rollback_route": "回滚 5 个测试文件增量。"
+    },
+    {
+      "component_id": "terminal-docs-and-manifest",
+      "paths": [
+        "docs/analysis/ANALYSIS-20261219-hermes-claude-terminal-modes.md",
+        "docs/governance/submissions/20261219-release-main-terminal-sync.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "分析文档与本 A.5 架构提交清单",
+      "disposition": "add 终端模式对比分析文档（Claude Code v2.1.204 / Hermes v0.20.6 观察与 LFL 对齐边界）＋ 本 manifest",
+      "evidence": [
+        "docs/analysis 文档含对比矩阵、落地清单、明确未对齐边界与验证记录。",
+        "scripts/check_architecture_submission.py 机械精确路径覆盖校验通过。"
+      ],
+      "verification_level": "scripts/check_architecture_submission.py 精确路径覆盖",
+      "model_evidence_veto_recovery_exit": "仅文档与元数据；不授予授权、不新增门禁。",
+      "rollback_route": "删除新增文档与 manifest。"
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "decl-terminal-approval-panel",
+      "g1": {
+        "necessity": "审批提示此前以纯文本打印工具与参数，长参数在窄终端可读性差；需要在默认拒绝前提下完整展示参数（不截断）让用户作出决定。"
+      },
+      "g2": {
+        "authority_owner": "既有 EXEC_MODE 审批回调与 terminal.approval.ApprovalBridge（prompt 输入主线程）",
+        "relationship": "reuse",
+        "non_duplication": "不新增审批主体、持久授权或第二通道；默认拒绝、仅 y/yes 批准、Esc/EOF/中断拒绝、非 TTY 不弹审批均保持不变。"
+      },
+      "g3": {
+        "model_evidence": [
+          "tests/unit/test_terminal_claude_alignment.py 审批面板用例通过（完整参数不截断 + 默认拒绝语义）。",
+          "真 PTY tmux 截屏复核审批面板（docs/analysis §5）。"
+        ],
+        "recovery_or_reason": "rich 导入失败回退既有纯文本打印；输入被 Esc/EOF/中断一律拒绝；不扩大授权。"
+      },
+      "g4": {
+        "rollback": "回滚 approval.py 增量。",
+        "verification": [
+          "lane-fa89bafc 合并 main（fast-forward f64012f48→686a163a8）",
+          "tests/unit/test_terminal_claude_alignment.py 通过",
+          "终端相关 17 文件 238 passed / 1 skipped"
+        ]
+      }
+    }
+  ]
+}
