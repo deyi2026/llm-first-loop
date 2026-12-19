@@ -1,0 +1,150 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "as-20261219-release-main-2c98c04c",
+  "summary": "PR #187：独立审查义务投影随更晚可信独立 PASS 结清（且更高 PASS 不吞比它更晚的非 PASS 义务态）、附件上传准入对齐 DeepSeek Harness 契约（按解码字节判定图像 + 消息级 all-or-nothing + 稳定错误码 + env 基线登记）、配套 WebUI 流式上传通道与设计/回执文档。",
+  "components": [
+    {
+      "component_id": "review-obligation-projection",
+      "paths": [
+        "src/llm_loop/introspection/host_verify_issuer.py",
+        "tests/unit/test_host_verify_review_lifecycle.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "Host 独立审查义务投影（host_verify_issuer._independent_review_obligation）",
+      "disposition": "modify：按时间序结清更早 REVISE；仅当更晚可信独立 PASS 之后没有更晚的非 PASS 义务态才返回 PASS，否则回落 _OBLIGATION_PRECEDENCE（fail-closed）",
+      "evidence": [
+        "新增 test_later_non_pass_state_after_pass_blocks_settlement：REVISE(t0) → PASS(t1) → 重启后在途审查(t2) 仍判 revise_or_fail。",
+        "test_host_verify_review_lifecycle.py 20 passed；host_verify 4 文件 265 passed。"
+      ],
+      "verification_level": "独立合并复审 PASS（subagent_bc702ba34c4d，p0=0/p1=0）+ full R9 exit 0",
+      "model_evidence_veto_recovery_exit": "时间戳缺失或同秒并列一律不结清，回落既有优先级表；不新增审查权威或账本。",
+      "rollback_route": "回滚 host_verify_issuer.py 与该测试文件的增量。",
+      "declaration_id": "decl-review-obligation"
+    },
+    {
+      "component_id": "attachment-upload-admission",
+      "paths": [
+        "src/llm_loop/web/attachment_admission.py",
+        "src/llm_loop/web/attachments.py",
+        "src/llm_loop/web/routes.py",
+        "src/llm_loop/web/schemas.py",
+        "src/llm_loop/memory/attachments.py",
+        "src/llm_loop/tools/builtin/read_attachment.py",
+        "tests/web/test_upload_stream.py",
+        "tests/unit/test_truncation_joint_e2e.py",
+        "tests/unit/test_yield_continuation_joint_e2e.py",
+        "tests/unit/test_overload_handoff_joint_d_source.py",
+        "tests/fixtures/runtime_env_access_baseline.json"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "Web 上传/附件准入与读取（routes、attachment_admission、memory.attachments、read_attachment）",
+      "disposition": "add attachment_admission.py（按解码字节判定图像、消息级 all-or-nothing、稳定机器可路由错误码）；modify routes/attachments/schemas/memory/read_attachment 接入准入；补 tests/web/test_upload_stream.py 与 joint 组合树依赖；env 访问基线登记 attachment_admission._env_int",
+      "evidence": [
+        "attachment_admission 模块契约：图像按解码字节判定（显示名与声明 media type 不决定持久对象）；一条消息全有或全无；每个失败带稳定错误码。",
+        "tests/web/test_upload_stream.py 395 行新增，覆盖流式上传与超限拒绝；tests/fixtures/runtime_env_access_baseline.json 登记 src/llm_loop/web/attachment_admission.py|_env_int|read|<dynamic>。"
+      ],
+      "verification_level": "独立合并复审 PASS + full R9 exit 0（19829 passed, 210 skipped, 3 xfailed）",
+      "model_evidence_veto_recovery_exit": "超限与非法类型 fail-closed 拒绝；env 读取走既有统一入口；不新增审批主体。",
+      "rollback_route": "回滚 attachment_admission.py 及各接入点增量。",
+      "declaration_id": "decl-attachment-admission"
+    },
+    {
+      "component_id": "webui-composer-upload",
+      "paths": [
+        "webui/src/core/upload.ts",
+        "webui/src/core/types.ts",
+        "webui/src/components/conversation/Composer.tsx",
+        "webui/src/components/conversation/composerTypes.ts",
+        "webui/src/composer-product.test.tsx"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "WebUI 输入区附件上传（XHR 流式上传到 /api/v1/upload/file）",
+      "disposition": "add upload.ts（XHR 流式上传 + 进度）；modify Composer/types 与 composer 产品测试",
+      "evidence": [
+        "upload.ts 契约：Blob 走 XHR 取进度，不在页面线程把整个文件读成 base64；失败以 status=0 + detail 返回，不抛异常。"
+      ],
+      "verification_level": "WebUI 测试套件 + full R9",
+      "model_evidence_veto_recovery_exit": "仅展示/上传通道；不授予或撤销任何授权。",
+      "rollback_route": "回滚这 5 个 webui 文件。"
+    },
+    {
+      "component_id": "governance-docs-and-receipts",
+      "paths": [
+        "docs/design/DESIGN-20261219-attachment-dsh-alignment.md",
+        "docs/design/DESIGN-20261219-image-direct-multimodal-assessment.md",
+        "docs/governance/receipts/merge_GOAL-20261218-3f6077e1_lane-2c98c04c_20261219.json",
+        "docs/governance/receipts/merge_GOAL-20261219-562d2e46_lane-0b629c05_20261219.json",
+        "docs/governance/receipts/merge_GOAL-20261219-a0d4e989_lane-42c2e29a_20261219.json",
+        "docs/verification/verify-obligation-settle-latest-pass-20261219.md",
+        "reports/merge-queue-failed-58-disposition-20261219.md",
+        "reports/merge-queue-failed-ledger-cleanup-20261219.md",
+        "docs/governance/submissions/20261219-release-main-2c98c04c.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "设计文档、验证凭证、RULE-AI-34 合并回执、队列报告与本 A.5 manifest",
+      "disposition": "add 设计文档 2、合并回执 3、验证凭证 1、队列报告 2 与本 manifest",
+      "evidence": [
+        "三份合并回执记录 lane-2c98c04c / lane-0b629c05 / lane-42c2e29a 的 reviewer、verify_ref、S0 与 R9 摘要。",
+        "本 manifest 由 scripts/check_architecture_submission.py 做结构与精确路径覆盖校验。"
+      ],
+      "verification_level": "scripts/check_architecture_submission.py 机械精确路径覆盖",
+      "model_evidence_veto_recovery_exit": "仅文档与元数据；不授予授权、不记录新门禁。",
+      "rollback_route": "删除新增文档与回执。"
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "decl-review-obligation",
+      "g1": {
+        "necessity": "独立审查义务投影把已被后续可信独立 PASS 结清的历史 REVISE 仍判为阻断，且更晚的 PASS 会掩盖比它更晚的非 PASS 义务态（in-flight / unknown_after_restart / unavailable）。修正为按时间序结清，并在证据不足时回落优先级表。"
+      },
+      "g2": {
+        "authority_owner": "现有 HostVerifyAuthority 独立审查义务投影与 merge_review_start 义务账本",
+        "relationship": "reuse",
+        "non_duplication": "不新增审查权威、账本、门禁或通道；只修正既有投影函数的结清判据。"
+      },
+      "g3": {
+        "model_evidence": [
+          "独立合并复审 PASS：subagent_bc702ba34c4d（p0=0/p1=0，base f2b5e26f4 → head 7bede0a02）。",
+          "新增共存场景测试 test_later_non_pass_state_after_pass_blocks_settlement；test_host_verify_review_lifecycle.py 20 passed；host_verify 4 文件 265 passed。",
+          "full R9 exit 0：19829 passed, 210 skipped, 3 xfailed。"
+        ],
+        "recovery_or_reason": "时间戳缺失或同秒并列一律不结清，回落 _OBLIGATION_PRECEDENCE（fail-closed）；证据不足保持原有 REVISE 阻断。"
+      },
+      "g4": {
+        "rollback": "回滚 host_verify_issuer.py 与 test_host_verify_review_lifecycle.py 的增量。",
+        "verification": [
+          "独立合并复审 PASS",
+          "full R9 exit 0",
+          "test_host_verify_review_lifecycle.py 20 passed / host_verify 4 文件 265 passed"
+        ]
+      }
+    },
+    {
+      "declaration_id": "decl-attachment-admission",
+      "g1": {
+        "necessity": "附件上传缺少统一准入（按解码字节判定图像、消息级 all-or-nothing、稳定错误码与大小/类型限制），大附件与错类型请求会绕过既有请求预算。"
+      },
+      "g2": {
+        "authority_owner": "现有 Web 上传路由（routes.py）与附件存储/读取路径",
+        "relationship": "reuse",
+        "non_duplication": "不新增独立审批或第二个上传通道；只在既有上传与读取路径上增加机械准入与上限。"
+      },
+      "g3": {
+        "model_evidence": [
+          "attachment_admission 模块契约：图像按解码字节判定；消息级 all-or-nothing；每个失败带稳定机器可路由错误码。",
+          "tests/web/test_upload_stream.py 395 行新增；env 访问基线登记 attachment_admission|_env_int|read|<dynamic>。"
+        ],
+        "recovery_or_reason": "超限与非法类型 fail-closed 拒绝；env 读取走既有统一入口。"
+      },
+      "g4": {
+        "rollback": "回滚 attachment_admission.py 及各接入点增量。",
+        "verification": [
+          "独立合并复审 PASS",
+          "full R9 exit 0",
+          "tests/web/test_upload_stream.py 通过"
+        ]
+      }
+    }
+  ]
+}
