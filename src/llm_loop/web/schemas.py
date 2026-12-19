@@ -347,6 +347,13 @@ class UploadResponse(BaseModel):
     size_bytes: int = 0
     sha256: str = ""
     excerpt: str = ""
+    # DSH 对齐补充事实（可选；旧端点不填，客户端按缺省处理）
+    media_type: str = ""
+    image_width: int | None = None
+    image_height: int | None = None
+    image_format: str = ""
+    exif_orientation: int = 1
+    deduplicated: bool = False
 
 
 def _validate_http_base_url(value: str) -> str:
