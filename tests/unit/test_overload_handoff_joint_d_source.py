@@ -23,6 +23,12 @@ _D_WORKTREE = Path(
     os.environ.get("LFL_D_WORKTREE", str(_REPO / ".worktrees" / "longrun-l01-l02-20261204"))
 )
 _B_WEB_FILES = (
+    # routes.py 直接 import .attachment_admission（main 153 附件准入）；组合树必须
+    # 带上，否则在 D 的旧 src 上 import 期 ModuleNotFoundError。
+    "attachment_admission.py",
+    # routes.py 从 .attachments 导入 AttachmentTooLargeError：web 版从
+    # memory.attachments 重导出，D 树旧版没有该异常类，必须一并覆盖。
+    "attachments.py",
     "human_turn_queue.py",
     "overload_handoff.py",
     "queue_recovery.py",
@@ -31,6 +37,9 @@ _B_WEB_FILES = (
     "yield_continuation.py",
     "__init__.py",
 )
+# web/attachments.py 重导出的 AttachmentTooLargeError 定义在 memory/attachments.py
+# （B 侧新增）；只覆盖 web 会在 import 期 ImportError，故同树带上 B 的 memory 版本。
+_B_MEMORY_FILES = ("attachments.py",)
 _D_PROVENANCE_FILES = (
     "core/loop/engine.py",
     "factory.py",
@@ -357,6 +366,10 @@ def test_joint_d_real_source_with_b_real_web(tmp_path):
         src = _B_WORKTREE / "src" / "llm_loop" / "web" / name
         shutil.copy2(src, overlay / "web" / name)
         provenance[f"B:web/{name}"] = _sha256(src)
+    for name in _B_MEMORY_FILES:
+        src = _B_WORKTREE / "src" / "llm_loop" / "memory" / name
+        shutil.copy2(src, overlay / "memory" / name)
+        provenance[f"B:memory/{name}"] = _sha256(src)
     assert "_record_overload_exhaustion_handoff" in (overlay / "core" / "loop" / "engine.py").read_text(
         encoding="utf-8"
     )
@@ -420,6 +433,8 @@ def test_d4_joint_contract_xfail_becomes_xpass(tmp_path):
     )
     for name in _B_WEB_FILES:
         shutil.copy2(_B_WORKTREE / "src" / "llm_loop" / "web" / name, overlay / "web" / name)
+    for name in _B_MEMORY_FILES:
+        shutil.copy2(_B_WORKTREE / "src" / "llm_loop" / "memory" / name, overlay / "memory" / name)
     tests_dir = tmp_path / "tests" / "unit"
     tests_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(contract, tests_dir / contract.name)

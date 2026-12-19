@@ -13,11 +13,11 @@ import queue
 import re
 import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, BackgroundTasks, Query, Request
+from fastapi import APIRouter, BackgroundTasks, File, Query, Request, UploadFile
 from fastapi.responses import (
     JSONResponse,
     RedirectResponse,
@@ -56,7 +56,18 @@ from llm_loop.workspace.store import (
     WorkspacePersistenceError,
 )
 
-from .attachments import AttachmentError, AttachmentStore
+from .attachment_admission import (
+    AdmittedImage,
+    AttachmentAdmissionError,
+    AttachmentLimits,
+    admit_image,
+    attachment_limits,
+    enforce_message_limits,
+    looks_like_image,
+    orientation_applied_bytes,
+    sanitize_display_name,
+)
+from .attachments import AttachmentError, AttachmentStore, AttachmentTooLargeError
 from .attachments import workspace_scope as attachment_workspace_scope
 from .auth import (
     WebSessionStore,
@@ -6351,6 +6362,411 @@ def upload_file(payload: UploadRequest, request: Request) -> UploadResponse | Re
         filename=payload.filename,
         data=data,
     )
+
+
+# ── DSH 对齐：流式 verbatim 附件上传 + 批量全有或全无准入（2026-12-19）──
+#
+# 与旧 /api/v1/upload 的差异（详见 docs/design/DESIGN-20261219-attachment-dsh-alignment.md）：
+# - 传输：multipart 流式；不把整个文件读成 base64 JSON，无扩展名白名单。
+# - 图片：先按**解码字节**准入（类型/单边/像素/字节上限），拒绝则零写入。
+# - 文件：逐字节原样落盘（同工作区同字节同名去重）；文本表示改为有界预提取 + 按需水合。
+# - 失败：稳定 error_code，区分调用方可纠正的准入失败与存储故障。
+
+_UPLOAD_CHUNK_BYTES = 1024 * 1024
+_UPLOAD_HEAD_BYTES = 64 * 1024
+
+
+def _attachment_error_response(exc: AttachmentAdmissionError) -> UTF8JSONResponse:
+    return UTF8JSONResponse(
+        status_code=exc.status_code,
+        content={
+            "error": "invalid_attachment",
+            "error_code": exc.code,
+            "detail": exc.message,
+        },
+    )
+
+
+def _iter_upload_chunks(upload: UploadFile, head: bytes = b"") -> Iterator[bytes]:
+    """Yield the already-consumed head window first, then the rest of the stream.
+
+    The upload is consumed exactly once: rewinding and re-reading would duplicate the head
+    window, so the bytes handed to the store stay identical to the bytes the client sent.
+    """
+    if head:
+        yield head
+    while True:
+        chunk = upload.file.read(_UPLOAD_CHUNK_BYTES)
+        if not chunk:
+            return
+        yield chunk
+
+
+def _read_bounded_image(upload: UploadFile, head: bytes, limits: AttachmentLimits) -> bytes:
+    """Continue after the head window, reading at most one byte past the per-image cap.
+
+    The caller must not rewind the stream: ``head`` is the prefix already consumed, so a
+    rewind would prepend it twice and silently corrupt the stored image.
+    """
+    remaining = max(0, limits.max_image_bytes - len(head) + 1)
+    return head + upload.file.read(remaining)
+
+
+def _upload_response_from_record(
+    record: Any,
+    *,
+    status: str,
+    detail: str = "",
+    result_text: str = "",
+    truncated: bool = False,
+    deduplicated: bool = False,
+) -> UploadResponse:
+    return UploadResponse(
+        source_filename=record.filename,
+        content_type=record.content_type,
+        status=status,
+        result_text=result_text,
+        detail=detail,
+        truncated=truncated,
+        attachment_ref=record.ref,
+        size_bytes=record.size_bytes,
+        sha256=record.sha256,
+        excerpt=record.excerpt,
+        media_type=record.media_type,
+        image_width=record.image_width,
+        image_height=record.image_height,
+        image_format=record.image_format,
+        exif_orientation=record.exif_orientation,
+        deduplicated=deduplicated,
+    )
+
+
+def _describe_admitted_image(
+    engine: Any, data: bytes, admitted: AdmittedImage
+) -> tuple[str, str, str]:
+    """Return ``(status, detail, vision_text)`` for one already admitted image."""
+    from .vision import describe_image, vision_enabled
+
+    settings = getattr(engine, "settings", None)
+    if not vision_enabled(settings=settings):
+        return "degraded", "图片识别不可用（无视觉模型/工具），图片已原样保存但未识别。", ""
+    try:
+        text = describe_image(
+            orientation_applied_bytes(data, admitted),
+            mime=admitted.media_type,
+            settings=settings,
+        )
+    except Exception as exc:  # noqa: BLE001 - durable bytes stay truthful on vision failure
+        logger.exception("image vision failed")
+        return (
+            "degraded",
+            f"[程序异常] 图片识别失败（{type(exc).__name__}）。图片已原样保存，"
+            "内容未包含在本次请求中——请勿让 LLM 猜测图片内容。",
+            "",
+        )
+    return "ok", "", (text or "").strip()
+
+
+def _attach_best_effort_extraction(
+    store: AttachmentStore, record: Any, workspace_scope: str
+) -> tuple[Any, str, str, str, bool]:
+    """Bounded eager text extraction for small sources; verbatim bytes stay authoritative."""
+    from .attachments import ATTACHMENT_EXCERPT_CHARS
+    from .upload_handlers import MAX_UPLOAD_BYTES
+
+    if record.size_bytes > MAX_UPLOAD_BYTES:
+        return (
+            record,
+            "ok",
+            "",
+            "文件较大，未预提取文本；模型可在需要时用 read_attachment 读取。",
+            False,
+        )
+    try:
+        data = store.original_path(record.ref, workspace_scope=workspace_scope).read_bytes()
+        result = process_upload(record.filename, data)
+    except Exception as exc:  # noqa: BLE001 - verbatim bytes are already durable
+        logger.warning("attachment eager extraction failed: %s", type(exc).__name__)
+        return (
+            record,
+            "ok",
+            "",
+            "文本预提取失败；附件已原样保存，模型可在需要时用 read_attachment 读取。",
+            False,
+        )
+    text = result.exact_text or result.result_text
+    if not text:
+        return record, "ok", "", (result.detail or "无可提取文本；附件已原样保存。"), False
+    updated = store.attach_extraction(
+        record.ref,
+        workspace_scope=workspace_scope,
+        text=text,
+        kind=f"{result.content_type}_extracted",
+        page_count=result.page_count,
+        coverage_complete=result.extraction_complete,
+        excerpt=result.result_text[:ATTACHMENT_EXCERPT_CHARS],
+        excerpt_kind="extracted_text",
+    )
+    return updated, "ok", result.result_text, result.detail, result.truncated
+
+
+def _store_admitted_image(
+    store: AttachmentStore,
+    *,
+    workspace_scope: str,
+    filename: str,
+    data: bytes,
+    admitted: AdmittedImage,
+    track_created: list[str] | None = None,
+) -> Any:
+    return store.create(
+        workspace_scope=workspace_scope,
+        filename=filename,
+        data=data,
+        content_type="image",
+        image_width=admitted.width,
+        image_height=admitted.height,
+        image_format=admitted.image_format,
+        exif_orientation=admitted.exif_orientation,
+        dedup=True,
+        track_created=track_created,
+    )
+
+
+def _prepare_upload(
+    upload: UploadFile, limits: AttachmentLimits
+) -> tuple[str, str, bytes, bytes | None, AdmittedImage | None]:
+    """Classify and validate one member before any write happens.
+
+    Images are fully decoded and admitted here; every other file only has its leading
+    window read, and that window is returned so the verbatim stream can replay it first
+    without buffering. The upload is never rewound: the head window is already consumed.
+    """
+    filename = sanitize_display_name(upload.filename or "")
+    declared = str(upload.content_type or "")
+    head = upload.file.read(_UPLOAD_HEAD_BYTES)
+    if not head:
+        raise AttachmentAdmissionError("attachment_corrupt", "上传内容为空。")
+    if declared.lower().startswith("image/") or looks_like_image(head):
+        data = _read_bounded_image(upload, head, limits)
+        admitted = admit_image(data, declared_media_type=declared, limits=limits)
+        return filename, declared, head, data, admitted
+    return filename, declared, head, None, None
+
+
+@router.post("/api/v1/upload/file", response_model=None)
+def upload_attachment_file(
+    request: Request, file: Annotated[UploadFile, File()]
+) -> UploadResponse | Response:
+    """Stream one file into a durable attachment (DeepSeek Harness ``saveFileStream``).
+
+    No extension whitelist: the exact bytes are stored read-only and the model reads them
+    on demand. Images are admitted from decoded bytes before anything is written.
+    """
+    engine = _engine_from(request)
+    try:
+        with engine.workspace_snapshot():
+            scope = _current_attachment_workspace_scope(engine)
+    except WorkspaceBusyError as exc:
+        return UTF8JSONResponse(
+            status_code=409, content={"error": "workspace_busy", "detail": str(exc)}
+        )
+
+    limits = attachment_limits()
+    store = _attachment_store(engine)
+    created: list[str] = []
+    try:
+        filename, declared, head, data, admitted = _prepare_upload(file, limits)
+    except AttachmentAdmissionError as exc:
+        return _attachment_error_response(exc)
+
+    if data is not None and admitted is not None:
+        record = _store_admitted_image(
+            store,
+            workspace_scope=scope,
+            filename=filename,
+            data=data,
+            admitted=admitted,
+            track_created=created,
+        )
+        status, detail, vision_text = _describe_admitted_image(engine, data, admitted)
+        if vision_text:
+            from .attachments import ATTACHMENT_EXCERPT_CHARS
+
+            record = store.attach_extraction(
+                record.ref,
+                workspace_scope=scope,
+                text=vision_text,
+                kind="vision_text",
+                coverage_complete=False,
+                excerpt=vision_text[:ATTACHMENT_EXCERPT_CHARS],
+                excerpt_kind="vision_text",
+            )
+        return _upload_response_from_record(
+            record,
+            status=status,
+            detail=detail,
+            result_text=vision_text,
+            deduplicated=record.ref not in created,
+        )
+
+    try:
+        record = store.create_from_stream(
+            workspace_scope=scope,
+            filename=filename,
+            chunks=_iter_upload_chunks(file, head),
+            content_type="file",
+            max_bytes=limits.max_file_bytes,
+            dedup=True,
+            track_created=created,
+        )
+    except AttachmentTooLargeError as exc:
+        return _attachment_error_response(
+            AttachmentAdmissionError("attachment_too_large", str(exc), status_code=413)
+        )
+    except AttachmentError:
+        logger.exception("attachment stream write failed")
+        return _attachment_error_response(
+            AttachmentAdmissionError("attachment_write_failed", "附件写入失败。", status_code=500)
+        )
+    record, status, result_text, detail, truncated = _attach_best_effort_extraction(
+        store, record, scope
+    )
+    return _upload_response_from_record(
+        record,
+        status=status,
+        detail=detail,
+        result_text=result_text,
+        truncated=truncated,
+        deduplicated=record.ref not in created,
+    )
+
+
+@router.post("/api/v1/upload/batch", response_model=None)
+def upload_attachment_batch(
+    request: Request, files: Annotated[list[UploadFile], File()]
+) -> Response:
+    """Admit one ordered batch all-or-nothing (DeepSeek Harness ``saveImages``).
+
+    Every member is validated before the first write; a refusal leaves no record behind,
+    and a storage failure rolls back the records this request created.
+    """
+    engine = _engine_from(request)
+    try:
+        with engine.workspace_snapshot():
+            scope = _current_attachment_workspace_scope(engine)
+    except WorkspaceBusyError as exc:
+        return UTF8JSONResponse(
+            status_code=409, content={"error": "workspace_busy", "detail": str(exc)}
+        )
+
+    limits = attachment_limits()
+    if not files:
+        return _attachment_error_response(
+            AttachmentAdmissionError("attachment_invalid_request", "批量上传未包含任何文件。")
+        )
+
+    prepared: list[tuple[UploadFile, str, str, bytes, bytes | None, AdmittedImage | None]] = []
+    images: list[AdmittedImage] = []
+    try:
+        for upload in files:
+            filename, declared, head, data, admitted = _prepare_upload(upload, limits)
+            if admitted is not None:
+                images.append(admitted)
+                # Enforce as members arrive: the count and aggregate byte caps are
+                # caller-correctable limits, so the next member must not be buffered and
+                # decoded once this batch has already exceeded them.
+                enforce_message_limits(images, limits)
+            prepared.append((upload, filename, declared, head, data, admitted))
+    except AttachmentAdmissionError as exc:
+        return _attachment_error_response(exc)
+
+    store = _attachment_store(engine)
+    created: list[str] = []
+    results: list[UploadResponse] = []
+    try:
+        for upload, filename, _declared, head, data, admitted in prepared:
+            if data is not None and admitted is not None:
+                record = _store_admitted_image(
+                    store,
+                    workspace_scope=scope,
+                    filename=filename,
+                    data=data,
+                    admitted=admitted,
+                    track_created=created,
+                )
+                status, detail, vision_text = _describe_admitted_image(engine, data, admitted)
+                if vision_text:
+                    from .attachments import ATTACHMENT_EXCERPT_CHARS
+
+                    record = store.attach_extraction(
+                        record.ref,
+                        workspace_scope=scope,
+                        text=vision_text,
+                        kind="vision_text",
+                        coverage_complete=False,
+                        excerpt=vision_text[:ATTACHMENT_EXCERPT_CHARS],
+                        excerpt_kind="vision_text",
+                    )
+                results.append(
+                    _upload_response_from_record(
+                        record,
+                        status=status,
+                        detail=detail,
+                        result_text=vision_text,
+                        deduplicated=record.ref not in created,
+                    )
+                )
+                continue
+            record = store.create_from_stream(
+                workspace_scope=scope,
+                filename=filename,
+                chunks=_iter_upload_chunks(upload, head),
+                content_type="file",
+                max_bytes=limits.max_file_bytes,
+                dedup=True,
+                track_created=created,
+            )
+            record, status, result_text, detail, truncated = _attach_best_effort_extraction(
+                store, record, scope
+            )
+            results.append(
+                _upload_response_from_record(
+                    record,
+                    status=status,
+                    detail=detail,
+                    result_text=result_text,
+                    truncated=truncated,
+                    deduplicated=record.ref not in created,
+                )
+            )
+    except AttachmentTooLargeError as exc:
+        _rollback_batch(store, created, scope)
+        return _attachment_error_response(
+            AttachmentAdmissionError("attachment_too_large", str(exc), status_code=413)
+        )
+    except AttachmentError:
+        _rollback_batch(store, created, scope)
+        logger.exception("attachment batch write failed")
+        return _attachment_error_response(
+            AttachmentAdmissionError("attachment_write_failed", "附件写入失败。", status_code=500)
+        )
+
+    return UTF8JSONResponse(
+        content={
+            "attachments": [item.model_dump() for item in results],
+            "count": len(results),
+        }
+    )
+
+
+def _rollback_batch(store: AttachmentStore, refs: list[str], workspace_scope: str) -> None:
+    """Remove only the records this request created; deduplicated older records stay."""
+    for ref in refs:
+        try:
+            store.discard(ref, workspace_scope=workspace_scope)
+        except AttachmentError:
+            logger.warning("batch rollback could not discard one record")
 
 
 # ── Web V2 附件面板（近期附件 + 工作区文件导入为 durable attachment ref）──

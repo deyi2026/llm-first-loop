@@ -11,6 +11,9 @@ from llm_loop.memory.attachments import (
     AttachmentError,
     AttachmentRecord,
     AttachmentStore,
+    AttachmentTextUnavailableError,
+    AttachmentTooLargeError,
+    encoded_image_dimensions,
     workspace_scope,
 )
 
@@ -20,5 +23,8 @@ __all__ = [
     "AttachmentError",
     "AttachmentRecord",
     "AttachmentStore",
+    "AttachmentTextUnavailableError",
+    "AttachmentTooLargeError",
+    "encoded_image_dimensions",
     "workspace_scope",
 ]

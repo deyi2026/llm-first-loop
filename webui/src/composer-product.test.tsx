@@ -61,6 +61,40 @@ function baseFetch(extra?: (url: string, init?: RequestInit) => Promise<Response
   });
 }
 
+interface FakeUploadXhr {
+  status: number;
+  responseText: string;
+  upload: { onprogress: ((event: { loaded: number; total: number; lengthComputable: boolean }) => void) | null };
+  onload: (() => void) | null;
+  onerror: (() => void) | null;
+  onabort: (() => void) | null;
+}
+
+/** 上传走 XHR（multipart 流式 + 进度），用可控假实现替换全局 XMLHttpRequest。 */
+function stubUpload(handler: (file: File | null, xhr: FakeUploadXhr) => void) {
+  vi.stubGlobal("XMLHttpRequest", class {
+    status = 0;
+    responseText = "";
+    upload: FakeUploadXhr["upload"] = { onprogress: null };
+    onload: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    onabort: (() => void) | null = null;
+    open() {}
+    abort() {
+      this.onabort?.();
+    }
+    send(body: FormData) {
+      handler((body.get("file") as File | null) ?? null, this as unknown as FakeUploadXhr);
+    }
+  });
+}
+
+function respondUpload(xhr: FakeUploadXhr, body: Record<string, unknown>, status = 200) {
+  xhr.status = status;
+  xhr.responseText = JSON.stringify(body);
+  xhr.onload?.();
+}
+
 beforeEach(() => {
   localStorage.clear();
   sessionStore.setCurrentSession("s1");
@@ -280,17 +314,17 @@ describe("product composer", () => {
     let uploadCount = 0;
     let sent = "";
     vi.stubGlobal("fetch", baseFetch(async (url, init) => {
-      if (url.includes("/api/v1/upload")) {
-        uploadCount += 1;
-        const ref = uploadCount === 1 ? REF_A : REF_B;
-        return new Response(JSON.stringify({ status: "ok", attachment_ref: ref, source_filename: "same.txt", content_type: "text", size_bytes: 3 }), { status: 200 });
-      }
       if (url.includes("/api/v1/chat/stream")) {
         sent = String(init?.body ?? "");
         return new Response(doneStream(), { status: 200 });
       }
       return undefined;
     }));
+    stubUpload((_file, xhr) => {
+      uploadCount += 1;
+      const ref = uploadCount === 1 ? REF_A : REF_B;
+      respondUpload(xhr, { status: "ok", attachment_ref: ref, source_filename: "same.txt", content_type: "text", size_bytes: 3 });
+    });
     render(<Composer />);
     fireEvent.click(screen.getByTestId("insert-button"));
     const input = screen.getByTestId("file-input") as HTMLInputElement;
@@ -307,10 +341,8 @@ describe("product composer", () => {
   });
 
   it("pending 附件时禁止发送文字，避免静默丢附件", async () => {
-    vi.stubGlobal("fetch", baseFetch((url) => {
-      if (url.includes("/api/v1/upload")) return new Promise<Response>(() => undefined);
-      return undefined;
-    }));
+    vi.stubGlobal("fetch", baseFetch());
+    stubUpload(() => undefined); // 永不响应：保持 pending
     render(<Composer />);
     fireEvent.click(screen.getByTestId("insert-button"));
     fireEvent.change(screen.getByTestId("file-input"), {
@@ -322,10 +354,8 @@ describe("product composer", () => {
   });
 
   it("上传网络失败会落为可见 error，不永久 pending", async () => {
-    vi.stubGlobal("fetch", baseFetch((url) => {
-      if (url.includes("/api/v1/upload")) throw new TypeError("offline");
-      return undefined;
-    }));
+    vi.stubGlobal("fetch", baseFetch());
+    stubUpload((_file, xhr) => xhr.onerror?.());
     render(<Composer />);
     fireEvent.click(screen.getByTestId("insert-button"));
     fireEvent.change(screen.getByTestId("file-input"), {
@@ -342,9 +372,11 @@ describe("product composer", () => {
       if (url.includes("/api/v1/attachments/recent")) {
         return new Response(JSON.stringify({ attachments: [{ ref: REF_A, filename: "recent.pdf", size_bytes: 2048, content_type: "pdf" }] }), { status: 200 });
       }
-      if (url.includes("/api/v1/upload")) uploadCalls += 1;
       return undefined;
     }));
+    stubUpload(() => {
+      uploadCalls += 1;
+    });
     render(<Composer />);
     fireEvent.click(screen.getByTestId("insert-button"));
     fireEvent.click(screen.getByText(/最近附件/));
@@ -375,12 +407,10 @@ describe("product composer", () => {
   });
 
   it("拖放文件会走真实上传并形成附件卡", async () => {
-    vi.stubGlobal("fetch", baseFetch((url) => {
-      if (url.includes("/api/v1/upload")) {
-        return new Response(JSON.stringify({ status: "ok", attachment_ref: REF_A, source_filename: "drop.txt", content_type: "text", size_bytes: 4 }), { status: 200 });
-      }
-      return undefined;
-    }));
+    vi.stubGlobal("fetch", baseFetch());
+    stubUpload((_file, xhr) => {
+      respondUpload(xhr, { status: "ok", attachment_ref: REF_A, source_filename: "drop.txt", content_type: "text", size_bytes: 4 });
+    });
     render(<Composer />);
     const bar = screen.getByTestId("composer-input").closest(".v2-composer-bar")!;
     fireEvent.drop(bar, { dataTransfer: { files: [new File(["drop"], "drop.txt", { type: "text/plain" })] } });
@@ -388,12 +418,10 @@ describe("product composer", () => {
   });
 
   it("粘贴图片按附件处理而不是把二进制塞入 textarea", async () => {
-    vi.stubGlobal("fetch", baseFetch((url) => {
-      if (url.includes("/api/v1/upload")) {
-        return new Response(JSON.stringify({ status: "ok", attachment_ref: REF_A, source_filename: "clip.png", content_type: "image", size_bytes: 3, result_text: "image" }), { status: 200 });
-      }
-      return undefined;
-    }));
+    vi.stubGlobal("fetch", baseFetch());
+    stubUpload((_file, xhr) => {
+      respondUpload(xhr, { status: "ok", attachment_ref: REF_A, source_filename: "clip.png", content_type: "image", size_bytes: 3, result_text: "image" });
+    });
     render(<Composer />);
     const ta = screen.getByTestId("composer-input") as HTMLTextAreaElement;
     fireEvent.paste(ta, { clipboardData: { files: [new File(["img"], "clip.png", { type: "image/png" })] } });
@@ -403,27 +431,26 @@ describe("product composer", () => {
 
   it("超长文本粘贴无损转为附件，输入框指令不被重复发送", async () => {
     let uploadFilename = "";
-    let uploadData = "";
+    let uploadSize = 0;
     let sentBody: Record<string, unknown> | null = null;
     vi.stubGlobal("fetch", baseFetch((url, init) => {
-      if (url.includes("/api/v1/upload")) {
-        const uploadBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-        uploadFilename = String(uploadBody.filename ?? "");
-        uploadData = String(uploadBody.data ?? "");
-        return new Response(JSON.stringify({
-          status: "ok",
-          attachment_ref: REF_A,
-          source_filename: uploadFilename,
-          content_type: "text",
-          size_bytes: 20_000,
-        }), { status: 200 });
-      }
       if (url.includes("/api/v1/chat/stream")) {
         sentBody = JSON.parse(String(init?.body ?? "{}"));
         return new Response(doneStream(), { status: 200 });
       }
       return undefined;
     }));
+    stubUpload((file, xhr) => {
+      uploadFilename = file?.name ?? "";
+      uploadSize = file?.size ?? 0;
+      respondUpload(xhr, {
+        status: "ok",
+        attachment_ref: REF_A,
+        source_filename: uploadFilename,
+        content_type: "text",
+        size_bytes: 20_000,
+      });
+    });
     render(<Composer />);
     const ta = screen.getByTestId("composer-input") as HTMLTextAreaElement;
     const longText = "x".repeat(20_000);
@@ -438,7 +465,7 @@ describe("product composer", () => {
 
     await waitFor(() => expect(uploadFilename).not.toBe(""));
     expect(uploadFilename).toMatch(/^pasted-text-\d+\.txt$/);
-    expect(uploadData).toBe(btoa(longText));
+    expect(uploadSize).toBe(longText.length);
     expect(ta.value).toBe("请分析这个附件");
     expect(screen.getByTestId("composer-hint").textContent).toContain("已作为文本附件添加");
     await waitFor(() => expect(screen.getByText(/^pasted-text-/)).toBeInTheDocument());
@@ -453,18 +480,16 @@ describe("product composer", () => {
   });
 
   it("超长粘贴附件可撤销并把原文恢复到当前光标位置", async () => {
-    vi.stubGlobal("fetch", baseFetch((url) => {
-      if (url.includes("/api/v1/upload")) {
-        return new Response(JSON.stringify({
-          status: "ok",
-          attachment_ref: REF_A,
-          source_filename: "pasted-text.txt",
-          content_type: "text",
-          size_bytes: 20_000,
-        }), { status: 200 });
-      }
-      return undefined;
-    }));
+    vi.stubGlobal("fetch", baseFetch());
+    stubUpload((_file, xhr) => {
+      respondUpload(xhr, {
+        status: "ok",
+        attachment_ref: REF_A,
+        source_filename: "pasted-text.txt",
+        content_type: "text",
+        size_bytes: 20_000,
+      });
+    });
     render(<Composer />);
     const ta = screen.getByTestId("composer-input") as HTMLTextAreaElement;
     const longText = "y".repeat(20_000);
@@ -484,19 +509,24 @@ describe("product composer", () => {
     expect(screen.getByTestId("composer-hint").textContent).toContain("已恢复到输入框");
   });
 
-  it("超过10MB在浏览器端直接报错且不发 upload 请求", async () => {
+  it("超大文件不再由浏览器预判：服务端稳定错误码决定结果", async () => {
     let uploadCalls = 0;
-    vi.stubGlobal("fetch", baseFetch((url) => {
-      if (url.includes("/api/v1/upload")) uploadCalls += 1;
-      return undefined;
-    }));
+    vi.stubGlobal("fetch", baseFetch());
+    stubUpload((_file, xhr) => {
+      uploadCalls += 1;
+      respondUpload(
+        xhr,
+        { status: "error", error_code: "attachment_too_large", detail: "文件超过 209715200 字节上限。" },
+        413,
+      );
+    });
     render(<Composer />);
     fireEvent.click(screen.getByTestId("insert-button"));
     const oversized = new File([new Uint8Array(10 * 1024 * 1024 + 1)], "huge.txt", { type: "text/plain" });
     fireEvent.change(screen.getByTestId("file-input"), { target: { files: [oversized] } });
     await waitFor(() => expect(screen.getByText(/huge.txt.*失败/)).toBeInTheDocument());
-    expect(screen.getByText(/文件超过 10MB 上限/)).toBeInTheDocument();
-    expect(uploadCalls).toBe(0);
+    expect(screen.getByText(/文件超过 209715200 字节上限/)).toBeInTheDocument();
+    expect(uploadCalls).toBe(1);
   });
 
   it("GLM always_on_effort 不伪装可关闭：展示最低；本地模型才展示关闭", async () => {

@@ -1,0 +1,73 @@
+{
+  "rule": "RULE-AI-34",
+  "gate": "merge",
+  "verdict": "PASS",
+  "reviewed_at": "2026-12-19",
+  "goal_id": "GOAL-20261218-3f6077e1",
+  "lane_id": "lane-2c98c04c",
+  "branch": "fix/obligation-settle-latest-pass-20261219",
+  "based_on_main": "f2b5e26f43f60475cb78149c9559200cf2a663c6",
+  "head_sha": "7bede0a02d57346a1188884918c551aea0710994",
+  "tree": "3bca9010b9b7f2a76f37d0866cb969a613529a2b",
+  "main_sha_after": "7bede0a02d57346a1188884918c551aea0710994",
+  "merged_at": "2026-12-19T20:37:57+08:00",
+  "merge_mode": "git merge --ff-only in .worktrees/main-checkout-20261211",
+  "conflicts_resolved": [],
+  "commits": [
+    "7bede0a02 merge: 对齐当前 main f2b5e26f4（lane-0b629c05 合并回执 + 队列历史报告）",
+    "1c67b4fbf docs(verification): 对齐验证凭证与候选实际（4 新增用例/20 passed、基线 2 failed、修复 2 与 routes.py:105 导入证据）",
+    "f5e815753 merge: 对齐 first-push 锚 origin/main（0af4b0a70，release v0.6.64 元数据）",
+    "fc4c69f6e fix(review-obligation): 结清仅在新 PASS 后无更晚非 PASS 义务态时成立；补 joint 组合树附件依赖与 env 基线",
+    "c224361c7 fix(web): upload_attachment_file 返回注解改为 UploadResponse | Response",
+    "fdaeef570 fix(review-obligation): 同一候选更晚的可信独立 PASS 结清历史 REVISE",
+    "0af4b0a70 Merge pull request #186 from deyi2026/release/v0.6.64",
+    "83c0eb6de chore(r9): prepare v0.6.64 release metadata and installation guides",
+    "305cc80ce Merge pull request #185 from deyi2026/release/main-20261218",
+    "7cbf92973 Merge local main 07bb3562d into release/main-20261218（PR #185 同步）",
+    "fc3301d1c docs(governance): 补 A.5 架构清单（PR #185）"
+  ],
+  "branch_disposition": "保留分支和候选工作树，已合并至本地 main。",
+  "reviewer": "subagent_bc702ba34c4d",
+  "p0": 0,
+  "p1": 0,
+  "p2": 0,
+  "findings": [],
+  "scope": "local_integrate",
+  "release_qualified": false,
+  "review_history": [
+    {
+      "child": "subagent_bc702ba34c4d",
+      "gate": "merge",
+      "verdict": "PASS",
+      "p0": 0,
+      "p1": 0,
+      "lane_id": "lane-2c98c04c",
+      "base_sha": "f2b5e26f43f60475cb78149c9559200cf2a663c6",
+      "head_sha": "7bede0a02d57346a1188884918c551aea0710994",
+      "findings": []
+    }
+  ],
+  "gates": {
+    "merge_review": "正式独立复审 PASS，未使用本地验证替代。",
+    "approval": "ESC-20261219-555e9634",
+    "verify_ref": "lane-2c98c04c:f2b5e26f",
+    "full_test_gate": "R9 exit 0（bash scripts/ci_gate.sh，full_test 资格），pytest 19829 passed 210 skipped 3 xfailed，ci_gate 全链路通过"
+  },
+  "merge_queue": [
+    {
+      "queue_id": "mq-0daa0136",
+      "verify_ref": "lane-2c98c04c:f2b5e26f",
+      "s0": {
+        "base_main_current": "pass",
+        "merge_tree_clean": "pass",
+        "paths_disjoint": "pass",
+        "verify_covers_base": "pass"
+      },
+      "enqueued_at": "2026-12-19T20:36:54.109206+08:00",
+      "confirm_at": "2026-12-19T20:37:11.682267+08:00",
+      "done_at": "2026-12-19T20:38:05.483920+08:00",
+      "merge_commit": "7bede0a02d57346a1188884918c551aea0710994"
+    }
+  ],
+  "recorded_at": "2026-12-19T20:38:30+08:00"
+}

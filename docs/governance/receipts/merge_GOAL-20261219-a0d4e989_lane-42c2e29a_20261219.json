@@ -1,0 +1,101 @@
+{
+  "rule": "RULE-AI-34",
+  "gate": "merge",
+  "reviewed_at": "2026-12-19",
+  "goal_id": "GOAL-20261219-a0d4e989",
+  "lane_id": "lane-42c2e29a",
+  "branch": "feat/attachment-dsh-alignment-20261219",
+  "based_on_main": "07bb3562db5c7d732f81af456b37b30932f1fa69",
+  "head_sha": "e6ad4e6cb87f92e5ad00af754320ccbfd20d6bfc",
+  "tree": "8c62c6d723fabd66ad976de64597464ce627f0ba",
+  "main_sha_after": "e6ad4e6cb87f92e5ad00af754320ccbfd20d6bfc",
+  "merged_at": "2026-12-19T16:32:22+08:00",
+  "merge_mode": "git merge --ff-only in .worktrees/main-checkout-20261211",
+  "conflicts_resolved": [],
+  "commits": [
+    "b94a30213 feat(attachment): 对齐 DSH 的流式上传、图片准入、批量准入与稳定错误码",
+    "0c42ca339 fix(attachment): 修复图片上传字节重复、解码前限额、BMP 误路由与批量回滚归属",
+    "e6ad4e6cb fix(attachment): 批量准入逐成员增量执行上限，并记录 P2 路径策略待补证"
+  ],
+  "branch_disposition": "保留分支及工作树。本地 ff 合入 main。",
+  "reviewer": "subagent_e4d1d57b7074",
+  "verdict": "PASS",
+  "p0": 0,
+  "p1": 0,
+  "p2": 0,
+  "scope": "local_integrate",
+  "release_qualified": false,
+  "review_history": [
+    {
+      "child": "subagent_2f6e0c7d9fe3",
+      "gate": "merge",
+      "verdict": "REVISE",
+      "p0": 1,
+      "p1": 2,
+      "p2": 1,
+      "lane_id": "lane-42c2e29a",
+      "base_sha": "07bb3562db5c7d732f81af456b37b30932f1fa69",
+      "head_sha": "b94a30213a537b0b3c32570c386b2b2a333c4d39",
+      "findings": [
+        "P0 routes.py：图片路径在 seek(0) 后把已读 head 再拼一次，存储字节被重复（≤64KiB 的图整份复制两份且仍可解码，校验全绿）",
+        "P1 attachment_admission.py：admit_image 在 image.load() 之后才校验单边/像素上限，可被解压炸弹放大内存",
+        "P1 attachment_admission.py：2 字节 BM 前缀把普通文本路由进图片准入并永久拒绝",
+        "P2 routes.py：批量回滚用 created_at>=started_at 判定归属，可能删除并发请求创建的记录"
+      ],
+      "note": "全部在 0c42ca339 修复并补回归测试。"
+    },
+    {
+      "child": "subagent_8d9a1472cf4f",
+      "gate": "merge",
+      "verdict": "REVISE",
+      "p0": 0,
+      "p1": 1,
+      "p2": 1,
+      "lane_id": "lane-42c2e29a",
+      "base_sha": "07bb3562db5c7d732f81af456b37b30932f1fa69",
+      "head_sha": "0c42ca3392245bc4e79606c00e651253b35af046",
+      "findings": [
+        "P1 routes.py：批量端点先缓冲并解码全部成员，之后才应用每消息张数/总字节上限",
+        "P2 read_attachment.py：handle 暴露绝对路径，未核验模型侧写工具路径策略（咨询项）"
+      ],
+      "note": "P1 在 e6ad4e6cb 修复（逐成员增量执行上限）；P2 记入设计文档后续候选，未在本批改动行为。"
+    },
+    {
+      "child": "subagent_e4d1d57b7074",
+      "gate": "merge",
+      "verdict": "PASS",
+      "p0": 0,
+      "p1": 0,
+      "lane_id": "lane-42c2e29a",
+      "base_sha": "07bb3562db5c7d732f81af456b37b30932f1fa69",
+      "head_sha": "e6ad4e6cb87f92e5ad00af754320ccbfd20d6bfc",
+      "findings": []
+    }
+  ],
+  "gates": {
+    "approval": "ESC-20261219-2b655fe9",
+    "verify_ref": "lane-42c2e29a:07bb3562",
+    "full_test_gate": "未跑 Python 全量套件（需 R9 独立审查准入）；tests/web 全量 810 passed、tests/web/test_upload_stream.py 18 passed、ruff check 改动文件通过（均在本 head 的同构工作树上）"
+  },
+  "merge_queue": [
+    {
+      "queue_id": "mq-ba63a5a6",
+      "verify_ref": "lane-42c2e29a:07bb3562",
+      "s0": {
+        "base_main_current": "pass",
+        "merge_tree_clean": "pass",
+        "paths_disjoint": "pass",
+        "verify_covers_base": "pass"
+      },
+      "enqueued_at": "2026-12-19T16:31:48.574830+08:00",
+      "confirm_at": "2026-12-19T16:32:01.886920+08:00",
+      "merge_commit": "e6ad4e6cb87f92e5ad00af754320ccbfd20d6bfc"
+    }
+  ],
+  "post_merge_notes": [
+    "lane_merge_request 报 r9_env_unavailable（Host 未装配 review_admission 预检，零写入），按既有经验改走 lane_queue_submit → confirm → ff merge → done。",
+    "用户 2026-12-19 16:00 授权合并与重启四服务；未授权 push，本回执不含远端发布。",
+    "合并后冒烟与部署在本回执之后执行。"
+  ],
+  "recorded_at": "2026-12-19T16:33:10+08:00"
+}

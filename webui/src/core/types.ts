@@ -208,6 +208,15 @@ export interface UploadResult {
   size_bytes?: number;
   sha256?: string;
   excerpt?: string;
+  /** DSH 对齐补充事实（/api/v1/upload/file 与 /api/v1/upload/batch 返回）。 */
+  media_type?: string;
+  image_width?: number | null;
+  image_height?: number | null;
+  image_format?: string;
+  exif_orientation?: number;
+  deduplicated?: boolean;
+  /** 稳定机器可路由错误码（准入失败时给出；旧端点不返回）。 */
+  error_code?: string;
 }
 
 export interface StreamOutcome {

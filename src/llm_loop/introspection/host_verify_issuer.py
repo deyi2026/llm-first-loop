@@ -2580,6 +2580,42 @@ class HostVerifyAuthority:
                     "source": "verify_receipts",
                 }
             return "", {}
+        # 同一精确候选存在更晚的可信独立 PASS 终态时，历史 REVISE 已被后续独立审查
+        # 结清：义务按最新终态（账本末行 recorded_at）结算，不再把已结清的历史 REVISE
+        # 投影成未解决。比较只用账本时间戳；无法证明「更晚」（缺时间戳或同秒并列）
+        # 一律退回既有最严格优先，保持 fail-closed。
+        recorded_at = {
+            child: str(row.get("recorded_at") or "") for child, row in durable
+        }
+
+        def _settle_key(detail: dict) -> str:
+            child = str(detail.get("plan_child_id") or detail.get("child_id") or "")
+            return recorded_at.get(child, "")
+
+        newest_revise = max(
+            (
+                _settle_key(detail) for state, detail in found
+                if state == _OBLIGATION_REVISE_OR_FAIL and _settle_key(detail)
+            ),
+            default="",
+        )
+        if newest_revise:
+            later_pass = [
+                (_settle_key(detail), detail) for state, detail in found
+                if state == _OBLIGATION_PASS and _settle_key(detail) > newest_revise
+            ]
+            if later_pass:
+                pass_key, pass_detail = max(later_pass, key=lambda item: item[0])
+                # 该 PASS 之后若还有非 PASS 义务态且无法证明它严格更早（更晚，或缺
+                # 时间戳/同秒并列），一律不得结清：阻断性结论与未知义务绝不被更新的
+                # 记录覆盖（L123）。回落既有最严格优先（fail-closed）。
+                blocking_later = [
+                    (state, detail) for state, detail in found
+                    if state != _OBLIGATION_PASS
+                    and not (_settle_key(detail) and _settle_key(detail) < pass_key)
+                ]
+                if not blocking_later:
+                    return _OBLIGATION_PASS, pass_detail
         for wanted in _OBLIGATION_PRECEDENCE:
             for state, detail in found:
                 if state == wanted:

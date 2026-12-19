@@ -5,7 +5,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { zh, queueZh } from "../../i18n/zh";
 import { sendMessage, stopStreaming, useConversation, conversationStore, enqueueQueueTurn } from "../../core/conversation";
-import { MODEL_CATALOG_CHANGED_EVENT, fetchModels, uploadFileBase64, type ModelCatalog } from "../../core/chat";
+import { MODEL_CATALOG_CHANGED_EVENT, fetchModels, type ModelCatalog } from "../../core/chat";
+import { uploadAttachment } from "../../core/upload";
 import { sessionStore, useCurrentSessionId } from "../../core/stores";
 import { useCapabilities } from "../../core/capabilities";
 import { InsertMenu } from "./InsertMenu";
@@ -15,7 +16,6 @@ import { DictationButton } from "./DictationButton";
 import { RealtimeVoiceBar } from "./realtime/RealtimeVoiceBar";
 import { useRealtimeVoice } from "../../core/realtime/useRealtimeVoice";
 
-const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 const LONG_PASTE_ATTACHMENT_CHARS = 20_000;
 const COMPOSER_MAX_HEIGHT_PX = 420;
 const COMPOSER_MIN_DYNAMIC_HEIGHT_PX = 120;
@@ -35,16 +35,6 @@ function pastedTextFilename(): string {
 
 function newAttachmentId(): string {
   return globalThis.crypto?.randomUUID?.() ?? `att-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-}
-
-function readDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result ?? ""));
-    reader.onerror = () => reject(reader.error ?? new Error("file_read_failed"));
-    reader.onabort = () => reject(new Error("file_read_aborted"));
-    reader.readAsDataURL(file);
-  });
 }
 
 interface CommandOption {
@@ -420,39 +410,57 @@ ${snapshotText}` : snapshotText);
     });
   };
 
+  // 图片预览用 object URL（大图不再整读成 data URL）；移除/卸载时显式回收。
+  const previewUrls = useRef(new Set<string>());
+  const createPreviewUrl = (file: File): string | undefined => {
+    if (!file.type.startsWith("image/") || typeof URL.createObjectURL !== "function") return undefined;
+    const url = URL.createObjectURL(file);
+    previewUrls.current.add(url);
+    return url;
+  };
+  const revokePreviewUrl = (url?: string) => {
+    if (!url || !url.startsWith("blob:")) return;
+    URL.revokeObjectURL(url);
+    previewUrls.current.delete(url);
+  };
+  useEffect(
+    () => () => {
+      previewUrls.current.forEach((url) => URL.revokeObjectURL(url));
+      previewUrls.current.clear();
+    },
+    []
+  );
+
+  const removeAttachment = (id: string) => {
+    revokePreviewUrl(attachments.find((item) => item.id === id)?.preview);
+    setAttachments((prev) => prev.filter((item) => item.id !== id));
+  };
+
   const processFile = async (file: File, options?: { restorableText?: string }) => {
     const id = newAttachmentId();
-    if (file.size > MAX_UPLOAD_BYTES) {
-      setAttachments((prev) => [
-        ...prev,
-        {
-          id,
-          filename: file.name,
-          result_text: "",
-          status: "error",
-          detail: `文件超过 10MB 上限（${(file.size / (1024 * 1024)).toFixed(1)}MB）。`,
-          size_bytes: file.size,
-          restorable_text: options?.restorableText,
-        },
-      ]);
-      return;
-    }
     setAttachments((prev) => [
       ...prev,
       {
         id,
         filename: file.name,
         result_text: "",
+        preview: createPreviewUrl(file),
         status: "pending",
         size_bytes: file.size,
         restorable_text: options?.restorableText,
       },
     ]);
     try {
-      const dataUrl = await readDataUrl(file);
-      const b64 = dataUrl.split(",")[1] ?? "";
-      if (!b64) throw new Error("empty_file_data");
-      const { status, data } = await uploadFileBase64(file.name, b64);
+      // 流式上传：字节不经过页面内存的 base64 副本；大小与类型准入由服务端裁决。
+      const { status, data } = await uploadAttachment(file, {
+        onProgress: ({ loaded, total }) => {
+          if (!total) return;
+          const percent = Math.min(100, Math.round((loaded / total) * 100));
+          setAttachments((prev) =>
+            prev.map((item) => (item.id === id ? { ...item, progress: percent } : item))
+          );
+        },
+      });
       const serverStatus = data.status;
       const hasRef = typeof data.attachment_ref === "string" && data.attachment_ref.length > 0;
       const nextStatus: ComposerAttachment["status"] =
@@ -467,8 +475,8 @@ ${snapshotText}` : snapshotText);
             ? {
                 ...item,
                 result_text: data.result_text ?? "",
-                preview: file.type.startsWith("image/") ? dataUrl : undefined,
                 status: nextStatus,
+                progress: undefined,
                 detail:
                   status === 0
                     ? data.detail ?? "网络连接失败，附件未上传。"
@@ -488,7 +496,7 @@ ${snapshotText}` : snapshotText);
       setAttachments((prev) =>
         prev.map((item) =>
           item.id === id
-            ? { ...item, status: "error", detail: `读取/上传失败：${detail}` }
+            ? { ...item, status: "error", progress: undefined, detail: `读取/上传失败：${detail}` }
             : item
         )
       );
@@ -502,10 +510,6 @@ ${snapshotText}` : snapshotText);
   const queueLongPaste = (pastedText: string) => {
     const file = new File([pastedText], pastedTextFilename(), { type: "text/plain" });
     void processFile(file, { restorableText: pastedText });
-    if (file.size > MAX_UPLOAD_BYTES) {
-      flashHint("粘贴内容超过 10MB 附件上限；原文未丢失，可从附件卡恢复到输入框。");
-      return;
-    }
     flashHint(`内容较长（${pastedText.length.toLocaleString()} 字符），已作为文本附件添加（原文未修改）。`);
   };
 
@@ -516,7 +520,7 @@ ${snapshotText}` : snapshotText);
     const start = textarea?.selectionStart ?? text.length;
     const end = textarea?.selectionEnd ?? start;
     setText((current) => `${current.slice(0, start)}${restored}${current.slice(end)}`);
-    setAttachments((prev) => prev.filter((item) => item.id !== attachment.id));
+    removeAttachment(attachment.id);
     flashHint("已恢复到输入框，可继续修改。");
     window.setTimeout(() => {
       const current = taRef.current;
@@ -534,7 +538,9 @@ ${snapshotText}` : snapshotText);
           {attachments.map((a) => {
             const statusLabel =
               a.status === "pending"
-                ? "处理中…"
+                ? a.progress !== undefined
+                  ? `上传中 ${a.progress}%`
+                  : "处理中…"
                 : a.status === "degraded"
                   ? "降级"
                   : a.status === "error"
@@ -573,7 +579,7 @@ ${snapshotText}` : snapshotText);
                 <button
                   type="button"
                   className="v2-icon-btn"
-                  onClick={() => setAttachments((prev) => prev.filter((item) => item.id !== a.id))}
+                  onClick={() => removeAttachment(a.id)}
                   title="移除"
                   aria-label={`移除附件 ${a.filename}`}
                 >
