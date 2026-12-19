@@ -1,0 +1,75 @@
+{
+  "rule": "RULE-AI-34",
+  "gate": "merge",
+  "reviewed_at": "2026-12-19",
+  "goal_id": "GOAL-20261219-562d2e46",
+  "lane_id": "lane-0b629c05",
+  "branch": "docs/merge-queue-failed-reports-20261219",
+  "based_on_main": "48f957b29ef18901c217b9f187789b0d62ba41bb",
+  "head_sha": "7e5e400b44368fff3ee80874f5468e2c8f1bd928",
+  "tree": "55473d42ae9ff37a123c621b804c1d92710e08b0",
+  "main_sha_after": "7e5e400b44368fff3ee80874f5468e2c8f1bd928",
+  "merged_at": "2026-12-19T19:42:47+08:00",
+  "merge_mode": "git merge --ff-only in .worktrees/main-checkout-20261211",
+  "conflicts_resolved": [],
+  "commits": [
+    "7e5e400b4 docs(reports): 并入合并队列历史 failed 两份报告（58 项处置清单 + 账本清理记录）"
+  ],
+  "changed_paths": [
+    "reports/merge-queue-failed-58-disposition-20261219.md",
+    "reports/merge-queue-failed-ledger-cleanup-20261219.md"
+  ],
+  "branch_disposition": "保留分支及工作树（与既有本地合并惯例一致；lane 已终态 merged）。",
+  "reviewer": "subagent_065698607fb5",
+  "verdict": "PASS",
+  "p0": 0,
+  "p1": 0,
+  "p2": 0,
+  "scope": "local_integrate",
+  "release_qualified": false,
+  "review_history": [
+    {
+      "child": "subagent_065698607fb5",
+      "gate": "merge",
+      "verdict": "PASS",
+      "p0": 0,
+      "p1": 0,
+      "lane_id": "lane-0b629c05",
+      "base_sha": "48f957b29ef18901c217b9f187789b0d62ba41bb",
+      "head_sha": "7e5e400b44368fff3ee80874f5468e2c8f1bd928",
+      "findings": []
+    }
+  ],
+  "gates": {
+    "approval": "ESC-20261219-a0f91476",
+    "verify_ref": "lane-0b629c05:48f957b2",
+    "focused_gates": "scripts/verify_docs_sync.py exit=0（lane worktree 清理/提交前后各跑一次）；docs-only 变更、零源码/行为改动，未跑 Python 全量套件",
+    "risk_plan": "merge_review_start(plan) 因新增未分类路径保守标记 high / full_r9 required；候选实际仅新增两份 reports/*.md（无代码/配置/门禁改动），独立评审按 docs-only 面 PASS"
+  },
+  "content_adjustments": [
+    "git_security_scan 规则3（本地绝对路径 /Users/<user>/）拦截原稿：两处绝对仓库路径已脱敏为 <repo_root> 与 llm-first-loop-mirror（本机 repo_root），语义不变",
+    "处置清单报告：头部补『后续』行（本清单为清理前分诊快照，清理已在 TASK-6d4c2061-002 完成）；§一处置结论的『待 TASK-...-002』改为『已完成』并指向账本清理记录",
+    "账本清理记录报告：仓库路径行按上条脱敏，其余逐字保留"
+  ],
+  "merge_queue": [
+    {
+      "queue_id": "mq-63361705",
+      "verify_ref": "lane-0b629c05:48f957b2",
+      "s0": {
+        "base_main_current": "pass",
+        "merge_tree_clean": "pass",
+        "paths_disjoint": "pass",
+        "verify_covers_base": "pass"
+      },
+      "enqueued_at": "2026-12-19T19:42:17.145881+08:00",
+      "confirm_at": "2026-12-19T19:42:28.653754+08:00",
+      "merge_commit": "7e5e400b44368fff3ee80874f5468e2c8f1bd928"
+    }
+  ],
+  "post_merge_notes": [
+    "合并后 main 冒烟：main=7e5e400b44368fff3ee80874f5468e2c8f1bd928（== 分支 head）；main checkout 工作树 clean；两份报告已在 main 树且无 /Users/ 痕迹。",
+    "未授权/未执行 push；仅本地 main 集成。",
+    "账本 data/audit/merge_queue.jsonl 的清理属本机运行态（在 .gitignore 的 data/* 内），不属本次 git 合并面。"
+  ],
+  "recorded_at": "2026-12-19T19:43:44+08:00"
+}
