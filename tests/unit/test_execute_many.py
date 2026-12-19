@@ -5,7 +5,7 @@
 """
 
 import time
-from threading import Lock
+from threading import Barrier, Lock
 
 from llm_loop.core.message import ToolCall, ToolResultStatus
 from llm_loop.tools.registry import ToolRegistry
@@ -76,19 +76,37 @@ def test_execute_many_order_preserved():
 
 
 def test_execute_many_readonly_parallel():
-    """只读工具并行：两个 0.25s 只读工具总耗时 < 0.45s（并行，非串行 0.5s）."""
+    """只读工具并行：双向栅栏证明两个只读工具同时在场（不靠紧墙钟阈值）.
+
+    旧版用 `elapsed < 0.45` 判并行（两个 0.25s sleep）：CI 负载下实测 0.4626s 即误红
+    （run 50505573705）。改用 Barrier(2)：只有真并发才能双方同时通过，串行执行会等到
+    超时（BrokenBarrierError）→ 工具报错 → 断言失败。
+    """
     _reset_counters()
+    barrier = Barrier(2, timeout=5.0)
+
+    def _rendezvous():
+        global _active, _max_active
+        with _lock:
+            _active += 1
+            _max_active = max(_max_active, _active)
+        try:
+            barrier.wait()
+            return "ok"
+        finally:
+            with _lock:
+                _active -= 1
+
     reg = ToolRegistry()
-    reg.register(_tool("read_file", fn=lambda **k: _tracked_sleep("read", 0.25)))
-    reg.register(_tool("web_fetch", fn=lambda **k: _tracked_sleep("fetch", 0.25)))
+    reg.register(_tool("read_file", fn=lambda **k: _rendezvous()))
+    reg.register(_tool("web_fetch", fn=lambda **k: _rendezvous()))
     calls = [
         ToolCall(id="r1", name="read_file", arguments={}),
         ToolCall(id="r2", name="web_fetch", arguments={}),
     ]
-    start = time.perf_counter()
-    reg.execute_many(calls)
-    elapsed = time.perf_counter() - start
-    assert elapsed < 0.45, f"只读应并行（实测 {elapsed:.3f}s）"
+    results = reg.execute_many(calls)
+    assert [r.tool_call_id for r in results] == ["r1", "r2"]
+    assert all(r.status == ToolResultStatus.SUCCESS for r in results), results
     assert _max_active >= 2, f"应观察到并发（max_active={_max_active}）"
 
 
