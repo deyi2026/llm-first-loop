@@ -152,8 +152,6 @@ def validate(plan: dict) -> dict:
     """Fail-closed validation; no writes."""
     errors: list[str] = []
     goal_store = GoalStore(AUDIT)
-    blobs = BlobStore(ROOT / "data/evidence/blobs")
-    ledger = EvidenceLedgerStore(ROOT / "data/evidence/ledger")
     results: dict[str, dict] = {}
     target_pairs: set[tuple[str, str]] = set()
 
@@ -250,9 +248,8 @@ def validate(plan: dict) -> dict:
         done_after = [tid for tid, st in final_status.items() if st == "done"]
         for tid in done_after:
             t = current_tasks[tid]
-            if t.evidence_required and tid not in planned_done:
-                if t.evidence_verification_status != "verified":
-                    errors.append(f"{gid}/{tid}: existing done evidence_required task not verified")
+            if t.evidence_required and tid not in planned_done and t.evidence_verification_status != "verified":
+                errors.append(f"{gid}/{tid}: existing done evidence_required task not verified")
         self_refs = [str(r) for r in (action.get("self_evidence_refs") or [])]
         if not done_after:
             if not self_refs:

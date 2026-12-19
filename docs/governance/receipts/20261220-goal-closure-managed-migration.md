@@ -3,7 +3,8 @@
 - 生成时间：2026-12-20T01:46:58+08:00
 - 授权：Owner 2026-12-20 00:29 批准（方案 §9.1）；当前指令要求 Phase 0 → 受管迁移 dry-run → Phase 1–4 → N5
 - 执行会话：`bea95177-57fe-419f-b76a-e76435aa8bce`
-- 脚本：`scripts/migrate_goal_closure_20261220.py` sha256=`b8525e95d1ce9921da926017fcde503f70668c8355973ef0897f0b282742dff0`
+- 脚本：`scripts/migrate_goal_closure_20261220.py` sha256=`b8525e95d1ce9921da926017fcde503f70668c8355973ef0897f0b282742dff0`（执行时版本）
+- 注（交付前 lint 清理）：执行后为满足 R9 对变更 Python 文件的零诊断要求，脚本做了 3 处 lint-only 清理（删除 2 个未用局部变量、合并 1 处嵌套 if），无语义变化；交付版 sha256=`f9aea0671662c5d0cba4915fd9555867689edd9acd5c01322855f1d993b4f0b7`
 - Preflight：`docs/governance/receipts/20261220-goal-closure-preflight.json` sha256=`8589526289586e62232cff5030fc7b92022e78dfd7cfb0e2c5d11a3bad6b006a`
 - 备份：`data/backups/goal-closure-20261220-final-012100` manifest sha256=`2e11a1953306a123f7d4c6439ac30da278deca5c4abdc2a2297d46184307f6d6`
 - 应用通道：Host edit_file exact staged output (sandboxed execute_command audit write denied; preflight+staged TaskStore validation, then exact live edits + read-only post-verify)
