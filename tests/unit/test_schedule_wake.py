@@ -176,7 +176,17 @@ def test_scheduler_false_delivery_retries_without_losing_entry(tmp_path):
         while not calls and time.time() < deadline:
             time.sleep(0.01)
         assert calls == [sid]
+        # notify() 在 retry_later() 之前返回：calls 非空只说明 notify 被调用，
+        # 退避尚未落盘时读盘会看到 add(after=0) 的旧 trigger_at（CI 负载下竞态失败：
+        # run 50505573705 实测 trigger_at 比断言时刻早 18.7ms）。有界等待退避落盘后
+        # 再断言——retry_later 把 trigger_at 推到 now+5s。
+        retry_deadline = time.time() + 2
         entries = store.list()
+        while time.time() < retry_deadline and (
+            len(entries) != 1 or entries[0]["trigger_at"] <= time.time()
+        ):
+            time.sleep(0.01)
+            entries = store.list()
         assert len(entries) == 1 and entries[0]["sid"] == sid
         assert entries[0]["trigger_at"] > time.time()
         assert entries[0]["lease_owner"] == ""
