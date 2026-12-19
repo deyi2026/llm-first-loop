@@ -1,0 +1,57 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "as-20261220-ci-flaky-timing",
+  "summary": "消除 main push CI（run 50505573705）暴露的两处时序抖动测试断言：test_schedule_wake 的 retry_later 落盘竞态、test_execute_many_readonly_parallel 的紧墙钟阈值。仅测试侧改动，产品代码与门禁实现未动。",
+  "components": [
+    {
+      "component_id": "ci-flaky-schedule-wake-test",
+      "paths": [
+        "tests/unit/test_schedule_wake.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "调度器测试（tests/unit/test_schedule_wake.py）",
+      "disposition": "modify test_scheduler_false_delivery_retries_without_losing_entry：calls 在 notify() 内即非空，而 retry_later() 在 notify 返回之后才落盘；改为有界等待退避落盘（上限 2s）后再断言 trigger_at > now 与 lease_owner 为空，消除竞态。",
+      "evidence": [
+        "run 50505573705 首轮 FAILED：assert 1797695477.2241795 > 1797695477.2429383（trigger_at 比断言时刻早 18.7ms）。",
+        "本地 test_schedule_wake.py 与 test_execute_many.py 共 51 passed；两改动用例循环 10 轮 0 失败。",
+        "完整 R9：19836 passed, 210 skipped, 3 xfailed；ruff/pyright new=0。"
+      ],
+      "verification_level": "本地两文件 51 passed ＋ 10 轮重复压测 0 失败 ＋ 完整 R9 通过（19836 passed）",
+      "model_evidence_veto_recovery_exit": "仅测试；不放宽断言，仍断言 trigger_at > now 与 lease_owner 为空。",
+      "rollback_route": "回滚 tests/unit/test_schedule_wake.py 增量。"
+    },
+    {
+      "component_id": "ci-flaky-execute-many-test",
+      "paths": [
+        "tests/unit/test_execute_many.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "工具执行器测试（tests/unit/test_execute_many.py）",
+      "disposition": "modify test_execute_many_readonly_parallel：弃用 elapsed < 0.45s 紧墙钟阈值（CI 负载下实测 0.4626s 误红），改用 Barrier(2, timeout=5.0) 双向栅栏证明真并发（串行会等栅栏超时 → 工具报错 → 断言失败）；保留 _max_active >= 2 与结果状态断言；import Barrier。",
+      "evidence": [
+        "run 50505573705 复跑 FAILED：只读应并行（实测 0.463s） assert 0.4626 < 0.45。",
+        "本地两文件 51 passed；10 轮重复压测 0 失败。",
+        "完整 R9：19836 passed, 210 skipped, 3 xfailed。"
+      ],
+      "verification_level": "本地两文件 51 passed ＋ 10 轮重复压测 0 失败 ＋ 完整 R9 通过",
+      "model_evidence_veto_recovery_exit": "仅测试；串行时栅栏超时 → BrokenBarrierError → 工具报错 → 断言失败（不放宽）。",
+      "rollback_route": "回滚 tests/unit/test_execute_many.py 增量。"
+    },
+    {
+      "component_id": "ci-flaky-timing-manifest",
+      "paths": [
+        "docs/governance/submissions/20261220-ci-flaky-timing.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "A.5 架构提交清单（本清单）",
+      "disposition": "add 本 manifest：精确覆盖本次 2 个测试文件 + 本清单路径。",
+      "evidence": [
+        "scripts/check_architecture_submission.py --base 8f0831b9b --head HEAD 精确路径覆盖校验通过。"
+      ],
+      "verification_level": "scripts/check_architecture_submission.py 精确路径覆盖",
+      "model_evidence_veto_recovery_exit": "仅元数据；不授予授权、不新增门禁。",
+      "rollback_route": "删除本 manifest。"
+    }
+  ],
+  "declarations": []
+}
