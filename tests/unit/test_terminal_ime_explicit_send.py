@@ -65,7 +65,7 @@ def test_multiline_text_send_works_after_ime_candidate_without_ctrl(
         assert needle in observed, observed.decode(errors="replace")[-1400:]
 
     try:
-        receive("你 >".encode())
+        receive("❯ ".encode())
         # A bracketed paste is an IME surrogate, not physical IME qualification.
         os.write(master, b"\x1b[200~" + payload.encode() + b"\x1b[201~")
         os.write(master, b"\r")  # candidate confirmation / regular Enter = newline
@@ -122,7 +122,7 @@ def test_no_body_does_not_submit_on_first_send_line(tmp_path: Path) -> None:
                     break
         assert needle in output, output.decode(errors="replace")[-1300:]
     try:
-        receive("你 >".encode())
+        receive("❯ ".encode())
         os.write(master, b"/send\r")
         time.sleep(.15)
         assert b"SENT:" not in output

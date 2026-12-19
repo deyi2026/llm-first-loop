@@ -110,7 +110,7 @@ def test_composer_paste_requires_explicit_submit_and_restores_terminal(
         assert needle in output, output.decode(errors="replace")
 
     try:
-        receive_until("你".encode())
+        receive_until("❯".encode())
         if resize is not None:
             # Discard the initial frame, then wait for the post-SIGWINCH redraw
             # instead of sleeping and possibly pasting before the UI reacts.
@@ -188,7 +188,7 @@ def test_tab_completes_slash_command_and_enter_submits_exact_completion(tmp_path
         assert needle in output, output.decode(errors="replace")
 
     try:
-        receive_until("你".encode())
+        receive_until("❯".encode())
         os.write(master, b"/hel\t")
         receive_until(b"/help")  # synchronize on the completed buffer, not elapsed time
         os.write(master, b"\r")
@@ -279,13 +279,13 @@ def test_sigterm_during_composer_restores_terminal_modes(tmp_path):
     output = bytearray()
     try:
         deadline = time.monotonic() + 6
-        while "你".encode() not in output and time.monotonic() < deadline:
+        while "❯".encode() not in output and time.monotonic() < deadline:
             if select.select([master], [], [], 0.1)[0]:
                 try:
                     output.extend(os.read(master, 65536))
                 except OSError:
                     break
-        assert "你".encode() in output, output.decode(errors="replace")
+        assert "❯".encode() in output, output.decode(errors="replace")
         os.kill(process.pid, signal.SIGTERM)
         process.wait(timeout=6)
         assert process.returncode == 143
@@ -349,7 +349,7 @@ def test_running_turn_can_collect_next_draft_before_current_run_settles(tmp_path
         assert needle in output, output.decode(errors="replace")
 
     try:
-        receive_until("你".encode())
+        receive_until("❯".encode())
         receive_until(b"STREAM_EVENT:current-run-still-active")
         _assert_absent_for(master, output, b"DRAFT:")
         assert process.poll() is None
@@ -425,7 +425,7 @@ def test_ctrl_c_in_next_draft_requests_current_run_cancel_and_stashes_text(tmp_p
         assert needle in output, output.decode(errors="replace")
 
     try:
-        receive_until("你".encode())
+        receive_until("❯".encode())
         receive_until(b"CANCEL_WINDOW")
         os.write(master, b"unfinished draft")
         _receive_draft_ack(master, output, tmp_path / "draft-ack", "unfinished draft")
@@ -495,7 +495,7 @@ def test_abort_preinput_stashes_text_and_restores_terminal(tmp_path):
         assert needle in output, output.decode(errors="replace")
 
     try:
-        receive_until("你".encode())
+        receive_until("❯".encode())
         os.write(master, b"unfinished draft")
         receive_until(b"ABORT_NOW")
         receive_until(b"ABORTED:True")
@@ -581,7 +581,7 @@ def test_sigterm_during_run_aborts_next_draft_and_restores_terminal(tmp_path):
         assert needle in output, output.decode(errors="replace")
 
     try:
-        receive_until("你".encode())
+        receive_until("❯".encode())
         receive_until(b"current run output")
         os.write(master, b"unfinished draft")
         _receive_draft_ack(master, output, tmp_path / "draft-ack", "unfinished draft")
@@ -656,7 +656,7 @@ def test_sigterm_while_waiting_for_next_draft_after_run_settled_restores_termina
         assert needle in output, output.decode(errors="replace")
 
     try:
-        receive_until("你".encode())
+        receive_until("❯".encode())
         receive_until(b"RUN_SETTLED_WAITING_DRAFT")
         os.write(master, b"unfinished after run settled")
         _receive_draft_ack(

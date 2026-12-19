@@ -7,8 +7,34 @@ import sys
 import threading
 from dataclasses import dataclass, field
 
+from llm_loop.runtime.resolver import legacy_env_snapshot
 from llm_loop.terminal.presentation import safe_text
 from llm_loop.terminal.state import saved_terminal
+
+
+def _print_approval(item: Approval) -> None:
+    """Render the complete tool and arguments before a default-deny decision."""
+    tool = safe_text(item.tool)
+    arguments = safe_text(item.arguments)
+    try:
+        from rich.console import Console
+        from rich.panel import Panel
+        from rich.text import Text
+    except ImportError:
+        print(f"\n[approval — deny by default]\ntool: {tool}\n"
+              f"arguments (complete):\n{arguments}", file=sys.stderr, flush=True)
+        return
+    body = Text()
+    body.append("tool: ", style="bold")
+    body.append(tool + "\n")
+    body.append("arguments (complete):\n", style="bold")
+    body.append(arguments)
+    no_color = bool(legacy_env_snapshot().get("NO_COLOR"))
+    console = Console(file=sys.stderr, markup=False, no_color=no_color, highlight=False)
+    console.print(Panel(
+        body, title="⚠ approval required — deny by default", title_align="left",
+        border_style="none" if no_color else "yellow", padding=(0, 1),
+    ))
 
 
 @dataclass
@@ -50,8 +76,7 @@ class ApprovalBridge:
             item.ready.set()
 
     def _ask(self, item: Approval) -> bool:
-        print(f"\n[approval — deny by default]\ntool: {safe_text(item.tool)}\n"
-              f"arguments (complete):\n{safe_text(item.arguments)}", file=sys.stderr, flush=True)
+        _print_approval(item)
         previous = signal.signal(signal.SIGINT, signal.default_int_handler)
         try:
             # No raw tool text is a prompt_toolkit formatting string.
@@ -59,7 +84,7 @@ class ApprovalBridge:
                 from prompt_toolkit import prompt
                 from prompt_toolkit.key_binding import KeyBindings
             except ImportError:
-                return input("Approve exactly this action? [y/N]: ").strip().lower() in {"y", "yes"}
+                return input("Do you want to proceed with this exact action? [y/N]: ").strip().lower() in {"y", "yes"}
             keys = KeyBindings()
 
             @keys.add("escape")
@@ -67,7 +92,10 @@ class ApprovalBridge:
                 event.app.exit(result="no")
 
             with saved_terminal():
-                answer = prompt("Approve exactly this action? [y/N; Esc denies]: ", key_bindings=keys)
+                answer = prompt(
+                    "Do you want to proceed with this exact action? [y/N; Esc denies]: ",
+                    key_bindings=keys,
+                )
             return answer.strip().lower() in {"y", "yes"}
         except (EOFError, KeyboardInterrupt):
             if self.interrupt is not None:

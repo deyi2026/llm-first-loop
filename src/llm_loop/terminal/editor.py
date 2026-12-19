@@ -22,7 +22,8 @@ from llm_loop.terminal.settings import ACTIONS, UISettings
 from llm_loop.terminal.state import saved_terminal
 
 COMMANDS = {
-    "/help": "Commands and input help", "/keys": "Keyboard and focus help",
+    "/help": "Commands and input help", "/status": "Session, model and workspace summary",
+    "/keys": "Keyboard and focus help",
     "/keymap": "29-action key/focus matrix and remapping status",
     "/new": "New session; old history retained", "/sessions": "List sessions",
     "/resume": "Resume an exact session ID", "/model": "Model catalog or selection",
@@ -38,7 +39,7 @@ COMMANDS = {
     "/commands": "Select a local command", "/exit": "Exit",
 }
 
-KEY_HELP = """Enter submit (completion menu consumes Enter first); Ctrl+J / Alt+Enter newline
+KEY_HELP = """Enter submit; completion menu: Enter accepts / submits an exact match; Ctrl+J / Alt+Enter newline
 Ctrl+X s submit multiline; trailing backslash + Enter newline
 Ctrl+A/E line edges; Ctrl+U/K cut; Ctrl+W/Y word cut/yank; Ctrl+_ undo
 Ctrl+P/N history; Ctrl+R search; arrows edit/history; Tab/Shift+Tab completion
@@ -60,14 +61,15 @@ def palette_text() -> str:
 
 def editor_style(theme: str) -> dict[str, str]:
     palettes = {
-        "dark": ("ansicyan", "bg:#20232b #e6e6e6"),
-        "light": ("#005f87", "bg:#eeeeee #202020"),
+        "dark": ("ansicyan", "fg:#8b949e"),
+        "light": ("#005f87", "fg:#57606a"),
         "high-contrast": ("bold ansiyellow", "reverse bold"),
         "mono": ("", ""),
-        "auto": ("ansicyan", "reverse"),
+        "auto": ("ansicyan", ""),
     }
     prompt, toolbar = palettes[theme]
-    return {"prompt": prompt, "bottom-toolbar": toolbar}
+    rule = "" if theme in {"mono", "high-contrast"} else "fg:#5f6b7a"
+    return {"prompt": prompt, "bottom-toolbar": toolbar, "rule": rule}
 
 
 class Composer:
@@ -96,6 +98,12 @@ class Composer:
         self._preinput_active = False
         self._preinput_run_settled = False
         self._preinput_abort_requested = False
+        self._run_active = False
+        self._run_started = 0.0
+        self._run_phase = "Thinking"
+        self._run_elapsed = 0.0
+        self._last_preinput_redraw = 0.0
+        self._status_ticker: threading.Thread | None = None
 
     @property
     def supports_preinput(self) -> bool:
@@ -135,6 +143,10 @@ class Composer:
             self._preinput_active = True
             self._preinput_run_settled = False
             self._preinput_abort_requested = False
+            self._run_active = True
+            self._run_started = time.monotonic()
+            self._run_phase = "Thinking"
+            self._run_elapsed = 0.0
 
             def collect() -> None:
                 try:
@@ -185,6 +197,9 @@ class Composer:
             if self._preinput_thread is None:
                 return
             self._preinput_run_settled = True
+            if self._run_active:
+                self._run_elapsed = max(0.0, time.monotonic() - self._run_started)
+                self._run_active = False
             app = self._preinput_app
         if app is not None:
             with suppress(Exception):
@@ -212,6 +227,7 @@ class Composer:
             self._preinput_active = False
             self._preinput_run_settled = False
             self._preinput_abort_requested = False
+            self._run_active = False
             self._preinput_done.clear()
         if error is not None:
             raise error
@@ -283,6 +299,7 @@ class Composer:
         try:
             from prompt_toolkit import PromptSession
             from prompt_toolkit.history import InMemoryHistory
+            from prompt_toolkit.shortcuts import CompleteStyle
             from prompt_toolkit.styles import Style
         except ImportError:
             print("[plain] prompt_toolkit unavailable; use /input multiline or /editor fallback.")
@@ -292,16 +309,19 @@ class Composer:
             self.history[sid] = InMemoryHistory()
             self.sessions[sid] = PromptSession(
                 history=self.history[sid], completer=self._completer(),
-                key_bindings=self._bindings(), multiline=True, enable_history_search=True,
-                complete_while_typing=False, mouse_support=False,
+                key_bindings=self._bindings(), multiline=True, enable_history_search=False,
+                complete_while_typing=True, complete_style=CompleteStyle.COLUMN,
+                mouse_support=False,
                 include_default_pygments_style=False, enable_suspend=True,
             )
         session = self.sessions[sid]
         width, height = shutil.get_terminal_size((80, 24))
         toolbar = None if height < 16 else lambda: self._toolbar(sid, model, width)
+        menu_rows = max(0, min(8, height - 12))
         current, self.draft = self.draft, ""
         preinput_thread = threading.current_thread() is self._preinput_thread
         if preinput_thread:
+            self._start_status_ticker()
             with self._preinput_lock:
                 self._preinput_session = session
                 self._preinput_app = session.app
@@ -313,15 +333,15 @@ class Composer:
 
                     with patch_stdout():
                         return session.prompt(
-                            [("class:prompt", "你 > ")], default=current, bottom_toolbar=toolbar,
+                            self._prompt_message(), default=current, bottom_toolbar=toolbar,
                             style=Style.from_dict(editor_style(self.ui.theme)),
-                            reserve_space_for_menu=4 if height >= 16 else 0,
+                            reserve_space_for_menu=menu_rows,
                             color_depth=None,
                         )
                 return session.prompt(
-                    [("class:prompt", "你 > ")], default=current, bottom_toolbar=toolbar,
+                    self._prompt_message(), default=current, bottom_toolbar=toolbar,
                     style=Style.from_dict(editor_style(self.ui.theme)),
-                    reserve_space_for_menu=4 if height >= 16 else 0,
+                    reserve_space_for_menu=menu_rows,
                     color_depth=None,
                 )
         except KeyboardInterrupt:
@@ -333,20 +353,48 @@ class Composer:
             print("[draft stashed] Ctrl+D exits an empty composer; /draft restores.")
             return ""
 
+    def _prompt_message(self) -> Any:
+        from prompt_toolkit.formatted_text import FormattedText
+
+        width = shutil.get_terminal_size((80, 24)).columns
+        return FormattedText([
+            ("class:rule", "─" * max(8, width - 1) + "\n"),
+            ("class:prompt", "❯ "),
+        ])
+
+    @staticmethod
+    def _format_elapsed(seconds: float) -> str:
+        if seconds < 60:
+            return f"{seconds:.1f}s"
+        minutes, rest = divmod(int(seconds), 60)
+        return f"{minutes}m{rest:02d}s"
+
     def _toolbar(self, sid: str, model: str, width: int) -> str:
         with self._preinput_lock:
             preinput_active = self._preinput_active
             run_settled = self._preinput_run_settled
+            run_active = self._run_active
+            started = self._run_started
+            phase = self._run_phase
+            elapsed = self._run_elapsed
         if preinput_active:
+            if run_active and started:
+                elapsed = max(elapsed, time.monotonic() - started)
+                frames = ("·", "✢", "✳", "✶", "✻", "✽")
+                frame = frames[int(time.monotonic() * 6) % len(frames)]
+                activity = (f"{frame} {safe_text(phase)}… {self._format_elapsed(elapsed)}"
+                            " · Ctrl+C interrupt")
+            else:
+                activity = f"✔ run settled · {self._format_elapsed(elapsed)}"
             state = "run settled" if run_settled else "run active"
-            mode = f"NEXT TURN DRAFT · {state} · " + (
-                "C-x s queue · /send+Enter alternative"
-                if self.ui.multiline else "Enter queue"
-            )
+            queue_hint = ("C-x s queue · /send+Enter alternative"
+                          if self.ui.multiline else "Enter queue")
+            mode = f"{activity} · NEXT TURN DRAFT · {state} · {queue_hint}"
         else:
             mode = (
                 "MULTILINE · C-x s send · /send+Enter alternative"
-                if self.ui.multiline else "Enter send · C-j newline"
+                if self.ui.multiline
+                else "Enter send · C-j newline · / commands · @ files"
             )
         # PTK buffers unresolved multi-key sequences until timeoutlen. Make the
         # leader visibly discoverable without consuming, reinserting, or
@@ -360,10 +408,12 @@ class Composer:
         if cursor is not None:
             mode += (f" · records +{cursor.new_messages} saved"
                      f" / +{self._stream_updates.get(sid, 0)} streaming updates")
-        short = f" {safe_text(sid[:8])} · {mode} · F1 keys "
-        if width < 80:
-            return short
-        return short + f"· {safe_text(model or 'model: unreported')} · {self.ui.theme} "
+        left = f" {safe_text(sid[:8])} · {mode}"
+        right = f"{safe_text(model or 'model: unreported')} · {self.ui.theme} · F1 keys "
+        gap = width - len(left) - len(right)
+        if gap >= 1:
+            return left + " " * gap + right
+        return f"{left} · {right}"
 
     def _plain_read(self) -> str:
         if self.draft:
@@ -444,11 +494,19 @@ class Composer:
         def enter(event):
             buffer = event.current_buffer
             if buffer.complete_state:
-                if buffer.complete_state.current_completion:
-                    buffer.apply_completion(buffer.complete_state.current_completion)
+                state = buffer.complete_state
+                current = state.current_completion
+                if current is None and state.completions:
+                    current = state.completions[0]
+                if current is not None and current.text != buffer.text:
+                    slash_command = buffer.text.startswith("/") and " " not in buffer.text
+                    buffer.apply_completion(current)
+                    if not slash_command or self.ui.multiline:
+                        return
                 else:
-                    buffer.cancel_completion()
-                return
+                    # The selected completion text is already in the document; drop
+                    # only the menu state so submit keeps it instead of reverting.
+                    buffer.complete_state = None
             if self.ui.multiline:
                 # The IME can consume Ctrl+X before prompt_toolkit ever sees the
                 # leader. Never rely solely on a terminal modifier to send a
@@ -516,16 +574,62 @@ class Composer:
     def swap_draft(self) -> None:
         self.draft, self.stashed = self.stashed, self.draft
 
+    def _start_status_ticker(self) -> None:
+        """Refresh the live spinner only while a run is active (never when idle)."""
+        with self._preinput_lock:
+            existing = self._status_ticker
+            if existing is not None and existing.is_alive():
+                return
+
+            def ticker() -> None:
+                while True:
+                    with self._preinput_lock:
+                        if not self._run_active or self._preinput_thread is None:
+                            return
+                        app = self._preinput_app
+                    if app is not None:
+                        with suppress(Exception):
+                            app.invalidate()
+                    time.sleep(0.25)
+
+            thread = threading.Thread(
+                target=ticker, name="lfl-cli-status-ticker", daemon=True
+            )
+            self._status_ticker = thread
+            thread.start()
+
+    def note_run_phase(self, phase: str) -> None:
+        """Record a display-only run phase (Thinking / tool <name> / Writing)."""
+        with self._preinput_lock:
+            self._run_phase = phase or "Thinking"
+            app = self._preinput_app
+        self._invalidate_preinput(app)
+
+    def _invalidate_preinput(self, app: Any, *, force: bool = False) -> None:
+        if app is None:
+            return
+        with self._preinput_lock:
+            now = time.monotonic()
+            if not force and now - self._last_preinput_redraw < 0.1:
+                return
+            self._last_preinput_redraw = now
+        with suppress(Exception):
+            app.invalidate()
+
     def note_stream_update(self, sid: str) -> None:
         """UI-only observation; never reclassify a stream chunk as a message."""
         self._stream_updates[sid] = self._stream_updates.get(sid, 0) + 1
         app = self._viewer_app
+        with self._preinput_lock:
+            preinput_app = self._preinput_app
         now = time.monotonic()
         # A 10k-token stream must not create 10k full-screen render jobs.
         if app is not None and now - self._last_viewer_redraw >= 0.1:
             self._last_viewer_redraw = now
             with suppress(Exception):
                 app.invalidate()
+        if preinput_app is not None:
+            self._invalidate_preinput(preinput_app)
 
     def show_records(self, sid: str, args: list[str]) -> str:
         """Read only the active session; model messages and draft stay unchanged."""

@@ -27,6 +27,7 @@ from llm_loop.runtime.cli_reentry import (
     save_cli_draft,
 )
 from llm_loop.terminal.approval import ApprovalBridge
+from llm_loop.terminal.chrome import print_welcome
 from llm_loop.terminal.editor import KEY_HELP, Composer, palette_text
 from llm_loop.terminal.execution import run_turn
 from llm_loop.terminal.markdown import render_markdown
@@ -77,6 +78,56 @@ def _queued_or_draft(queued_text: str | None, draft: str) -> str:
     return draft if queued_text is None else queued_text
 
 
+def _default_model_label(engine: Any) -> str:
+    getter = getattr(engine, "_default_model_label", None)
+    if callable(getter):
+        try:
+            return str(getter() or "")
+        except Exception:  # noqa: BLE001 - display fallback only
+            return ""
+    return ""
+
+
+def _session_model_label(engine: Any, session: Any) -> str:
+    override = getattr(session, "model_override", None)
+    if override:
+        return str(override)
+    try:
+        messages = session.to_dict().get("messages", [])
+    except Exception:  # noqa: BLE001 - display fallback only
+        messages = []
+    for message in reversed(messages):
+        if (isinstance(message, dict) and message.get("role") == "assistant"
+                and message.get("model_used")):
+            return str(message["model_used"])
+    return _default_model_label(engine)
+
+
+def _welcome_model(engine: Any, sid: str) -> str:
+    try:
+        return _session_model_label(engine, engine.session.load(sid))
+    except Exception:  # noqa: BLE001 - welcome must never block the shell
+        return _default_model_label(engine)
+
+
+def status_text(engine: Any, session: Any, composer: Composer) -> str:
+    try:
+        raw = session.to_dict()
+        count = len(raw.get("messages", [])) if isinstance(raw, dict) else 0
+    except Exception:  # noqa: BLE001 - explicit command reports what is known
+        count = 0
+    lines = [
+        "LFL CLI status",
+        f"  session    {session.session_id}",
+        f"  model      {_session_model_label(engine, session) or 'unreported'}",
+        f"  workspace  {composer.workspace}",
+        f"  theme      {composer.ui.theme}",
+        f"  input      {'multiline' if composer.ui.multiline else 'single-line'}",
+        f"  messages   {count}",
+    ]
+    return "\n".join(lines)
+
+
 def interactive_session(engine: Any, sid: str) -> int:
     try:
         ui = load_ui()
@@ -102,7 +153,7 @@ def interactive_session(engine: Any, sid: str) -> int:
     if approval is None:
         approval = ApprovalBridge()
         engine.registry.set_approval_callback(approval)
-    print(f"LFL · session {sid} · /help · /keys · /exit")
+    print_welcome(ui, session_id=sid, model=_welcome_model(engine, sid), workspace=composer.workspace)
     detector = getattr(engine, "loop_signal_detector", None)
     if detector is not None:
         detector.popup_pending_review = True
@@ -154,7 +205,7 @@ def interactive_session(engine: Any, sid: str) -> int:
             session = engine.session.load(sid)
             if queued_text is None:
                 try:
-                    text = composer.read(sid, session.model_override or "")
+                    text = composer.read(sid, session.model_override or _default_model_label(engine))
                 except EOFError:
                     return 0
                 except KeyboardInterrupt:
@@ -204,7 +255,7 @@ def interactive_session(engine: Any, sid: str) -> int:
                 print("[unknown command] Use /palette; use a regular message for model input.")
                 continue
             preinput = composer if composer.supports_preinput else None
-            view = Presenter(plain=ui.plain, width=ui.width)
+            view = Presenter(plain=ui.plain, width=ui.width, phase_hook=composer.note_run_phase)
             view.activity_hook = lambda sid=sid: composer.note_stream_update(sid)
             if preinput is None:
                 # Keep the legacy call shape for plain/non-TTY sessions and injected adapters.
@@ -213,7 +264,7 @@ def interactive_session(engine: Any, sid: str) -> int:
                 with _preinput_signal_guard(composer) as (draft_interrupted, draft_terminated):
                     run_exit = run_turn(
                         engine, sid, text, view, approval,
-                        interactive=True, preinput=preinput, model=session.model_override or "",
+                        interactive=True, preinput=preinput, model=session.model_override or _default_model_label(engine),
                     )
                     if run_exit == 143:
                         return run_exit
@@ -285,6 +336,8 @@ def _local_command(engine: Any, session: Any, text: str, composer: Composer) -> 
 def _dispatch_local(engine: Any, session: Any, name: str, args: list[str], composer: Composer) -> bool:
     if name == "/help":
         print(palette_text())
+    elif name == "/status":
+        print(safe_text(status_text(engine, session, composer)))
     elif name in {"/palette", "/commands"}:
         selected = composer.select_command()
         if selected and not composer.draft:
