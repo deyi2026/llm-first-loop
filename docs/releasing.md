@@ -2,7 +2,7 @@
 
 > 官方公开仓：[`deyi2026/llm-first-loop`](https://github.com/deyi2026/llm-first-loop)。**remote 映射以 `git remote -v` 实测为准**：`origin` = 该正式仓（fetch+push 均指向它）、`gitee` = 镜像、`legacy` = 归档仓且 pushurl 为 `no-push://`（推送禁用），**无 `lfl`**。源码和真实发布状态以 GitHub 远端 `main`、不可变 tag、Actions 与 Release API 为准。本指南公开维护步骤，不是自动获得的 Push/Release 授权。
 
-**发行状态快照（2026-11-16）**：GitHub [最新正式 Release](https://github.com/deyi2026/llm-first-loop/releases/latest) 为 `v0.6.50`；`v0.6.54` 已有不可变 tag、成功的 [Release 构建工作流](https://github.com/deyi2026/llm-first-loop/actions/runs/43731490249) 与 Draft，Linux x86_64/aarch64 资产状态为 ready，但 `macos_arm64=pending`，缺少 `LFL-0.6.54-macos-arm64*.pkg`，因此不能宣称正式发布。下一步应完成签名、公证和 Gatekeeper 验收，上传精确 tag 的 macOS 资产，重生成并验证 `release-artifacts-manifest.json`，再执行 `Finalize Release`；绝不可通过把 Draft 当稳定版或删去必需平台来绕过门禁。此段是带日期的核验记录，实时状态以 GitHub Release API 为准。
+**v0.6.64 发行核验**　请对照 [版本页](https://github.com/deyi2026/llm-first-loop/releases/tag/v0.6.64)、[发行工作流](https://github.com/deyi2026/llm-first-loop/actions/workflows/release.yml) 和 [最新稳定版](https://github.com/deyi2026/llm-first-loop/releases/latest) 核验。只有版本页已公开、发行清单与实际资产一致且三个必需平台都为 ready，才能将该版本列为正式发行。
 
 ## 版本与主线
 
@@ -29,12 +29,12 @@ bash lfl-install.sh
 lfl doctor
 
 # 指定已正式发布的稳定版本
-bash lfl-install.sh --version 0.6.50
+bash lfl-install.sh --version 0.6.64
 # 安全离线回滚（需有旧安装版本）
 bash lfl-install.sh --rollback
 ```
 
-应用采用用户级目录、无需 sudo；Linux `x86_64/glibc` 有原生 Ubuntu CI 验收，ARM64 需补独立 native CI 才宣称等价覆盖；Alpine/musl 不受支持。安装脚本和 wheel 版本以**真正已公开的 Release**为准；如指定的版本仍是 Draft（例如本次核验时的 `v0.6.54`），则命令应安全拒绝而非静默拉取候选。详情见 [安装与升级](installation.md)。
+应用采用用户级目录、无需 sudo；Linux `x86_64` 和 `aarch64` 的 glibc 环境分别在原生 Ubuntu CI 上验收；Alpine/musl 不受支持。安装脚本和 wheel 版本以**真正已公开的 Release**为准；如指定的版本仍是 Draft，则命令应安全拒绝而非静默拉取候选。详情见 [安装与升级](installation.md)。
 
 ## 回滚、历史与职责边界
 

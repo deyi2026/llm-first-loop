@@ -1,0 +1,32 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261219-release-v0664",
+  "summary": "Prepare LFL v0.6.64 from public main 305cc80ce80e. Update package, Web version and installation documentation.",
+  "components": [
+    {
+      "component_id": "release-v0664",
+      "paths": [
+        "CHANGELOG.md",
+        "README.en.md",
+        "README.md",
+        "docs/governance/submissions/20261219-release-v0664.json",
+        "docs/installation.md",
+        "docs/releasing.md",
+        "pyproject.toml",
+        "src/llm_loop/web/routes.py",
+        "uv.lock"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "Package and Web version metadata, release and installation documentation",
+      "disposition": "Synchronize all product version fields and document the Linux and macOS distribution channels.",
+      "evidence": [
+        "Public base PR #185 includes the Linux installer and process identification changes.",
+        "The CI matrix runs native Ubuntu x86_64 and aarch64 installer checks."
+      ],
+      "verification_level": "Version consistency, architecture coverage, full test gate, protected PR and tagged release checks.",
+      "model_evidence_veto_recovery_exit": "Existing installer, review and managed deployment gates remain authoritative; no trust, compatibility or release qualification synthesized.",
+      "rollback_route": "Retain previous verified installations. Use the documented installer rollback for supported upgrades."
+    }
+  ],
+  "declarations": []
+}

@@ -2,6 +2,16 @@
 
 > 此处记录源码与发行候选的变更，**不等于 GitHub 已正式发布版本列表**；实际稳定版以 [GitHub releases/latest](https://github.com/deyi2026/llm-first-loop/releases/latest) 为准。
 
+## v0.6.64 — 2026-12-19
+
+[下载与发行说明](https://github.com/deyi2026/llm-first-loop/releases/tag/v0.6.64) · [安装与升级](docs/installation.md)
+
+- Linux 安装器对慢速下载和传输停滞分别处理，支持断点续传。可用 `--dev` 或 `--enable-dev` 单独准备开发工作区。
+- Linux 服务在校验进程身份时读取完整命令行，避免截断造成误判。升级前请核对已有 systemd 用户配置中的运行目录。
+- Web 任务中心显示接续状态和阻塞原因。长任务保留已完成步骤的执行记录，便于在中断后恢复。
+- GitHub Actions 提前检查 Linux 兼容性，测试失败时从 pytest 摘要提取复核目标。
+- 已安装本地构建的同版本用户请保留原安装。安装器会拒绝用不同摘要的安装包覆盖同一版本。
+
 ## v0.6.63 — Deepin 受管升级版本身份候选（2026-12-04，未正式发行）
 
 - 基于已合并本地 main `52eb1c99273f`，仅同步版本身份，不新增功能逻辑。包含基线已合入的协作治理减负、R9 凭证接续及 Deepin 预检打包修复。
