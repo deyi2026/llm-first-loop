@@ -749,12 +749,16 @@ def witness_state(request: dict[str, Any], audit_dir: Path, *, owner: int,
 def operator_confirm(request_sha256: str, facts: dict[str, Any]) -> None:
     """Human approval on the controlling terminal; stdin carries the request itself."""
     try:
-        with open("/dev/tty", "r+", encoding="utf-8") as tty:
+        # A controlling terminal is not seekable. Keep stdin for the request.
+        with (
+            open("/dev/tty", encoding="utf-8") as reader,
+            open("/dev/tty", "w", encoding="utf-8") as tty,
+        ):
             tty.write(json.dumps(facts, ensure_ascii=False, sort_keys=True, indent=1) + "\n")
             tty.write(f"Type APPROVE {request_sha256[:12]} to issue the witness envelope; "
                       "anything else HOLDs: \n")
             tty.flush()
-            reply = tty.readline().strip()
+            reply = reader.readline().strip()
     except OSError as exc:
         raise IssuerHoldError("operator_confirmation_unavailable") from exc
     require(reply == f"APPROVE {request_sha256[:12]}", "operator_confirmation_mismatch")

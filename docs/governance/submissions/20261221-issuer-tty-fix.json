@@ -1,0 +1,80 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "as-20261221-issuer-tty-fix",
+  "summary": "修复 Host premerge snapshot issuer 的 operator_confirm：旧实现以 open('/dev/tty','r+') 同时读写控制终端，macOS 上 /dev/tty 不可 seek，CPython 3.13 构造缓冲 r+ 流即抛 io.UnsupportedOperation: File or stream is not seekable，被 except OSError 包成 operator_confirmation_unavailable，导致有真实控制终端也无法签发见证信封。修复为独立只读 reader 与只写 writer 两次打开 /dev/tty，仍保留 stdin 承载请求本体与 APPROVE <sha12> 精确确认语义。",
+  "components": [
+    {
+      "component_id": "issuer-tty-fix",
+      "paths": ["scripts/premerge_host_snapshot_issuer.py"],
+      "control_machinery": true,
+      "declaration_id": "issuer-tty-fix",
+      "owning_subsystem": "Host premerge snapshot issuer 的人工确认通道（scripts/premerge_host_snapshot_issuer.py operator_confirm），在真实控制终端上展示 facts 并读取 APPROVE <sha12> 确认",
+      "disposition": "窄修复（不改变信任边界）：仅把 open('/dev/tty','r+') 拆为 open('/dev/tty', encoding='utf-8') 只读 reader 与 open('/dev/tty','w', encoding='utf-8') 只写 writer；facts 与提示写向 writer，reply 从 reader 读一行；stdin 仍承载请求本体；APPROVE 精确匹配、except OSError 归一 operator_confirmation_unavailable、require 校验均不变；不放宽任何签发/审批/校验条件，不新增权限、路由或状态机。",
+      "evidence": [
+        "scripts/premerge_host_snapshot_issuer.py operator_confirm: reader/writer 两次 open；facts 与 'Type APPROVE <sha12>' 提示经 writer 写出，reply 从 reader 读取",
+        "真实 PTY 隔离复现（同一解释器，stdin 重定向 /dev/null 模拟 < request.json）：旧版 r+ 复现 operator_confirmation_unavailable；修复版打印提示并接受 APPROVE <sha12>，exit 0",
+        "tests/unit/test_premerge_host_snapshot_issuer.py -k operator_confirm: 1 passed；整文件 32 passed",
+        "ruff check scripts/premerge_host_snapshot_issuer.py tests/unit/test_premerge_host_snapshot_issuer.py: All checks passed"
+      ],
+      "verification_level": "定向单测整文件 32 passed（含 operator_confirm 正反例）+ ruff 改动文件 All checks passed + 真实 PTY 隔离复现（旧版失败/修复版成功）；官方 R9 与独立 merge Reviewer 见后续合并证据。",
+      "model_evidence_veto_recovery_exit": "负向判据：无 /dev/tty（OSError → operator_confirmation_unavailable）、APPROVE 文本不匹配（operator_confirmation_mismatch）、stdin 请求本体与确认通道分离均保持；任一异常/未知维持 HOLD（fail-closed），不放宽签发门槛。",
+      "rollback_route": "git revert 本提交：恢复单个 open('/dev/tty','r+', encoding='utf-8') 实现；无数据/状态迁移，无账本格式变化。"
+    },
+    {
+      "component_id": "issuer-tty-tests",
+      "paths": ["tests/unit/test_premerge_host_snapshot_issuer.py"],
+      "control_machinery": false,
+      "owning_subsystem": "Host premerge snapshot issuer 单测",
+      "disposition": "更新 operator_confirm 测试 fake_open 以匹配 reader/writer 两次 open：writer 记录提示文本，reader 依次返回错误确认与正确确认；断言 stdin 请求本体与 tty 确认通道不变。",
+      "evidence": [
+        "tests/unit/test_premerge_host_snapshot_issuer.py::test_operator_confirm_reads_matching_approval_from_controlling_tty",
+        "pytest -q tests/unit/test_premerge_host_snapshot_issuer.py: 32 passed"
+      ],
+      "verification_level": "定向单测 32 passed；ruff All checks passed。",
+      "model_evidence_veto_recovery_exit": "错误 APPROVE 仍触发 operator_confirmation_mismatch；非 /dev/tty 仍被 no_tty 分支覆盖；测试未放宽任何断言方向。",
+      "rollback_route": "随主修复一同 git revert。"
+    },
+    {
+      "component_id": "issuer-tty-docs",
+      "paths": [
+        "docs/governance/submissions/20261221-issuer-tty-fix.json",
+        "docs/verification/verify-issuer-tty-20261221.md"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "架构提交清单与验证记录（A.5 / RULE-AI-34）",
+      "disposition": "记录修复范围、判据、复现与未做的边界（不含远端发布、部署与正式 issuer 安装）。",
+      "evidence": ["本清单与 docs/verification/verify-issuer-tty-20261221.md"],
+      "verification_level": "文档记录，供独立审查与合并审查核对。",
+      "model_evidence_veto_recovery_exit": "文档声明与实际回执不一致时以命令回执/账本为准（fail-closed）。",
+      "rollback_route": "随主提交 revert。"
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "issuer-tty-fix",
+      "g1": {
+        "necessity": "真实 PTY 上部署的 issuer 在执行 operator_confirm 时因 open('/dev/tty','r+') 在 macOS 不可 seek 抛 io.UnsupportedOperation（OSError 子类）而被包成 operator_confirmation_unavailable，导致合格来源卡仍无法签发见证信封（2026-12-20 23:53 首跑 HOLD 实证）。需修复该真实终端确认路径，否则 verify_receipt_request 的真人工确认链不可用。"
+      },
+      "g2": {
+        "authority_owner": "Host premerge snapshot issuer 的 operator_confirm（人工控制终端确认函数）",
+        "relationship": "reuse",
+        "non_duplication": "复用既有 /dev/tty 控制终端确认、stdin 请求本体、APPROVE <sha12> 精确匹配、except OSError → operator_confirmation_unavailable 与 require 校验；仅将一次 r+ open 改为独立 reader/writer 两次 open，不新增通道、不新增权限/状态/账本/密钥、不放宽任何签发门槛。"
+      },
+      "g3": {
+        "model_evidence": [
+          "真实 PTY 隔离复现：旧版复现 operator_confirmation_unavailable；修复版接受 APPROVE <sha12> 并 exit 0",
+          "新增/更新单测：tests/unit/test_premerge_host_snapshot_issuer.py -k operator_confirm 1 passed；整文件 32 passed",
+          "ruff check 改动两文件 All checks passed"
+        ],
+        "recovery_or_reason": "任一判据不成立（无 /dev/tty、确认文本不匹配、输入异常）维持原 HOLD/异常路径（fail-closed）；修复仅让真实 TTY 的合法 APPROVE 可达。"
+      },
+      "g4": {
+        "rollback": "git revert 本提交恢复单一 r+ open；无数据/状态迁移。",
+        "verification": [
+          "应拦输入实测：无 tty → operator_confirmation_unavailable；错误 APPROVE → operator_confirmation_mismatch（单测覆盖）",
+          "合并前 focused gate（32 passed + ruff）与独立 merge Reviewer、官方 R9 见合并回执"
+        ]
+      }
+    }
+  ]
+}

@@ -836,9 +836,14 @@ def test_operator_confirm_reads_matching_approval_from_controlling_tty(
     digest = hashlib.sha256(world["request_bytes"]).hexdigest()
     shown: list[_Tty] = []
 
-    def fake_open(path, *args, **kwargs):
-        assert path == "/dev/tty"  # stdin 承载请求本体，确认只认控制终端
-        shown.append(_Tty(shown and f"APPROVE {digest[:12]}" or "APPROVE 000000000000"))
+    replies = iter(("APPROVE 000000000000", f"APPROVE {digest[:12]}"))
+
+    def fake_open(path, mode="r", *, encoding):
+        assert path == "/dev/tty" and encoding == "utf-8"
+        if mode == "r":
+            return _Tty(next(replies))
+        assert mode == "w"  # CPython buffered r+ requires a seekable stream.
+        shown.append(_Tty(""))
         return shown[-1]
 
     def no_tty(path, *args, **kwargs):
