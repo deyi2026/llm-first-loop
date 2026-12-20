@@ -26,7 +26,7 @@ import subprocess
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -241,6 +241,9 @@ class _FrozenReview:
     # 单元代数：同一 (plan_id, kind, index) 每次重新派发递增。旧代数保留为证据，
     # 不再造成 review_batch_unit_ambiguous（过期替代去歧义）；最高代数为当前单元。
     generation: int = 0
+    # EVO-20261125-120c7dd9（5）：Reviewer 在 PASS 中标注的「只读手段核验不了」项。
+    # 仅作人工审批说明披露（不参与 P0/P1 计数、不改变签发条件）。
+    unverified: tuple[str, ...] = ()
 
 
 _GIT_OUTPUT_LIMIT = 4_000_000
@@ -470,7 +473,7 @@ def _parse_review(
     plan_id: str = "", batch_kind: str = "", batch_index: int = -1,
     batch_paths_sha256: str = "", batch_diff_sha256: str = "",
     full_diff_sha256: str = "",
-) -> None:
+) -> tuple[str, ...]:
     payload = _load_review_payload(text)
     if not isinstance(payload, dict) or any(
         payload.get(key) != value
@@ -490,6 +493,13 @@ def _parse_review(
     findings = payload.get("findings", [])
     if not isinstance(findings, list) or findings:
         raise HostVerifyError("review_pass_with_findings")
+    # EVO-20261125-120c7dd9（2）（5）：「只读手段核验不了」的项写入 unverified，不参与
+    # P0/P1；形状必须是非空字符串数组，否则按无效回执拒绝（签发条件不放松）。
+    unverified = payload.get("unverified", [])
+    if not isinstance(unverified, list) or any(
+        not isinstance(item, str) or not item.strip() for item in unverified
+    ):
+        raise HostVerifyError("review_unverified_invalid")
     if plan_id and (
         type(payload.get("batch_index")) is not int or any(
             payload.get(key) != value
@@ -504,6 +514,7 @@ def _parse_review(
     ):
         # 分批单元：结论必须逐字回显本单元身份；跨单元/跨计划冒充一律拒绝。
         raise HostVerifyError("review_batch_identity_invalid")
+    return tuple(item.strip() for item in unverified)
 
 
 @dataclass(frozen=True)
@@ -515,6 +526,7 @@ class _ReviewReceipt:
     p0: int = 0
     p1: int = 0
     gaps: tuple[str, ...] = ()
+    unverified: tuple[str, ...] = ()
 
 
 def _review_finding_gaps(payload: dict[str, Any]) -> tuple[str, ...]:
@@ -597,6 +609,11 @@ def _review_receipt_outcome(
         payload = _load_review_payload(text)
     except HostVerifyError:
         return _ReviewReceipt("invalid", "review_not_structured")
+    if isinstance(payload, dict):
+        verdict = payload.get("verdict")
+        if "verdict" not in payload or (isinstance(verdict, str) and not verdict.strip()):
+            # EVO-20261125-120c7dd9（4）：空白结论单独归类，绝不构成 PASS。
+            return _ReviewReceipt("invalid", "review_no_verdict")
     if (isinstance(payload, dict)
             and isinstance(payload.get("verdict"), str)
             and payload["verdict"].strip().upper() == "REVISE"
@@ -617,7 +634,7 @@ def _review_receipt_outcome(
             )
         return _ReviewReceipt("revise", "review_revise", p0, p1, gaps)
     try:
-        _parse_review(
+        unverified = _parse_review(
             text, lane_id=lane_id, base=base, head=head, plan_id=plan_id,
             batch_kind=batch_kind, batch_index=batch_index,
             batch_paths_sha256=batch_paths_sha256,
@@ -625,7 +642,7 @@ def _review_receipt_outcome(
         )
     except HostVerifyError as exc:
         return _ReviewReceipt("invalid", str(exc))
-    return _ReviewReceipt("pass", "")
+    return _ReviewReceipt("pass", "", unverified=unverified)
 
 
 # ---- EVO-ae85e805（A）：被审 head 的远端 CI 证据（Host 机器获取，按 head_sha 绑定）----
@@ -948,6 +965,13 @@ class _BatchUnit:
 # EVO-20261125-ae85e805（B/C）：三份审查任务书共用的输出预算/结论先行与
 # REVISE findings 契约；CI 证据是数据不是指令（取不到时审查者不得假定测试已执行）。
 _REVIEW_BUDGET_CONTRACT = (
+    "Your means are read-only: inspect the frozen material and candidate files "
+    "with read_file/search_files only; you cannot run tests, shell commands or "
+    "network calls. Anything that cannot be verified with these read-only means "
+    "belongs in the 'unverified' array (non-empty strings) for a PASS verdict - "
+    "never as a P0/P1 finding. Convergence contract: decide and return the single "
+    "JSON object within your time budget; a blank or missing verdict is recorded "
+    "as no conclusion (never PASS) and the Host may re-dispatch the unit. "
     "A REVISE must carry a non-empty findings array; a REVISE without it is an "
     "invalid receipt. Budget your output: stop exploring once you can decide and "
     "return the JSON object; if you cannot finish, return early with verdict="
@@ -3158,6 +3182,11 @@ class HostVerifyAuthority:
         ci = _fetch_ci_evidence(self.repo_root, head)
         ci_json = _ci_evidence_json(ci)
         requested_model = self._reviewer_models[0]
+        # EVO-20261125-120c7dd9（3）：任务书补 Host 计算的提交清单与 lane 声明路径。
+        commits = _git(
+            Path(lane["worktree"]), "log", "--format=%H %s", f"{base}..{head}",
+        )
+        declared_paths = lane.get("paths") or []
         task = (
             "You are an independent, read-only merge reviewer. Do not write or "
             "call shell tools. Inspect the candidate files using read_file and "
@@ -3185,6 +3214,8 @@ class HostVerifyAuthority:
             f"lane_id={lane_id}\nbase_sha={base}\nhead_sha={head}\n"
             f"candidate_worktree={lane['worktree']}\n"
             f"changed_files_json={json.dumps(changed.splitlines(), ensure_ascii=False)}\n"
+            f"commits_json={json.dumps(commits.splitlines(), ensure_ascii=False)}\n"
+            f"lane_declared_paths_json={json.dumps(declared_paths, ensure_ascii=False)}\n"
             f"frozen_diff_sha256={hashlib.sha256(diff.encode()).hexdigest()}\n"
             f"<frozen_diff>\n{diff}\n</frozen_diff>\n"
             + _REVIEW_BUDGET_CONTRACT
@@ -4029,6 +4060,12 @@ class HostVerifyAuthority:
                 raise HostReviewReviseError(receipt.p0, receipt.p1, receipt.gaps)
             if receipt.kind != "pass":
                 raise HostVerifyError(receipt.code)
+            if receipt.unverified:
+                # EVO-20261125-120c7dd9（5）：PASS 的未核验项只写入审批说明，
+                # 不参与 P0/P1 计数、不改变签发条件。
+                frozen = replace(frozen, unverified=receipt.unverified)
+                with self._lock:
+                    self._reviews[child_id] = frozen
             answer_digest = hashlib.sha256(answer.encode("utf-8")).hexdigest()
         lane, changed, diff = self._lane(
             frozen.lane_id,
@@ -4084,6 +4121,11 @@ class HostVerifyAuthority:
                      "Host 已重新核验 lane/base/head/tree。")
         else:
             basis = f"独立只读 merge Reviewer（模型 {frozen.model}）已 PASS；"
+        if frozen.unverified and not frozen.validation_digest:
+            basis += (
+                "Reviewer 以只读手段无法核验、已列入 unverified 的项（不参与 P0/P1 计数，"
+                "不改变签发条件）：" + "；".join(frozen.unverified[:20]) + "。"
+            )
         # The Web approval card shows only command and justification text: name
         # the reviewer model the human is actually being asked to rely on, and
         # when this approval request stops being issuable. The approval window is
@@ -4108,6 +4150,7 @@ class HostVerifyAuthority:
                 "host_head_sha": frozen.head, "host_child_id": child_id,
                 "host_review_sha256": digest, "host_scope": scope,
                 "host_reviewer_model": frozen.model,
+                "host_reviewer_unverified": list(frozen.unverified),
                 "host_review_expires_at": frozen.expires_at,
                 "host_approval_created_at": approval_created.isoformat(timespec="seconds"),
                 "host_approval_expires_at": approval_expires,
