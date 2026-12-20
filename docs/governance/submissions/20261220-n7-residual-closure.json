@@ -1,0 +1,25 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "as-20261220-n7-residual-closure",
+  "summary": "TASK-10c9004a-007（N7）残余核查回执：EVO-20261125-120c7dd9 项2–5 合并发布与端到端复核、GOAL-20261102-378b0956 命令净检/publish rehearsal 结论、GOAL-20261116-6127c9ca M0-A P0/P1 修复与 knowledge_flush 现状、GOAL-20261218-3fb84f38 2.5M 判定。仅文档回执，不含代码变更。",
+  "components": [
+    {
+      "component_id": "n7-residual-closure-docs",
+      "paths": [
+        "docs/governance/receipts/20261220-n7-residual-closure.md",
+        "docs/governance/submissions/20261220-n7-residual-closure.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "治理回执文档（N7 残余核查）",
+      "disposition": "记录 N7 四项残余的事实、命令与结论；不修改代码/门禁/授权。",
+      "evidence": [
+        "docs/governance/receipts/20261220-n7-residual-closure.md",
+        "PR #199 / main ad12ee1e4 / service_control publish gen546 / release 定向与端到端复核通过"
+      ],
+      "verification_level": "A.5 机械覆盖检查 + 回执事实",
+      "model_evidence_veto_recovery_exit": "仅元数据与回执，不授予授权、不新增门禁。",
+      "rollback_route": "删除本 manifest 与回执文件。"
+    }
+  ],
+  "declarations": []
+}
