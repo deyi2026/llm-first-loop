@@ -33,6 +33,30 @@ def _fresh_registry(monkeypatch, max_concurrent: int = 5, data_dir: Path | None 
     return reg
 
 
+@pytest.mark.parametrize(
+    ("lines", "expected"),
+    [
+        (["a\n", "\n", ""], ["[stdout] a", "[stdout] "]),
+        ([b"abc\n", b"\n", b"\xff", b""], ["[stdout] abc", "[stdout] ", "[stdout] \ufffd"]),
+        ([b""], []),
+    ],
+)
+def test_pipe_reader_stops_at_first_eof(lines, expected):
+    # A second read after EOF raises immediately, even with a broken reader.
+    class Pipe:
+        def __init__(self):
+            self.remaining = iter(lines)
+
+        def readline(self):
+            return next(self.remaining)
+
+    reg = JobRegistry()
+    job_id = reg.create(_FakeProc(), "pipe")
+    reg._read_stream(job_id, Pipe(), "stdout")
+    job = reg.get(job_id)
+    assert job and job.output == expected
+
+
 # ── 建议 B: owner 并发上限 ──
 def test_create_rejects_over_limit(monkeypatch):
     reg = _fresh_registry(monkeypatch, max_concurrent=2)

@@ -94,6 +94,7 @@ def test_real_job_terminal_wakes_authorized_schedule_once(tmp_path, monkeypatch,
     """
     import subprocess
     import sys
+    import threading
     import time
 
     from llm_loop.core import scheduler
@@ -138,6 +139,14 @@ def test_real_job_terminal_wakes_authorized_schedule_once(tmp_path, monkeypatch,
     assert store.list()[0]["event_won"] == "event"
     snap = registry.snapshot(job_id, session_id=sid)
     assert snap and snap["exit_code"] == exit_code
+    # The watcher can finish just before either pipe reader sees EOF.
+    readers = {f"job-{job_id}-{tag}" for tag in ("stdout", "stderr")}
+    for thread in threading.enumerate():
+        if thread.name in readers:
+            thread.join(timeout=2)
+            assert not thread.is_alive(), thread.name
+    settled = registry.snapshot(job_id, session_id=sid)
+    assert settled and settled["output"] == []
     store.mark_triggered(entry["sid"], owner="ci-test-worker")
     assert store.claim_due("ci-test-worker-2") == []
 

@@ -2053,7 +2053,7 @@ def test_batched_revise_at_issuance_records_blocking_obligation(batched_host):
 
 @pytest.fixture
 def scale51_host(tmp_path):
-    """50 路径 × 1800 行 → 5 批 + 45 对 = 50 单元 + 1 必需全局 = 51 单元。"""
+    """50 路径 × 约 32K diff → 5 批 + 45 对 = 50 单元 + 1 必需全局 = 51 单元。"""
     repo = tmp_path / "repo"
     repo.mkdir()
     git(repo, "init", "-b", "main")
@@ -2070,15 +2070,14 @@ def scale51_host(tmp_path):
     for name in names:
         path = worktree / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        rows = []
-        for i in range(1800):
-            if i % 31 == 0:
-                rows.append(f"def handler_{i}(arg):\n")
-            elif i % 31 == 1:
-                rows.append(f"CONST_{i} = {i}\n")
-            else:
-                rows.append(f"value_{i} = {i}\n")
-        path.write_text("".join(rows), encoding="utf-8")
+        # Retain all 59 declaration pairs and the original diff volume. Thousands
+        # of unrelated assignments only inflated repeated contract extraction.
+        decls = "".join(
+            f"def handler_{i}(arg):\n    pass\nCONST_{i + 1} = {i + 1}\n"
+            for i in range(0, 1800, 31)
+        )
+        padding = 32_313 - len(decls) - decls.count("\n") - 3  # '+' + '#' + LF
+        path.write_text(decls + "#" + "x" * padding + "\n", encoding="utf-8")
     git(worktree, "add", ".")
     git(worktree, "commit", "-m", "big")
     head = git(worktree, "rev-parse", "HEAD")

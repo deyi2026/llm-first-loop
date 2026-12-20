@@ -3577,7 +3577,8 @@ def _full_test_target_for_command(workdir: str, command: str) -> tuple[str, str]
 # 不再因 usage error(4) 空转），pin 同步更新并随本 lane 一并接受独立审查。
 # 准入审查 P1（subagent_1074ccd0465f）：两个 grep 共用同一 stdin 会丢弃全部 ERROR
 # 摘要行，改为单次 grep -E '^(FAILED|ERROR) '；pin 随之再同步。
-_OFFICIAL_R9_GATE_SHA256 = "21dc50168bd776cd6927ebbad787025c96a3912f6c5408d29c163c5a0e28da12"
+# GitHub CI parts are partial results. Only the exact unsharded command is canonical.
+_OFFICIAL_R9_GATE_SHA256 = "68376cd83e6ff9298102d40508fc79184291934c765bf1badff7622b038114c0"
 
 
 _R9_WEBUI_PREFLIGHT_SHA256 = "1b1f0799f7737098a2498a95a298fe2e32b7d0eda98f29592903781ba3ee97d2"

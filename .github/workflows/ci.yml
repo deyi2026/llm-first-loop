@@ -35,8 +35,13 @@ jobs:
       - name: 全树安全扫描（data/.env/密钥/绝对路径/大文件）
         run: bash scripts/git_security_scan.sh --tree
 
-  test:
-    name: 门禁（pytest + ruff + pyright）
+  gate-parts:
+    name: CI / ${{ matrix.part }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [serial, parallel-0, parallel-1, parallel-2]
     runs-on: ubuntu-24.04
     steps:
       # Full history: the peer-scorecard contract tests pin exact subject
@@ -68,6 +73,7 @@ jobs:
       # Always keep these nodes in the canonical full suite as well.
       - name: Linux 环境前检（Node 信任与进程身份）
         id: linux_probe
+        if: matrix.part == 'serial'
         shell: bash
         run: |
           set -euo pipefail
@@ -93,17 +99,37 @@ jobs:
       - name: 安装冻结 WebUI 构建依赖
         working-directory: webui
         run: npm ci --ignore-scripts
-      - name: 与本地相同的完整门禁（含候选 WebUI 构建和串行补集）
+      - name: 运行门禁分项
         shell: bash
-        run: bash scripts/ci_gate.sh 2>&1 | tee ci-gate.log
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          bash scripts/ci_gate.sh "--ci-$PART" 2>&1 | tee ci-gate.log
       - name: 保存门禁日志
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ci-gate-log
+          name: ci-gate-log-${{ matrix.part }}
           path: ci-gate.log
           if-no-files-found: ignore
           retention-days: 14
+
+  # Stable required check. Never let skipped/cancelled prerequisites turn
+  # into an implicitly successful skipped check on a protected branch.
+  test:
+    name: 门禁（pytest + ruff + pyright）
+    needs: gate-parts
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: 核对静态、前端、串行及三个并行分项
+        env:
+          RESULT: ${{ needs.gate-parts.result }}
+        run: |
+          echo "CI parts result = $RESULT"
+          test "$RESULT" = success
 
   linux-installer:
     name: Linux 用户级安装/卸载真实成品验收（${{ matrix.arch }} / glibc）
