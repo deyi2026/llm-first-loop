@@ -1,0 +1,85 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "as-20261220-witness-host-wiring",
+  "summary": "N1 收口缺口：跨进程 verify-receipt 见证卡 Host 接线——HostVerifyAuthority 见证再证明签发分支 + Web 路由为见证卡传入 Host 签发回调 + host-grant 类人类因子守卫纳入见证卡（TASK-6546fb4f-005 第7项；对应 N1 TASK-10c9004a-002）。",
+  "components": [
+    {
+      "component_id": "witness-host-wiring",
+      "paths": [
+        "src/llm_loop/introspection/host_verify_issuer.py",
+        "src/llm_loop/web/routes.py"
+      ],
+      "control_machinery": true,
+      "declaration_id": "witness-host-issuance",
+      "owning_subsystem": "Host 签发权威（HostVerifyAuthority）与 Web 审批路由（escalation review）",
+      "disposition": "host_verify_issuer.issue 增加 request_kind=verify_receipt_witness 分支 _issue_witnessed：锁内 EscalationStore.revalidate_witness 逐项复核信封/来源卡/Lane/实时 git 事实/R6 义务，HostVerifyAuthority._lane 复核候选，比对冻结 diff 摘要/模型策略/阻断义务后，用既有 issue_verify_receipt 落凭证（evidence host-review:witness:{child}:{digest}:request:{id}:approver:{approver}）并 _record_obligation PASS；web/routes.py 为见证卡批准传入 Host 签发回调（authority.issue），并把见证卡纳入 host-grant 类人类因子守卫（非 web_session → 403 human_auth_required）。不新增路由、不放宽签发边界：无有效见证绑定/漂移/策略撤销/未结算义务一律拒绝且零凭证。",
+      "evidence": [
+        "src/llm_loop/introspection/host_verify_issuer.py::_issue_witnessed（issue() 按 WITNESS_KIND 分派）",
+        "src/llm_loop/web/routes.py: _decide_escalation_with_host_verify 的 request_kind 元组含 WITNESS_KIND；escalation_review 人类因子守卫元组含 WITNESS_KIND",
+        "tests/unit/test_escalation_witness_wiring.py: 路由批准用例改写为真实 Host 回调；新增 production HostVerifyAuthority 见证签发正例 + 模型策略撤销/阻断义务反例（25 passed）",
+        "官方 R9 exit 0：19861 passed / 210 skipped / 3 xfailed（1486s）；ruff/pyright 改动文件零诊断；独立 full_test Reviewer PASS（glm-5.3-flash, tree scope）"
+      ],
+      "verification_level": "定向单测 25 passed（含生产分支正反例）+ 相关回归 312 passed + 官方 R9 全量 exit 0 + 独立 Reviewer PASS。",
+      "model_evidence_veto_recovery_exit": "revalidate_witness/HostVerifyError/IssueVerifyError 任一拒绝 → _decide_witnessed 落终态 failed 且零凭证（fail-closed）；拒绝方向测试锁定（策略撤销/阻断义务/漂移/过期）。",
+      "rollback_route": "回滚本提交：移除 _issue_witnessed 与 WITNESS_KIND 分派、恢复 routes 两处元组、还原测试；无存量状态/数据迁移依赖（凭证账本由既有 issue_verify_receipt 写入）。"
+    },
+    {
+      "component_id": "witness-host-wiring-tests",
+      "paths": [
+        "tests/unit/test_escalation_witness_wiring.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "测试",
+      "disposition": "路由见证批准用例改为断言 Host 回调被调用并批准成功；新增 3 条生产 HostVerifyAuthority 见证签发测试（正例 + 模型策略撤销 + 阻断义务）。",
+      "evidence": [
+        "pytest tests/unit/test_escalation_witness_wiring.py：25 passed；相关 5 文件 312 passed。"
+      ],
+      "verification_level": "本地 pytest + 官方 R9。",
+      "model_evidence_veto_recovery_exit": "测试只新增不削弱既有断言（原有拒绝反例保留）。",
+      "rollback_route": "回滚测试文件到 e28b3e99b。"
+    },
+    {
+      "component_id": "witness-host-wiring-submission",
+      "paths": [
+        "docs/governance/submissions/20261220-witness-host-wiring.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "A.5 架构提交清单（本清单）",
+      "disposition": "add 本 manifest：精确覆盖本次变更路径。",
+      "evidence": [
+        "scripts/check_architecture_submission.py --base e28b3e99bbe573e101040323b2f21ac491683276 --head HEAD 精确覆盖校验通过。"
+      ],
+      "verification_level": "A.5 机械覆盖检查。",
+      "model_evidence_veto_recovery_exit": "仅元数据，不授予授权、不新增门禁。",
+      "rollback_route": "删除本 manifest。"
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "witness-host-issuance",
+      "g1": {
+        "necessity": "跨进程 verify-receipt 见证桥的发起端与签发端候选已合 main，但 Host 接线（第7项）仍缺：见证卡批准目前恒得 409 verify_receipt_requires_host_issuer，跨进程审批无法签发凭证；需在 HostVerifyAuthority 增加见证再证明分支并由路由传入既有回调，保持唯一签发权威、不新增路由。"
+      },
+      "g2": {
+        "authority_owner": "HostVerifyAuthority（既有唯一签发权威）+ EscalationStore 的既有见证信任根（/Library/Application Support/LFL-HostIssuer 见证信封）+ Web 已登录浏览器会话审批通道",
+        "relationship": "reuse",
+        "non_duplication": "复用既有 issue_verify_receipt / _record_obligation / revalidate_witness / _lane 与既有路由，不新增密钥/路由/状态机；不放宽外进程旧卡验签（旧卡仍被 P0-5 签名防线拒绝），不消费 token，不改变其他 request_kind 的签发路径。"
+      },
+      "g3": {
+        "model_evidence": [
+          "e28b3e99b 只读核对：host_verify_issuer.py 无 witness 分支、routes.py 仅 verify_receipt/obligation_settle 传回调；test_escalation_witness_wiring.py 锁定 409 现状。",
+          "本次 commit eca20c938：_issue_witnessed + routes 两处元组 + 测试；pytest 25 passed（含 3 条生产 Host 分支正反例）、相关回归 312 passed。",
+          "review_admission full_test 独立 Reviewer PASS（tree scope，glm-5.3-flash）；官方 R9 exit 0：19861 passed / 210 skipped / 3 xfailed。"
+        ],
+        "recovery_or_reason": "任一绑定/漂移/策略/义务不成立均在锁内抛 HostVerifyError → store 落终态 failed、零凭证（fail-closed）；测试覆盖策略撤销、阻断义务与审批后漂移。"
+      },
+      "g4": {
+        "rollback": "回滚本提交（git revert eca20c938）：移除 _issue_witnessed 与 WITNESS_KIND 分派，恢复 routes 元组与测试；无存量状态依赖。",
+        "verification": [
+          "独立 Reviewer PASS + 官方 R9 exit 0 + PR CI 绿。",
+          "应拦输入实测：模型策略撤销/阻断义务/未登录回环/Bearer → 拒绝且零凭证（定向测试已跑）。"
+        ]
+      }
+    }
+  ]
+}
