@@ -77,7 +77,13 @@ from .auth import (
     session_cookie_value,
 )
 from .coordination_routes import router as coordination_board_router
-from .human_turn_queue import HumanTurnQueue, QueuePersistError, coordinator_claim_callback
+from .human_turn_queue import (
+    ESCALATION_RESUME_ORIGIN,
+    ApprovalInterjectError,
+    HumanTurnQueue,
+    QueuePersistError,
+    coordinator_claim_callback,
+)
 from .local_runtime_admin import router as local_runtime_router
 from .provider_routes import router as provider_admin_router
 from .schemas import (
@@ -2984,9 +2990,50 @@ def notification_settle(payload: NotificationSettleRequest, request: Request) ->
     )
 
 
+def _live_queue_payload(
+    hq: HumanTurnQueue, payload: QueueInterjectRequest, item: dict,
+) -> dict:
+    from llm_loop.core.trace_leak.ingress_token import delegate_ingress, issue_ingress
+
+    if item.get("origin") == ESCALATION_RESUME_ORIGIN:
+        # Never forward the queued body, attachments or a human ingress credential.
+        return {
+            "queue_id": payload.queue_id,
+            "_delegated_ingress": delegate_ingress(issue_ingress("web"), entry="escalation_resume"),
+            "_approval_notice": lambda: hq.pending_approval_id(
+                payload.session_id, payload.queue_id, payload.run_generation
+            ),
+            "_on_received": lambda **ctx: hq.mark_interject_received(
+                payload.session_id, payload.queue_id, expected_generation=payload.run_generation, **ctx
+            ),
+        }
+
+    return {
+        "queue_id": payload.queue_id,
+        "message": item.get("message", ""),
+        "attachment_facts": list(item.get("attachment_facts") or []),
+        "_ingress": issue_ingress("web"),
+        "_on_received": lambda **ctx: hq.mark_interject_received(
+            payload.session_id, payload.queue_id, **ctx
+        ),
+        # Phase3 G1 分级回执（全部 fail-open，回执失败不阻断主链路）：
+        # denied=ingress 守卫拒绝；applied=含插话决策产生首个动作或改变终答；
+        # cbf=终答结算边界拦截续跑。正文不出现在任何回执/日志（D6）。
+        "_on_denied": lambda reason: hq.mark_interject_denied(
+            payload.session_id, payload.queue_id, reason
+        ),
+        "_on_applied": lambda detail: hq.record_interject_applied(
+            payload.session_id, payload.queue_id, detail
+        ),
+        "_on_cbf": lambda detail: hq.record_interject_cbf(
+            payload.session_id, payload.queue_id, detail
+        ),
+    }
+
+
 @router.post("/api/v1/chat/queue/interject", status_code=202)
 def queue_interject(payload: QueueInterjectRequest, request: Request) -> Response:
-    """Hand one queued human turn to the exact currently-running Web run.
+    """Deliver a queued human turn or verified approval to the exact live Web run.
 
     "立即" means the next safe model-decision boundary.  This endpoint never mutates
     Session history from the Web thread and never cancels an in-flight tool/provider
@@ -3029,7 +3076,19 @@ def queue_interject(payload: QueueInterjectRequest, request: Request) -> Respons
     # run_generation 记入认领事实，供 QueueServerFallback 巡检判孤儿回收
     try:
         item = hq.claim_interject(
-            payload.session_id, payload.queue_id, run_generation=actual_run_generation
+            payload.session_id, payload.queue_id, run_generation=actual_run_generation,
+            allow_approval=True,
+        )
+    except ApprovalInterjectError as exc:
+        detail = {
+            "escalation_resume_already_served": "该审批已有生效回执，不再插入",
+            "escalation_resume_scope_changed": "审批所属工作区或会话已变化，未插入",
+            "escalation_resume_owner_changed": "审批所属任务已变化，未插入",
+        }.get(exc.reason, "审批已失效或无法核验原授权，未插入")
+        return UTF8JSONResponse(
+            status_code=503 if exc.unavailable else 409,
+            content={"ok": False, "error": exc.reason,
+                     "detail": "审批账本暂不可用，通知仍保留在队列" if exc.unavailable else detail},
         )
     except QueuePersistError as exc:
         # Phase3 D2：认领未落盘 ⇒ 队列项必然仍为 queued（definitely_not_committed）
@@ -3052,36 +3111,16 @@ def queue_interject(payload: QueueInterjectRequest, request: Request) -> Respons
             },
         )
 
-    from llm_loop.core.trace_leak.ingress_token import issue_ingress
-
     accepted = runner.enqueue_interjection(
         payload.session_id,
-        {
-            "queue_id": payload.queue_id,
-            "message": item.get("message", ""),
-            "attachment_facts": list(item.get("attachment_facts") or []),
-            "_ingress": issue_ingress("web"),
-            "_on_received": lambda **ctx: hq.mark_interject_received(
-                payload.session_id, payload.queue_id, **ctx
-            ),
-            # Phase3 G1 分级回执（全部 fail-open，回执失败不阻断主链路）：
-            # denied=ingress 守卫拒绝；applied=含插话决策产生首个动作或改变终答；
-            # cbf=终答结算边界拦截续跑。正文不出现在任何回执/日志（D6）。
-            "_on_denied": lambda reason: hq.mark_interject_denied(
-                payload.session_id, payload.queue_id, reason
-            ),
-            "_on_applied": lambda detail: hq.record_interject_applied(
-                payload.session_id, payload.queue_id, detail
-            ),
-            "_on_cbf": lambda detail: hq.record_interject_cbf(
-                payload.session_id, payload.queue_id, detail
-            ),
-        },
+        _live_queue_payload(hq, payload, item),
         expected_run_generation=payload.run_generation,
     )
     if not accepted:
         try:
-            hq.release_interject(payload.session_id, payload.queue_id)
+            hq.release_interject(
+                payload.session_id, payload.queue_id, expected_generation=actual_run_generation
+            )
         except QueuePersistError as exc:
             return UTF8JSONResponse(
                 status_code=503,

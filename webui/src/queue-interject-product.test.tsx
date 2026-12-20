@@ -169,3 +169,50 @@ describe("queue withdraw and true interject product contract", () => {
     expect(button).toHaveAttribute("title", "任务身份同步中，暂不可立即插入");
   });
 });
+
+describe("审批接续立即插入", () => {
+  it("仅待发审批可交给当前任务，连点只发一次，不发送通知正文", async () => {
+    const approval = { ...item(), origin: "escalation_resume", origin_operation_id: "ESC-A" };
+    conversationStore.setState({ queueItems: [
+      approval, { ...approval, queue_id: "other", origin: "task_center_plan" },
+      { ...approval, queue_id: "claimed", status: "claimed" },
+    ] });
+    const sent: unknown[] = [];
+    installFetch((url, init) => {
+      if (url.endsWith("/queue/interject")) {
+        sent.push(JSON.parse(String(init?.body)));
+        return new Response(JSON.stringify({ ok: true }), { status: 202 });
+      }
+      if (url.includes("/chat/queue?")) {
+        return new Response(JSON.stringify({ items: [{ ...approval, status: "interject_pending" }] }));
+      }
+      return undefined;
+    });
+    render(<ChatQueue />);
+    const button = screen.getByRole("button", { name: "立即插入" });
+    fireEvent.click(button);
+    fireEvent.click(button);
+    await waitFor(() => expect(screen.getByTestId("chat-queue-system-status")).toHaveTextContent("待接收"));
+    expect(sent).toEqual([{ session_id: "s1", queue_id: "q1", run_generation: "gen-click-1" }]);
+    expect(screen.queryByRole("button", { name: "立即插入" })).toBeNull();
+    expect(screen.queryByText("排队正文")).toBeNull();
+  });
+});
+
+it("审批接续没有运行代次时禁用，后端拒绝时显示真实原因", async () => {
+  const approval = { ...item(), origin: "escalation_resume", origin_operation_id: "ESC-A" };
+  conversationStore.setState({ queueItems: [approval], activeRunGeneration: null });
+  installFetch((url) => {
+    if (url.endsWith("/queue/interject")) {
+      return new Response(JSON.stringify({ ok: false, detail: "审批所属任务已变化，未插入" }), { status: 409 });
+    }
+    if (url.includes("/chat/queue?")) return new Response(JSON.stringify({ items: [approval] }));
+    return undefined;
+  });
+  render(<ChatQueue />);
+  expect(screen.getByRole("button", { name: "立即插入" })).toBeDisabled();
+  conversationStore.setState({ activeRunGeneration: "gen-click-2" });
+  await waitFor(() => expect(screen.getByRole("button", { name: "立即插入" })).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name: "立即插入" }));
+  await waitFor(() => expect(screen.getByTestId("chat-queue-feedback")).toHaveTextContent("审批所属任务已变化"));
+});

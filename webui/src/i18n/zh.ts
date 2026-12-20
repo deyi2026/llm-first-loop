@@ -111,8 +111,8 @@ export const queueZh = {
   queueServed: "已生效",
   systemNoticeTitle: "系统通知",
   systemNoticeHint:
-    "系统通知由后端程序产生（审批接续/任务派工/恢复重排等），不属于人类消息：不可立即插入，也不会被逐条投递给模型；已合并入 main 的审批接续会按真实执行回执自动标记已生效。",
-  systemNoticeInsertDisabled: "系统通知不可立即插入（仅人类消息可插入；由后端按原事实接续）",
+    "待发送的审批接续可立即插入当前任务。接收通知不代表执行完成，已生效状态以实际回执为准。其他系统通知由后台处理。",
+  systemNoticeInsertDisabled: "该通知由后台处理，不能重复插入",
   systemNoticeSettle: "标记已生效",
   systemNoticeSettling: "对账中…",
   systemNoticeServedNote: "已按真实执行回执机械对账并生效；审计保留",

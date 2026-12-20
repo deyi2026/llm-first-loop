@@ -1,0 +1,60 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261220-approval-interject",
+  "summary": "Insert eligible approval notices into the active Web run at the next safe boundary.",
+  "components": [
+    {
+      "component_id": "web-approval-notice",
+      "paths": [
+        "docs/governance/submissions/20261220-approval-interject.json",
+        "src/llm_loop/core/loop/engine_services/interjection_consume.py",
+        "src/llm_loop/web/human_turn_queue.py",
+        "src/llm_loop/web/routes.py",
+        "tests/web/test_approval_interject.py",
+        "webui/src/components/conversation/ChatQueue.tsx",
+        "webui/src/i18n/zh.ts",
+        "webui/src/queue-interject-product.test.tsx"
+      ],
+      "control_machinery": true,
+      "declaration_id": "live-approval-notice",
+      "owning_subsystem": "Web human turn queue and live runner",
+      "disposition": "Reuse exact-generation handoff for queued escalation_resume only. Persist a fixed delegated Web continuation after validating the approval again on the worker. Preserve the current human turn and all execution gates.",
+      "evidence": [
+        "The Web queue prevented insertion of pending approvals even during a live run.",
+        "tests/web/test_approval_interject.py covers eligibility, worker checks, delivery and recovery.",
+        "webui/src/queue-interject-product.test.tsx covers button state and generation."
+      ],
+      "verification_level": "Web route, queue, worker and UI regression checks, local R9 and protected GitHub CI.",
+      "model_evidence_veto_recovery_exit": "The model sees an approval ID and a scope reminder. Reject stale or ineligible notices. Preserve queue recovery and never execute a command in this path.",
+      "rollback_route": "Revert the Web queue, worker callback, translations and tests together. Keep existing queued records for normal claiming."
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "live-approval-notice",
+      "g1": {
+        "necessity": "A queued approval can unblock the current live run before it ends."
+      },
+      "g2": {
+        "authority_owner": "Web queue, approval ledger and active runner",
+        "relationship": "reuse",
+        "non_duplication": "Reuse the approval claim gate, served facts and the runner mailbox with generation matching."
+      },
+      "g3": {
+        "model_evidence": [
+          "Fixed delegated notice with verified approval request ID",
+          "Session persistence before queue acknowledgement"
+        ],
+        "recovery_or_reason": "Return undelivered notices to normal queue handling on a failed handoff. Keep claimed or served notices out of live insertion."
+      },
+      "g4": {
+        "rollback": "Revert the Web queue, worker callback, translations and tests together. Keep existing queued records for normal claiming.",
+        "verification": [
+          "Verify no human turn, token or original command is injected.",
+          "Reject duplicate claims, consumed approvals, unrelated origins and changed runs.",
+          "Check ordinary steer, recovery and final-gate behavior."
+        ]
+      }
+    }
+  ]
+}

@@ -216,6 +216,15 @@ class QueuePersistError(RuntimeError):
         self.stage = stage
 
 
+class ApprovalInterjectError(RuntimeError):
+    """A click is only a request to deliver an already authorized notice."""
+
+    def __init__(self, reason: str, unavailable: bool = False) -> None:
+        self.reason = reason
+        self.unavailable = unavailable
+        super().__init__(reason)
+
+
 def _escalation_resume_claim_gate(audit_dir: str, head: dict) -> tuple[str, bool]:
     """escalation_resume 条目 claim 前再校验（token 有效性 + 来源 Goal 归属）。
 
@@ -982,8 +991,43 @@ class HumanTurnQueue:
                     return self._public(it)
             return None
 
+    def _check_approval_notice(self, item: dict) -> None:
+        from llm_loop.tools.escalation import verify_receipt_served_fact
+
+        scope = self.current_workspace_scope()
+        if not scope or not self.same_workspace_scope(scope, str(item.get("workspace_scope") or "")):
+            raise ApprovalInterjectError("escalation_resume_scope_changed")
+        audit = str(self._path.parent / "audit")
+        reason, unavailable = _escalation_resume_claim_gate(audit, item)
+        if reason:
+            raise ApprovalInterjectError(reason, unavailable)
+        fact = verify_receipt_served_fact(
+            item["origin_operation_id"], audit_dir=audit, repo_root=scope
+        )
+        if fact["verdict"] == "served":
+            raise ApprovalInterjectError("escalation_resume_already_served")
+        if fact["verdict"] != "held":
+            raise ApprovalInterjectError("escalation_resume_unavailable", True)
+
+    def pending_approval_id(self, session_id: str, queue_id: str, generation: str) -> str:
+        """Recheck the exact pending notice on the worker, not just at click time."""
+        with self._exclusive_locked():
+            for item in self._items:
+                if (item.get("session_id") == session_id and item.get("queue_id") == queue_id
+                        and item.get("origin") == ESCALATION_RESUME_ORIGIN
+                        and item.get("status") == "interject_pending"
+                        and item.get("interject_run_generation") == generation):
+                    try:
+                        self._check_approval_notice(item)
+                    except ApprovalInterjectError as exc:
+                        item.update(status="queued", requeued_at=_now(), requeued_from=exc.reason)
+                        self._save()
+                        return ""
+                    return str(item["origin_operation_id"])
+        return ""
+
     def claim_interject(
-        self, session_id: str, queue_id: str, *, run_generation: str = ""
+        self, session_id: str, queue_id: str, *, run_generation: str = "", allow_approval: bool = False
     ) -> dict[str, Any] | None:
         """queued→interject_pending for an exact live-run handoff.
 
@@ -994,11 +1038,13 @@ class HumanTurnQueue:
         with self._exclusive_locked():
             for it in self._items:
                 if it.get("queue_id") == queue_id and it.get("session_id") == session_id:
-                    if it.get("status") != "queued" or it.get("origin") in {TASK_CENTER_PLAN_ORIGIN, TASK_CENTER_FOLLOWUP_ORIGIN, ESCALATION_RESUME_ORIGIN, COORDINATION_ORIGIN}:
-                        # Planned tasks require their own owner Run and the shared
-                        # dispatch_claim authority check; never inject into an
-                        # unrelated live Run to bypass dependency/Goal admission.
+                    if it.get("status") != "queued":
                         return None
+                    if it.get("origin"):
+                        if not (allow_approval and run_generation
+                                and it["origin"] == ESCALATION_RESUME_ORIGIN):
+                            return None
+                        self._check_approval_notice(it)
                     it["status"] = "interject_pending"
                     it["interject_requested_at"] = _now()
                     if run_generation:
@@ -1012,12 +1058,16 @@ class HumanTurnQueue:
         session_id: str,
         queue_id: str,
         *,
+        expected_generation: str | None = None,
         reason: str = "interject_handoff_rejected",
     ) -> bool:
         """Rollback a mailbox handoff that never reached a live run."""
         with self._exclusive_locked():
             for it in self._items:
                 if it.get("queue_id") == queue_id and it.get("session_id") == session_id:
+                    if (expected_generation is not None
+                            and str(it.get("interject_run_generation") or "") != expected_generation):
+                        return False
                     if it.get("status") != "interject_pending":
                         return False
                     it["status"] = "queued"
@@ -1048,7 +1098,10 @@ class HumanTurnQueue:
             alive = runs_alive(sid)
             if alive is not None and (claimed_gen == "" or alive == claimed_gen):
                 continue  # run 仍在且代次吻合：交给轮边界消费
-            if self.release_interject(sid, str(it.get("queue_id") or ""), reason="interject_run_ended"):
+            if self.release_interject(
+                sid, str(it.get("queue_id") or ""), expected_generation=claimed_gen,
+                reason="interject_run_ended",
+            ):
                 requeued.append(str(it.get("queue_id") or ""))
         return requeued
 
@@ -1057,6 +1110,7 @@ class HumanTurnQueue:
         session_id: str,
         queue_id: str,
         *,
+        expected_generation: str | None = None,
         consumed_via: str = "",
         interrupt_receipt: bool = False,
     ) -> bool:
@@ -1070,6 +1124,9 @@ class HumanTurnQueue:
         with self._exclusive_locked():
             for it in self._items:
                 if it.get("queue_id") == queue_id and it.get("session_id") == session_id:
+                    if (expected_generation is not None
+                            and str(it.get("interject_run_generation") or "") != expected_generation):
+                        return False
                     if it.get("status") != "interject_pending":
                         return False
                     it["status"] = "interject_received"
