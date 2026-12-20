@@ -3906,3 +3906,86 @@ def test_ae85_base_not_on_main_is_distinguished(host):
     assert "lane_base_not_on_main" in res.content
     assert "叠在未合入的分支上" in res.content
     assert runner.started == {}
+
+
+# ---------------------------------------------------------------------------
+# EVO-20261125-120c7dd9（2）-（5）：任务书边界/unverified/空白结论/审批说明
+# ---------------------------------------------------------------------------
+
+
+def _pass_payload(lane_id, base, head, **over):
+    payload = {
+        "gate": "merge", "verdict": "PASS", "p0": 0, "p1": 0,
+        "lane_id": lane_id, "base_sha": base, "head_sha": head,
+    }
+    payload.update(over)
+    return payload
+
+
+def test_120c7dd9_blank_verdict_is_review_no_verdict_and_never_pass():
+    from llm_loop.introspection.host_verify_issuer import _review_receipt_outcome
+
+    lane_id, base, head = "lane-1234abcd", "a" * 40, "b" * 40
+    # 空白结论（空串）在宿主回执分类中单独归类 review_no_verdict，绝不构成 PASS；
+    # 探针快路径仍按既有 B40 契约 fail-closed（contradiction），不改判为可重派。
+    for blank in ({"verdict": "   "}, {"verdict": ""}):
+        payload = _pass_payload(lane_id, base, head)
+        payload.update(blank)
+        text = json.dumps(payload)
+        out = _review_receipt_outcome(text, lane_id=lane_id, base=base, head=head)
+        assert out.kind == "invalid" and out.code == "review_no_verdict"
+        with pytest.raises(HostVerifyError, match="review_identity_or_verdict_invalid"):
+            _parse_review(text, lane_id=lane_id, base=base, head=head)
+    missing = _pass_payload(lane_id, base, head)
+    missing.pop("verdict")
+    out = _review_receipt_outcome(json.dumps(missing), lane_id=lane_id, base=base, head=head)
+    assert out.kind == "invalid" and out.code == "review_no_verdict"
+
+
+def test_120c7dd9_pass_unverified_is_returned_and_never_relaxes_p0_p1():
+    from llm_loop.introspection.host_verify_issuer import _review_receipt_outcome
+
+    lane_id, base, head = "lane-1234abcd", "a" * 40, "b" * 40
+    text = json.dumps(_pass_payload(lane_id, base, head, unverified=["tests could not be run"]))
+    assert _parse_review(text, lane_id=lane_id, base=base, head=head) == ("tests could not be run",)
+    out = _review_receipt_outcome(text, lane_id=lane_id, base=base, head=head)
+    assert out.kind == "pass" and out.unverified == ("tests could not be run",)
+    for bad in ("tests could not be run", [""], [1]):
+        bad_text = json.dumps(_pass_payload(lane_id, base, head, unverified=bad))
+        with pytest.raises(HostVerifyError, match="review_unverified_invalid"):
+            _parse_review(bad_text, lane_id=lane_id, base=base, head=head)
+        assert _review_receipt_outcome(
+            bad_text, lane_id=lane_id, base=base, head=head,
+        ).kind == "invalid"
+    blocked = json.dumps(_pass_payload(lane_id, base, head, p0=1, unverified=[]))
+    with pytest.raises(HostVerifyError, match="review_p0_p1_blocked"):
+        _parse_review(blocked, lane_id=lane_id, base=base, head=head)
+
+
+def test_120c7dd9_review_task_carries_means_commits_and_declared_paths(host):
+    authority, runner, _, lane_id, *_ = host
+    authority.start_review(lane_id)
+    task = runner.started["task"]
+    for required in (
+        "Your means are read-only",
+        "'unverified' array",
+        "never as a P0/P1 finding",
+        "Convergence contract",
+        "commits_json=",
+        "lane_declared_paths_json=",
+        '"a.txt"',
+    ):
+        assert required in task, required
+
+
+def test_120c7dd9_approval_note_names_unverified_without_changing_issue(host):
+    authority, runner, escalation, lane_id, *_ = host
+    runner.facts["unverified"] = ["network CI evidence could not be checked"]
+    out = authority.start_review(lane_id)
+    rec = authority.request(lane_id=lane_id, child_id=out["child_id"], scope="merge")
+    stored = escalation.get(rec["id"])
+    assert stored["host_request"]["host_reviewer_unverified"] == [
+        "network CI evidence could not be checked",
+    ]
+    assert "模型 glm/glm-5.3-flash" in stored["justification"]
+    assert "network CI evidence could not be checked" in stored["justification"]
