@@ -1,0 +1,64 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261219-pr-ci-perf",
+  "summary": "Run the existing CI checks concurrently on GitHub. Retire the unused loadfile scheduler and repetitive synthetic assignments. Keep the unsharded local and release paths.",
+  "components": [
+    {
+      "component_id": "ci-execution",
+      "paths": [
+        ".github/workflows/ci.yml",
+        "docs/governance/required-ci-checks.json",
+        "docs/governance/submissions/20261219-pr-ci-perf.json",
+        "scripts/ci_gate.sh",
+        "scripts/ci_shard.py",
+        "src/llm_loop/tools/builtin/job_registry.py",
+        "src/llm_loop/tools/review_host_admission.py",
+        "tests/conftest.py",
+        "tests/unit/test_ci_terminal_wait.py",
+        "tests/unit/test_github_ci_feedback.py",
+        "tests/unit/test_host_verify_issuer.py",
+        "tests/unit/test_job_registry.py"
+      ],
+      "control_machinery": true,
+      "declaration_id": "ci-fan-in",
+      "owning_subsystem": "GitHub Actions / R9 test execution",
+      "disposition": "Keep the protected check name and all test obligations. Run serial and static checks once, alongside three deterministic Python partitions. Update the reviewed gate digest without changing the canonical R9 command. Pin the exact GitHub workflow blob for all three existing CI checks. Terminate background readers at text or byte EOF and decode binary output.",
+      "evidence": [
+        "PR #187 attempt 1 lost its runner after 70 minutes. The next gate ran for 14m52s.",
+        "tests/unit/test_github_ci_feedback.py exercises xdist partition coverage and a non-successful dependency.",
+        "Three real terminal-wake tests left six spinning pipe readers. Check reader termination, empty streams, blank lines, non-UTF-8 output and wake semantics."
+      ],
+      "verification_level": "Targeted positive and negative checks, full local R9, GitHub PR and main CI.",
+      "model_evidence_veto_recovery_exit": "Inspect individual job logs and durations. Retry failed jobs or revert this change if partitioning is suspect. Partial invocations cannot certify R9.",
+      "rollback_route": "Revert gate, workflow, both pins, reader and tests together."
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "ci-fan-in",
+      "g1": {
+        "necessity": "GitHub needs one deterministic required status for the combined result. No individual partition proves full coverage."
+      },
+      "g2": {
+        "authority_owner": "GitHub Actions CI",
+        "relationship": "reuse",
+        "non_duplication": "Reuse the existing protected test status and premerge evidence contract."
+      },
+      "g3": {
+        "model_evidence": [
+          "Named logs per part and explicit aggregate status",
+          "Per-shard pytest durations and selected test counts"
+        ],
+        "recovery_or_reason": "Retry failed jobs against the same SHA or restore the previous unified gate."
+      },
+      "g4": {
+        "rollback": "Revert the CI change as one commit, including the pin.",
+        "verification": [
+          "Require a successful matrix and reject skipped, cancelled or failed results.",
+          "Compare partition union and marker exclusions against the original selection.",
+          "Exercise job terminal wake with binary stdout/stderr and verify both readers finish."
+        ]
+      }
+    }
+  ]
+}

@@ -564,7 +564,11 @@ class JobRegistry:
         entry = self.get(job_id)
         if entry is None:
             return
-        for line in iter(stream.readline, ""):
+        # Popen pipes may be text or binary. At EOF a binary stream returns
+        # b"", which never matches the text sentinel and used to spin forever.
+        while line := stream.readline():
+            if isinstance(line, bytes):
+                line = line.decode("utf-8", errors="replace")
             with entry._lock:
                 entry.output.append(f"[{tag}] {line.rstrip()}")
 

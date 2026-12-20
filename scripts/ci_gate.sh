@@ -14,6 +14,8 @@
 #   bash scripts/ci_gate.sh --release  # 共通门禁 + 必须完成类型分析 + 不接受复跑放行
 #   bash scripts/ci_gate.sh --quick    # 仅预检（tier0，开发回路；不构成提交门禁）
 #
+# GitHub only: --ci-serial and three --ci-parallel-N parts together cover
+# the gate. No individual part is an R9 result. Local/release never shard.
 # Phase 2 接线占位（本批不实现）:
 #   - 守卫 WARN 汇总: pytest tests/unit/test_arch_guards.py -m guard-report
 #     （test_arch_guards.py 属 R9 Phase 2 守卫重建产物，本批未收编；接线时追加在
@@ -46,8 +48,8 @@ fi
 export PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
 MODE="${1:-full}"
 case "$MODE" in
-  full|--quick|--release) ;;
-  *) echo "Usage: bash scripts/ci_gate.sh [--quick|--release]" >&2; exit 2 ;;
+  full|--quick|--release|--ci-serial|--ci-parallel-[012]) ;;
+  *) echo "Usage: bash scripts/ci_gate.sh [full|--quick|--release|--ci-serial|--ci-parallel-{0,1,2}]" >&2; exit 2 ;;
 esac
 
 # Python fixtures must not inherit a temp directory inside any checkout.
@@ -181,6 +183,7 @@ ci_resource_phase() {
 ci_resource_phase shared
 
 echo "═══ [1/5] Ruff 全树静态诊断门禁（精确历史债 ratchet；修改文件零红）═══"
+if [[ "$MODE" != --ci-parallel-* ]]; then
 # 2026-10-08 CI contract: immutable gen201 baseline, every full-tree error visible.
 # Fail on any new fingerprint/additional occurrence; all modified Python files
 # must be 0-error even if the error predates this commit. A ledger edit itself
@@ -225,6 +228,7 @@ fi
 # 是运行层兜底；full_test test-surface 诚实性审查是语义层兜底。三层任一失守都 fail。
 echo "═══ [3.5/5] 测试面诚实性扫描（恒真断言检测）═══"
 "$PY" scripts/check_test_honesty.py
+fi
 
 echo "═══ [4/5] 测试运行前置：隔离 HOME + 从候选源码构建 WebUI ═══"
 # The MCP sandbox HOME is under /var/...; CatastrophicGuard intentionally
@@ -278,6 +282,27 @@ if ! (cd "$ROOT/webui" && TMPDIR="$CI_TEST_TMP/" TMP="$CI_TEST_TMP" TEMP="$CI_TE
 fi
 test -f "$ROOT/webui/dist/index.html" || { echo "❌ CI WebUI candidate dist missing" >&2; exit 1; }
 
+# Each hosted worker builds the actual candidate Web assets. Run Vitest,
+# static checks and the timing-sensitive complements once on a separate VM.
+# A failing shard stays red. GitHub can retry that job without rerunning peers.
+if [[ "$MODE" == --ci-parallel-* ]]; then
+  export PYTEST_XDIST_AUTO_NUM_WORKERS=4
+  echo "Python CI subset ${MODE##*-} (not a standalone R9 result)"
+  shard_tmp="$(mktemp -d /tmp/ci_shard.XXXXXX)"
+  report="$shard_tmp/report.xml"
+  rc=0
+  "$PY" -m pytest -p scripts.ci_shard --ci-shard="${MODE##*-}" \
+    --dist worksteal -n auto -q --durations=15 \
+    -m "not real_llm and not serial_signal and not serial_perf" --junitxml="$report" || rc=$?
+  echo "CI shard JUnit: $report"
+  case "$rc" in
+    0) "$PY" eval/rules/red_reconciliation.py --report "$report" ;;
+    1) "$PY" eval/rules/red_reconciliation.py --report "$report" --require-red ;;
+  esac
+  # Even a registered failure cannot turn a failed shard into success.
+  exit "$rc"
+fi
+
 echo "═══ WebUI Vitest behavior tests ═══"
 (cd "$ROOT/webui" && TMPDIR="$CI_TEST_TMP/" TMP="$CI_TEST_TMP" TEMP="$CI_TEST_TMP" npm test -- --maxWorkers=2 --minWorkers=1)
 
@@ -288,7 +313,11 @@ if [[ "$MODE" == "--quick" ]]; then
   exit 0
 fi
 
-echo "═══ [5/5] pytest 全量门禁（xdist worksteal 并行；提交门禁恒为全量）═══"
+if [[ "$MODE" == "--ci-serial" ]]; then
+  echo "CI static, WebUI and serial subset (not a standalone R9 result)"
+else
+  echo "═══ [5/5] pytest 全量门禁（xdist worksteal 并行；提交门禁恒为全量）═══"
+fi
 # `-n auto` otherwise schedules 18 workers on this macOS host and can
 # collide with another session's full-suite run, failing before pytest can
 # even produce FAILED/ERROR node IDs. Bound concurrency; do NOT reduce
@@ -331,6 +360,13 @@ fi
 # worker with unrelated background allocations. Same 10K workload/threshold.
 echo "── isolated memory plateau gate (fresh process) ──"
 "$PY" -m pytest tests/unit/test_state_lifetime_plateau.py -m "not real_llm and serial_perf" -q
+
+if [[ "$MODE" == "--ci-serial" ]]; then
+  # Exactly three serial pytest calls above. Return BEFORE the ordinary
+  # xdist command below, which only full/local and release may reach.
+  echo "CI serial subset complete; pyright=$PYRIGHT_STATUS"
+  exit 0
+fi
 
 ci_resource_phase shared
 
