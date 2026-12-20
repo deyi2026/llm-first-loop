@@ -504,7 +504,7 @@ def test_revoked_witness_key_holds_and_deleted_envelope_never_reoriginates(env, 
 # ── 真实路由契约：未改动的生产 web/routes.py，Host 接线落地前的精确障碍 ───────────────
 
 
-def test_real_route_witness_approval_is_409_until_host_wiring(
+def test_real_route_witness_approval_wires_host_callback(
     tmp_path, trust, monkeypatch, build_test_engine,
 ):
     env = _make_env(Path(os.environ["LFL_DATA_DIR"]), (tmp_path / "route-repo").resolve())
@@ -529,36 +529,43 @@ def test_real_route_witness_approval_is_409_until_host_wiring(
     r = client.post(_REVIEW, headers={"Authorization": f"Bearer {_API_KEY}"}, json=body)
     assert r.status_code == 403 and r.json()["error"] == "human_channel_required"
     assert env["store"].get(card["id"])["status"] == "pending"
-    # ② 已登录浏览器会话批准：Host 接线落地前如实 409，卡保持 pending、零凭证。
-    client.cookies.set(SESSION_COOKIE_NAME, app.state.web_sessions.create(ttl_seconds=3600))
-    r = client.post(_REVIEW, json=body)
-    assert r.status_code == 409, r.text
-    assert r.json()["error"] == "verify_receipt_requires_host_issuer"
-    pending = env["store"].get(card["id"])
-    assert pending["status"] == "pending" and pending["token"] == ""
-    assert not pending.get("verify_receipt_id")
-    assert issued == []  # Host 权威在位，但路由只为 verify_receipt 卡传入签发回调
-    assert not (env["audit"] / "verify_receipts.jsonl").exists()
-    # ③ 未登录回环通道：同样不得批准见证卡（本层与路由层任一拒绝即成立）。
+    # ② 未登录回环通道：见证卡属 host-grant 类，必须已登录浏览器会话 → 403 零副作用。
     monkeypatch.delenv("WEB_AUTH_REQUIRE")
     try:
         local = TestClient(app, client=("127.0.0.1", 50000))
     except TypeError:  # pragma: no cover - 旧版 Starlette 不支持自定义 peer
         local = TestClient(app)
     r = local.post("http://127.0.0.1" + _REVIEW, json=body)
-    assert r.status_code in (403, 409), r.text
+    assert r.status_code == 403, r.text
+    assert r.json()["error"] == "human_auth_required"
     assert env["store"].get(card["id"])["status"] == "pending"
+    assert issued == []
+    # ③ 已登录浏览器会话批准：路由为见证卡传入 Host 签发回调（authority.issue）。
+    monkeypatch.setenv("WEB_AUTH_REQUIRE", "1")
+    client.cookies.set(SESSION_COOKIE_NAME, app.state.web_sessions.create(ttl_seconds=3600))
+    r = client.post(_REVIEW, json=body)
+    assert r.status_code == 200, r.text
+    approved = env["store"].get(card["id"])
+    assert approved["status"] == "approved" and approved["token"] == ""
+    assert approved["verify_receipt_id"] == "lane-should-not-issue:00000000"
+    assert len(issued) == 1
+    assert issued[0][0]["request_kind"] == WITNESS_KIND
+    assert issued[0][1].startswith("web:session:")
     # ④ 旧的外进程卡仍被拒绝（未放宽旧卡验签）。
     foreign = env["store"].get(source["id"])
     r = client.post(_REVIEW, json={"id": source["id"], "decision": "approved",
                                    "expected_sha256": foreign["command_sha256"]})
     assert r.status_code == 409 and "其他进程签名" in r.json()["error"]
-    assert issued == []  # 旧卡在 store 的 P0-5 防线处被拒，未到 Host 签发
-    # ⑤ 拒绝不需要 Host 签发：人工可随时拒绝，且不产生任何凭证。
-    r = client.post(_REVIEW, json={**body, "decision": "denied", "note": "不合并"})
+    assert len(issued) == 1  # 旧卡在 store 的 P0-5 防线处被拒，未到 Host 签发
+    # ⑤ 拒绝不需要 Host 签发：另起一张待审见证卡，人工可随时拒绝且零签发。
+    source2 = _foreign_card(env)
+    card2 = env["store"].originate_witnessed_verify(
+        source_rid=source2["id"], witness_name=_envelope(env, trust, source2))
+    r = client.post(_REVIEW, json={"id": card2["id"], "decision": "denied",
+                                   "expected_sha256": card2["command_sha256"], "note": "不合并"})
     assert r.status_code == 200, r.text
-    assert env["store"].get(card["id"])["status"] == "denied"
-    assert not (env["audit"] / "verify_receipts.jsonl").exists()
+    assert env["store"].get(card2["id"])["status"] == "denied"
+    assert len(issued) == 1
 
 
 # ── Host 回调契约：测试替身按 HostVerifyAuthority.issue 既有契约实现（仅测试代码）──────
@@ -762,4 +769,80 @@ def test_time_expiry_between_origination_and_approval_never_reaches_host_callbac
     decided, reason = _approve_with(store, card, _never)
     assert decided is None and reason == "host_verify_issue_failed: witness_expired_or_not_yet_valid"
     monkeypatch.setattr(module, "time", real_time)
+    assert not (env["audit"] / "verify_receipts.jsonl").exists()
+
+
+# ── 生产 Host 签发分支：HostVerifyAuthority.issue 的见证再证明（非测试替身）───────────
+
+
+def _production_host(env: dict, store: EscalationStore) -> HostVerifyAuthority:
+    return HostVerifyAuthority(
+        audit_dir=env["audit"], repo_root=env["repo"], runner=None,
+        escalation_store=store, reviewer_models_raw=MODEL,
+    )
+
+
+def test_production_host_authority_issues_witness_receipt(env, trust):
+    store = env["store"]
+    _source, card = _originate_with_pass(env, trust)
+    host = _production_host(env, store)
+
+    approved, reason = _approve_with(store, card, host.issue)
+
+    ref = f"{env['lane_id']}:{env['base'][:8]}"
+    assert reason == "" and approved["verify_receipt_id"] == ref
+    receipts = _receipts(env)
+    digest = hashlib.sha256(_pass_answer(env).encode()).hexdigest()
+    row = receipts[ref]
+    assert (row["scope"], row["base_sha"], row["head_sha"], row["reviewer"]) == (
+        "local_merge", env["base"], env["head"], MODEL)
+    assert row["evidence"] == (
+        f"host-review:witness:{CHILD}:{digest}:request:{card['id']}:approver:{APPROVER}")
+    entry = {"lane_id": env["lane_id"], "base_main_sha": env["base"],
+             "head_sha": env["head"], "verify_ref": ref}
+    assert check_verify_covers_base(entry, receipts)["verdict"] == "pass"
+    obligations = [json.loads(line) for line in
+                   (env["audit"] / "review_obligations.jsonl").read_text(encoding="utf-8").splitlines()
+                   if line.strip()]
+    issued = [r for r in obligations if r.get("child_id") == CHILD and r.get("receipt_ref") == ref]
+    assert issued and issued[-1]["state"] == _OBLIGATION_PASS
+    # 白名单同步：_issued_merge_receipt 以既有正则/模型白名单识别 witness 证据并复用。
+    lane = LaneStore(env["audit"]).get(env["lane_id"])
+    existing = host._issued_merge_receipt(lane)
+    assert existing is not None and existing["existing_receipt"] is True
+
+
+def test_production_witness_issue_rejects_policy_revoked_model(env, trust):
+    store = env["store"]
+    _source, card = _originate_with_pass(env, trust)
+    host = HostVerifyAuthority(
+        audit_dir=env["audit"], repo_root=env["repo"], runner=None,
+        escalation_store=store, reviewer_models_raw="glm/other-model",
+    )
+
+    decided, reason = _approve_with(store, card, host.issue)
+
+    assert decided is None
+    assert reason == "host_verify_issue_failed: review_model_policy_changed", reason
+    assert store.get(card["id"])["status"] == "failed"
+    assert not (env["audit"] / "verify_receipts.jsonl").exists()
+
+
+def test_production_witness_issue_rejects_blocking_obligation(env, trust):
+    store = env["store"]
+    _source, card = _originate_with_pass(env, trust)
+    # 同候选追加「更晚的阻断态」义务行：后续 PASS 不覆盖旧 BLOCK 义务。
+    with (env["audit"] / "review_obligations.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "child_id": CHILD, "lane_id": env["lane_id"], "base": env["base"],
+            "head": env["head"], "parent": OWNER, "model": MODEL,
+            "state": "revise_or_fail", "receipt_ref": "",
+        }) + "\n")
+    host = _production_host(env, store)
+
+    decided, reason = _approve_with(store, card, host.issue)
+
+    assert decided is None
+    assert reason == "host_verify_issue_failed: independent_review_obligation_unsettled", reason
+    assert store.get(card["id"])["status"] == "failed"
     assert not (env["audit"] / "verify_receipts.jsonl").exists()

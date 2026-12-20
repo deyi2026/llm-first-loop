@@ -37,7 +37,12 @@ from llm_loop.introspection.merge_queue import (
 )
 from llm_loop.security_guard import has_strong_secret, sensitive_path_reason
 from llm_loop.timekeeping import system_local_now
-from llm_loop.tools.escalation import EscalationStore, IssueVerifyError
+from llm_loop.tools.escalation import (
+    WITNESS_KIND,
+    EscalationStore,
+    IssueVerifyError,
+    WitnessError,
+)
 from llm_loop.tools.review_batch_plan import (
     plan_full_test_pairs,
     plan_review_batches,
@@ -3684,10 +3689,96 @@ class HostVerifyAuthority:
             },
         )
 
+    def _issue_witnessed(self, rec: dict, *, approver: str) -> str:
+        """Witness re-proof issuance branch for cross-process verify-receipt resume.
+
+        A ``verify_receipt_witness`` card was originated by the Web host from a
+        trusted-host witness envelope; the independent review ran in another
+        process, so no in-process reviewer handle exists. The trusted envelope
+        (owner/Ed25519/short TTL/single claim) plus the live lane/git/R6
+        re-validation is the attestation here. ``HostVerifyAuthority`` remains
+        the sole issuer; this path never accepts a disk-only PASS as proof.
+        """
+        if rec.get("status") != "pending":
+            raise HostVerifyError("verify_request_not_pending")
+        request = rec.get("host_request")
+        if not isinstance(request, dict) or not isinstance(rec.get("host_witness"), dict):
+            raise HostVerifyError("verify_request_missing_binding")
+        store = EscalationStore(self.audit_dir / "escalation_requests.json")
+        try:
+            facts = store.revalidate_witness(rec)
+        except WitnessError as exc:  # 绑定不符/过期/漂移/义务阻断一律拒绝
+            raise HostVerifyError(str(exc) or "witness_revalidation_failed") from exc
+        lane_id = str(facts.get("lane_id") or "")
+        if any((
+            request.get("host_lane_id") != lane_id,
+            request.get("host_base_sha") != facts.get("base_sha"),
+            request.get("host_head_sha") != facts.get("head_sha"),
+            request.get("host_child_id") != facts.get("child_id"),
+            request.get("host_review_sha256") != facts.get("review_sha256"),
+            request.get("host_reviewer_model") != facts.get("reviewer_model"),
+            request.get("host_scope") != facts.get("scope"),
+        )):
+            raise HostVerifyError("verify_request_binding_mismatch")
+        lane, _changed, diff = self._lane(lane_id)
+        if (str(lane.get("base_main_sha") or ""), str(lane.get("head_sha") or "")) != (
+            str(facts.get("base_sha") or ""), str(facts.get("head_sha") or ""),
+        ):
+            raise HostVerifyError("lane_changed_after_review")
+        if hashlib.sha256(diff.encode("utf-8")).hexdigest() != facts.get("frozen_diff_sha256"):
+            raise HostVerifyError("review_diff_changed")
+        model = str(facts.get("reviewer_model") or "")
+        if model not in self._reviewer_models:
+            raise HostVerifyError("review_model_policy_changed")
+        child_id = str(facts.get("child_id") or "")
+        from llm_loop.tools.escalation import blocking_review_obligations
+
+        if blocking_review_obligations(
+            self.audit_dir, lane_id=lane_id,
+            base=str(facts.get("base_sha") or ""), head=str(facts.get("head_sha") or ""),
+        ):
+            raise HostVerifyError("independent_review_obligation_unsettled")
+        digest = str(facts.get("review_sha256") or "")
+        with self._issue_lock:
+            row = issue_verify_receipt(
+                self.audit_dir / "verify_receipts.jsonl",
+                lane_id=lane_id,
+                base_sha=str(facts.get("base_sha") or ""),
+                head_sha=str(facts.get("head_sha") or ""),
+                scope=str(facts.get("scope") or ""),
+                reviewer=model,
+                # "host-review:witness:" 前缀同时满足 _issued_merge_receipt 的
+                # 正则与 review_continuation / _verify_receipt_resume_active 白名单。
+                evidence=(
+                    f"host-review:witness:{child_id}:{digest}:"
+                    f"request:{rec.get('id', '')}:approver:{approver}"
+                ),
+            )
+            self._record_obligation(
+                child_id,
+                _FrozenReview(
+                    parent=str(rec.get("session_id") or ""),
+                    lane_id=lane_id,
+                    base=str(facts.get("base_sha") or ""),
+                    head=str(facts.get("head_sha") or ""),
+                    branch=str(facts.get("branch") or ""),
+                    worktree=str(facts.get("worktree") or ""),
+                    model=model,
+                    diff_sha256=str(facts.get("frozen_diff_sha256") or ""),
+                    created=time.monotonic(),
+                    expires_at="",
+                ),
+                state=_OBLIGATION_PASS,
+                receipt_ref=str(row["receipt_id"]),
+            )
+        return str(row["receipt_id"])
+
     def issue(self, rec: dict, *, approver: str) -> str:
         """Called ONLY inside the signed pending request's human Web decision lock."""
         if not approver.startswith("web:session:") or len(approver) < 20:
             raise HostVerifyError("human_browser_approval_required")
+        if rec.get("request_kind") == WITNESS_KIND:
+            return self._issue_witnessed(rec, approver=approver)
         if rec.get("request_kind") != "verify_receipt" or rec.get("status") != "pending":
             raise HostVerifyError("verify_request_not_pending")
         parent = str(rec.get("session_id") or "")

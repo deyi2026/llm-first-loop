@@ -3985,10 +3985,14 @@ def _decide_escalation_with_host_verify(
         ISSUE_FAIL_REASON_DEFAULT_HINT,
         ISSUE_FAIL_REASON_HINTS,
         ISSUE_FAILED_REASON_PREFIX,
+        WITNESS_KIND,
     )
 
     issue_verify = None
-    if record.get("request_kind") in ("verify_receipt", "obligation_settle") and payload.decision == "approved":
+    if (
+        record.get("request_kind") in ("verify_receipt", "obligation_settle", WITNESS_KIND)
+        and payload.decision == "approved"
+    ):
         authority = getattr(getattr(request.app.state, "engine", None), "host_verify_authority", None)
         if authority is None or getattr(authority, "audit_dir", None) != (base / "audit").resolve():
             audit("host_verify_unavailable", decided_by=decided_by, channel=channel)
@@ -4091,7 +4095,7 @@ async def escalation_review(request: Request) -> Response:
     """
     from pathlib import Path
 
-    from llm_loop.tools.escalation import EscalationStore
+    from llm_loop.tools.escalation import WITNESS_KIND, EscalationStore
     from llm_loop.web.schemas import EscalationReviewRequest
 
     try:
@@ -4153,7 +4157,7 @@ async def escalation_review(request: Request) -> Response:
     # loopback 免认证部署下 web:loopback 对本类**不满足**人类授权要求
     # （本机任何进程都可直连回环，loopback 不能自批）；必须持有有效浏览器
     # 登录会话（web_session 通道）。灾难命令类审批语义不变。
-    if rec.get("request_kind") in ("host_grant", "verify_receipt", "obligation_settle") and channel != "web_session":
+    if rec.get("request_kind") in ("host_grant", "verify_receipt", "obligation_settle", WITNESS_KIND) and channel != "web_session":
         _audit(
             "rejected_human_auth_required",
             decided_by=decided_by,
