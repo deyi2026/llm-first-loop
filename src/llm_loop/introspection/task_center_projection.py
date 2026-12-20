@@ -42,6 +42,9 @@ def _summary(row: dict[str, Any]) -> dict[str, Any]:
         "blocked_reason": str(row.get("blocked_reason") or "")[:500],
         "last_checkpoint": {"ts": str(cp.get("ts") or ""), "what": str(cp.get("what") or "")[:500], "next": str(cp.get("next") or "")[:500]},
         "completed_at": str(row.get("completed_at") or ""),
+        # DESIGN-20261220-goal-blocked-archive-v1: 归档出口（结束跟踪 ≠ 交付成功）
+        "archived_at": str(row.get("archived_at") or ""),
+        "archive_reason": str(row.get("archive_reason") or "")[:500],
     }
 
 
@@ -132,7 +135,7 @@ def _visible(row: dict, allowed: Collection[str], plan_scope: dict | None) -> bo
 def list_task_center_goals(audit_dir: str | Path, *, allowed_session_ids: Collection[str],
                            offset: int = 0, limit: int = 30, status: str = "all", plan_scope: dict | None = None) -> dict[str, Any]:
     """One GoalStore list read; bound returned window, no per-goal task replay."""
-    if offset < 0 or not 1 <= limit <= _PAGE or status not in {"all", "active", "blocked", "complete", "aborted", "paused"}:
+    if offset < 0 or not 1 <= limit <= _PAGE or status not in {"all", "active", "blocked", "complete", "archived", "aborted", "paused"}:
         raise ValueError("invalid goal page")
     audit = Path(audit_dir)
     base = {"generated_at": system_local_now().isoformat(), "offset": offset, "limit": limit}

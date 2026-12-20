@@ -162,6 +162,7 @@ def test_tombstone_persists_and_blocks_state_use(tmp_path):
 def test_rebuild_state_terminal_goal_returns_none():
     assert rebuild_state(_goal(status="complete")) is None
     assert rebuild_state(_goal(status="blocked")) is None
+    assert rebuild_state(_goal(status="archived")) is None
 
 
 def test_rebuild_state_active_goal_returns_state():

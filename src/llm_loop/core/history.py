@@ -566,9 +566,9 @@ def _persist_semantic_state(session_id: str = "", *, data_dir: str | None = None
         store = SemanticStateStore(audit)
         state = rebuild_state(goal)
         if state is None:
-            # spec 4.1-3 墓碑：goal 终态（complete/blocked）→ 对现存分片打 tombstone，
+            # spec 4.1-3 墓碑：goal 终态（complete/blocked/archived）→ 对现存分片打 tombstone，
             # 不删除（供审计）；无 goal 时保留旧分片不覆盖（原语义）。
-            if goal and str(goal.get("status", "")) in ("complete", "blocked"):
+            if goal and str(goal.get("status", "")) in ("complete", "blocked", "archived"):
                 old = store.load(session_id)
                 if isinstance(old, StateEnvelope) and old.tombstone is None:
                     old.tombstone = Tombstone(

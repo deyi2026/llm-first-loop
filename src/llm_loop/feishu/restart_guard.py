@@ -190,7 +190,9 @@ class RestartGuardService:
             return RestartDecision(kind="confirm", goal_id=snap.goal_id, reason=STATE_UNKNOWN)
         if not snap.goal_id:
             return RestartDecision(kind="allow")  # 无活跃 goal → 维持现状直跑
-        if snap.goal_status == "complete" or snap.all_terminal:
+        if snap.goal_status in ("complete", "archived") or snap.all_terminal:
+            # archived（DESIGN-20261220-goal-blocked-archive-v1）= blocked 的归档出口：
+            # 结束跟踪（不代表交付成功），同 complete 视为已关闭，不重启。
             self._audit("restart.denied", f"goal_id={snap.goal_id}; reason=completed")
             return RestartDecision(kind="deny", goal_id=snap.goal_id, reason="completed")
         if not snap.started:
@@ -407,7 +409,7 @@ class RestartGuardService:
             from llm_loop.introspection.goal import GoalStore
 
             goal = GoalStore(self._audit_dir()).get(goal_id=goal_id)
-            if goal and goal.get("status") == "complete":
+            if goal and goal.get("status") in ("complete", "archived"):
                 return True
             from llm_loop.introspection.task_store import TaskStore
 

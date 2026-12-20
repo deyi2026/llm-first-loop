@@ -20,7 +20,7 @@ from llm_loop.introspection.goal import (
     GoalStoreCorruptionError,
     GoalVersionConflictError,
 )
-from llm_loop.introspection.goal_gates import complete_gate
+from llm_loop.introspection.goal_gates import archive_gate, complete_gate
 from llm_loop.timekeeping import system_local_now
 
 CREATE_GOAL_TOOL_DEF: dict = {
@@ -133,6 +133,9 @@ UPDATE_GOAL_TOOL_DEF: dict = {
         " 时另须 spec_archive 归档清单或不适用声明（机械核验引用真实性）。"
         "status=blocked 仅当严格"
         "阻塞条件实际满足（外部阻塞/安全边界/等人工），blocked 不走证据门。"
+        "status=archived 仅允许自 blocked 迁入（归档出口，结束跟踪，不代表交付成功）："
+        "须非空 reason 作为归档依据；不走 complete 证据门/spec_archive/REQ 门；"
+        "active/complete 不可归档。"
         "何时不用: 目标仍 active 推进中。"
     ),
     "parameters": {
@@ -146,8 +149,8 @@ UPDATE_GOAL_TOOL_DEF: dict = {
                     "拒绝写入并返回 stale_version。跨会话/恢复后接管场景建议总是携带。"
                 ),
             },
-            "status": {"type": "string", "enum": ["complete", "blocked"], "description": "新状态"},
-            "reason": {"type": "string", "description": "blocked 理由 / complete 验证摘要（可选）"},
+            "status": {"type": "string", "enum": ["complete", "blocked", "archived"], "description": "新状态"},
+            "reason": {"type": "string", "description": "blocked 理由 / archived 归档依据（非空）/ complete 验证摘要（可选）"},
             "cross_session": {
                 "type": "boolean",
                 "description": (
@@ -574,6 +577,11 @@ def run_get_goal(ctx: Any, host: Any, args: dict) -> ToolResult:
         pass
     # DESIGN-20261101 §2.4: 版本号（追加行，既有行不变）
     lines.append(f"版本: {GoalStore.version_of(g)}")
+    # DESIGN-20261220-goal-blocked-archive-v1: 归档出口可读（结束跟踪，不代表交付成功）
+    if str(g.get("status") or "") == "archived":
+        lines.append(
+            f"归档: {str(g.get('archived_at') or '')} | 依据: {str(g.get('archive_reason') or '')[:200]}"
+        )
     if cps:
         lines.append(f"checkpoints: {len(cps)} 次")
         for cp in recent:
@@ -612,8 +620,8 @@ def run_update_goal(ctx: Any, host: Any, args: dict) -> ToolResult:
         return ToolResult(ToolResultStatus.FAILURE, "[goal 存储不可用] audit_dir 未装配", "", "update_goal")
     gid = str(args.get("goal_id", "")).strip()
     status = str(args.get("status", "")).strip()
-    if not gid or status not in ("complete", "blocked"):
-        return ToolResult(ToolResultStatus.FAILURE, "[参数错误] goal_id + status ∈ {complete, blocked}", "", "update_goal")
+    if not gid or status not in ("complete", "blocked", "archived"):
+        return ToolResult(ToolResultStatus.FAILURE, "[参数错误] goal_id + status ∈ {complete, blocked, archived}", "", "update_goal")
     # EVO-20260923-6bcc4880: 证据门前置可读性探针——goal 记录损坏/不存在优先如实报告，
     # 不被证据门 BLOCKED 掩盖诊断（与 store.update 既有错误分支同文案）。
     try:
@@ -634,11 +642,17 @@ def run_update_goal(ctx: Any, host: Any, args: dict) -> ToolResult:
     _expected, _verr = _expected_version(args)
     if _verr:
         return ToolResult(ToolResultStatus.FAILURE, _verr, "", "update_goal")
+    # DESIGN-20261220-goal-blocked-archive-v1: archived 是 blocked 的归档出口，
+    # 只走 archive_gate（reason 非空 + 当前 blocked/archived）；不走 complete 证据门。
+    if status == "archived":
+        _archive = archive_gate(host, gid, args, _probe)
+        if _archive is not None:
+            return _archive
     # DESIGN-20260828 Task Frontier §2.1: complete 前置校验——任务图存在 open 任务时
     # 拒绝收口（pending/in_progress 需推进终态；blocked/failed 需取消或人工 waive）。
     # EVO-20260923-6bcc4880 §步骤2: 终局证据硬门——complete 是终局裁决书写，
     # 无程序可验证据即 BLOCKED 拒绝书写（拒绝的是书写，不是记录：ToolResult 进历史/事件流）；
-    # blocked 是异常出口，不走此门。账本不可读时 fail-closed（不写终局，非照写）。
+    # blocked/archived 是出口，不走此门。账本不可读时 fail-closed（不写终局，非照写）。
     if status == "complete":
         _gate = complete_gate(host, gid, args)
         if _gate is not None:

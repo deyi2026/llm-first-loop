@@ -577,7 +577,9 @@ class TaskStore:
         names = [str(g) for g in task.blocked_by_goals]
         if not names:
             return {"state": "satisfied"}
-        aborted = [g for g in names if status_index.get(g) in ("blocked", "cancelled")]
+        # archived（DESIGN-20261220-goal-blocked-archive-v1）= blocked 的归档出口，
+        # 结束跟踪≠完成 → 同 blocked 视作上游已中止，不得让下游永久 waiting。
+        aborted = [g for g in names if status_index.get(g) in ("blocked", "cancelled", "archived")]
         if aborted:
             return {
                 "state": "aborted",

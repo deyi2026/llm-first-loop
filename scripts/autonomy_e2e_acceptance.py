@@ -378,7 +378,7 @@ def phase_resume(root: Path, *, faults: str, max_iterations: int, max_seconds: i
             if key != last:
                 _log(root, {"phase": "resume", "state": snapshot, "running": running})
                 last = key
-            if str(goal.get("status") or "") in {"complete", "blocked"}:
+            if str(goal.get("status") or "") in {"complete", "blocked", "archived"}:
                 _log(root, {"phase": "resume", "terminal": f"goal_{goal.get('status')}"})
                 break
             if not isinstance(mandate, dict) or not mandate.get("mandate_id"):

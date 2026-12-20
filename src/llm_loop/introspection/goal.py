@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 
 _FALLBACK_LOCK = threading.Lock()
 
-GOAL_STATUSES = ("active", "complete", "blocked")
+GOAL_STATUSES = ("active", "complete", "blocked", "archived")
 CHECKPOINT_FIELDS = ("what", "evidence", "path", "next")
 
 
@@ -70,7 +70,7 @@ class Goal:
 
     id: str
     objective: str
-    status: str = "active"  # active|complete|blocked
+    status: str = "active"  # active|complete|blocked|archived
     generation: str = ""  # one lifecycle incarnation; immutable across checkpoints
     created_at: str = ""
     updated_at: str = ""
@@ -78,6 +78,10 @@ class Goal:
     checkpoints: list[dict] = field(default_factory=list)  # [{ts, what, evidence, path, next}]
     completed_at: str = ""
     blocked_reason: str = ""
+    # DESIGN-20261220-goal-blocked-archive-v1: blocked→archived 归档出口（结束跟踪，
+    # 不代表交付成功）。仅 archived 行有值；旧记录缺字段按空串读取，不重写历史。
+    archived_at: str = ""
+    archive_reason: str = ""
     # EVO-20261002-daa84575: spec 吸收源声明（可选；惯例 .codeartsdoer/specs/<id>/ 路径）。
     # 声明后 complete 须过 spec_archive 归档门（归档清单或显式不适用）；
     # 未声明的旧 Goal 零行为变化（仅 complete 时一次性提示补充）。
@@ -389,12 +393,14 @@ class GoalStore:
         spec_archive: dict | None = None,
         expected_version: int | None = None,
     ) -> dict | None:
-        """状态流转仅允许 active→complete/blocked；terminal 同状态幂等、跨终态拒绝。"""
-        if status not in {"complete", "blocked"}:
-            raise ValueError("status 仅允许 complete / blocked")
+        """状态流转: active→complete/blocked；blocked→archived（归档出口）；terminal 同状态幂等、跨终态拒绝。"""
+        if status not in {"complete", "blocked", "archived"}:
+            raise ValueError("status 仅允许 complete / blocked / archived")
         reason = reason.strip()
         if status == "blocked" and not reason:
             raise ValueError("blocked 必须提供非空 reason（严格阻塞证据）")
+        if status == "archived" and not reason:
+            raise ValueError("archived 必须提供非空 reason（归档依据）")
         with self._file_lock():
             lines = self._read_lines()
             out: list[str] = []
@@ -416,12 +422,20 @@ class GoalStore:
                     matched = True
                     if self.is_dispatch_plan(entry) and status == "complete":
                         raise ValueError("aggregate_plan_requires_verified_graph")
+                    if self.is_dispatch_plan(entry) and status == "archived":
+                        # 聚合计划只由真实验收证据自动收口，无 blocked 出口也不可归档。
+                        raise ValueError("aggregate_plan_not_archivable")
                     current = str(entry.get("status", "active"))
-                    if current != "active":
-                        if current == status:
-                            target = entry  # 幂等重复提交同一终态，不重写时间戳/理由
-                            out.append(json.dumps(entry, ensure_ascii=False))
-                            continue
+                    if current == status:
+                        target = entry  # 幂等重复提交同一终态，不重写时间戳/理由
+                        out.append(json.dumps(entry, ensure_ascii=False))
+                        continue
+                    if status == "archived":
+                        if current != "blocked":
+                            raise ValueError(
+                                f"Goal 仅允许 blocked → archived（当前 {current}，不可归档）"
+                            )
+                    elif current != "active":
                         raise ValueError(f"Goal 终态不可逆: {current} → {status}")
                     if expected_version is not None and self.version_of(entry) != int(expected_version):
                         raise GoalVersionConflictError(
@@ -441,6 +455,11 @@ class GoalStore:
                             # EVO-20261002-daa84575: spec 吸收归档声明随终局落账
                             # （含旧 Goal 在 complete 补充声明的路径）。
                             entry["spec_archive"] = spec_archive
+                    elif status == "archived":
+                        # DESIGN-20261220-goal-blocked-archive-v1: 归档=结束跟踪，
+                        # 不代表交付成功；不改 blocked_reason/completed_at/checkpoints。
+                        entry["archived_at"] = now
+                        entry["archive_reason"] = reason
                     else:
                         entry["blocked_reason"] = reason
                     target = entry

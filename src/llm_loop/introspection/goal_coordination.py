@@ -478,7 +478,7 @@ def _closure_projection(
     open_tasks>0 是第一道门的等价短路（open_count>0 ⇒ goal_completion_ready
     =False ⇒ gate 必返 FAILURE），避免对明显未收口的 goal 逐个付判据成本。
     capacity.truncated=true → 收口候选不投影（视图不完整，宁缺勿假）。
-    调用方只对 status=active 的 goal 调用本投影: complete/blocked/paused 等
+    调用方只对 status=active 的 goal 调用本投影: complete/blocked/archived/paused 等
     非 active goal 不再被建议收口/补证据（BUG-11，判据实现本身不变）。
     """
     from llm_loop.introspection.goal_gates import complete_gate
