@@ -1,0 +1,88 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "as-20261220-merge-review-contract",
+  "summary": "TASK-10c9004a-007（N7）/ 源 GOAL-20261126-7aa7ee3e / EVO-20261125-120c7dd9 项2–5：合并审查任务书补充只读分工/手段边界、unverified 数组与收敛契约；Host 下发提交清单与 lane 声明路径；空白 verdict 归类 review_no_verdict；PASS 回执与人工审批说明披露审查员模型与未核验项。不改变 P0/P1=0 与浏览器人工批准等签发条件。",
+  "components": [
+    {
+      "component_id": "merge-review-contract-host-verify",
+      "paths": [
+        "src/llm_loop/introspection/host_verify_issuer.py"
+      ],
+      "control_machinery": true,
+      "declaration_id": "merge-review-contract",
+      "owning_subsystem": "Host 合并审查/签发（host_verify_issuer）",
+      "disposition": "A) _REVIEW_BUDGET_CONTRACT 增只读手段边界/unverified 数组/收敛契约；单审任务书加 Host 计算的 commits_json（git log base..head）与 lane_declared_paths_json（lane.paths）。B) _FrozenReview/_ReviewReceipt/_parse_review 支持 unverified（须为非空字符串数组，否则 review_unverified_invalid），PASS 时写入 frozen 并在审批说明 justification（前 20 项）与 host_request.host_reviewer_unverified 披露。C) _review_receipt_outcome 把缺失/空白 verdict 归类 invalid/review_no_verdict，绝不冒充 PASS；显式 null 仍按既有 B40 契约。D) P0=P1=0、身份一致、diff 未变、人工浏览器批准等签发条件原样不变。",
+      "evidence": [
+        "tests/unit/test_host_verify_issuer.py: 250 passed（worktree 5db60d047；含 4 个新增 120c7dd9 用例：review_no_verdict、unverified 不放松 P0/P1、任务书只读分工/commits/声明路径、审批说明披露 unverified）",
+        "tests/unit/test_reviewer_policy_hot_refresh.py: 18 passed（main-checkout 5db60d047；合法热更新用新候选、非法配置保留旧链且不阻断、未配置拒绝）",
+        "ruff check 改动文件通过；pyright 改动 src 0 错（测试文件 18 个历史 reportOptionalSubscript 非本次新增）",
+        "merge Reviewer PASS subagent_375eaf0cb6c4（P0=0/P1=0）；review_admission full_test PASS subagent_a0973d220bcd（tree scope，candidate 50e4525f…）；git_push PASS subagent_fca2881e024e（candidate fcc9817d…）；verify_ref lane-731d240a:c463bd64；queue mq-3fd5403a merged"
+      ],
+      "verification_level": "A.5 机械覆盖检查 + 独立 merge Reviewer PASS + 官方 R9 full_test PASS + 单测/定向回归",
+      "model_evidence_veto_recovery_exit": "空白/缺失 verdict 一律 review_no_verdict（不得 PASS）；unverified 形状非法即 review_unverified_invalid；unverified 仅披露（不进入 P0/P1 阻断判定），PASS 仍须 P0=P1=0 且经浏览器人工批准。",
+      "rollback_route": "git revert 5db60d04779c7d5c0e61b1cb25f9077b55a404c5（host_verify_issuer.py 与测试回到 c463bd646 基线）；无存量数据/状态迁移依赖。"
+    },
+    {
+      "component_id": "merge-review-contract-tests",
+      "paths": [
+        "tests/unit/test_host_verify_issuer.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "Host 合并审查/签发测试",
+      "disposition": "新增 4 个 120c7dd9 回归用例并扩展既有夹具，覆盖 review_no_verdict、unverified 数组校验与审批披露、任务书 commits/声明路径注入；既有 246 用例保持通过（总 250 passed）。",
+      "evidence": [
+        "tests/unit/test_host_verify_issuer.py: 250 passed（2026-12-20，worktree 5db60d047）",
+        "定向 tests/unit/test_host_verify_issuer.py -k 120c7dd9: 4 passed（main-checkout 5db60d047）"
+      ],
+      "verification_level": "单元测试实跑 + 独立 merge Reviewer PASS",
+      "model_evidence_veto_recovery_exit": "测试只断言门禁契约（空 verdict 不得 PASS、P0/P1 不得因 unverified 放宽），不授予任何执行权限。",
+      "rollback_route": "随 5db60d047 一并 revert。"
+    },
+    {
+      "component_id": "merge-review-contract-docs",
+      "paths": [
+        "docs/governance/submissions/20261220-merge-review-contract.json",
+        "docs/governance/receipts/20261220-merge-review-contract-merge.md"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "治理提交与回执文档",
+      "disposition": "记录 EVO-20261125-120c7dd9 项2–5 的 A.5 声明与 lane-731d240a 合并回执（审查员/验证/队列/凭证事实）。",
+      "evidence": [
+        "本 manifest 与 docs/governance/receipts/20261220-merge-review-contract-merge.md",
+        "scripts/check_architecture_submission.py --base c463bd646 --head HEAD 精确覆盖校验通过"
+      ],
+      "verification_level": "A.5 机械覆盖检查 + 合并回执",
+      "model_evidence_veto_recovery_exit": "仅元数据与回执，不授予授权、不新增门禁。",
+      "rollback_route": "删除本 manifest 与回执文件。"
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "merge-review-contract",
+      "g1": {
+        "necessity": "源 GOAL-20261126-7aa7ee3e（EVO-20261125-120c7dd9）要求：任务书按 RULE-AI-34 第5条写明分工与手段边界、核验不了列入 unverified 而非 P0/P1 并给收敛契约；任务书补 Host 计算的提交清单与 lane 声明路径；空白结论归类 review_no_verdict；审查员模型与未核验项写入人工审批说明。2026-11-27 仅落地项1（审查员模型来自 LFL_REVIEWER_MODELS），项2–5 在 main c463bd646 仍缺（无 review_no_verdict、无 commits/声明路径字段、无 unverified 契约）。"
+      },
+      "g2": {
+        "authority_owner": "Host 合并审查/签发（host_verify_issuer）既有任务书、回执解析与 verify_receipt_request 人工审批说明通道",
+        "relationship": "reuse",
+        "non_duplication": "复用既有 _REVIEW_BUDGET_CONTRACT、三份审查任务书、_FrozenReview/_ReviewReceipt/_parse_review、_review_receipt_outcome 与审批 justification 通道；不新增路由、不新增授权、不放宽 P0=P1=0/身份一致/diff 未变/人工浏览器批准任一签发条件。"
+      },
+      "g3": {
+        "model_evidence": [
+          "tests/unit/test_host_verify_issuer.py: 250 passed（含 4 个新增 120c7dd9 用例）；定向 4 passed",
+          "tests/unit/test_reviewer_policy_hot_refresh.py: 18 passed（main-checkout 5db60d047）",
+          "merge Reviewer PASS subagent_375eaf0cb6c4（p0=0/p1=0）；官方 R9 full_test PASS subagent_a0973d220bcd（tree scope）；git_push PASS subagent_fca2881e024e；verify_ref lane-731d240a:c463bd64",
+          "ruff check + pyright 改动文件干净（历史测试文件 reportOptionalSubscript 非本次新增）"
+        ],
+        "recovery_or_reason": "空白/缺失 verdict → review_no_verdict，绝不 PASS；unverified 非法形状 → review_unverified_invalid；unverified 与审查员模型仅披露不改签发条件，故不会因未知项放宽门禁。"
+      },
+      "g4": {
+        "rollback": "git revert 5db60d04779c7d5c0e61b1cb25f9077b55a404c5（src/llm_loop/introspection/host_verify_issuer.py 与 tests/unit/test_host_verify_issuer.py 回到 c463bd646 基线）；无数据迁移。",
+        "verification": [
+          "定向 250 passed（host_verify）+ 4 passed（120c7dd9）+ 18 passed（hot refresh）；官方 R9 full_test PASS；merge Reviewer PASS；verify_ref lane-731d240a:c463bd64",
+          "应拦输入未被放宽：P0=1 仍 review_p0_p1_blocked；空白 verdict 归 review_no_verdict 且无 PASS；PASS 仍需 P0=P1=0、身份一致、diff 未变、人工浏览器批准"
+        ]
+      }
+    }
+  ]
+}
