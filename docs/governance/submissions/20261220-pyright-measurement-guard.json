@@ -33,9 +33,9 @@
       ],
       "control_machinery": false,
       "owning_subsystem": "测试",
-      "disposition": "新增 8 条回归：bench EPERM/进程已退 的 _wait_group_gone/_reap 语义；预算 CLI/env 参数化透传；非法 UNKNOWN 模式 fail-closed；连续 UNKNOWN fail 模式达阈值 exit 4（应拦输入）；warn 模式只告警不拦；真实诊断数据恢复后计数清零。",
+      "disposition": "新增 9 条回归：bench EPERM/进程已退 的 _wait_group_gone/_reap 语义；预算 CLI/env 参数化透传；非法 UNKNOWN 模式 fail-closed；连续 UNKNOWN fail 模式达阈值 exit 4（应拦输入）；warn 模式只告警不拦；真实诊断数据恢复后计数清零。",
       "evidence": [
-        "pytest tests/unit/test_pyright_measurement_guard.py：8 passed（连同既有 static diagnostic 套件共 52 passed）"
+        "pytest tests/unit/test_pyright_measurement_guard.py：9 passed（连同既有 static diagnostic 套件共 52 passed）"
       ],
       "verification_level": "本地 pytest + 定向回归。",
       "model_evidence_veto_recovery_exit": "仅新增测试，不削弱既有断言；既有 gate/process-group 回归全绿。",
