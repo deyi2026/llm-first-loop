@@ -20,11 +20,11 @@
         "python -m pytest tests/unit/test_pyright_measurement_guard.py tests/unit/test_static_diagnostic_gate.py tests/unit/test_static_diagnostics_process_group.py：52 passed；另 test_ci_gate_conclusion_line.py + test_premerge_gate_host.py：109 passed；ruff 3 文件 All checks passed",
         "真实 R9 测量：cd main-checkout && python scripts/check_static_diagnostics.py --tool pyright → 26.1s，status=complete，historical=45 current=4 new=0，PASS（2026-12-20，main adbf0fd0f）",
         "RULE-AI-35 应拦输入实测：tests/unit/test_pyright_measurement_guard.py::test_consecutive_unknown_fail_mode_blocks_threshold_input（threshold=2/mode=fail，第 2 次连续 UNKNOWN 返回 exit 4；注入 streak 后 complete 结果清零）",
-        "独立审查：merge Reviewer PASS subagent_9ac271ea717c（p0=0/p1=0）；review_admission full_test PASS subagent_d9eb903e7bf2（tree scope）；verify_ref lane-67b1a69b:adbf0fd0；实验收敛：lane 合并 commit 66807f277"
+        "独立审查：merge Reviewer PASS subagent_9ac271ea717c（p0=0/p1=0）；review_admission full_test PASS subagent_d9eb903e7bf2（tree scope）；verify_ref lane-67b1a69b:adbf0fd0；实验收敛：lane 合并 commit 66807f277；PR 分支随后 rebase 到 origin/main c760ac107，重放后代码提交为 0704b23d2（内容等价）"
       ],
       "verification_level": "定向回归 52+109 passed、ruff 干净、真实 pyright R9 status=complete、应拦输入 fail-mode 实测被拦、merge 与 full_test 独立 Reviewer 双 PASS",
       "model_evidence_veto_recovery_exit": "非法预算/阈值/模式值一律 ValueError fail-closed；UNKNOWN 达阈值 fail 模式 exit 4（绝不伪装 PASS）；连续真实诊断数据恢复后计数清零；bench EPERM 场景记录 reap_status 事实而非崩溃或伪称已收割。",
-      "rollback_route": "git revert 66807f277：恢复 bench_pyright_wallclock.py 与 check_static_diagnostics.py 到 adbf0fd0f，删除新增测试；无存量数据迁移（状态文件可按需删除，仅计数用）。"
+      "rollback_route": "回滚 PR 分支代码提交（rebase 后 0704b23d2；重放前原提交 66807f277）：恢复 bench_pyright_wallclock.py 与 check_static_diagnostics.py 到基线版本、删除新增测试；无存量数据迁移（状态文件可按需删除，仅计数用）。"
     },
     {
       "component_id": "pyright-measurement-guard-tests",
@@ -79,7 +79,7 @@
         "recovery_or_reason": "若测量仍超预算：advisory 如实 status=unknown、ledger 沿用不冒充 PASS；连续 UNKNOWN 达阈值按配置 warn/fail，fail 模式 exit 4；取得真实诊断数据后计数清零。cleanup EPERM 场景记录 reap_status 事实。"
       },
       "g4": {
-        "rollback": "git revert 66807f277（脚本+测试回到 adbf0fd0f），并删除可选状态文件 .cache/static_diag_unknown_streaks.json；无存量数据迁移依赖。",
+        "rollback": "回滚 PR 分支代码提交 0704b23d2（rebase 前原提交 66807f277，脚本+测试回到基线），并删除可选状态文件 .cache/static_diag_unknown_streaks.json；无存量数据迁移依赖。",
         "verification": [
           "定向回归 52+109 passed、ruff 通过、真实 pyright R9 status=complete、应拦输入实测 exit 4、merge/full_test 独立 Reviewer 双 PASS",
           "应拦输入未被放宽：既有 --require-complete exit 3、ruff 超时硬失败、frozen ledger 校验用例全绿；默认 warn 模式不放宽任何既有拦截"

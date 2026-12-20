@@ -12,6 +12,8 @@
   "branch": "fix/pyright-measurement-guard-20261220",
   "based_on_main": true,
   "commits": ["66807f277301d9ce9e3128e0a1cbbcc69c2c63fe"],
+  "pr_branch_rebased_commits": ["0704b23d24b8e5bdb75eec29b83c5bac6ba97f84", "02aaa05d21b75320d5fc14bbb7e702ccf2673312", "fcd4c29f26a58c01710d1652e9857942af7a4b8b"],
+  "pr_branch_base": "c760ac10722ea0d0b937888e77b9c84659f55151",
   "merge_mode": "ff",
   "conflicts_resolved": [],
   "focused_gates": [
