@@ -27,6 +27,11 @@ from llm_loop.runtime.cli_reentry import (
     save_cli_draft,
 )
 from llm_loop.terminal.approval import ApprovalBridge
+from llm_loop.terminal.capabilities import (
+    capability_summary,
+    detect_capabilities,
+    hyperlink,
+)
 from llm_loop.terminal.chrome import print_welcome
 from llm_loop.terminal.editor import KEY_HELP, Composer, palette_text
 from llm_loop.terminal.execution import run_turn
@@ -40,6 +45,7 @@ from llm_loop.terminal.records import (
     transcript,
 )
 from llm_loop.terminal.settings import load_ui, save_ui, validate_ui
+from llm_loop.terminal.status import collect_status
 
 
 @contextmanager
@@ -110,17 +116,60 @@ def _welcome_model(engine: Any, sid: str) -> str:
         return _default_model_label(engine)
 
 
+def _session_tool_detail(engine: Any, sid: str, tool_call_id: str) -> str | None:
+    """Exact persisted tool-message content for a display block; never fabricated."""
+    if not tool_call_id:
+        return None
+    try:
+        raw = engine.session.load(sid).to_dict()
+    except Exception:  # noqa: BLE001 - display lookup must not break the run
+        return None
+    messages = raw.get("messages", []) if isinstance(raw, dict) else []
+    for message in reversed(messages):
+        if (isinstance(message, dict) and message.get("role") == "tool"
+                and message.get("tool_call_id") == tool_call_id
+                and isinstance(message.get("content"), str)):
+            return message["content"] or None
+    return None
+
+
+def _turn_presenter(engine: Any, sid: str, composer: Composer) -> Presenter:
+    """Build the per-turn text presenter with this session's display block log."""
+    return Presenter(
+        plain=composer.ui.plain, width=composer.ui.width,
+        phase_hook=composer.note_run_phase,
+        blocks=composer.blocks_for(sid),
+        detail_source=lambda call_id: _session_tool_detail(engine, sid, call_id),
+    )
+
+
+def _bind_engine(engine: Any, composer: Composer) -> None:
+    """Attach read-only session/status sources without changing session state."""
+    composer.record_source = lambda session_id: engine.session.load(session_id).to_dict()
+    composer.status_source = lambda: collect_status(engine, composer.workspace)
+
+
 def status_text(engine: Any, session: Any, composer: Composer) -> str:
     try:
         raw = session.to_dict()
         count = len(raw.get("messages", [])) if isinstance(raw, dict) else 0
     except Exception:  # noqa: BLE001 - explicit command reports what is known
         count = 0
+    facts = collect_status(engine, composer.workspace)
+    caps = detect_capabilities(isatty=sys.stdout.isatty())
+    try:
+        workspace_ref = hyperlink(str(composer.workspace), composer.workspace.as_uri(), caps)
+    except ValueError:
+        workspace_ref = str(composer.workspace)
     lines = [
         "LFL CLI status",
         f"  session    {session.session_id}",
         f"  model      {_session_model_label(engine, session) or 'unreported'}",
-        f"  workspace  {composer.workspace}",
+        f"  workspace  {workspace_ref}",
+        f"  git        {facts['branch'] or 'not a git worktree'}",
+        f"  context    {facts['context']}",
+        f"  permission {facts['perm']}",
+        f"  terminal   {capability_summary(caps)}",
         f"  theme      {composer.ui.theme}",
         f"  input      {'multiline' if composer.ui.multiline else 'single-line'}",
         f"  messages   {count}",
@@ -138,7 +187,7 @@ def interactive_session(engine: Any, sid: str) -> int:
     if getattr(engine, "_cli_theme", None):
         ui.theme = engine._cli_theme
     composer = Composer(ui, Path(getattr(engine, "_cli_workspace", Path.cwd())))
-    composer.record_source = lambda session_id: engine.session.load(session_id).to_dict()
+    _bind_engine(engine, composer)
     binding = engine_cli_binding(engine)
     resume_path = getattr(engine, "_cli_resume_draft_path", None)
     recovered_sid = sid
@@ -255,7 +304,7 @@ def interactive_session(engine: Any, sid: str) -> int:
                 print("[unknown command] Use /palette; use a regular message for model input.")
                 continue
             preinput = composer if composer.supports_preinput else None
-            view = Presenter(plain=ui.plain, width=ui.width, phase_hook=composer.note_run_phase)
+            view = _turn_presenter(engine, sid, composer)
             view.activity_hook = lambda sid=sid: composer.note_stream_update(sid)
             if preinput is None:
                 # Keep the legacy call shape for plain/non-TTY sessions and injected adapters.
@@ -394,6 +443,8 @@ def _dispatch_local(engine: Any, session: Any, name: str, args: list[str], compo
             print(json.dumps(asdict(composer.ui), ensure_ascii=False, indent=2))
     elif name in {"/transcript", "/raw", "/details", "/diff", "/copy", "/export"}:
         _record_command(session.to_dict(), name, args)
+    elif name == "/expand":
+        composer.expand_blocks(session.session_id, args)
     elif name in {"/browse", "/fullscreen"}:
         # Existing CLI tests can dispatch with a fake session and no Engine.
         # The real interactive shell always attaches a read-only session source.

@@ -40,9 +40,12 @@ class Presenter:
 
     def __init__(self, mode: str = "text", *, stream: bool = True, plain: bool = False,
                  width: int = 100, activity_hook: Callable[[], None] | None = None,
-                 phase_hook: Callable[[str], None] | None = None):
+                 phase_hook: Callable[[str], None] | None = None,
+                 blocks: Any = None,
+                 detail_source: Callable[[str], str | None] | None = None):
         self.mode = mode
         self.stream = stream
+        self.width = width
         self.plain = plain or not sys.stdout.isatty() or legacy_env_snapshot().get("TERM") == "dumb"
         # Rich blocks are a TTY projection; piped text and JSON protocols are unchanged.
         self._markdown = None
@@ -50,6 +53,11 @@ class Presenter:
             # Markdown depends on safe_text from this module; import after it is defined.
             from llm_loop.terminal.markdown import IncrementalMarkdown
             self._markdown = IncrementalMarkdown(width)
+        # Collapsible transcript blocks are an enhanced-TTY-only projection.
+        self.blocks = blocks if mode == "text" and not self.plain else None
+        self.detail_source = detail_source
+        self._thinking_buf = ""
+        self._thinking_chars = 0
         self.text = ""
         self.generation = ""
         self.session_id = ""
@@ -97,7 +105,45 @@ class Presenter:
         if isinstance(chars, int):
             details.append(f"{chars} chars")
         suffix = " · " + " · ".join(details) if details else ""
-        print(f"  ⎿  {label} · {status}{suffix}", file=sys.stderr, flush=True)
+        summary = f"{label} · {status}{suffix}"
+        print(f"  ⎿  {summary}", file=sys.stderr, flush=True)
+        self._tool_output_block(summary, info, chars)
+
+    def _tool_output_block(self, summary: str, info: Any, chars: Any) -> None:
+        """Preview bounded tool output and keep the full record expandable."""
+        if (self.blocks is None or self.detail_source is None
+                or not isinstance(chars, int) or chars <= 0):
+            return
+        call_id = str(getattr(info, "tool_call_id", "") or "")
+        try:
+            content = self.detail_source(call_id)
+        except Exception:  # noqa: BLE001 - display projection must not break the run
+            content = None
+        if not isinstance(content, str) or not content:
+            return
+        from llm_loop.terminal.blocks import build_block
+
+        block = build_block("tool", summary, content, ref=call_id, width=self.width)
+        self.blocks.add(block)
+        for line in block.preview:
+            print("     " + line, file=sys.stderr, flush=True)
+        if block.hint:
+            print("     " + block.hint, file=sys.stderr, flush=True)
+
+    def _flush_thinking(self) -> None:
+        chars, detail = self._thinking_chars, self._thinking_buf
+        self._thinking_buf, self._thinking_chars = "", 0
+        if not chars or self.blocks is None:
+            return
+        from llm_loop.terminal.blocks import build_block
+
+        block = build_block(
+            "thinking", f"Thinking · {chars} chars", detail,
+            width=self.width, chars=chars,
+        )
+        block.hint = block.hint or "(Ctrl+O to expand)"
+        self.blocks.add(block)
+        print(f"\n✻ Thinking · {chars} chars {block.hint}", file=sys.stderr, flush=True)
 
     def delta(self, delta: Any) -> None:
         hook = self.activity_hook
@@ -105,6 +151,7 @@ class Presenter:
             with suppress(Exception):  # UI observation must not abort a running model
                 hook()
         if delta.text:
+            self._flush_thinking()
             self._set_phase("Writing")
             self.text += delta.text
             self.event("text_delta", text=delta.text)
@@ -116,6 +163,7 @@ class Presenter:
         for attr, kind in (("tool_round", "tool_started"), ("tool_result", "tool_finished")):
             info = getattr(delta, attr, None)
             if info is not None:
+                self._flush_thinking()
                 # Arguments are available through explicit details; never print secrets
                 # from args_summary in the default status display.
                 values = asdict(info) if is_dataclass(info) and not isinstance(info, type) else {}
@@ -131,6 +179,13 @@ class Presenter:
             self.event("reasoning_activity")  # presence, never a fabricated token count
             if not delta.text:
                 self._set_phase("Thinking")
+            if self.blocks is not None and isinstance(delta.reasoning, str):
+                from llm_loop.terminal.blocks import MAX_STORED_DETAIL
+
+                if len(self._thinking_buf) < MAX_STORED_DETAIL:
+                    room = MAX_STORED_DETAIL - len(self._thinking_buf)
+                    self._thinking_buf += delta.reasoning[:room]
+                self._thinking_chars += len(delta.reasoning)
 
     def use_raw_stream(self) -> None:
         """Compatibility runner has no idle event pump: never buffer its deltas."""
@@ -157,6 +212,7 @@ class Presenter:
                       if k not in {"schema", "type", "session_id", "run_generation"}}
             self.event("result", **values)
         else:
+            self._flush_thinking()
             if self._markdown is not None:
                 self._markdown.finish()
             answer = result.final_answer
@@ -168,6 +224,13 @@ class Presenter:
                     render_markdown(answer, width=self._markdown.width)
                 else:
                     print(safe_text(answer), end="", flush=True)
+            if self.blocks is not None and isinstance(answer, str) and answer:
+                from llm_loop.terminal.blocks import build_block
+
+                block = build_block("answer", f"answer · {len(answer)} chars", answer,
+                                    width=self.width)
+                block.expanded = True
+                self.blocks.add(block)
             print()
             facts = f"[{record['status']}] session={result.session_id} model={getattr(result, 'model_used', '') or 'unreported'}"
             facts += f" rounds={getattr(result, 'rounds', 0)}"
@@ -182,6 +245,7 @@ class Presenter:
         return record["exit_code"]
 
     def error(self, message: str, code: str = "run_error", exit_code: int = 1) -> int:
+        self._flush_thinking()
         if self._markdown is not None:
             self._markdown.finish()
         if self.mode == "jsonl":
