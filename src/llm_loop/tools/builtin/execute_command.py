@@ -40,6 +40,7 @@ from llm_loop.core.write_scope import write_scope_audit_record_unverified
 # sealed_paths 为独立叶子模块（仅 stdlib + 惰性 run_context），无循环导入风险；
 # 与 read_file/search_files/edit_file 等既有封条接线同模式。
 from llm_loop.sealed_paths import sealed_command_reason
+from llm_loop.tools.builtin import macos_tty
 from llm_loop.tools.builtin.job_registry import JobDurabilityError, JobLimitExceeded, JobRegistry
 
 # P2-2/P2-3（安全建议书 2026-10-25）: argv 结构化执行 + 提权令牌覆盖守卫阻断。
@@ -422,6 +423,7 @@ class _CommandSpec:
     fail_fast: bool
     isolation: bool
     launch_command: str
+    tty_probe: bool = False
 
 
 @dataclass(frozen=True)
@@ -446,6 +448,8 @@ class ExecuteCommandTool:
     description = (
         "在本地 shell 执行命令并返回标准输出/错误。何时用: 运行脚本、查询系统状态、安装依赖、文件操作等。"
         "何时不用: 纯读取文件应优先 read_file；仅获取网页用 web_fetch。"
+        "macOS 沙盒检查控制终端时只传 tty_probe=true，自动用隔离伪终端，结果直返。"
+        "不要用 open 或 AppleScript 启动终端做探测。sudo、签发及人工确认仍需真实终端。"
         "失败对策: 非零退出码会如实返回并标注；破坏性命令（rm -rf 根目录等）会被安全边界硬阻断，请改用安全方案。"
         "状态契约: 每次调用是独立 shell 进程——cd/环境变量/命令历史不跨调用持久（用 workdir 参数或命令内 cd && 串联）；"
         "run_in_background 任务跨调用持久，启动后用 job_output 查询；需要终止时须以真实用户取消意图为依据；"
@@ -466,6 +470,10 @@ class ExecuteCommandTool:
     parameters = {
         "type": "object",
         "properties": {
+            "tty_probe": {
+                "type": "boolean",
+                "description": "macOS 非交互式控制终端诊断。只传 true 和可选 workdir，不执行自定义命令。",
+            },
             "command": {
                 "type": "string",
                 "description": (
@@ -1474,6 +1482,11 @@ class ExecuteCommandTool:
         if isinstance(wrapped, ToolResult):
             return wrapped
         sandbox_cmd, sandbox_note = wrapped
+        if spec.tty_probe and (not sandbox_cmd or sandbox_cmd[0] != "/usr/bin/sandbox-exec"):
+            return ToolResult(
+                status=ToolResultStatus.FAILURE, tool_call_id="", tool_name=self.name,
+                error_type="tty_probe_unavailable", content="未取得 macOS 沙盒执行计划，未运行终端探测。",
+            )
         if pinned_grant_fd is not None:
             if not extra_file_binds or len(extra_file_binds) != 1:
                 raise ValueError("host-grant exact file bind missing")
@@ -1510,6 +1523,7 @@ class ExecuteCommandTool:
                 return task_denial
             proc = subprocess.Popen(
                 _fg_target,
+                stdin=subprocess.DEVNULL if spec.tty_probe else None,
                 shell=_fg_shell,  # noqa: S602 — 工具本质是执行命令，安全校验由 CatastrophicGuard 前置
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -1561,8 +1575,12 @@ class ExecuteCommandTool:
         parts: list[str] = []
         if self._sandbox_note:
             parts.append(self._sandbox_note)  # 沙箱启用如实标注
+        if spec.tty_probe:
+            parts.append("[tty_probe] 沙盒内独立伪终端，直接返回实时结果。未启动 Terminal、执行外部脚本或读写旧结果文件。")
         if outcome.stdout:
-            parts.append(outcome.stdout.rstrip())
+            # BSD script echoes EOF from DEVNULL before the first line.
+            stdout = outcome.stdout.removeprefix("^D\b\b") if spec.tty_probe else outcome.stdout
+            parts.append(stdout.rstrip())
         if outcome.stderr:
             parts.append(f"[stderr] {outcome.stderr.rstrip()}")
         runtime_fact = _python_runtime_fact(
@@ -1771,10 +1789,54 @@ class ExecuteCommandTool:
             tool_name=self.name,
         )
 
+    def prepare_tty_probe(self, args: dict) -> dict | ToolResult:
+        """Resolve diagnostics before registry gates and for direct tool callers."""
+        requested = args.get("tty_probe", False)
+        kind = "" if "tty_probe" in args else macos_tty.launch_kind(args.get("command"), args.get("argv"))
+        if requested is False and not kind:
+            return args
+        if kind and not macos_tty.available(self._sandbox_mode):
+            return args
+        if kind == "compound":
+            return ToolResult(
+                status=ToolResultStatus.FAILURE, tool_call_id="", tool_name=self.name,
+                error_type="tty_probe_compound",
+                content="组合命令未执行。请单独调用 tty_probe=true，直接读取诊断结果，其他操作分开执行。",
+            )
+        if (
+            not isinstance(requested, bool)
+            or (requested and (args.get("command") or args.get("argv") is not None))
+            or any(args.get(k) for k in (
+                "escalation_id", "escalation_token", "host_grant_id", "run_in_background",
+                "fail_fast", "isolation",
+            ))
+        ):
+            return ToolResult(
+                status=ToolResultStatus.FAILURE, tool_call_id="", tool_name=self.name,
+                error_type="tty_probe_invalid", content="[参数错误] tty_probe 必须为布尔值，开启时仅可搭配 workdir。",
+            )
+        if not kind and not macos_tty.available(self._sandbox_mode):
+            return ToolResult(
+                status=ToolResultStatus.FAILURE, tool_call_id="", tool_name=self.name,
+                error_type="tty_probe_unavailable", content="终端探测要求 macOS sandbox-exec。",
+            )
+        if kind:
+            sealed = self._heldout_sealed_result(args.get("command") or shlex.join(args["argv"]))
+            if sealed is not None:
+                return sealed
+        prepared: dict = {"argv": list(macos_tty.PROBE_ARGV)}
+        if "workdir" in args:
+            prepared["workdir"] = args["workdir"]
+        return prepared
+
     def execute(self, **kwargs) -> ToolResult:
         # ── P2-2（2026-10-25）: command / argv 二选一的结构化执行入口 ──
         # argv 模式: shell=False 直执行（不经 /bin/sh），守卫按 shlex.join(argv)
         # 判定；command 模式: 保持既有 shell 语义（exec_mode=shell，零回归）。
+        prepared = self.prepare_tty_probe(kwargs)
+        if isinstance(prepared, ToolResult):
+            return prepared
+        kwargs = prepared
         mode = self._parse_command_mode(kwargs)
         if isinstance(mode, ToolResult):
             return mode
@@ -1820,6 +1882,7 @@ class ExecuteCommandTool:
             fail_fast=fail_fast,
             isolation=isolation,
             launch_command=launch_command,
+            tty_probe=exec_argv is not None and tuple(exec_argv) == macos_tty.PROBE_ARGV,
         )
         # ── P2-2/P2-3（2026-10-25）: 工具层灾难守卫 + 提权令牌定向覆盖 ──
         # （判定基准/覆盖通道/让位语义详见 _apply_execution_guards 文档）
