@@ -27,6 +27,60 @@ BASELINE_REL = "tests/guards/static_diagnostic_debt.json"
 SCHEMA = "r9-static-diagnostic-ratchet/v1"
 TOOLS = ("ruff", "pyright")
 FROZEN_BASELINE_SHA256 = "b7ed6806d66135737256c1d8e436cd85885187cd6821ef3f5a5262c9aa74cef8"
+DEFAULT_ANALYZER_TIMEOUT_S = 3600
+DEFAULT_UNKNOWN_STREAK_THRESHOLD = 3
+UNKNOWN_STREAK_MODES = ("warn", "fail")
+
+
+def _positive_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a positive integer, got {raw!r}") from exc
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {raw!r}")
+    return value
+
+
+def _unknown_streak_path(root: Path) -> Path:
+    override = os.environ.get("LFL_STATIC_DIAG_UNKNOWN_STREAK_FILE")
+    if override and override.strip():
+        return Path(override)
+    return root / ".cache" / "static_diag_unknown_streaks.json"
+
+
+def _load_unknown_streaks(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _record_unknown_streak(path: Path, tool: str, *, complete: bool) -> int:
+    """连续 UNKNOWN 计数（防退化护栏）：complete 结果清零，advisory 递增并落盘。"""
+    data = _load_unknown_streaks(path)
+    if complete:
+        data.pop(tool, None)
+        count = 0
+    else:
+        entry = data.get(tool)
+        previous = 0
+        if isinstance(entry, dict):
+            raw = entry.get("consecutive_unknown")
+            if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+                previous = raw
+        count = previous + 1
+        data[tool] = {"consecutive_unknown": count}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    except OSError as exc:
+        print(f"R9 {tool} unknown-streak state not persisted: {exc}", file=sys.stderr)
+    return count
 
 
 def _git(root: Path, *args: str) -> bytes:
@@ -268,6 +322,7 @@ class AnalyzerWallclockExceededError(Exception):
 
 def run_analyzer(
     root: Path, python: str, tool: str, cache_dir: str | None = None,
+    timeout_s: int | None = None,
 ) -> tuple[str, collections.Counter[tuple[str, str, str, str]]]:
     env = os.environ.copy()
     env["PYTHONPATH"] = str(root / "src") + (
@@ -293,7 +348,12 @@ def run_analyzer(
     # any diagnostic regression). Budget 3600s keeps the ratchet meaningful on
     # hosted runners; Ruff shares the same 3600s budget — only the budget moved,
     # its timeout stays a hard failure (see the except branch below).
-    analyzer_timeout = 3600
+    # 2026-12-20 (TASK-6949dc14-002): pyright budget is parameterizable via CLI
+    # (--pyright-budget-s) / env (LFL_STATIC_DIAG_PYRIGHT_BUDGET_S) as an
+    # anti-regression guard — it is NOT a substitute for a completing analysis.
+    analyzer_timeout = DEFAULT_ANALYZER_TIMEOUT_S if timeout_s is None else timeout_s
+    if isinstance(analyzer_timeout, bool) or not isinstance(analyzer_timeout, int) or analyzer_timeout <= 0:
+        raise ValueError(f"{tool} analyzer timeout must be a positive integer, got {analyzer_timeout!r}")
     try:
         returncode, stdout, stderr = _run_analyzer_in_own_group(
             argv, cwd=root, env=env, timeout_s=analyzer_timeout
@@ -515,6 +575,15 @@ def main() -> int:
         ),
     )
     parser.add_argument("--base", help="Reviewed delivery base commit; must be an ancestor of HEAD")
+    parser.add_argument(
+        "--pyright-budget-s",
+        type=int,
+        default=None,
+        help=(
+            "pyright 墙钟预算秒数（默认取 env LFL_STATIC_DIAG_PYRIGHT_BUDGET_S，否则 3600）。"
+            "仅作防退化护栏，不替代可在预算内完成的有效测量。"
+        ),
+    )
     args = parser.parse_args()
     root = Path(__file__).resolve().parent.parent
     head = _git(root, "rev-parse", "HEAD").decode().strip()
@@ -528,15 +597,36 @@ def main() -> int:
     )
     baseline = json.loads(raw)
     validate_baseline(root, baseline, raw, TOOLS, frozen_sha256=FROZEN_BASELINE_SHA256)
+    pyright_budget_s = (
+        args.pyright_budget_s
+        if args.pyright_budget_s is not None
+        else _positive_int_env("LFL_STATIC_DIAG_PYRIGHT_BUDGET_S", DEFAULT_ANALYZER_TIMEOUT_S)
+    )
+    unknown_threshold = _positive_int_env(
+        "LFL_STATIC_DIAG_UNKNOWN_THRESHOLD", DEFAULT_UNKNOWN_STREAK_THRESHOLD
+    )
+    unknown_mode = os.environ.get("LFL_STATIC_DIAG_UNKNOWN_MODE", "warn").strip().lower()
+    if unknown_mode not in UNKNOWN_STREAK_MODES:
+        raise ValueError(
+            f"LFL_STATIC_DIAG_UNKNOWN_MODE must be one of {UNKNOWN_STREAK_MODES}, got {unknown_mode!r}"
+        )
+    streak_file = _unknown_streak_path(root)
     python = sys.executable
     with analyzer_cache_dir() as cache_dir:
+        analyzer_kwargs: dict[str, Any] = {}
+        if args.tool == "pyright":
+            # 仅 pyright 走可配预算；ruff 维持固定 3600s 硬超时语义。
+            analyzer_kwargs["timeout_s"] = pyright_budget_s
         try:
-            version, current = run_analyzer(root, python, args.tool, cache_dir=cache_dir)
+            version, current = run_analyzer(
+                root, python, args.tool, cache_dir=cache_dir, **analyzer_kwargs,
+            )
         except AnalyzerWallclockExceededError as exc:
             # D6：pyright 墙钟超限以 advisory 结束（不拦截）——本 run 无该 tool 的
             # 诊断数据，如实落盘到 ratchet 报告输出并保留既有 ledger；不冒充
             # PASS，也不静默吞。exit 0 参照脚本内其他非阻断路径（如 public
             # lineage ancestry 跳过）：检查有结论地放行，而非失败。
+            streak = _record_unknown_streak(streak_file, exc.tool, complete=False)
             print(
                 f"R9 {exc.tool}: ADVISORY pyright_wallclock_advisory: {exc.advisory}"
             )
@@ -549,7 +639,10 @@ def main() -> int:
             # 机器可读状态 status=unknown 落地——本轮该工具既非 PASS 也非 FAIL。
             # 开发侧 push 门禁维持非阻断（exit 0）；发布资格门禁带 --require-complete
             # 时必须取得真实数据，故 advisory → exit 3。
-            print(f"R9 {exc.tool} status=unknown reason=wallclock_advisory timeout_s={exc.timeout_s}")
+            print(
+                f"R9 {exc.tool} status=unknown reason=wallclock_advisory timeout_s={exc.timeout_s} "
+                f"consecutive_unknown={streak} threshold={unknown_threshold}"
+            )
             if args.require_complete:
                 print(
                     f"R9 {exc.tool} DENIED: --require-complete 要求本轮真实诊断数据，"
@@ -557,7 +650,24 @@ def main() -> int:
                     file=sys.stderr,
                 )
                 return 3
+            if streak >= unknown_threshold:
+                # 连续 UNKNOWN 升级语义（防退化护栏，可配 WARN/FAIL）。
+                print(
+                    f"R9 {exc.tool} UNKNOWN_ESCALATION consecutive_unknown={streak} "
+                    f">= threshold={unknown_threshold} mode={unknown_mode}",
+                    file=sys.stderr,
+                )
+                if unknown_mode == "fail":
+                    print(
+                        f"R9 {exc.tool} DENIED: 连续 {streak} 次 UNKNOWN 达到阈值 {unknown_threshold}"
+                        "（LFL_STATIC_DIAG_UNKNOWN_MODE=fail，防退化护栏）",
+                        file=sys.stderr,
+                    )
+                    return 4
             return 0
+        if args.tool == "pyright":
+            # 真实诊断数据已取得（无论后续 PASS/FAIL）→ 连续 UNKNOWN 计数清零。
+            _record_unknown_streak(streak_file, args.tool, complete=True)
     expected_version = baseline["versions"][args.tool]
     print(f"ratchet analyzer {args.tool}: actual={version} frozen={expected_version}")
     if version != expected_version:

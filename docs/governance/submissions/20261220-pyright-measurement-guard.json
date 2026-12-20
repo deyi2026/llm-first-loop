@@ -1,0 +1,90 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "as-20261220-pyright-measurement-guard",
+  "summary": "TASK-6949dc14-002 / TASK-10c9004a-004：Pyright 测量有效性护栏——bench cleanup 的 killpg EPERM 不再导致崩溃丢事实；R9 静态诊断 pyright 墙钟预算可经 CLI/env 参数化；新增『连续 UNKNOWN ≥ N』WARN/FAIL 可配升级语义（默认 warn/threshold=3，不改变既有放行行为）及应拦输入实测。",
+  "components": [
+    {
+      "component_id": "pyright-measurement-guard",
+      "paths": [
+        "scripts/bench_pyright_wallclock.py",
+        "scripts/check_static_diagnostics.py"
+      ],
+      "control_machinery": true,
+      "declaration_id": "pyright-measurement-guard",
+      "owning_subsystem": "R9 静态诊断门禁（check_static_diagnostics）与 Pyright 墙钟测量工具（bench_pyright_wallclock，非门禁）",
+      "disposition": "bench_pyright_wallclock：_wait_group_gone/_reap 捕获 PermissionError（沙箱内 killpg EPERM），_reap 返回可落盘的收割事实（group_gone/permission_denied/reaped/still_alive），超时分支先记录 reap_status 再落盘结果，EPERM 不再在 cleanup 崩溃而丢失测量。check_static_diagnostics：DEFAULT_ANALYZER_TIMEOUT_S=3600；pyright 墙钟预算支持 --pyright-budget-s 与 env LFL_STATIC_DIAG_PYRIGHT_BUDGET_S（正值校验，非法 fail-closed）；新增连续 UNKNOWN 计数（状态文件默认 .cache/static_diag_unknown_streaks.json，可用 LFL_STATIC_DIAG_UNKNOWN_STREAK_FILE 覆盖），阈值 env LFL_STATIC_DIAG_UNKNOWN_THRESHOLD（默认 3）、模式 env LFL_STATIC_DIAG_UNKNOWN_MODE=warn|fail（默认 warn，非法值 ValueError）；advisory 时连续计数递增并打印 consecutive_unknown/threshold，达阈值时 fail 模式返回 exit 4、warn 模式仅告警；取得真实诊断数据后计数清零。既有 --require-complete→exit 3、advisory 默认 exit 0 语义保持不变。",
+      "evidence": [
+        "scripts/bench_pyright_wallclock.py::_wait_group_gone/_reap（PermissionError→True/\"permission_denied\"；main TimeoutExpired 分支记录 reap_status）",
+        "scripts/check_static_diagnostics.py::DEFAULT_ANALYZER_TIMEOUT_S/_positive_int_env/_unknown_streak_path/_record_unknown_streak 与 main() 预算参数化及 UNKNOWN_ESCALATION 分支",
+        "2026-12-15 2400s 实测 measure.log：cleanup 在 _reap→_wait_group_gone→os.killpg(pgid,0) 抛 PermissionError EPERM，结果未落盘",
+        "python -m pytest tests/unit/test_pyright_measurement_guard.py tests/unit/test_static_diagnostic_gate.py tests/unit/test_static_diagnostics_process_group.py：52 passed；另 test_ci_gate_conclusion_line.py + test_premerge_gate_host.py：109 passed；ruff 3 文件 All checks passed",
+        "真实 R9 测量：cd main-checkout && python scripts/check_static_diagnostics.py --tool pyright → 26.1s，status=complete，historical=45 current=4 new=0，PASS（2026-12-20，main adbf0fd0f）",
+        "RULE-AI-35 应拦输入实测：tests/unit/test_pyright_measurement_guard.py::test_consecutive_unknown_fail_mode_blocks_threshold_input（threshold=2/mode=fail，第 2 次连续 UNKNOWN 返回 exit 4；注入 streak 后 complete 结果清零）",
+        "独立审查：merge Reviewer PASS subagent_9ac271ea717c（p0=0/p1=0）；review_admission full_test PASS subagent_d9eb903e7bf2（tree scope）；verify_ref lane-67b1a69b:adbf0fd0；实验收敛：lane 合并 commit 66807f277；PR 分支随后 rebase 到 origin/main c760ac107，重放后代码提交为 0704b23d2（内容等价）"
+      ],
+      "verification_level": "定向回归 52+109 passed、ruff 干净、真实 pyright R9 status=complete、应拦输入 fail-mode 实测被拦、merge 与 full_test 独立 Reviewer 双 PASS",
+      "model_evidence_veto_recovery_exit": "非法预算/阈值/模式值一律 ValueError fail-closed；UNKNOWN 达阈值 fail 模式 exit 4（绝不伪装 PASS）；连续真实诊断数据恢复后计数清零；bench EPERM 场景记录 reap_status 事实而非崩溃或伪称已收割。",
+      "rollback_route": "回滚 PR 分支代码提交（rebase 后 0704b23d2；重放前原提交 66807f277）：恢复 bench_pyright_wallclock.py 与 check_static_diagnostics.py 到基线版本、删除新增测试；无存量数据迁移（状态文件可按需删除，仅计数用）。"
+    },
+    {
+      "component_id": "pyright-measurement-guard-tests",
+      "paths": [
+        "tests/unit/test_pyright_measurement_guard.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "测试",
+      "disposition": "新增 9 条回归：bench EPERM/进程已退 的 _wait_group_gone/_reap 语义；预算 CLI/env 参数化透传；非法 UNKNOWN 模式 fail-closed；连续 UNKNOWN fail 模式达阈值 exit 4（应拦输入）；warn 模式只告警不拦；真实诊断数据恢复后计数清零。",
+      "evidence": [
+        "pytest tests/unit/test_pyright_measurement_guard.py：9 passed（连同既有 static diagnostic 套件共 52 passed）"
+      ],
+      "verification_level": "本地 pytest + 定向回归。",
+      "model_evidence_veto_recovery_exit": "仅新增测试，不削弱既有断言；既有 gate/process-group 回归全绿。",
+      "rollback_route": "删除 tests/unit/test_pyright_measurement_guard.py。"
+    },
+    {
+      "component_id": "pyright-measurement-guard-docs",
+      "paths": [
+        "docs/governance/submissions/20261220-pyright-measurement-guard.json",
+        "docs/governance/receipts/20261220-pyright-measurement-guard-merge.md"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "A.5 架构提交清单与合并回执",
+      "disposition": "add 本 manifest 与 lane-67b1a69b 合并回执：精确覆盖本次 PR 变更路径。",
+      "evidence": [
+        "scripts/check_architecture_submission.py --base adbf0fd0f --head HEAD 精确覆盖校验（提交后复核）。"
+      ],
+      "verification_level": "A.5 机械覆盖检查 + merge/verify 回执。",
+      "model_evidence_veto_recovery_exit": "仅元数据与回执，不授予授权、不新增门禁。",
+      "rollback_route": "删除本 manifest 与回执文件。"
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "pyright-measurement-guard",
+      "g1": {
+        "necessity": "源 TASK-6949dc14-002 验收：R9 pyright 测量真实可完成或如实记录；预算参数化与连续 UNKNOWN 升级语义仅作防退化护栏并须应拦输入实测；cleanup EPERM 修复落在动作层。2026-12-15 2400s 实测因 bench cleanup 的 killpg EPERM 崩溃而丢失结果；历史 R9 多次 900s UNKNOWN 无诊断数据，需要在真实测量可完成的基础上补防退化护栏。"
+      },
+      "g2": {
+        "authority_owner": "R9 静态诊断门禁（scripts/check_static_diagnostics.py，既有 --tool/--require-complete 门禁与 frozen ledger）及非门禁测量工具 scripts/bench_pyright_wallclock.py",
+        "relationship": "reuse",
+        "non_duplication": "复用既有 advisory/status=unknown/--require-complete exit 3、frozen ledger 与进程组收割语义；不新增门禁、不改 frozen baseline、不改超时默认值 3600/2400；只补异常分支、参数透传与计数护栏（默认 warn 不改变既有行为）。"
+      },
+      "g3": {
+        "model_evidence": [
+          "真实 R9 测量（2026-12-20）：python scripts/check_static_diagnostics.py --tool pyright 于 main-checkout(adbf0fd0f) 26.1s 完成，status=complete、historical=45/current=4/new=0、PASS；直接 pyright --outputjson src：704 files、38.4s、4 errors（与 ledger 一致）",
+          "pytest：test_pyright_measurement_guard.py + test_static_diagnostic_gate.py + test_static_diagnostics_process_group.py 52 passed；ruff 通过",
+          "RULE-AI-35 应拦输入实测：threshold=2/mode=fail 下第 2 次连续 UNKNOWN 返回 exit 4（test_consecutive_unknown_fail_mode_blocks_threshold_input），真实结果后计数清零",
+          "独立审查 merge Reviewer PASS subagent_9ac271ea717c（p0=0/p1=0）、full_test Reviewer PASS subagent_d9eb903e7bf2（tree scope）；verify_ref lane-67b1a69b:adbf0fd0"
+        ],
+        "recovery_or_reason": "若测量仍超预算：advisory 如实 status=unknown、ledger 沿用不冒充 PASS；连续 UNKNOWN 达阈值按配置 warn/fail，fail 模式 exit 4；取得真实诊断数据后计数清零。cleanup EPERM 场景记录 reap_status 事实。"
+      },
+      "g4": {
+        "rollback": "回滚 PR 分支代码提交 0704b23d2（rebase 前原提交 66807f277，脚本+测试回到基线），并删除可选状态文件 .cache/static_diag_unknown_streaks.json；无存量数据迁移依赖。",
+        "verification": [
+          "定向回归 52+109 passed、ruff 通过、真实 pyright R9 status=complete、应拦输入实测 exit 4、merge/full_test 独立 Reviewer 双 PASS",
+          "应拦输入未被放宽：既有 --require-complete exit 3、ruff 超时硬失败、frozen ledger 校验用例全绿；默认 warn 模式不放宽任何既有拦截"
+        ]
+      }
+    }
+  ]
+}
