@@ -572,6 +572,75 @@ def test_later_pass_does_not_clear_earlier_block_on_same_candidate(env, trust):
     assert card["request_kind"] == WITNESS_KIND
 
 
+@pytest.mark.parametrize("state", ["in_flight", "unknown_after_restart", "unavailable"])
+def test_later_pass_of_source_child_settles_stale_non_conclusion_obligation(env, trust, state):
+    """应放：进程重启遗留的非结论性阻断义务（in_flight/unknown_after_restart/unavailable）
+    由来源 child 的严格更晚 PASS 行结清，见证桥恢复发起。"""
+    store, source = env["store"], _foreign_card(env)
+    old = {"child_id": "subagent-stale-old", "lane_id": env["lane_id"], "base": env["base"],
+           "head": env["head"], "state": state,
+           "recorded_at": "2026-12-20T21:44:22+08:00"}
+    passed = {**old, "child_id": CHILD, "state": "pass",
+              "recorded_at": "2026-12-20T22:26:59+08:00"}
+    _ledger(env, old, passed)
+    args = {"lane_id": env["lane_id"], "base": env["base"], "head": env["head"]}
+    assert blocking_review_obligations(env["audit"], **args, pass_child_id=CHILD) == []
+    # 缺省 pass_child_id = 不应用结清（最严格口径），既有调用方行为不变。
+    assert [r["child_id"] for r in blocking_review_obligations(env["audit"], **args)] == [
+        old["child_id"],
+    ]
+    card = store.originate_witnessed_verify(
+        source_rid=source["id"], witness_name=_envelope(env, trust, source))
+    assert card["request_kind"] == WITNESS_KIND and card["status"] == "pending"
+
+
+@pytest.mark.parametrize("block_at, pass_at", [
+    ("2026-12-20T21:44:22+08:00", "2026-12-20T21:44:22+08:00"),  # 同秒并列
+    ("2026-12-20T21:44:22+08:00", "2026-12-20T21:44:21+08:00"),  # PASS 更早
+    ("2026-12-20T21:44:22+08:00", None),                          # PASS 缺时间戳
+    (None, "2026-12-20T22:26:59+08:00"),                          # 旧义务缺时间戳
+])
+def test_later_pass_settlement_requires_strictly_later_timestamps(env, block_at, pass_at):
+    """应拦：无法证明「严格更晚」时维持阻断（fail-closed）。"""
+    old = {"child_id": "subagent-stale-old", "lane_id": env["lane_id"], "base": env["base"],
+           "head": env["head"], "state": "in_flight"}
+    passed = {"child_id": CHILD, "lane_id": env["lane_id"], "base": env["base"],
+              "head": env["head"], "state": "pass"}
+    if block_at is not None:
+        old["recorded_at"] = block_at
+    if pass_at is not None:
+        passed["recorded_at"] = pass_at
+    _ledger(env, old, passed)
+    rows = blocking_review_obligations(
+        env["audit"], lane_id=env["lane_id"], base=env["base"], head=env["head"],
+        pass_child_id=CHILD,
+    )
+    assert [r["child_id"] for r in rows] == [old["child_id"]]
+
+
+def test_later_pass_does_not_settle_revise_or_newer_non_conclusion(env):
+    """应拦：负面结论（REVISE）不被 PASS 覆盖；PASS 之后更晚的非 PASS 行同样阻断。"""
+    args = {"lane_id": env["lane_id"], "base": env["base"], "head": env["head"]}
+    old_revise = {"child_id": "subagent-old-revise", "state": "revise_or_fail",
+                  "lane_id": env["lane_id"], "base": env["base"], "head": env["head"],
+                  "recorded_at": "2026-12-20T21:44:22+08:00"}
+    passed = {"child_id": CHILD, "state": "pass",
+              "lane_id": env["lane_id"], "base": env["base"], "head": env["head"],
+              "recorded_at": "2026-12-20T22:26:59+08:00"}
+    _ledger(env, old_revise, passed)
+    rows = blocking_review_obligations(env["audit"], **args, pass_child_id=CHILD)
+    assert [r["child_id"] for r in rows] == ["subagent-old-revise"]
+    stale = {"child_id": "subagent-stale-old", "state": "in_flight",
+             "lane_id": env["lane_id"], "base": env["base"], "head": env["head"],
+             "recorded_at": "2026-12-20T21:44:22+08:00"}
+    later = {"child_id": "subagent-after-pass", "state": "in_flight",
+             "lane_id": env["lane_id"], "base": env["base"], "head": env["head"],
+             "recorded_at": "2026-12-20T22:40:00+08:00"}
+    _ledger(env, stale, passed, later)
+    rows = blocking_review_obligations(env["audit"], **args, pass_child_id=CHILD)
+    assert {r["child_id"] for r in rows} == {"subagent-stale-old", "subagent-after-pass"}
+
+
 def test_unreadable_obligation_ledger_fails_closed(env, trust):
     store, source = env["store"], _foreign_card(env)
     name = _envelope(env, trust, source)

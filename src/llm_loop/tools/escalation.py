@@ -340,11 +340,63 @@ def witness_candidate_facts(worktree: str, *, base: str, head: str, branch: str)
     return hashlib.sha256(diff.encode("utf-8")).hexdigest()
 
 
+# 可被同候选「指定审查 child 的严格更晚 PASS 行」结清的阻断态：均为非结论性义务
+# （未完成 / 重启后未知 / 未取得终态），重开独立审查得到的新 PASS 按规则恢复。
+# revise_or_fail 是真实负面结论，不在本集合——见证路径只有账本字节、无进程内终态
+# 证明，不得凭账本 PASS 行自动覆盖负面结论（后续 PASS 不覆盖旧 BLOCK 义务）。
+_WITNESS_PASS_SETTLEABLE_STATES = frozenset({
+    "in_flight", "unknown_after_restart", "unavailable",
+})
+
+
+def _witness_obligation_key(row: dict) -> tuple[str, str, str]:
+    return (str(row.get("lane_id") or ""), str(row.get("base") or ""),
+            str(row.get("head") or ""))
+
+
+def _witness_pass_settles(
+    latest: dict[str, dict], pass_child_id: str, key: tuple[str, str, str],
+) -> bool:
+    """指定来源 child 的账本末行 PASS 是否（严格更晚地）结清同候选的旧非结论性阻断行。
+
+    判据（任一不成立即 False/fail-closed）：
+      · pass_child_id 的末行属于该精确候选且 state=pass，recorded_at 可解析；
+      · 该候选不存在非 PASS 的其他状态行（任何负面结论绝不被覆盖）；
+      · 每个非 PASS 行都是可结清的非结论性阻断态，recorded_at 可解析且严格早于 PASS。
+    """
+    pass_row = latest.get(pass_child_id)
+    if not isinstance(pass_row, dict):
+        return False
+    if _witness_obligation_key(pass_row) != key or str(pass_row.get("state") or "") != "pass":
+        return False
+    pass_at = _parse_ts(str(pass_row.get("recorded_at") or ""))
+    if pass_at is None:
+        return False
+    for row in latest.values():
+        if _witness_obligation_key(row) != key:
+            continue
+        state = str(row.get("state") or "")
+        if state == "pass":
+            continue
+        if state not in _WITNESS_PASS_SETTLEABLE_STATES:
+            return False
+        at = _parse_ts(str(row.get("recorded_at") or ""))
+        if at is None or not (at < pass_at):
+            return False
+    return True
+
+
 def blocking_review_obligations(
     audit_dir: str | Path, *, lane_id: str, base: str, head: str,
+    pass_child_id: str = "",
 ) -> list[dict]:
     """R6 义务账本的拒绝方向投影：同一精确候选 (lane, base, head) 按 child 末行胜出
-    后仍处于阻断态的行。账本不可读/损坏一律抛 WitnessError（无法证明无义务=有）。"""
+    后仍处于阻断态的行。账本不可读/损坏一律抛 WitnessError（无法证明无义务=有）。
+
+    pass_child_id 非空时，仅当该来源 child 的末行 pass 严格更晚地结清同候选全部
+    非结论性阻断行（见 _witness_pass_settles）才返回 []；缺时间戳/同秒并列/存在
+    负面结论一律维持阻断（fail-closed）。缺省空串 = 不应用结清（最严格口径）。
+    """
     path = Path(audit_dir) / "review_obligations.jsonl"
     if os.path.islink(path):
         raise WitnessError("obligation_ledger_untrusted")
@@ -363,12 +415,15 @@ def blocking_review_obligations(
                     latest[str(row["child_id"])] = row
     except ValueError as exc:
         raise WitnessError("obligation_ledger_corrupt") from exc
-    return [
+    key = (lane_id, base, head)
+    blocking = [
         row for row in latest.values()
-        if (str(row.get("lane_id") or ""), str(row.get("base") or ""),
-            str(row.get("head") or "")) == (lane_id, base, head)
+        if _witness_obligation_key(row) == key
         and str(row.get("state") or "") in _WITNESS_BLOCKING_STATES
     ]
+    if blocking and pass_child_id and _witness_pass_settles(latest, pass_child_id, key):
+        return []
+    return blocking
 
 
 def _witness_facts(source: _ForeignRecord, *, source_rid: str, audit_dir: Path) -> dict:
@@ -1169,9 +1224,18 @@ class EscalationStore:
 
     @staticmethod
     def _witness_unblocked(facts: dict, audit_dir: Path) -> None:
-        """R6：同一精确候选存在阻断性审查义务即拒绝（后续 PASS 不覆盖旧义务）。"""
+        """R6：同一精确候选存在未结清的阻断性审查义务即拒绝。
+
+        唯一放行：来源卡绑定的审查 child 本身在账本末行已结算为 pass，且其
+        recorded_at 严格晚于同候选全部非结论性阻断行（in_flight /
+        unknown_after_restart / unavailable），PASS 之后没有更晚的非 PASS 行——
+        进程重启后重开的独立审查得到的新 PASS 由此结清旧尝试。REVISE 等负面
+        结论不在此列（后续 PASS 不覆盖旧义务）；时间戳缺失或同秒并列一律按
+        仍阻断处理（fail-closed）。
+        """
         if blocking_review_obligations(
             audit_dir, lane_id=facts["lane_id"], base=facts["base_sha"], head=facts["head_sha"],
+            pass_child_id=str(facts.get("child_id") or ""),
         ):
             raise WitnessError("independent_review_obligation_unsettled")
 

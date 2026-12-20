@@ -578,3 +578,120 @@ def test_later_non_pass_state_after_pass_blocks_settlement(candidate, monkeypatc
     assert obligation["state"] == "revise_or_fail"
     assert obligation["child_id"] == old
     assert obligation["reason_code"] == "independent_review_verdict_requires_rereview"
+
+
+# ── 进程重启后 stale in_flight 义务的可恢复性（更晚可信 PASS 结清）────────────────
+
+
+def _write_ledger(candidate, *rows: dict) -> None:
+    path = candidate["audit"] / "review_obligations.jsonl"
+    path.write_text(
+        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows),
+        encoding="utf-8",
+    )
+
+
+def _ledger_row(candidate, child: str, state: str, recorded_at: str | None) -> dict:
+    row = {
+        "child_id": child, "lane_id": candidate["lane_id"], "base": candidate["base"],
+        "head": candidate["head"], "parent": PARENT, "model": REVIEWER, "state": state,
+    }
+    if recorded_at is not None:
+        row["recorded_at"] = recorded_at
+    return row
+
+
+def test_later_trusted_pass_settles_stale_in_flight_after_restart(candidate, monkeypatch):
+    """应放：进程重启遗留的 in_flight 义务被同候选更晚的可信独立 PASS 结清。
+
+    修复前该旧 in_flight 行被投影成 unknown_after_restart 并因优先级排在 pass 前
+    永久阻断（恢复指引「重开独立审查」无法兑现）。
+    """
+    clock = review_clock(monkeypatch)
+    stale, later = "subagent-stale-in-flight", "subagent-later-pass"
+
+    class _StaleRunner(FakeRunner):
+        def start(self, **kwargs):
+            self.start_calls += 1
+            return {"accepted": True, "child_id": stale, "model": REVIEWER}
+
+    first = build_authority(candidate, _StaleRunner())
+    assert first.start_review(candidate["lane_id"])["child_id"] == stale  # in_flight @t0
+    clock.advance(60)
+
+    class _RestartRunner(FakeRunner):
+        def start(self, **kwargs):
+            self.start_calls += 1
+            return {"accepted": True, "child_id": later, "model": REVIEWER}
+
+        def review_terminal_current(self, child_id, parent):
+            if child_id == later and parent == PARENT:
+                return terminal_for(candidate)
+            return None
+
+        def result_current(self, child_id, wait_seconds=0.0):
+            if child_id == later:
+                return True, "ok", {
+                    "child_id": child_id, "parent_id": PARENT, "state": "completed",
+                    "local_active": True, "cancel_requested": False, "result": None,
+                }
+            return False, "child handle 不存在", {}
+
+    restarted = build_authority(candidate, _RestartRunner())
+    assert restarted.start_review(candidate["lane_id"])["child_id"] == later  # in_flight @t1
+    obligation = restarted.plan_local_validation(candidate["lane_id"])["independent_review_obligation"]
+    assert obligation["state"] == "pass"
+    assert obligation["child_id"] == later
+    assert obligation["reason_code"] == "independent_review_pass_use_trusted_reuse"
+    # 结清不是本地验证资格：仍必须走既有可信复用/签发入口。
+    with pytest.raises(HostVerifyError, match="independent_review_pass_use_trusted_reuse"):
+        restarted.start_local_validation(candidate["lane_id"])
+
+
+@pytest.mark.parametrize("stale_state", ["in_flight", "unavailable"])
+def test_later_pass_settles_durable_non_conclusion_obligations(candidate, stale_state):
+    """应放（账本投影）：旧 in_flight / unavailable 义务同样被严格更晚 PASS 结清。"""
+    _write_ledger(
+        candidate,
+        _ledger_row(candidate, "subagent-stale-old", stale_state, "2026-12-20T21:44:22+08:00"),
+        _ledger_row(candidate, "subagent-later-pass", "pass", "2026-12-20T22:26:59+08:00"),
+    )
+    authority = build_authority(candidate, FakeRunner())
+    obligation = authority.plan_local_validation(candidate["lane_id"])["independent_review_obligation"]
+    assert obligation["state"] == "pass"
+    assert obligation["child_id"] == "subagent-later-pass"
+
+
+@pytest.mark.parametrize("stale_at, pass_at", [
+    ("2026-12-20T21:44:22+08:00", "2026-12-20T21:44:22+08:00"),  # 同秒并列
+    ("2026-12-20T21:44:22+08:00", "2026-12-20T21:44:21+08:00"),  # PASS 更早
+    ("2026-12-20T21:44:22+08:00", None),                          # PASS 缺时间戳
+    (None, "2026-12-20T22:26:59+08:00"),                          # 旧义务缺时间戳
+])
+def test_pass_not_strictly_later_does_not_settle_stale_in_flight(candidate, stale_at, pass_at):
+    """应拦：无法证明「更晚」（同秒/更早/缺时间戳）一律维持阻断（fail-closed）。"""
+    _write_ledger(
+        candidate,
+        _ledger_row(candidate, "subagent-stale-old", "in_flight", stale_at),
+        _ledger_row(candidate, "subagent-later-pass", "pass", pass_at),
+    )
+    authority = build_authority(candidate, FakeRunner())
+    obligation = authority.plan_local_validation(candidate["lane_id"])["independent_review_obligation"]
+    assert obligation["state"] == "unknown_after_restart"
+    with pytest.raises(HostVerifyError, match="independent_review_obligation_unknown_after_restart"):
+        authority.start_local_validation(candidate["lane_id"])
+
+
+def test_newer_non_conclusion_state_after_pass_blocks_settlement(candidate):
+    """应拦：PASS 之后还有更晚的非 PASS 义务态（新 in_flight）→ 不得结清（L123）。"""
+    _write_ledger(
+        candidate,
+        _ledger_row(candidate, "subagent-stale-old", "in_flight", "2026-12-20T21:44:22+08:00"),
+        _ledger_row(candidate, "subagent-later-pass", "pass", "2026-12-20T22:26:59+08:00"),
+        _ledger_row(candidate, "subagent-after-pass", "in_flight", "2026-12-20T22:40:00+08:00"),
+    )
+    authority = build_authority(candidate, FakeRunner())
+    obligation = authority.plan_local_validation(candidate["lane_id"])["independent_review_obligation"]
+    assert obligation["state"] == "unknown_after_restart"
+    with pytest.raises(HostVerifyError, match="independent_review_obligation_unknown_after_restart"):
+        authority.start_local_validation(candidate["lane_id"])

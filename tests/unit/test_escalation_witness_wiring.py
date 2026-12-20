@@ -613,7 +613,10 @@ class _HostIssuerContract:
             raise HostVerifyError("verify_request_binding_mismatch")
         from llm_loop.tools.escalation import blocking_review_obligations
 
-        if blocking_review_obligations(self.audit_dir, lane_id=str(lane["lane_id"]), base=base, head=head):
+        if blocking_review_obligations(
+            self.audit_dir, lane_id=str(lane["lane_id"]), base=base, head=head,
+            pass_child_id=child,
+        ):
             raise HostVerifyError("independent_review_obligation_unsettled")
         from llm_loop.introspection.merge_queue import issue_verify_receipt
 
@@ -846,3 +849,25 @@ def test_production_witness_issue_rejects_blocking_obligation(env, trust):
     assert reason == "host_verify_issue_failed: independent_review_obligation_unsettled", reason
     assert store.get(card["id"])["status"] == "failed"
     assert not (env["audit"] / "verify_receipts.jsonl").exists()
+
+
+def test_production_witness_issue_settles_stale_in_flight_with_later_source_pass(env, trust):
+    """进程重启遗留 in_flight：来源 child 的严格更晚 PASS 行结清，见证签发恢复（仍走人工批准）。"""
+    store = env["store"]
+    source = _foreign_card(env, review_sha=hashlib.sha256(_pass_answer(env).encode()).hexdigest())
+    _ledger(env,
+            {"child_id": "subagent-stale-old", "lane_id": env["lane_id"], "base": env["base"],
+             "head": env["head"], "parent": OWNER, "model": MODEL, "state": "in_flight",
+             "recorded_at": "2026-12-20T21:44:22+08:00"},
+            {"child_id": CHILD, "lane_id": env["lane_id"], "base": env["base"],
+             "head": env["head"], "parent": OWNER, "model": MODEL, "state": "pass",
+             "receipt_ref": "", "recorded_at": "2026-12-20T22:26:59+08:00"})
+    card = store.originate_witnessed_verify(
+        source_rid=source["id"], witness_name=_envelope(env, trust, source))
+    host = _production_host(env, store)
+
+    approved, reason = _approve_with(store, card, host.issue)
+
+    assert reason == "" and approved is not None
+    assert approved["verify_receipt_id"] == f"{env['lane_id']}:{env['base'][:8]}"
+    assert len(_receipts(env)) == 1
