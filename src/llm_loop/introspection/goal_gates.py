@@ -157,3 +157,71 @@ def _requirements_completion_gate(host: Any, gid: str) -> ToolResult | None:
             "update_goal",
         )
     return None
+
+
+def archive_gate(host: Any, gid: str, args: dict, goal: dict | None = None) -> ToolResult | None:
+    """blocked→archived 归档出口前置门（DESIGN-20261220-goal-blocked-archive-v1）.
+
+    归档 = 结束跟踪，不代表交付成功：**不**走 complete 证据门 / spec 归档门 /
+    REQ 覆盖门。只校验: reason 非空 + 目标当前为 blocked（已 archived 幂等放行）。
+    账本不可读时 fail-closed。
+    """
+    if str(args.get("status", "")).strip() != "archived":
+        return None
+    if not str(args.get("reason", "") or "").strip():
+        return ToolResult(
+            ToolResultStatus.BLOCKED,
+            "[归档门] reason_code=archive_reason_missing\n"
+            f"goal {gid} 归档须提供非空 reason（归档依据：重复/已交付/已迁移/已交接等，附精确引用）。\n"
+            "出口: 补齐 reason 后重试。",
+            "",
+            "update_goal",
+        )
+    if goal is None and not getattr(host, "audit_dir", None):
+        return ToolResult(
+            ToolResultStatus.BLOCKED,
+            "[归档门] reason_code=archive_probe_unavailable\n"
+            f"goal {gid} 无法读取目标账本；拒绝书写（fail-closed）。",
+            "",
+            "update_goal",
+        )
+    from llm_loop.introspection.goal import GoalStore
+
+    if goal is None:
+        try:
+            goal = GoalStore(str(host.audit_dir)).get(gid)
+        except Exception as exc:  # noqa: BLE001 — 账本不可读 → fail-closed
+            return ToolResult(
+                ToolResultStatus.BLOCKED,
+                "[归档门] reason_code=archive_probe_unavailable\n"
+                f"目标账本不可读（{exc}）；拒绝书写（fail-closed）。",
+                "",
+                "update_goal",
+            )
+    if not isinstance(goal, dict):
+        return ToolResult(
+            ToolResultStatus.BLOCKED,
+            "[归档门] reason_code=archive_probe_unavailable\n"
+            f"goal {gid} 不存在或账本不可读；拒绝书写（fail-closed）。",
+            "",
+            "update_goal",
+        )
+    if GoalStore.is_dispatch_plan(goal):
+        return ToolResult(
+            ToolResultStatus.BLOCKED,
+            "[归档门] reason_code=archive_dispatch_plan_not_allowed\n"
+            f"goal {gid} 是聚合计划（dispatch plan）：只由已确认任务图的真实验收证据自动收口，不可归档。",
+            "",
+            "update_goal",
+        )
+    current = str(goal.get("status") or "")
+    if current not in {"blocked", "archived"}:
+        return ToolResult(
+            ToolResultStatus.BLOCKED,
+            "[归档门] reason_code=archive_requires_blocked\n"
+            f"goal {gid} 当前 status={current or 'unknown'}；仅 blocked → archived（已归档幂等）。\n"
+            "出口: active 请按 complete/blocked 原有路径处理；complete 为不可逆终态，不可归档。",
+            "",
+            "update_goal",
+        )
+    return None

@@ -1,0 +1,161 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "as-20261220-goal-blocked-archive",
+  "summary": "Goal 状态机新增 blocked → archived 归档出口（结束跟踪≠交付成功）：唯一入口 blocked→archived（须非空 reason，archive_gate + 写权限门 + CAS），新增 archived_at/archive_reason 账本字段；消费者同步（任务中心投影/UI、跨 Goal 依赖 aborted、cognitive/history 墓碑、autonomy reconcile、restart guard）；active→complete 既有门禁零改动；不修改存量 blocked 记录。对应 GOAL-20261220-96cfffd2 / TASK-96cfffd2-001。",
+  "components": [
+    {
+      "component_id": "goal-archive-state-machine",
+      "paths": [
+        "src/llm_loop/introspection/goal.py",
+        "src/llm_loop/introspection/goal_gates.py",
+        "src/llm_loop/introspection/tools_goal.py",
+        "src/llm_loop/tools/registry.py"
+      ],
+      "control_machinery": true,
+      "declaration_id": "goal-archive-exit",
+      "owning_subsystem": "Goal 状态机（GoalStore.update）+ goal_gates 门禁 + update_goal 工具门（introspection）",
+      "disposition": "goal.py：GOAL_STATUSES 加 archived；Goal 加 archived_at/archive_reason；update() 增加 blocked→archived 分支（非空 reason；version+1；保留 blocked_reason/checkpoints；不写 completed_at；幂等同状态不重写；expected_version CAS；dispatch plan 显式拒绝 aggregate_plan_not_archivable；active→archived/complete→archived 及 archived→非 archived 确定性拒绝）。goal_gates.py：新增 archive_gate（reason 空→archive_reason_missing；audit_dir 缺失/账本不可读/目标缺失→archive_probe_unavailable fail-closed；dispatch plan→archive_dispatch_plan_not_allowed；状态非 blocked/archived→archive_requires_blocked；不调用 complete_gate/spec_archive/REQ 门）。tools_goal.py：update_goal 枚举/描述加 archived，run_update_goal 走 archive_gate（跳过 complete/spec 门），get_goal 展示归档字段；registry.py 摘要同步。",
+      "evidence": [
+        "src/llm_loop/introspection/goal.py: update() 迁移矩阵与 archived_at/archive_reason 落账（blocked→archived 唯一新迁移）",
+        "src/llm_loop/introspection/goal_gates.py::archive_gate（6 条判定；complete_gate 未改动）",
+        "src/llm_loop/introspection/tools_goal.py: UPDATE_GOAL_TOOL_DEF enum 加 archived；run_update_goal 调 archive_gate；run_get_goal 归档行",
+        "tests/unit/test_goal_archive.py：24 passed（含 active→archived/complete→archived/archived→complete/blocked/空 reason/非 owner/CAS/dispatch plan 应拦输入实测；blocked→archived 正例、幂等、complete 门回归）",
+        "设计文档 docs/design/DESIGN-20261220-goal-blocked-archive-v1.md（含独立设计评审 P1/P2 修订记录 §11）"
+      ],
+      "verification_level": "定向单测 24 passed + 相关回归 190 passed + arch guards 53 passed + ruff/typecheck 通过；官方 R9 与独立审查见交付回执。",
+      "model_evidence_veto_recovery_exit": "未授权迁移、空 reason、非 owner 会话、CAS 冲突、账本不可读、dispatch plan 一律确定性拒绝且不写入（fail-closed）；archive_gate 探针不可用 → BLOCKED archive_probe_unavailable。",
+      "rollback_route": "git revert 本 lane 提交；不回写 goals.jsonl（纯新增可选字段 + 新状态分支）。旧代码遇 archived 行会拒绝 update/checkpoint（fail-closed）；回滚前扫描 goals.jsonl 是否含 archived 行（部署验证用隔离 audit_dir，不写生产账本）。"
+    },
+    {
+      "component_id": "goal-archive-consumers",
+      "paths": [
+        "src/llm_loop/cognitive/state.py",
+        "src/llm_loop/core/autonomy_ledger.py",
+        "src/llm_loop/core/history.py",
+        "src/llm_loop/feishu/restart_guard.py",
+        "src/llm_loop/introspection/task_store.py",
+        "scripts/autonomy_e2e_acceptance.py"
+      ],
+      "control_machinery": true,
+      "declaration_id": "goal-archive-consumers",
+      "owning_subsystem": "Goal 终态消费者（cognitive state / history tombstone / autonomy ledger / restart guard / task frontier）",
+      "disposition": "把既有终态判定集合从 complete/blocked 扩为含 archived：cognitive/state.py rebuild_state 返回 None；core/history.py 写 tombstone（reason=goal_archived）；core/autonomy_ledger.py reconcile 把 archived 终态 mandate 置 blocked（status_reason=goal_archived）；feishu/restart_guard.py archived 同 complete 判 deny 且 _recheck_completed 认 archived；task_store.py 跨 Goal 依赖 aborted 集合含 archived（上游已中止，不永久 waiting）；scripts/autonomy_e2e_acceptance.py 终态等待集合含 archived。",
+      "evidence": [
+        "src/llm_loop/cognitive/state.py: rebuild_state 终态集合 + archived",
+        "src/llm_loop/core/history.py: tombstone 触发集合 + archived（reason=goal_archived）",
+        "src/llm_loop/core/autonomy_ledger.py: reconcile 终态集合 + archived（goal_archived）",
+        "src/llm_loop/feishu/restart_guard.py: _judge_snapshot closed 判定与 _recheck_completed 终态判定 + archived",
+        "src/llm_loop/introspection/task_store.py: _evaluate_cross_goal_deps aborted 集合 + archived",
+        "tests/unit/test_goal_archive.py 覆盖：rebuild_state= None、tombstone goal_archived、reconcile goal_archived、restart guard deny、跨 goal upstream_goal_aborted"
+      ],
+      "verification_level": "定向单测与相关回归通过（test_goal_archive/test_cr_r1_state/test_autonomy_mandate/test_restart_guard/test_task_cross_goal_dependency）。",
+      "model_evidence_veto_recovery_exit": "消费者对未识别 archived 的分支原本走 != active / != complete 的 fail-safe，不会误放行；本组件只做确定性终态集合扩展，无新的授权面。",
+      "rollback_route": "随同一 git revert 回滚；无数据迁移。"
+    },
+    {
+      "component_id": "goal-archive-projection-ui",
+      "paths": [
+        "src/llm_loop/introspection/task_center_projection.py",
+        "src/llm_loop/introspection/goal_coordination.py",
+        "webui/src/components/tasks/GoalProgress.tsx"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "任务中心只读投影与 Web UI（display only）",
+      "disposition": "task_center_projection.py：list_task_center_goals status 白名单加 archived；_summary 追加 archived_at/archive_reason（不改既有字段）。goal_coordination.py 仅注释。GoalProgress.tsx：labels 加 archived=已归档；筛选按钮加「已归档」；行/详情展示归档依据。任务中心仍只读，无写端点。",
+      "evidence": [
+        "src/llm_loop/introspection/task_center_projection.py: status filter set + archived；_summary archived_at/archive_reason",
+        "webui/src/components/tasks/GoalProgress.tsx: labels/filter/row/detail",
+        "tests/unit/test_goal_archive.py::test_task_center_projection_filters_and_summarizes_archived；vitest 13 passed；tsc --noEmit 通过"
+      ],
+      "verification_level": "pytest + vitest + tsc。",
+      "model_evidence_veto_recovery_exit": "只读投影/展示；未知状态原样透传不崩溃；无授权面。",
+      "rollback_route": "随同一 git revert 回滚。"
+    },
+    {
+      "component_id": "goal-archive-docs-tests",
+      "paths": [
+        "docs/design/DESIGN-20261220-goal-blocked-archive-v1.md",
+        "tests/unit/test_goal_archive.py",
+        "tests/unit/test_goal.py",
+        "tests/unit/test_cr_r1_state.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "设计文档与测试",
+      "disposition": "新增设计文档（方案/状态机/门禁/消费者/迁移路径/回滚不变式/评测与评审记录）；新增 test_goal_archive.py（24 用例正反例）；GOAL_STATUSES 常量断言与 rebuild_state 终态断言补 archived。",
+      "evidence": [
+        "docs/design/DESIGN-20261220-goal-blocked-archive-v1.md（§11 记录设计评审 findings 与修订）",
+        "tests/unit/test_goal_archive.py 24 passed；tests/unit/test_goal.py、test_cr_r1_state.py 通过"
+      ],
+      "verification_level": "pytest。",
+      "model_evidence_veto_recovery_exit": "仅文档/测试，无运行时授权面。",
+      "rollback_route": "删除新增文件、还原既有测试断言。"
+    },
+    {
+      "component_id": "goal-archive-submission",
+      "paths": [
+        "docs/governance/submissions/20261220-goal-blocked-archive.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "A.5 架构提交清单（本清单）",
+      "disposition": "add 本 manifest：精确覆盖本次变更路径。",
+      "evidence": [
+        "scripts/check_architecture_submission.py --base 8c98f81c6 --head HEAD 精确覆盖校验通过。"
+      ],
+      "verification_level": "A.5 机械覆盖检查。",
+      "model_evidence_veto_recovery_exit": "仅元数据，不授予授权、不新增门禁。",
+      "rollback_route": "删除本 manifest。"
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "goal-archive-exit",
+      "g1": {
+        "necessity": "现行 Goal 状态机只允许 active→complete|blocked 且终态不可逆（goal.py:383-460），2026-12-19 收口方案中 4 个 blocked Goal 无法归档/关闭；Owner 2026-12-20 批示另立项产品能力变更（GOAL-20261220-96cfffd2），本变更提供 blocked→archived 归档出口，不改 active→complete 门禁、不放宽签发、不修改存量 blocked 记录。"
+      },
+      "g2": {
+        "authority_owner": "GoalStore 状态机（goal.py）+ goal_gates.archive_gate + update_goal 工具门 + 既有 owner-session 写权限门（resolve_write_permission）与 expected_version CAS。",
+        "relationship": "reuse",
+        "non_duplication": "复用既有 GoalStore.update / update_goal 工具 / 写权限门 / CAS / goals.jsonl 单一账本；不新增路由、不新增账本/事件类型、不新增授权通道；archived 仅从 blocked 可入，active→complete 既有门禁（complete_gate/spec_archive/REQ）零改动；dispatch plan 显式不可归档（aggregate_plan_not_archivable）。"
+      },
+      "g3": {
+        "model_evidence": [
+          "main@8c98f81c6 只读核对：goal.py:35/67-90/383-460、goal_gates.py:14-159、tools_goal.py:149/615。",
+          "实现：goal.py update() 迁移矩阵与 archived_at/archive_reason；goal_gates.archive_gate；tools_goal enum/门调用/get_goal 展示。",
+          "tests/unit/test_goal_archive.py 24 passed（正例：blocked→archived 字段/幂等/工具层/跳过 complete 门/task_center/跨 goal/墓碑/reconcile/restart guard；反例：active→archived、complete→archived、archived→complete/blocked、空 reason、非 owner、CAS、dispatch plan、audit_dir 缺失）；相关回归 190 passed。"
+        ],
+        "recovery_or_reason": "未授权迁移/空 reason/非 owner/CAS 冲突/账本不可读/dispatch plan 一律确定性拒绝且不写入（fail-closed）；archive_gate 探针不可用 → BLOCKED archive_probe_unavailable；archive 不写 completed_at、不改 blocked_reason、不删 checkpoints。"
+      },
+      "g4": {
+        "rollback": "git revert 本 lane 提交；不回写 goals.jsonl（纯新增可选字段 + 新状态分支）。旧代码遇 archived 行拒绝 update/checkpoint（fail-closed）；回滚前扫描 goals.jsonl 是否含 archived 行（部署验证用隔离 audit_dir，不写生产账本）。",
+        "verification": [
+          "独立 Reviewer PASS + 官方 R9 exit 0 + 受管合并与部署验证。",
+          "应拦输入实测：tests/unit/test_goal_archive.py 24 passed（含 active→archived、complete→archived、archived→complete/blocked、空 reason、非 owner、CAS、dispatch plan 反例）。"
+        ]
+      }
+    },
+    {
+      "declaration_id": "goal-archive-consumers",
+      "g1": {
+        "necessity": "archived 是新终态；若不同步消费者，会出现跨 Goal 依赖永久 waiting、语义状态被 archived 复活、autonomy mandate 未收敛、restart guard 把 archived 当可继续任务、任务中心无法筛选/显示。"
+      },
+      "g2": {
+        "authority_owner": "既有消费者各自的数据面（task_store frontier / cognitive state / history tombstone / autonomy ledger reconcile / restart_guard / task_center_projection + GoalProgress.tsx）",
+        "relationship": "reuse",
+        "non_duplication": "只把既有终态判定集合从 complete/blocked 扩为含 archived；不新增消费者/账本/接口/授权面。"
+      },
+      "g3": {
+        "model_evidence": [
+          "grep 消费者台账见设计 §6；各命中均为 != active / != complete 的既有 fail-safe 或已同步集合。",
+          "tests/unit/test_goal_archive.py 覆盖 rebuild_state=None、tombstone goal_archived、reconcile goal_archived、restart guard deny、跨 goal upstream_goal_aborted。"
+        ],
+        "recovery_or_reason": "未识别 archived 的旧分支走既有 fail-safe（!= active / != complete），不会误放行；新增分支均为确定性集合扩展。"
+      },
+      "g4": {
+        "rollback": "随同一 git revert 回滚；无数据迁移。",
+        "verification": [
+          "tests/unit/test_goal_archive.py、test_task_cross_goal_dependency.py、test_cr_r1_state.py、test_autonomy_mandate.py、test_restart_guard.py 回归通过。"
+        ]
+      }
+    }
+  ]
+}

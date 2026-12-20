@@ -110,7 +110,7 @@ def test_multiple_checkpoints_recent_first(tmp_path):
 
 
 def test_goal_statuses_constant():
-    assert set(GOAL_STATUSES) == {"active", "complete", "blocked"}
+    assert set(GOAL_STATUSES) == {"active", "complete", "blocked", "archived"}
 
 
 def test_checkpoint_tool_reports_terminal_goal_as_failure(tmp_path):

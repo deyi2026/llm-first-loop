@@ -355,18 +355,23 @@ class AutonomyMandateStore:
     def reconcile(self, goal: dict[str, Any], *, generation: str) -> None:
         """Idempotent, scoped reconciliation after the Goal write lock is released."""
 
-        if goal.get("status") not in ("complete", "blocked") or not goal.get("session_id"):
+        status = str(goal.get("status") or "")
+        if status not in ("complete", "blocked", "archived") or not goal.get("session_id"):
             return
         row = self.latest(goal["session_id"], goal["id"], generation)
         if (row and row["status"] == STATUS_ACTIVE
                 and row["goal_generation"] == generation):
-            if goal["status"] == "complete":
+            if status == "complete":
                 self.mark_completed(row["mandate_id"], reason="goal_completed")
             else:
+                # archived（DESIGN-20261220-goal-blocked-archive-v1）同 blocked 终态：
+                # 归档=结束跟踪，不再放任 Active mandate。
+                reason = "goal_archived" if status == "archived" else "goal_terminal_blocked"
+
                 def block(current: dict[str, Any], _ts: float) -> bool | None:
                     if current["status"] != STATUS_ACTIVE:
                         return False
-                    current.update(status="blocked", status_reason="goal_terminal_blocked")
+                    current.update(status="blocked", status_reason=reason)
 
                 self._mutate(row["mandate_id"], block)
 

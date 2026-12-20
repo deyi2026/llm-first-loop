@@ -143,7 +143,7 @@ _COMPACT_TOOL_DESCRIPTIONS: dict[str, str] = {
     "generate_evolution_template": "根据现有改进证据生成结构化演进建议模板。",
     "create_goal": "创建可跨会话持续追踪的 durable Goal；适合长任务。",
     "checkpoint_goal": "记录 Goal 的里程碑变化、证据、影响路径与确切下一步。",
-    "update_goal": "更新 Goal 状态；complete 需过终局证据门（任务图收口 + evidence verified；空任务图需自报 evidence_refs 过校验，EVO-20260923-6bcc4880）；blocked 必须有当前事实依据。",
+    "update_goal": "更新 Goal 状态；complete 需过终局证据门（任务图收口 + evidence verified；空任务图需自报 evidence_refs 过校验，EVO-20260923-6bcc4880）；blocked 必须有当前事实依据；archived 仅自 blocked 归档（须非空 reason，结束跟踪≠交付成功，不走 complete 证据门）。",
     "autonomy_grant": "在当前真人 run 内把用户「自主执行到交付」的意图登记为有界 durable 自主授权；run 结束而 Goal 未收口时程序自动接续新 run（不重放已结算工具）。仅真人非委派 ingress 可签发；后台/委派/子代理一律拒绝。",
     "autonomy_revoke": "仅限 Web 用户直接撤销，模型不得调用。等待审批或返工时保留授权。",
     "autonomy_status": "读取本会话自主授权事实（活动/已用/上限/到期/无进展计数）；只返回已记录事实。",

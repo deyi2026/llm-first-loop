@@ -342,14 +342,14 @@ STALE_UNTRUSTED = _StaleUntrusted()
 def rebuild_state(goal: dict | None, version: SemanticStateVersion | None = None) -> SemanticTaskState | None:
     """从 GoalStore.get() 返回的 goal dict 派生 SemanticTaskState（design 2.1.3.1）。
 
-    - Goal 为空/**非 active（complete/blocked 终态）** → None（spec 4.1-3 墓碑前置检查）。
+    - Goal 为空/**非 active（complete/blocked/archived 终态）** → None（spec 4.1-3 墓碑前置检查）。
     - fail-closed: 调用方应先经 GoalStore.get() 读取——其抛出的 GoalStoreCorruptionError
       已含损坏文件路径+行范围，本函数不吞该异常（调用方据此保留既有状态）。
     - 空 what checkpoint 回退上一有效 checkpoint + warn（spec 5.1.3-2）。
     """
     if not goal:
         return None
-    if str(goal.get("status", "")) in ("complete", "blocked"):
+    if str(goal.get("status", "")) in ("complete", "blocked", "archived"):
         return None
     objective = str(goal.get("objective", "")).strip()
     if not objective:
