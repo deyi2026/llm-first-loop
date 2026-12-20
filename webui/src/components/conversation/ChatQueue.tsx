@@ -450,9 +450,10 @@ export function ChatQueue() {
   const [reapplying, setReapplying] = useState<string | null>(null);
   const [settling, setSettling] = useState<string | null>(null);
   const acting = useRef(false);
+  const [inserting, setInserting] = useState<string | null>(null);
   const items = conv.queueItems;
   // Owner 2026-12-12 03:08 P0：系统来源（origin 非空）与人类消息分流展示——
-  // 系统通知单独简要聚合（不长 JSON、不提供插入按钮），普通消息机制原样保留。
+  // 系统通知单独简要聚合（仅待发审批接续可申请插入），普通消息机制原样保留。
   const systemItems = items.filter((it) => Boolean(it.origin));
   const humanItems = items.filter((it) => !it.origin);
   const handoffs = conv.overloadHandoffs ?? [];
@@ -547,6 +548,18 @@ export function ChatQueue() {
   ) => {
     const result = await fn(queueId);
     setFeedback(result.ok ? (success ?? "") : (result.detail ?? "操作失败，请重试"));
+  };
+  const insertApproval = async (queueId: string) => {
+    const generation = conv.activeRunGeneration;
+    if (acting.current || !streaming || !generation) return;
+    acting.current = true;
+    setInserting(queueId);
+    try {
+      await act((id) => interjectQueueTurn(id, generation), queueId, "已提交审批接续，请查看接收状态");
+    } finally {
+      acting.current = false;
+      setInserting(null);
+    }
   };
   const refreshSessionId = (queueSessionId ?? projectionSessionId) as string | undefined;
   const cancelProjection = async (queueId: string, okMessage: string) => {
@@ -778,7 +791,7 @@ export function ChatQueue() {
                   <span
                     className="v2-chat-queue-status"
                     data-testid="chat-queue-system-status"
-                    title={zh.systemNoticeInsertDisabled}
+                    title={isResume && !locked ? undefined : zh.systemNoticeInsertDisabled}
                   >
                     {systemOriginLabel(it.origin)}
                     {" · "}
@@ -791,7 +804,19 @@ export function ChatQueue() {
                       <button
                         type="button"
                         className="v2-btn ghost"
-                        disabled={settling === it.queue_id}
+                        disabled={!canInterject || Boolean(settling || inserting)}
+                        title={canInterject ? "将审批结果交给当前任务，不会重放原命令" : interjectTitle}
+                        onClick={() => void insertApproval(it.queue_id)}
+                        data-testid="chat-queue-approval-interject"
+                      >
+                        {inserting === it.queue_id ? "提交中…" : zh.queueInterject}
+                      </button>
+                    ) : null}
+                    {isResume && !locked ? (
+                      <button
+                        type="button"
+                        className="v2-btn ghost"
+                        disabled={settling === it.queue_id || inserting === it.queue_id}
                         onClick={() => void settleNotice(it.queue_id)}
                         data-testid="chat-queue-system-settle"
                       >
@@ -801,7 +826,7 @@ export function ChatQueue() {
                     <button
                       type="button"
                       className="v2-btn ghost"
-                      disabled={locked}
+                      disabled={locked || inserting === it.queue_id || settling === it.queue_id}
                       title="取消该系统通知（人工处置；后端 DELETE /api/v1/chat/queue）"
                       onClick={() => void act(removeQueueTurn, it.queue_id, zh.queueRemoved)}
                       data-testid="chat-queue-system-remove"

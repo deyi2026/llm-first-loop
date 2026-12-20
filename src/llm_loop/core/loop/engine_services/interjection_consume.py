@@ -22,6 +22,48 @@ from llm_loop.core.trace_leak.invariant import (
 logger = logging.getLogger(__name__)
 
 
+def _consume_approval_notice(engine: Any, sess: Any, row: dict, via: str) -> bool:
+    """Use a server callback and fixed text. Keep the active human ingress intact."""
+    from llm_loop.core.trace_leak.user_ingress_guard import GuardAction, guard_user_write
+
+    request_id = row["_approval_notice"]()
+    if not request_id:
+        return False
+    queue_id = row["queue_id"]
+    # This explicit click is a delegated continuation, never an automatic
+    # program prompt or a new human instruction. Reuse the Web ingress guard.
+    msg = Message(
+        role="user",
+        source=MessageSource.USER,
+        content=(
+            f"审批接续 · {request_id} 已获批准。请在原授权范围内接续尚未执行的事项。"
+            "本通知不授予执行权限，不得自动消费令牌或重放原命令。"
+        ),
+        metadata=origin_metadata(
+            InjectionLayer.USER_INSTRUCTION,
+            approval_request_id=request_id, approval_queue_id=queue_id,
+        ),
+    )
+    verdict = guard_user_write(
+        sess, msg, row["_delegated_ingress"], entry="engine.approval_interject",
+        data_dir=engine.settings.data_dir,
+    )
+    msg = verdict.message
+    if verdict.action is not GuardAction.ALLOW or (msg.metadata or {}).get("ingress_delegated") is not True:
+        raise RuntimeError("approval continuation requires delegated Web ingress")
+    # A failed acknowledgement may have been followed by orphan recovery.
+    if not any((m.metadata or {}).get("approval_queue_id") == queue_id for m in sess.messages):
+        sess.messages.append(msg)
+        try:
+            engine._append_message_event(sess, msg)
+            engine.session.save(sess)
+        except Exception:
+            sess.messages.pop()
+            raise
+    engine.runner.acknowledge_interjection(row, consumed_via=via)
+    return True
+
+
 def _consume_live_interjections(
     engine: Any,
     session_id: str,
@@ -50,6 +92,17 @@ def _consume_live_interjections(
 
     accepted_texts: list[str] = []
     for _row_idx, row in enumerate(rows):
+        if "_approval_notice" in row:
+            try:
+                if _consume_approval_notice(engine, sess, row, via):
+                    # Trigger another decision at the final gate without replacing
+                    # user_text, current_turn_ref or the authenticated human message.
+                    accepted_texts.append("")
+            except Exception:
+                with contextlib.suppress(Exception):
+                    runner.requeue_interjections_front(session_id, rows[_row_idx:])
+                raise
+            continue
         text = str(row.get("message") or "")
         metadata: dict[str, Any] = {}
         raw_attachments = row.get("attachment_facts")
@@ -151,20 +204,24 @@ def _consume_live_interjections(
                 "received",
                 f"queue_id={queue_id}; turn_ref={len(sess.messages) - 1}",
             )
-        # Phase3 G1 applied/cbf 回执 stash（fail-open，不变量 6）：applied 在首个
-        # 工具派发或终答出口由 _fire_interject_applied 触发；cbf 仅在终答结算
-        # 边界消费（at_final_gate=True）时 stash——轮边界消费的行不该被后续
-        # gate 误触发 CBF 分级；同批多行的回执全部保留（审查 P2-2：不再逐行重置）。
-        try:
-            rs = engine._run_state()
-            if callable(row.get("_on_applied")):
-                rs.interject_applied_callbacks.append(
-                    {"queue_id": queue_id, "cb": row["_on_applied"]}
-                )
-            if at_final_gate and callable(row.get("_on_cbf")):
-                rs.interject_cbf_pending.append(
-                    {"queue_id": queue_id, "cb": row["_on_cbf"]}
-                )
-        except Exception:  # noqa: BLE001 — 回执 stash 失败不得阻断消费
-            logger.warning("interjection receipt stash failed (fail-open)", exc_info=True)
+        _remember_human_callbacks(engine, row, queue_id, at_final_gate)
     return accepted_texts
+
+
+def _remember_human_callbacks(engine: Any, row: dict, queue_id: str, at_final_gate: bool) -> None:
+    # Phase3 G1 applied/cbf 回执 stash（fail-open，不变量 6）：applied 在首个
+    # 工具派发或终答出口由 _fire_interject_applied 触发；cbf 仅在终答结算
+    # 边界消费（at_final_gate=True）时 stash——轮边界消费的行不该被后续
+    # gate 误触发 CBF 分级；同批多行的回执全部保留（审查 P2-2：不再逐行重置）。
+    try:
+        rs = engine._run_state()
+        if callable(row.get("_on_applied")):
+            rs.interject_applied_callbacks.append(
+                {"queue_id": queue_id, "cb": row["_on_applied"]}
+            )
+        if at_final_gate and callable(row.get("_on_cbf")):
+            rs.interject_cbf_pending.append(
+                {"queue_id": queue_id, "cb": row["_on_cbf"]}
+            )
+    except Exception:  # noqa: BLE001 — 回执 stash 失败不得阻断消费
+        logger.warning("interjection receipt stash failed (fail-open)", exc_info=True)
