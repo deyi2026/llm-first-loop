@@ -1,0 +1,100 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "as-20261220-merge-review-observability",
+  "summary": "N4/源 TASK-2fe844f0-001（EVO-20261125-ae85e805）：合并审查可观测缺口收敛——被审 head 的远端 CI 证据入冻结材料（仅审查输入，不改变签发条件）；REVISE findings/gaps 契约与宿主回传、缺 gaps 无效回执、空终答 review_no_conclusion；lane base 与 main 不一致原因码细分。",
+  "components": [
+    {
+      "component_id": "merge-review-observability-host-verify",
+      "paths": [
+        "src/llm_loop/introspection/host_verify_issuer.py"
+      ],
+      "control_machinery": true,
+      "declaration_id": "merge-review-observability",
+      "owning_subsystem": "Host 合并审查/签发（host_verify_issuer）",
+      "disposition": "A) _fetch_ci_evidence/_summarize_ci/_run_gh 按 head_sha 从远端取 CI 结论（仅识别无凭据 github.com push URL；有界 ≤4000 字符/≤20 checks；取不到显式 unavailable+reason），随 <ci_evidence> 进入单审/批审/全局简报任务书并随 start 回执返回；B) 三份任务书加输出预算/结论先行与 REVISE findings 契约，空终答归 review_no_conclusion（有界重派，不计 PASS）；C) _review_receipt_outcome 分类 PASS / REVISE+gaps / 缺 gaps(review_revise_gaps_missing) / 不可解析 / 无结构化结论，HostReviewReviseError 经 verify_receipt_request 与 merge_review_start 回传 gaps 原文；D) _lane 区分 lane_base_stale_main_advanced / lane_base_not_on_main / lane_base_relation_unknown 并给处置提示。签发条件（真实终态 PASS、P0=P1=0、身份一致、diff 未变、人工浏览器批准）未放松。",
+      "evidence": [
+        "tests/unit/test_host_verify_issuer.py: 246 passed（含 18 个新增 ae85 用例：CI 正/负例与有界、批审任务含 CI、PASS 仍签发、REVISE gaps 回传、缺 gaps 无效、无结论、base 原因码细分）",
+        "相关 6 文件套件 345 passed（test_host_verify_issuer/review_lifecycle/counter_review/owner_settle/escalation_witness_wiring/escalation）",
+        "官方 R9 ci_gate exit 0：review_admission full_test PASS（child subagent_3379345d7a2c，tree scope，candidate 76ba616e…，reviewer glm/glm-5.3-flash）",
+        "merge Reviewer PASS（subagent_e8ee95461342，p0=0/p1=0）；verify_ref lane-bce71486:4815117c（ESC-20261220-eb2116b8）；ruff/pyright 改动文件通过；lane_queue mq-1236c39f 四检 pass"
+      ],
+      "verification_level": "定向回归 246 passed + 相关套件 345 passed + 官方 R9 全量 exit 0 + merge Reviewer PASS + Host verify_ref。",
+      "model_evidence_veto_recovery_exit": "CI 证据只是审查输入（取不到显式 unavailable，不阻断审查启动，也不参与签发条件）；REVISE/缺 gaps/无结论一律不签发且保持 fail-closed（缺 gaps 与无结论仅按既有有界重派上限恢复，绝不作 PASS）；lane base 不一致仍拒绝，只按「main 已前进/不在 main 历史」给不同原因码与提示。",
+      "rollback_route": "git revert f8a4deeb7：整体还原 host_verify_issuer.py 变更与测试；无数据/状态迁移依赖。"
+    },
+    {
+      "component_id": "merge-review-observability-escalation-hints",
+      "paths": [
+        "src/llm_loop/tools/escalation.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "审批失败原因提示映射（escalation）",
+      "disposition": "ISSUE_FAIL_REASON_HINTS 增加 lane_base_stale_main_advanced / lane_base_not_on_main / lane_base_relation_unknown 三条人读说明；只解释 HostVerifyError，不改变任何判定。",
+      "evidence": [
+        "ISSUE_FAIL_REASON_HINTS 新增 3 键；既有键与取值原样保留；相关套件 345 passed 含 test_escalation.py"
+      ],
+      "verification_level": "本地 pytest + 官方 R9。",
+      "model_evidence_veto_recovery_exit": "仅文案映射；不授予授权、不影响签发/拦截判定。",
+      "rollback_route": "还原 src/llm_loop/tools/escalation.py 到 4815117c7。"
+    },
+    {
+      "component_id": "merge-review-observability-tests",
+      "paths": [
+        "tests/unit/test_host_verify_issuer.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "测试",
+      "disposition": "新增 ae85 系列测试覆盖 A/B/C/D 正反例（CI 证据绑定/不可用/失败/有界、PASS 仍签发、REVISE gaps 原文回传且不签发、缺 gaps 无效、空终答 review_no_conclusion、base 原因码两种分支）；并按契约变更更新 2 处既有断言（lane_base_or_head_stale → lane_base_stale_main_advanced）。",
+      "evidence": [
+        "pytest tests/unit/test_host_verify_issuer.py: 246 passed；6 文件套件 345 passed"
+      ],
+      "verification_level": "本地 pytest + 官方 R9。",
+      "model_evidence_veto_recovery_exit": "既有 PASS/签发/反证/义务断言全绿；只更新因明确原因码细分而变化的 2 处期望值，未删弱安全负例。",
+      "rollback_route": "还原 tests/unit/test_host_verify_issuer.py 到 4815117c7。"
+    },
+    {
+      "component_id": "merge-review-observability-docs",
+      "paths": [
+        "docs/governance/submissions/20261220-merge-review-observability.json",
+        "docs/governance/receipts/20261220-merge-review-observability-merge.md"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "A.5 架构提交清单与合并回执",
+      "disposition": "add 本 manifest 与 lane-bce71486 合并回执：精确覆盖本次 PR 变更路径。",
+      "evidence": [
+        "scripts/check_architecture_submission.py --base 4815117c79a09101297bdf1cbd6ec6c7e2c60be3 --head HEAD 精确覆盖校验通过（提交后复核）。"
+      ],
+      "verification_level": "A.5 机械覆盖检查 + merge/verify 回执。",
+      "model_evidence_veto_recovery_exit": "仅元数据与回执，不授予授权、不新增门禁。",
+      "rollback_route": "删除本 manifest 与回执文件。"
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "merge-review-observability",
+      "g1": {
+        "necessity": "源 TASK-2fe844f0-001（EVO-20261125-ae85e805）要求：审查者可见被审 head 的远端 CI 结论（取不到/非 GitHub 明示）；REVISE 必须带非空 gaps 并由宿主回传、缺 gaps 无效；空终答（输出预算耗尽）单独归类；lane base 不一致区分 main 已前进与叠加分支。现行 main（4815117c7）无这些实现。"
+      },
+      "g2": {
+        "authority_owner": "Host 合并审查/签发（host_verify_issuer）既有任务书+回执通道与审批失败原因提示（escalation）",
+        "relationship": "reuse",
+        "non_duplication": "复用既有单审/批审/全局简报任务书与 <frozen_diff> 同类数据块承载 <ci_evidence>；复用 findings 契约承载 gaps 原文与既有 R6 拒绝码/有界重派；复用 HostVerifyError 与 ISSUE_FAIL_REASON_HINTS；不新增路由、不新增签发条件、不放宽任何拦截判据。"
+      },
+      "g3": {
+        "model_evidence": [
+          "test_host_verify_issuer.py: 246 passed（含 18 个新增 ae85 用例）；相关 6 文件套件 345 passed",
+          "官方 R9 ci_gate exit 0（review_admission full_test PASS，child subagent_3379345d7a2c，tree scope，candidate 76ba616e…）",
+          "merge Reviewer PASS（subagent_e8ee95461342，p0=0/p1=0）；verify_ref lane-bce71486:4815117c；ruff check + pyright 改动文件零诊断"
+        ],
+        "recovery_or_reason": "CI 证据取不到时显式 unavailable+reason 且不阻断审查启动（它只是审查输入，不是签发条件）；空终答/可证明格式错误仅在既有重派上限内按代数重派，缺 gaps 视为无效回执，二者均不产生 PASS/凭证；模型级输出预算覆盖经评估不做（运行时无按次覆盖入口，属模型客户端层），只加任务书预算约束并识别无结构化结论。"
+      },
+      "g4": {
+        "rollback": "git revert f8a4deeb7（整体还原 host_verify_issuer.py、escalation.py 与测试）；删除本 manifest 与回执。无存量数据/状态迁移依赖。",
+        "verification": [
+          "定向 246 passed + 相关套件 345 passed + 官方 R9 exit 0 + merge Reviewer PASS + verify_ref。",
+          "应拦输入未被放宽：PASS 签发条件（真实终态 PASS、P0=P1=0、身份一致、diff 未变、人工浏览器批准）原样；REVISE/缺 gaps/无结论/伪 PASS 全部拒绝且无凭证；lane base 不一致仍拒绝。"
+        ]
+      }
+    }
+  ]
+}
