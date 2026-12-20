@@ -48,6 +48,7 @@ import fcntl
 import json
 import logging
 import os
+import re
 import stat
 import subprocess
 import uuid
@@ -100,6 +101,15 @@ class MergeQueueConstraintError(RuntimeError):
     """违反硬约束（重复入队 / 非法迁移 / 缺必填字段 / 终态不可逆）。"""
 
 
+class MergeQueueProofError(MergeQueueConstraintError):
+    """合并结果无法在真实 refs/heads/main 上被证明：fail-closed 拒绝登记。"""
+
+    def __init__(self, proof: dict[str, Any]) -> None:
+        self.proof = proof
+        self.reason_code = str(proof.get("reason_code") or "merge_not_proven")
+        super().__init__(str(proof.get("detail") or "合并结果未在真实 main 上证明"))
+
+
 class MergeNotSupportedError(RuntimeError):
     """S0 阶段本模块不执行 git merge/push；显式未实现，防止误以为已自动化。"""
 
@@ -145,11 +155,13 @@ class QueueEntry:
 # ---------------- 机检（纯函数，供 run_preflight 与建议卡复用） ----------------
 
 
-_GIT_READ_ONLY = ("rev-parse", "merge-tree", "log", "show")
+_GIT_READ_ONLY = ("rev-parse", "merge-tree", "log", "show", "merge-base")
 
 # 与 lane_gate._run_git_readonly 同一口径：head_sha / base_main_sha 等是模型可控
 # 输入（lane_queue_submit 可传），以 "-" 开头的一律拒绝，避免被 git 解析成选项。
-_GIT_ALLOWED_FLAGS = frozenset({"--write-tree", "--name-only", "--no-commit-id", "-n", "-z"})
+_GIT_ALLOWED_FLAGS = frozenset(
+    {"--write-tree", "--name-only", "--no-commit-id", "-n", "-z", "--verify", "--is-ancestor"}
+)
 _GIT_ALLOWED_FLAG_PREFIXES = ("--format=", "--pretty=")
 
 
@@ -177,6 +189,150 @@ def _git(repo_root: str, *args: str, timeout: int = 15) -> tuple[int, str, str]:
     except (OSError, subprocess.SubprocessError) as exc:
         return -1, "", f"{type(exc).__name__}: {exc}"
     return proc.returncode, proc.stdout, proc.stderr
+
+
+def _main_ref_full(main_ref: str) -> str:
+    ref = str(main_ref or "main").strip()
+    return ref if ref.startswith("refs/") else f"refs/heads/{ref}"
+
+
+_SHA_FULL_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+
+
+def _resolve_main_head(repo_root: str, main_ref: str) -> tuple[str, str]:
+    """解析真实 main 分支 ref 的 commit；失败返回 ("", detail)。"""
+    full_ref = _main_ref_full(main_ref)
+    rc, out, err = _git(repo_root, "rev-parse", "--verify", f"{full_ref}^{{commit}}")
+    head = out.strip() if rc == 0 else ""
+    if head:
+        return head, ""
+    detail = (err or out or "").strip()[:200] or f"git rev-parse {full_ref} 失败"
+    return "", f"无法解析 {full_ref}：{detail}"
+
+
+def verify_head_on_main(repo_root: str, head_sha: str, *, main_ref: str = "main") -> dict[str, Any]:
+    """核验候选提交 head_sha 已在真实 main 分支历史中（FF 或 merge commit 都算）。
+
+    fail-closed：缺仓库、缺 main、缺 SHA 或 git 判定失败都返回 ok=False。
+    """
+    head = str(head_sha or "").strip().lower()
+    out: dict[str, Any] = {
+        "ok": False,
+        "reason_code": "",
+        "detail": "",
+        "main_head": "",
+        "head_sha": head,
+    }
+    if not repo_root:
+        out["reason_code"] = "repo_root_unavailable"
+        out["detail"] = "repo_root 未配置，无法核验 refs/heads/main"
+        return out
+    main_head, err = _resolve_main_head(repo_root, main_ref)
+    if not main_head:
+        out["reason_code"] = "main_head_unknown"
+        out["detail"] = err
+        return out
+    out["main_head"] = main_head
+    if not _SHA_FULL_RE.fullmatch(head):
+        out["reason_code"] = "head_sha_invalid"
+        out["detail"] = f"lane 候选 head_sha 缺失或不是完整提交 SHA：{head[:40]!r}"
+        return out
+    rc, rev_out, rev_err = _git(repo_root, "rev-parse", "--verify", f"{head}^{{commit}}")
+    if rc != 0 or not rev_out.strip():
+        out["reason_code"] = "head_sha_unknown"
+        out["detail"] = f"lane 候选 {head[:12]} 不存在于仓库：{(rev_err or '').strip()[:160]}"
+        return out
+    rc, _out, err = _git(repo_root, "merge-base", "--is-ancestor", head, main_head)
+    if rc == 1:
+        full_ref = _main_ref_full(main_ref)
+        out["reason_code"] = "merge_not_on_main"
+        out["detail"] = (
+            f"lane 候选 {head[:12]} 不在 {full_ref}（{main_head[:12]}）的历史中："
+            f"可能在 detached HEAD 上执行了 merge（只移动 HEAD，未移动 {full_ref}），"
+            "或尚未真正合入 main"
+        )
+        return out
+    if rc != 0:
+        out["reason_code"] = "main_probe_failed"
+        out["detail"] = f"git merge-base 核验失败（rc={rc}）：{(err or '').strip()[:160]}"
+        return out
+    out["ok"] = True
+    return out
+
+
+def verify_merge_lands_on_main(
+    repo_root: str, *, head_sha: str, merge_commit: str, main_ref: str = "main"
+) -> dict[str, Any]:
+    """核验调用方自报的 merge_commit 已在真实 main 上，且包含 lane 候选 head_sha。
+
+    fail-closed：缺 merge_commit / 非法 SHA / 不在 main / 不包含候选 → ok=False。
+    """
+    merged = str(merge_commit or "").strip().lower()
+    out: dict[str, Any] = {
+        "ok": False,
+        "reason_code": "",
+        "detail": "",
+        "main_head": "",
+        "merge_commit": merged,
+        "head_sha": str(head_sha or "").strip().lower(),
+    }
+    if not repo_root:
+        out["reason_code"] = "repo_root_unavailable"
+        out["detail"] = "repo_root 未配置，无法核验 refs/heads/main"
+        return out
+    main_head, err = _resolve_main_head(repo_root, main_ref)
+    if not main_head:
+        out["reason_code"] = "main_head_unknown"
+        out["detail"] = err
+        return out
+    out["main_head"] = main_head
+    if not merged:
+        out["reason_code"] = "merge_commit_missing"
+        out["detail"] = "merge_commit 必填：没有 merge commit 无法证明已合入 refs/heads/main"
+        return out
+    if not _SHA_FULL_RE.fullmatch(merged):
+        out["reason_code"] = "merge_commit_invalid"
+        out["detail"] = f"merge_commit 不是完整提交 SHA：{merged[:40]!r}"
+        return out
+    rc, rev_out, rev_err = _git(repo_root, "rev-parse", "--verify", f"{merged}^{{commit}}")
+    if rc != 0 or not rev_out.strip():
+        out["reason_code"] = "merge_commit_unknown"
+        out["detail"] = f"merge_commit {merged[:12]} 不存在于仓库：{(rev_err or '').strip()[:160]}"
+        return out
+    rc, _out, err = _git(repo_root, "merge-base", "--is-ancestor", merged, main_head)
+    if rc == 1:
+        full_ref = _main_ref_full(main_ref)
+        out["reason_code"] = "merge_not_on_main"
+        out["detail"] = (
+            f"merge_commit {merged[:12]} 不在 {full_ref}（{main_head[:12]}）的历史中："
+            f"可能在 detached HEAD 上执行了 merge（只移动 HEAD，未移动 {full_ref}），"
+            f"或尚未真正合入 main。请先把 {full_ref} 前进到该提交（如 "
+            f"git switch main && git merge --ff-only {merged[:12]}）后再登记。"
+        )
+        return out
+    if rc != 0:
+        out["reason_code"] = "main_probe_failed"
+        out["detail"] = f"git merge-base 核验失败（rc={rc}）：{(err or '').strip()[:160]}"
+        return out
+    head = out["head_sha"]
+    if not _SHA_FULL_RE.fullmatch(head):
+        out["reason_code"] = "head_sha_invalid"
+        out["detail"] = f"lane 候选 head_sha 缺失或不是完整提交 SHA：{head[:40]!r}"
+        return out
+    rc, _out, err = _git(repo_root, "merge-base", "--is-ancestor", head, merged)
+    if rc == 1:
+        out["reason_code"] = "merge_commit_missing_candidate"
+        out["detail"] = (
+            f"merge_commit {merged[:12]} 不包含 lane 候选 {head[:12]}："
+            "该提交不是这条 lane 的合并结果"
+        )
+        return out
+    if rc != 0:
+        out["reason_code"] = "main_probe_failed"
+        out["detail"] = f"git merge-base 核验失败（rc={rc}）：{(err or '').strip()[:160]}"
+        return out
+    out["ok"] = True
+    return out
 
 
 def _check(check: str, ok: bool, reason_code: str, evidence: dict) -> dict:
@@ -1590,7 +1746,12 @@ class MergeQueueStore:
     def mark_merged(
         self, lane_id: str, *, expected_version: int, merge_commit: str = ""
     ) -> dict:
-        """人工登记合并完成：merging → merged，释放 slot。merge_commit 可留空但会如实记账。"""
+        """人工登记合并完成：merging → merged，释放 slot。
+
+        登记前必须证明 merge_commit 真实落在 refs/heads/main 上且包含 lane 候选
+        head_sha（P0-3：detached HEAD 上 merge --ff-only 只移动 HEAD，不代表 main
+        已前进）；无法证明时 fail-closed 拒绝且零写入。
+        """
         with self._file_lock():
             rows = self._read_rows()
             idx = self._find_index(rows, lane_id)
@@ -1600,16 +1761,21 @@ class MergeQueueStore:
                 raise MergeQueueConstraintError(
                     f"mark_merged 仅接受 merging 态（当前 {entry.get('status')}）"
                 )
+            proof = verify_merge_lands_on_main(
+                self.repo_root,
+                head_sha=str(entry.get("head_sha") or ""),
+                merge_commit=merge_commit,
+                main_ref=self.main_ref,
+            )
+            if not proof.get("ok"):
+                raise MergeQueueProofError(proof)
             now = system_local_now().isoformat()
             entry["status"] = "merged"
             entry["slot_acquired_at"] = ""
             entry["close_reason"] = "merged"
-            entry["merge_commit"] = str(merge_commit or "").strip()
-            # 空 commit 不报错（S0 人工登记可能还没拿 SHA），但必须标记来源，
-            # 避免终态看起来「有归因」而实际没有。
-            entry["merge_commit_source"] = (
-                "reported" if entry["merge_commit"] else "unrecorded"
-            )
+            entry["merge_commit"] = str(merge_commit or "").strip().lower()
+            # 已通过真实 main 核验的 merge 结果（P0-3）。
+            entry["merge_commit_source"] = "verified_on_main"
             entry["version"] = self.version_of(entry) + 1
             entry["updated_at"] = now
             rows[idx] = entry
@@ -1654,7 +1820,11 @@ class MergeQueueStore:
         return result["entry"]
 
     def complete_merged(self, lane_id: str, *, expected_version: int, merge_sha: str) -> dict:
-        """merging → merged（P2b 执行器在真实 merge 后回写；merge_sha 必填以便一步 revert）。"""
+        """merging → merged（P2b 执行器在真实 merge 后回写；merge_sha 必填以便一步 revert）。
+
+        与 mark_merged 同一道真实 main 核验（P0-3）：merge_sha 必须已在
+        refs/heads/main 上且包含 lane 候选 head_sha，否则拒绝且零写入。
+        """
         merge_sha = str(merge_sha or "").strip()
         if not merge_sha:
             raise MergeQueueConstraintError("complete_merged 必须提供 merge_sha（可归因/可 revert）")
@@ -1667,6 +1837,14 @@ class MergeQueueStore:
                 raise MergeQueueConstraintError(
                     f"complete_merged 仅接受 merging 态（当前 {entry.get('status')}）"
                 )
+            proof = verify_merge_lands_on_main(
+                self.repo_root,
+                head_sha=str(entry.get("head_sha") or ""),
+                merge_commit=merge_sha,
+                main_ref=self.main_ref,
+            )
+            if not proof.get("ok"):
+                raise MergeQueueProofError(proof)
             now = system_local_now().isoformat()
             entry["status"] = "merged"
             entry["close_reason"] = f"merged as {merge_sha[:12]}"

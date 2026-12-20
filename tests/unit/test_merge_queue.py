@@ -426,13 +426,15 @@ def test_request_merge_and_mark_merged_cycle(
     assert confirmed["entry"]["status"] == "merging"
     assert store.slot_holder()["lane_id"] == "lane-c"
 
+    # P0-3：登记 merged 前必须证明 merge_commit 已真实落在 refs/heads/main 上
+    _git(repo, "merge", "--ff-only", lane_head)
     merged = store.mark_merged(
         "lane-c",
         expected_version=confirmed["entry"]["version"],
-        merge_commit="deadbeef",
+        merge_commit=lane_head,
     )
     assert merged["status"] == "merged"
-    assert merged["merge_commit"] == "deadbeef"
+    assert merged["merge_commit"] == lane_head
     assert store.slot_holder() is None
 
 

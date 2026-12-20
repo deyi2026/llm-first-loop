@@ -548,6 +548,58 @@ def _close_authorization(store: LaneStore, host: Any, lane_id: str) -> str:
     )
 
 
+def _lane_close_repo_root(store: LaneStore, host: Any, entry: dict) -> str:
+    """定位能核验 refs/heads/main 的仓库根（空串=不可判定，调用方 fail-closed）。"""
+    candidates: list[str] = []
+    raw = str(getattr(host, "lane_repo_root", "") or "").strip()
+    if raw:
+        candidates.append(raw)
+    store_root = getattr(store, "_repo_root", None)
+    if store_root:
+        candidates.append(str(store_root))
+    worktree = str(entry.get("worktree") or "")
+    if worktree:
+        resolved = _resolve_lane_worktree(worktree, raw or str(store_root or ""))
+        if resolved:
+            from llm_loop.core.lane_main_write_guard import _main_repo_root
+
+            root = _main_repo_root(resolved)
+            if root:
+                candidates.append(root)
+    for cand in candidates:
+        try:
+            path = Path(str(cand)).expanduser()
+            if path.is_dir():
+                return str(path.resolve())
+        except (OSError, RuntimeError):
+            continue
+    return ""
+
+
+def _merged_close_proof(store: LaneStore, host: Any, lane_id: str) -> tuple[str, str]:
+    """lane_close(status=merged) 的真实 main 核验：返回 (reason_code, detail)，空=通过。
+
+    P0-3：合并登记必须证明 lane 候选 head_sha 已在真实 refs/heads/main 历史中；
+    detached HEAD 上 merge --ff-only 只移动 HEAD 不算完成。无法判定按未通过处理。
+    """
+    try:
+        entry = store.get(lane_id)
+    except Exception as exc:  # noqa: BLE001 — 读不到 lane 不构成放行依据
+        return "lane_unreadable", f"无法读取 lane 记录：{exc}"
+    if entry is None:
+        # lane 不存在：交给 store.close 的既有约束回执处理，不在这里抢答
+        return "", ""
+    from llm_loop.introspection.merge_queue import verify_head_on_main
+
+    repo_root = _lane_close_repo_root(store, host, entry)
+    proof = verify_head_on_main(repo_root, str(entry.get("head_sha") or ""))
+    if proof.get("ok"):
+        return "", ""
+    code = str(proof.get("reason_code") or "merge_not_on_main")
+    detail = str(proof.get("detail") or code)
+    return code, f"lane 不能标记 merged：{detail}"
+
+
 def run_lane_close(ctx: Any, host: Any, args: dict) -> ToolResult:
     try:
         store = _store(host)
@@ -577,11 +629,18 @@ def run_lane_close(ctx: Any, host: Any, args: dict) -> ToolResult:
             "close_not_authorized",
         )
 
+    target_status = str(args.get("status", "closed") or "closed")
+    if target_status == "merged":
+        # P0-3：merged 终态必须证明候选已在真实 refs/heads/main 上（fail-closed）
+        proof_code, proof_detail = _merged_close_proof(store, host, lane_id)
+        if proof_code:
+            return _fail(proof_detail, "lane_close", proof_code)
+
     try:
         entry = store.close(
             lane_id,
             expected_version=expected,
-            status=str(args.get("status", "closed") or "closed"),
+            status=target_status,
             reason=reason,
         )
     except LaneVersionConflictError as exc:

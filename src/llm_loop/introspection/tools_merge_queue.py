@@ -30,6 +30,7 @@ from llm_loop.introspection.lane_gate import (
 from llm_loop.introspection.merge_queue import (
     VERIFY_LAYER_DISABLED,
     MergeQueueConstraintError,
+    MergeQueueProofError,
     MergeQueueStore,
     MergeQueueVersionConflictError,
     build_merge_advice,
@@ -791,6 +792,9 @@ def run_lane_queue_confirm(ctx: Any, host: Any, args: dict) -> ToolResult:
             tool,
             "version_conflict",
         )
+    except MergeQueueProofError as exc:
+        # P0-3：合并结果未在真实 refs/heads/main 上证明 → 保留具体 reason_code
+        return _fail(str(exc), tool, exc.reason_code)
     except MergeQueueConstraintError as exc:
         return _fail(str(exc), tool, "constraint_violation")
     except OSError as exc:
