@@ -1,0 +1,39 @@
+{
+  "rule": "RULE-AI-34",
+  "gate": "merge",
+  "goal_id": "GOAL-20261220-1dfc17a2",
+  "lane_id": "lane-83169b1a",
+  "branch": "fix/review-obligation-stale-inflight-20261220",
+  "based_on_main": "1cf61b30ee4e873a88ac4a4fcbd2bafff12a879c",
+  "head_sha": "20db2507ebd300653bf8c682518e4f275436b5e7",
+  "tree": "1b431f52877fb257bdaa884567f39b0bd2c063e1",
+  "commits": [
+    "20db2507ebd300653bf8c682518e4f275436b5e7 fix(review-obligation): 进程重启后 stale in_flight 义务由同候选更晚可信 PASS 结清"
+  ],
+  "merge_mode": "ff-only",
+  "conflicts_resolved": [],
+  "branch_disposition": "Retained the isolated worktree and branch for traceability.",
+  "reviewer": "subagent_15f7fe0348e5",
+  "reviewed_at": "2026-12-20",
+  "verdict": "PASS",
+  "p0": 0,
+  "p1": 0,
+  "scope": "local_merge",
+  "verify_receipt_id": "lane-83169b1a:1cf61b30",
+  "approval": "ESC-20261221-93f301fd",
+  "source_request": "ESC-20261220-68f7b880",
+  "queue_id": "mq-38eecda2",
+  "preflight": {
+    "base_main_current": "pass",
+    "merge_tree_clean": "pass",
+    "paths_disjoint": "pass",
+    "verify_covers_base": "pass"
+  },
+  "main_sha_after": "20db2507ebd300653bf8c682518e4f275436b5e7",
+  "merged_at": "2026-12-21T00:11:02+08:00",
+  "reconciliation": "The 00:08 fast-forward moved only a detached HEAD. The queue recorded the reported SHA before refs/heads/main advanced. After rechecking all four gates under the merge lock, the main checkout fast-forwarded from the approved base to the exact approved tree at 00:11:02. No remote push or deployment.",
+  "focused_gates": [
+    "R9 job-45b23ed86da34ae2a613 exit 0, parallel pytest 19953 passed, 210 skipped, 3 xfailed",
+    "Post-merge smoke on main 7 passed (witness, restart, newer block, timestamp ordering)."
+  ]
+}
