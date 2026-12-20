@@ -265,6 +265,32 @@ def test_scan_failure_does_not_block_start(tmp_path: Path, monkeypatch) -> None:
     assert issued["warnings"][0]["blocking"] is False
 
 
+def test_git_timeout_is_scan_unavailable_not_raised(tmp_path: Path, monkeypatch) -> None:
+    """git 调用超时（subprocess.TimeoutExpired，非 OSError 子类）也必须按告警放行。
+
+    TASK-563d91e0-001：_knowledge_gate_warning 在 git 超时时返回
+    code=knowledge_flush_scan_unavailable，不再向外抛出；start 受理不被拒且
+    warnings[] 含该码。
+    """
+
+    def _scan_times_out(root):
+        raise subprocess.TimeoutExpired(cmd=["git", "status"], timeout=12)
+
+    repo = _push_repo(tmp_path)
+    monkeypatch.setattr(admission_module, "_knowledge_flush_pending", _scan_times_out)
+    warning = _knowledge_gate_warning(str(repo))
+    assert warning is not None
+    assert warning["code"] == "knowledge_flush_scan_unavailable"
+    assert warning["blocking"] is False
+
+    issued = _host().start(
+        "author-1", "git_push", workdir=str(repo), command="git push origin main",
+    )
+    assert issued["accepted"] is True, issued
+    assert [item["code"] for item in issued["warnings"]] == ["knowledge_flush_scan_unavailable"]
+    assert issued["warnings"][0]["blocking"] is False
+
+
 def test_full_test_kind_is_not_gated(tmp_path: Path, monkeypatch) -> None:
     """full_test 不受本层影响：放行到 _target（这里用哨兵证明它确实被调用）。"""
 

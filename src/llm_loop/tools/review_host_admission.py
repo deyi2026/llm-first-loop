@@ -1269,9 +1269,10 @@ def _knowledge_gate_warning(workdir: str) -> dict[str, Any] | None:
         cards, experiences, extras = _knowledge_flush_pending(
             Path(top.decode("utf-8", "surrogateescape").strip())
         )
-    except (ValueError, OSError):
+    except (ValueError, OSError, subprocess.TimeoutExpired):
         # 判不出不伪报干净（RULE-AI-30 在告警级成立：闸已不挡路，看不见的后果只是
-        # 少一条告警），如实给 scan_unavailable。
+        # 少一条告警），如实给 scan_unavailable。git 调用超时（_git_capped 的
+        # subprocess.run timeout=12 抛 TimeoutExpired，非 OSError 子类）同此口径。
         return {
             "code": "knowledge_flush_scan_unavailable",
             "blocking": False,

@@ -1,0 +1,85 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "as-20261220-knowledge-gate-timeout",
+  "summary": "N4/源 TASK-563d91e0-001：知识闸 git 调用超时（subprocess.TimeoutExpired，非 OSError 子类）按 knowledge_flush_scan_unavailable 告警放行、不外抛；start 受理不被拒。",
+  "components": [
+    {
+      "component_id": "knowledge-gate-timeout-warning",
+      "paths": [
+        "src/llm_loop/tools/review_host_admission.py"
+      ],
+      "control_machinery": true,
+      "declaration_id": "knowledge-gate-timeout",
+      "owning_subsystem": "review_admission 知识闸前置告警（非阻断告警层）",
+      "disposition": "_knowledge_gate_warning 的 except 元组加入 subprocess.TimeoutExpired：git 超时时返回 code=knowledge_flush_scan_unavailable、blocking=false，不再向外抛出；不放宽任何硬拒绝闸（回执占位闸、隐私/安全扫描、R9/资格门禁不变）。",
+      "evidence": [
+        "src/llm_loop/tools/review_host_admission.py::_knowledge_gate_warning（except (ValueError, OSError, subprocess.TimeoutExpired)）",
+        "RED/GREEN 实测：release(d547cca98) src 注入 TimeoutExpired 得到 RAISED TimeoutExpired；worktree 修复 src 返回 {'code': 'knowledge_flush_scan_unavailable', 'blocking': False, ...}",
+        "tests/unit/test_review_admission_knowledge_flush_gate.py: 40 passed（含新增 test_git_timeout_is_scan_unavailable_not_raised）",
+        "官方 R9 exit 0：19896 passed / 210 skipped / 3 xfailed（1335.54s）；ruff/pyright 改动文件零诊断；merge Reviewer PASS（subagent_c64dc7bb7bb8, p0=0/p1=0）"
+      ],
+      "verification_level": "定向回归 40 passed + RED/GREEN 双向实测 + 官方 R9 全量 exit 0 + merge Reviewer PASS。",
+      "model_evidence_veto_recovery_exit": "git 失败/超时路径：不伪报干净，返回 scan_unavailable 告警（blocking=false）且 start 照常受理；原 ValueError/OSError 路径行为不变；回执占位闸等硬拒绝路径未触碰。",
+      "rollback_route": "git revert 89007b00d：从 except 元组移除 subprocess.TimeoutExpired 并还原注释；无数据/状态迁移依赖。"
+    },
+    {
+      "component_id": "knowledge-gate-timeout-tests",
+      "paths": [
+        "tests/unit/test_review_admission_knowledge_flush_gate.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "测试",
+      "disposition": "新增 test_git_timeout_is_scan_unavailable_not_raised：_knowledge_gate_warning 对 TimeoutExpired 返回 scan_unavailable 告警，且 review_admission(action=start, git_push) 受理不被拒、warnings[] 含该码。",
+      "evidence": [
+        "pytest tests/unit/test_review_admission_knowledge_flush_gate.py：40 passed"
+      ],
+      "verification_level": "本地 pytest + 官方 R9。",
+      "model_evidence_veto_recovery_exit": "仅新增测试，不削弱既有断言（既有 ValueError/非 git 目录/placeholder 等反例保留）。",
+      "rollback_route": "还原 tests/unit/test_review_admission_knowledge_flush_gate.py 到 d547cca98。"
+    },
+    {
+      "component_id": "knowledge-gate-timeout-docs",
+      "paths": [
+        "docs/governance/submissions/20261220-knowledge-gate-timeout.json",
+        "docs/governance/receipts/20261220-knowledge-gate-timeout-merge.md"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "A.5 架构提交清单与合并回执",
+      "disposition": "add 本 manifest 与 lane-289a2f5d 合并回执：精确覆盖本次 PR 变更路径。",
+      "evidence": [
+        "scripts/check_architecture_submission.py --base d547cca98eece7cb1eb112ee4ff1e7f2780674be --head HEAD 精确覆盖校验通过（提交后复核）。"
+      ],
+      "verification_level": "A.5 机械覆盖检查 + merge/verify 回执。",
+      "model_evidence_veto_recovery_exit": "仅元数据与回执，不授予授权、不新增门禁。",
+      "rollback_route": "删除本 manifest 与回执文件。"
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "knowledge-gate-timeout",
+      "g1": {
+        "necessity": "源 TASK-563d91e0-001 要求 _knowledge_gate_warning 在 git 调用超时（subprocess.TimeoutExpired）时返回 knowledge_flush_scan_unavailable 告警且不外抛；现行 main（d547cca98）except (ValueError, OSError) 不捕获 TimeoutExpired（非 OSError 子类），超时会穿透 start 受理。"
+      },
+      "g2": {
+        "authority_owner": "review_admission 既有知识闸告警层（非阻断告警，与 .githooks/pre-push 同口径）",
+        "relationship": "reuse",
+        "non_duplication": "复用既有 _knowledge_gate_warning 告警码与 start 回执 warnings[] 通道，不新增错误码/路由/门禁；只补超时异常分类。"
+      },
+      "g3": {
+        "model_evidence": [
+          "release(d547cca98) src 注入 TimeoutExpired：RAISED TimeoutExpired；worktree 修复 src：RETURNED {'code': 'knowledge_flush_scan_unavailable', 'blocking': False, 'fix': 'python3 scripts/knowledge_flush.py --check --json'}",
+          "pytest tests/unit/test_review_admission_knowledge_flush_gate.py: 40 passed；R9 ci_gate exit 0: 19896 passed",
+          "merge Reviewer PASS（subagent_c64dc7bb7bb8，p0=0/p1=0）；verify_ref lane-289a2f5d:d547cca9"
+        ],
+        "recovery_or_reason": "超时属于「判定不可用」：告警级 fail-closed 语义=不伪报干净（scan_unavailable），同时不阻断受理；与原 ValueError/OSError 路径一致。"
+      },
+      "g4": {
+        "rollback": "git revert 89007b00d（恢复 except 元组与注释、移除新增测试）；无存量状态依赖。",
+        "verification": [
+          "定向回归 40 passed + RED/GREEN 实测 + 官方 R9 exit 0 + merge Reviewer PASS。",
+          "应拦输入未被放宽：既有占位回执拒绝、非 git 目录告警等用例全绿；本次只扩大异常捕获，不放宽任何拦截判据。"
+        ]
+      }
+    }
+  ]
+}
