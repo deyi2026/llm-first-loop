@@ -12,6 +12,21 @@ from llm_loop.core.message import ToolCall, ToolResult, ToolResultStatus
 from llm_loop.tools.builtin import macos_tty
 from llm_loop.tools.builtin.execute_command import ExecuteCommandTool
 from llm_loop.tools.registry import ToolRegistry
+from tests import env_channel
+
+
+def _nested_denial(result: ToolResult, *, auto: bool = False) -> bool:
+    """A sandboxed Web job cannot install another Seatbelt profile."""
+    if not env_channel.nested_sandbox_exec():
+        return False
+    if auto:
+        assert result.status == ToolResultStatus.FAILURE, result.content
+        assert result.error_type == "tty_probe_unavailable"
+    else:
+        assert result.status == ToolResultStatus.ERROR, result.content
+        assert "sandbox_apply" in result.content and "Operation not permitted" in result.content
+    assert "dev_tty_open=OK" not in result.content
+    return True
 
 
 def test_tty_probe_requires_macos_sandbox(tmp_path: Path):
@@ -36,6 +51,8 @@ def test_real_tty_probe_and_ordinary_command(tmp_path: Path):
     audit.mkdir()
     tool = ExecuteCommandTool(sandbox_mode="sandbox-exec", safety_audit_dir=audit)
     result = tool.execute(tty_probe=True, workdir=str(tmp_path))
+    if _nested_denial(result):
+        return
     assert result.status == ToolResultStatus.SUCCESS, result.content
     assert "dev_tty_open=OK" in result.content and "stdin_tty=yes" in result.content
     assert "sandbox-exec" in result.content
@@ -76,10 +93,13 @@ def test_registry_sees_probe_and_never_runs_document(request_args, tmp_path: Pat
     registry.register(ExecuteCommandTool(sandbox_mode="sandbox-exec"))
     call = ToolCall(id="probe", name="execute_command", arguments={**request_args, "workdir": str(tmp_path)})
     result = registry.execute(call)
+    assert not (tmp_path / "unexpected").exists()
+    assert call.arguments == {**request_args, "workdir": str(tmp_path)}
+    if _nested_denial(result):
+        return
     assert result.status == ToolResultStatus.SUCCESS, result.content
     assert "[tty_probe]" in result.content and "dev_tty_open=OK" in result.content
-    assert "未启动 Terminal" in result.content and not (tmp_path / "unexpected").exists()
-    assert call.arguments == {**request_args, "workdir": str(tmp_path)}
+    assert "未启动 Terminal" in result.content
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS only")
@@ -147,6 +167,9 @@ def test_pty_child_failure_does_not_rerun(monkeypatch, tmp_path: Path):
     failing = (*macos_tty.PROBE_ARGV[:-1], "open('count','a').write('x'); raise SystemExit(23)")
     monkeypatch.setattr(macos_tty, "PROBE_ARGV", failing)
     result = tool.execute(tty_probe=True, workdir=str(tmp_path))
+    if _nested_denial(result):
+        assert not (tmp_path / "count").exists()
+        return
     assert result.status == ToolResultStatus.FAILURE and "退出码 23" in result.content
     assert (tmp_path / "count").read_text() == "x"
 
@@ -164,9 +187,12 @@ def test_real_legacy_readback_uses_live_data_not_a_stale_file(tmp_path: Path):
                    'sleep 2; ls -la .tmp/tty_probe_result.txt 2>&1; cat .tmp/tty_probe_result.txt 2>&1',
         "workdir": str(tmp_path),
     }))
-    assert result.status == ToolResultStatus.SUCCESS, result.content
-    assert "dev_tty_open=OK" in result.content and "STALE_TEST_RESULT" not in result.content
+    assert "STALE_TEST_RESULT" not in result.content
     assert old.read_text() == "STALE_TEST_RESULT"
+    if _nested_denial(result, auto=True):
+        return
+    assert result.status == ToolResultStatus.SUCCESS, result.content
+    assert "dev_tty_open=OK" in result.content
 
 
 def test_legacy_creation_chain_is_not_partially_run():
