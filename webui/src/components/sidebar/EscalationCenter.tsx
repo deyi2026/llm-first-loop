@@ -9,6 +9,7 @@ import { isAuthRequired, reportUnauthorized } from "../../core/authSession";
 import { mainViewStore, sessionStore, useCurrentSessionId, useSessions } from "../../core/stores";
 import { prefillComposer } from "../../core/conversation";
 import { switchWorkspace } from "../../core/api";
+import { refreshSessionsAndCurrent } from "../../core/events";
 import { EscalationReviewValidity, issueFailureHint } from "./EscalationReviewValidity";
 
 export interface EscalationRequest {
@@ -251,7 +252,11 @@ function EscalationOrigin({ req, onNavigate }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const sid = req.session_id;
-  const title = sessions.find((s) => s.session_id === sid)?.title;
+  const originMeta = sessions.find((s) => s.session_id === sid);
+  const title = originMeta?.title;
+  // 来源会话能否在 Web 交互（发送消息）：web_reusable=false 表示首个人类 ingress
+  // 是 CLI/eval 等其他通道，Web 只能浏览、发送会被 session_ingress_mismatch 拒绝。
+  const originReusable = originMeta?.web_reusable !== false;
   // EVO-20261127-dd37be50: failed（人工批准时 Host 签发失败）与 expired 同为终态——只能重新发起。
   const recoverable = /^[A-Za-z0-9-]{6,80}$/.test(req.id) && ["pending", "approved", "expired", "failed"].includes(req.status);
   const needsNew = req.status === "expired" || req.status === "failed" || !!req._sig_unverified;
@@ -260,6 +265,8 @@ function EscalationOrigin({ req, onNavigate }: {
     setBusy(true);
     setError("");
     try {
+      // web_reusable 只随会话列表回执返回；不在当前列表时先定位（必要时切换工作区）再刷新列表。
+      let reusable = originReusable;
       if (!sessions.some((s) => s.session_id === sid)) {
         const response = await fetch("/api/v1/evolution/session-locator?session_id=" + encodeURIComponent(sid));
         reportUnauthorized(response.status);
@@ -278,19 +285,29 @@ function EscalationOrigin({ req, onNavigate }: {
             setError("暂不能切换来源工作区，请稍后重试。");
             return;
           }
+          await refreshSessionsAndCurrent();
+          reusable = sessionStore.getState().sessions.find((s) => s.session_id === sid)?.web_reusable !== false;
         }
+      }
+      const recoverText =
+        "请核对本会话中提权申请 " + req.id +
+        " 的原始任务和当前状态。若仍待审批则继续等待；若凭证有效则按原范围处理；" +
+        "若审批或签发材料已失效、签发失败，且操作尚未完成、仍有必要，请重新核验并用原申请类型发起人工审批。" +
+        "不要复用过期凭证、重复已完成操作或执行未获批准的命令。";
+      if (recover && !reusable) {
+        // P0-2：CLI 等不可交互来源不再跳回 Web 只能只读浏览的会话——
+        // 进入新的可交互 Web 会话（首条消息发送时创建），仍携带原申请 id 的核对指令。
+        mainViewStore.setView("chat");
+        sessionStore.setCurrentSession("");
+        sessionStore.setNewSessionPending(true);
+        prefillComposer(recoverText);
+        onNavigate?.();
+        return;
       }
       mainViewStore.setView("chat");
       sessionStore.setNewSessionPending(false);
       sessionStore.setCurrentSession(sid);
-      if (recover) {
-        prefillComposer(
-          "请核对本会话中提权申请 " + req.id +
-          " 的原始任务和当前状态。若仍待审批则继续等待；若凭证有效则按原范围处理；" +
-          "若审批或签发材料已失效、签发失败，且操作尚未完成、仍有必要，请重新核验并用原申请类型发起人工审批。" +
-          "不要复用过期凭证、重复已完成操作或执行未获批准的命令。"
-        );
-      }
+      if (recover) prefillComposer(recoverText);
       onNavigate?.();
     } catch {
       setError("打开来源会话失败，请重试。");
@@ -313,7 +330,13 @@ function EscalationOrigin({ req, onNavigate }: {
           </button>
         )}
       </div>
-      {recoverable && <div className="v2-esc-hash">继续处理将填入原会话输入框，确认发送后由该会话核对并处理。</div>}
+      {recoverable && (
+        <div className="v2-esc-hash">
+          {originReusable
+            ? "继续处理将填入原会话输入框，确认发送后由该会话核对并处理。"
+            : "来源会话不可在 Web 交互（如 CLI）：继续处理将进入新的可交互会话并填入核对指令。"}
+        </div>
+      )}
       {error && <div className="v2-esc-hash warn" role="alert">{error}</div>}
     </div>
   );
