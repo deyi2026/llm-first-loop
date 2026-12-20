@@ -1253,6 +1253,15 @@ class ToolRegistry:
             # 物化副本替换原参数（roundtrip 独立副本防引用篡改；普通 dict 供执行）
             call = ToolCall(id=call.id, name=call.name, arguments=materialized)
 
+        # Inspect the exact fixed PTY argv under the same policies as an explicit command.
+        if call.name == "execute_command" and hasattr(tool, "prepare_tty_probe"):
+            prepared = tool.prepare_tty_probe(call.arguments)
+            if isinstance(prepared, ToolResult):
+                prepared.tool_call_id = call.id
+                return self._preblock(call, prepared)
+            if prepared is not call.arguments:
+                call = ToolCall(id=call.id, name=call.name, arguments=prepared)
+
         # 2. 灾难性安全校验（FR-SAFE-01；仅可破坏工具）
         #    EVO-20260923 提权闭环: 人工批准的一次性令牌可定向放行本层
         #    （令牌绑定工具名+命令 SHA256，单次有效；EXEC_MODE 与共享服务
