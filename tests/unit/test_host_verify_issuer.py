@@ -416,12 +416,13 @@ def test_base_advance_between_request_and_approval_fails_closed(host):
     git(repo, "commit", "-m", "main advanced")
     git(repo, "update-ref", "refs/remotes/origin/main", git(repo, "rev-parse", "main"))
     # The Host still refuses to issue against a stale base…
-    with pytest.raises(HostVerifyError, match="lane_base_or_head_stale"):
+    # EVO-20261125-ae85e805（D）：main 前进细分为 lane_base_stale_main_advanced（fail-closed 不变）。
+    with pytest.raises(HostVerifyError, match="lane_base_stale_main_advanced"):
         authority.issue(rec, approver="web:session:12345678")
     # …and the human approval settles as failed with that reason (EVO-20261127-dd37be50).
     approved, reason = human_decide(store, rec, authority)
-    assert approved is None and reason == "host_verify_issue_failed: lane_base_or_head_stale"
-    _assert_settled_failed(store, rec, "lane_base_or_head_stale")
+    assert approved is None and reason == "host_verify_issue_failed: lane_base_stale_main_advanced"
+    _assert_settled_failed(store, rec, "lane_base_stale_main_advanced")
     assert not (audit / "verify_receipts.jsonl").exists()
 
 
@@ -1166,7 +1167,10 @@ def test_local_validation_plan_rejects_dirty_or_stale_candidate(host):
     assert "lane_worktree_dirty" in tool.execute(action="plan", lane_id=lane_id).content
     git(path.parent, "restore", "a.txt")
     git(repo, "commit", "--allow-empty", "-m", "advance main")
-    assert "lane_base_or_head_stale" in tool.execute(action="plan", lane_id=lane_id).content
+    # EVO-ae85e805（D）：main 已前进 → 细分原因码 + 处置提示（仍拒绝）。
+    plan_out = tool.execute(action="plan", lane_id=lane_id).content
+    assert "lane_base_stale_main_advanced" in plan_out
+    assert "main 已前进" in plan_out
     assert runner.started == {} and authority._reviews == {}
 
 
@@ -3585,3 +3589,320 @@ def test_stream_task_budget_covers_body_and_header():
     assert rha._REVIEW_SOLO_BATCH_MAX_CHARS >= rha._STREAM_REVIEW_BODY_CHARS + 6_000
     # 下发预算覆盖规划侧分片：joint 片 est ≤ BODY ≤ SOLO ≤ TASK，规划出的片必可下发
     assert rha._STREAM_REVIEW_BODY_CHARS <= rha._STREAM_REVIEW_TASK_CHARS
+
+
+# ---------------------------------------------------------------------------
+# EVO-20261125-ae85e805 适配当前主线（TASK-10c9004a-005 / N4）：
+# A) 被审 head 的远端 CI 证据（Host 取证、按 head_sha 绑定、有界、取不到明示）；
+# B) 输出预算/结论先行 + 无结构化结论 review_no_conclusion；
+# C) REVISE findings/gaps 契约与宿主回传（缺 gaps 无效回执）；
+# D) lane base 与 main 不一致的原因码细分。
+# ---------------------------------------------------------------------------
+
+
+def test_ae85_github_slug_only_accepts_plain_github_push_urls():
+    from llm_loop.introspection.host_verify_issuer import _github_slug_from_push_url
+
+    assert _github_slug_from_push_url(
+        "https://github.com/deyi2026/llm-first-loop.git"
+    ) == "deyi2026/llm-first-loop"
+    assert _github_slug_from_push_url(
+        "https://github.com/deyi2026/llm-first-loop"
+    ) == "deyi2026/llm-first-loop"
+    assert _github_slug_from_push_url(
+        "git@github.com:deyi2026/llm-first-loop.git"
+    ) == "deyi2026/llm-first-loop"
+    assert _github_slug_from_push_url(
+        "ssh://git@github.com/deyi2026/llm-first-loop.git"
+    ) == "deyi2026/llm-first-loop"
+    for bad in (
+        "https://user:token@github.com/deyi2026/llm-first-loop.git",
+        "https://github.com/deyi2026/llm-first-loop?x=1",
+        "https://gitlab.com/deyi2026/llm-first-loop.git",
+        "/local/path/repo",
+        "",
+    ):
+        assert _github_slug_from_push_url(bad) is None
+
+
+@pytest.mark.parametrize("runs,status,expected", [
+    ({"check_runs": [
+        {"name": "CI / test", "head_sha": "a" * 40, "status": "completed", "conclusion": "success"},
+    ]}, {"state": "success", "total_count": 1}, "green"),
+    ({"check_runs": [
+        {"name": "CI / test", "head_sha": "a" * 40, "status": "in_progress", "conclusion": None},
+    ]}, {"state": "pending", "total_count": 1}, "pending"),
+    ({"check_runs": [
+        {"name": "CI / test", "head_sha": "a" * 40, "status": "completed", "conclusion": "failure"},
+    ]}, {"state": "failure", "total_count": 1}, "not_green"),
+    ({"check_runs": []}, {"state": "success", "total_count": 0}, "no_checks"),
+    ({"check_runs": "bad"}, {"state": "success"}, "unavailable"),
+])
+def test_ae85_ci_summary_states(runs, status, expected):
+    from llm_loop.introspection.host_verify_issuer import _summarize_ci
+
+    out = {"head_sha": "a" * 40, "state": "unavailable", "reason": None}
+    result = _summarize_ci(out, runs, status, "a" * 40)
+    assert result["state"] == expected
+    if expected == "unavailable":
+        assert result["reason"] == "check_runs_malformed"
+
+
+def test_ae85_ci_summary_is_bounded_and_marks_omitted_checks():
+    from llm_loop.introspection.host_verify_issuer import (
+        _CI_EVIDENCE_MAX_CHARS,
+        _ci_evidence_json,
+        _summarize_ci,
+    )
+
+    head = "a" * 40
+    many = {"check_runs": [
+        {"name": f"very-long-check-name-{i}-" + "x" * 100, "head_sha": head,
+         "status": "completed", "conclusion": "success",
+         "details_url": "https://example.invalid/" + "y" * 200}
+        for i in range(80)
+    ]}
+    result = _summarize_ci(
+        {"head_sha": head, "state": "unavailable", "reason": None},
+        many, {"state": "success", "total_count": 80}, head,
+    )
+    assert result["state"] == "green" and result["check_count"] == 80
+    assert result["checks_omitted"] > 0
+    assert len(_ci_evidence_json(result)) <= _CI_EVIDENCE_MAX_CHARS
+
+
+def test_ae85_single_review_task_carries_ci_evidence_and_budget_contract(host, monkeypatch):
+    import llm_loop.introspection.host_verify_issuer as hvi
+
+    authority, runner, _, lane_id, repo, audit = host
+    head = LaneStore(audit).get(lane_id)["head_sha"]
+    git(repo, "remote", "add", "origin", "https://github.com/example/repo.git")
+    calls = []
+
+    def fake_gh(args):
+        calls.append(list(args))
+        if "check-runs" in args[0]:
+            return json.dumps({"check_runs": [
+                {"name": "CI / test", "head_sha": head, "status": "completed",
+                 "conclusion": "success", "details_url": "https://ci.invalid/1"},
+                {"name": "other-head", "head_sha": "c" * 40, "status": "completed",
+                 "conclusion": "failure"},
+            ]})
+        return json.dumps({"state": "success", "total_count": 1})
+
+    monkeypatch.setattr(hvi, "_run_gh", fake_gh)
+    out = authority.start_review(lane_id)
+    ci = out["ci_evidence"]
+    assert ci["state"] == "green" and ci["head_sha"] == head
+    assert ci["repo"] == "example/repo" and ci["other_head_runs_ignored"] == 1
+    assert len(calls) == 2 and all(
+        c[0].startswith(f"repos/example/repo/commits/{head}/") for c in calls
+    )
+    task = runner.started["task"]
+    assert "<ci_evidence>" in task and '"state": "green"' in task
+    assert f'"head_sha": "{head}"' in task
+    assert "A REVISE must carry a non-empty findings array" in task
+    assert "Budget your output" in task and "stating what remains unverified" in task
+    assert "The <ci_evidence> block below was fetched by the Host" in task
+    assert "do not assume tests ran" in task
+
+
+def test_ae85_ci_unavailable_for_non_github_remote_is_explicit(host, monkeypatch):
+    import llm_loop.introspection.host_verify_issuer as hvi
+
+    authority, runner, _, lane_id, repo, _ = host
+    git(repo, "remote", "add", "origin", "https://gitlab.com/example/repo.git")
+
+    def must_not_call(*_a):
+        raise AssertionError("non-github remote must not call gh")
+
+    monkeypatch.setattr(hvi, "_run_gh", must_not_call)
+    out = authority.start_review(lane_id)
+    ci = out["ci_evidence"]
+    assert ci["state"] == "unavailable" and ci["reason"] == "remote_not_github"
+    task = runner.started["task"]
+    assert "<ci_evidence>" in task and "remote_not_github" in task
+    assert "unavailable" in task
+
+
+def test_ae85_ci_fetch_failure_is_reported_not_blocking(host, monkeypatch):
+    import llm_loop.introspection.host_verify_issuer as hvi
+
+    authority, runner, _, lane_id, repo, _ = host
+    git(repo, "remote", "add", "origin", "git@github.com:example/repo.git")
+
+    def broken(_args):
+        raise RuntimeError("gh_exit_1")
+
+    monkeypatch.setattr(hvi, "_run_gh", broken)
+    out = authority.start_review(lane_id)
+    ci = out["ci_evidence"]
+    assert ci["state"] == "unavailable"
+    assert str(ci["reason"]).startswith("fetch_failed:RuntimeError:")
+    assert "fetch_failed" in runner.started["task"]
+    assert out["child_id"] == "subagent-test-review"  # 仍可启动审查：CI 不是签发条件
+
+
+def test_ae85_batched_tasks_carry_ci_evidence_and_budget_contract(batched_host, monkeypatch):
+    import llm_loop.introspection.host_verify_issuer as hvi
+
+    authority, runner, _, lane_id, repo, audit = batched_host
+    head = LaneStore(audit).get(lane_id)["head_sha"]
+    git(repo, "remote", "add", "origin", "https://github.com/example/repo.git")
+
+    def fake_gh(args):
+        if "check-runs" in args[0]:
+            return json.dumps({"check_runs": [
+                {"name": "CI / test", "head_sha": head, "status": "completed",
+                 "conclusion": "success"},
+            ]})
+        return json.dumps({"state": "success", "total_count": 1})
+
+    monkeypatch.setattr(hvi, "_run_gh", fake_gh)
+    out = _drive(authority, lane_id)
+    assert out["ci_evidence"]["state"] == "green"
+    assert out["ci_evidence"]["head_sha"] == head
+    tasks = [str(row.get("task") or "") for row in runner.tasks.values()]
+    assert tasks  # 批 + 对 + 全局分片均已派发
+    assert all("<ci_evidence>" in task for task in tasks)
+    assert all('"state": "green"' in task for task in tasks)
+    assert all("Budget your output" in task for task in tasks)
+    assert all("A REVISE must carry a non-empty findings array" in task for task in tasks)
+
+
+def test_ae85_pass_still_issues_when_ci_is_unavailable(host):
+    authority, _, store, lane_id, _, audit = host
+    out = authority.start_review(lane_id)
+    assert out["ci_evidence"]["state"] == "unavailable"
+    rec = authority.request(lane_id=lane_id, child_id=out["child_id"], scope="merge")
+    approved, reason = human_decide(store, rec, authority)
+    assert approved is not None and reason == ""
+    assert load_receipts(audit / "verify_receipts.jsonl")
+
+
+def test_ae85_revise_with_findings_relays_gaps_verbatim_and_never_issues(host):
+    from llm_loop.introspection.host_verify_issuer import (
+        HostReviewReviseError,
+        VerifyReceiptRequestTool,
+    )
+
+    authority, runner, store, lane_id, _, audit = host
+    out = authority.start_review(lane_id)
+    runner.verdict, runner.p0, runner.p1 = "REVISE", 0, 1
+    runner.facts["findings"] = [_finding("P1")]
+    res = VerifyReceiptRequestTool(authority).execute(
+        lane_id=lane_id, child_id=out["child_id"], scope="merge",
+    )
+    assert res.status == ToolResultStatus.FAILURE
+    assert "[审查结论 REVISE·不签发]" in res.content
+    assert "P0=0 P1=1" in res.content
+    assert "unchecked input reaches eval" in res.content
+    assert "按 gaps 修正" in res.content
+    with pytest.raises(HostReviewReviseError) as exc:
+        authority.request(lane_id=lane_id, child_id=out["child_id"], scope="merge")
+    assert exc.value.p0 == 0 and exc.value.p1 == 1 and len(exc.value.gaps) == 1
+    assert not (audit / "verify_receipts.jsonl").exists()
+    assert store.list() == []
+
+
+def test_ae85_revise_without_findings_is_invalid_receipt(host):
+    from llm_loop.introspection.host_verify_issuer import VerifyReceiptRequestTool
+
+    authority, runner, _, lane_id, _, audit = host
+    out = authority.start_review(lane_id)
+    runner.verdict, runner.p0, runner.p1 = "REVISE", 0, 1
+    runner.facts.pop("findings", None)
+    with pytest.raises(HostVerifyError, match="review_revise_gaps_missing"):
+        authority.request(lane_id=lane_id, child_id=out["child_id"], scope="merge")
+    res = VerifyReceiptRequestTool(authority).execute(
+        lane_id=lane_id, child_id=out["child_id"], scope="merge",
+    )
+    assert "review_revise_gaps_missing" in res.content
+    assert "REVISE 未带非空 findings/gaps" in res.content
+    assert not (audit / "verify_receipts.jsonl").exists()
+
+
+def test_ae85_revise_accepts_legacy_gaps_key_but_never_issues():
+    from llm_loop.introspection.host_verify_issuer import _review_receipt_outcome
+
+    payload = {
+        "gate": "merge", "verdict": "REVISE", "p0": 0, "p1": 1,
+        "lane_id": "lane-1234abcd", "base_sha": "a" * 40, "head_sha": "b" * 40,
+        "gaps": ["src/x.py:10 fix unchecked input"],
+    }
+    out = _review_receipt_outcome(
+        json.dumps(payload), lane_id="lane-1234abcd", base="a" * 40, head="b" * 40,
+    )
+    assert out.kind == "revise" and out.gaps == ("src/x.py:10 fix unchecked input",)
+    with pytest.raises(HostVerifyError):
+        _parse_review(json.dumps(payload), lane_id="lane-1234abcd", base="a" * 40, head="b" * 40)
+
+
+def test_ae85_empty_final_answer_is_no_conclusion_and_never_issues(host, monkeypatch):
+    from llm_loop.introspection.host_verify_issuer import (
+        VerifyReceiptRequestTool,
+        _classify_review_answer,
+    )
+
+    authority, runner, _, lane_id, _, audit = host
+    out = authority.start_review(lane_id)
+    assert _classify_review_answer(
+        "  \n", lane_id="lane-1234abcd", base="a" * 40, head="b" * 40,
+    ) == "no_conclusion"
+    monkeypatch.setattr(
+        runner, "review_terminal_current",
+        lambda *_a: {"review_isolated": True, "final_answer": "   "},
+    )
+    with pytest.raises(HostVerifyError, match="review_no_conclusion"):
+        authority.request(lane_id=lane_id, child_id=out["child_id"], scope="merge")
+    res = VerifyReceiptRequestTool(authority).execute(
+        lane_id=lane_id, child_id=out["child_id"], scope="merge",
+    )
+    assert "review_no_conclusion" in res.content
+    assert "输出预算" in res.content and "重新 merge_review_start" in res.content
+    assert not (audit / "verify_receipts.jsonl").exists()
+
+
+def test_ae85_base_advanced_is_distinguished_from_not_on_main(host):
+    from llm_loop.introspection.host_verify_issuer import MergeReviewStartTool
+
+    authority, runner, _, lane_id, repo, _ = host
+    (repo / "b.txt").write_text("advance\n", encoding="utf-8")
+    git(repo, "add", "b.txt")
+    git(repo, "commit", "-m", "main advanced")
+    with pytest.raises(HostVerifyError, match="lane_base_stale_main_advanced"):
+        authority.start_review(lane_id)
+    res = MergeReviewStartTool(authority).execute(action="start", lane_id=lane_id)
+    assert "lane_base_stale_main_advanced" in res.content
+    assert "main 已前进" in res.content
+    assert runner.started == {}
+
+
+def test_ae85_base_not_on_main_is_distinguished(host):
+    from llm_loop.introspection.host_verify_issuer import MergeReviewStartTool
+
+    authority, runner, _, lane_id, repo, audit = host
+    base = git(repo, "rev-parse", "main")
+    git(repo, "switch", "-c", "side", base)
+    (repo / "side.txt").write_text("side\n", encoding="utf-8")
+    git(repo, "add", "side.txt")
+    git(repo, "commit", "-m", "side commit not on main")
+    side = git(repo, "rev-parse", "HEAD")
+    git(repo, "switch", "main")
+    lane = LaneStore(audit).get(lane_id)
+    worktree = Path(lane["worktree"])
+    git(worktree, "reset", "--hard", side)
+    (worktree / "side.txt").write_text("side 2\n", encoding="utf-8")
+    git(worktree, "add", "side.txt")
+    git(worktree, "commit", "-m", "stacked on side")
+    head = git(worktree, "rev-parse", "HEAD")
+    LaneStore(audit).update(
+        lane_id, expected_version=lane["version"],
+        base_main_sha=side, head_sha=head,
+    )
+    with pytest.raises(HostVerifyError, match="lane_base_not_on_main"):
+        authority.start_review(lane_id)
+    res = MergeReviewStartTool(authority).execute(action="start", lane_id=lane_id)
+    assert "lane_base_not_on_main" in res.content
+    assert "叠在未合入的分支上" in res.content
+    assert runner.started == {}

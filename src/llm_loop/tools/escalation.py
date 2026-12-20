@@ -81,6 +81,10 @@ ISSUE_FAIL_REASON_HINTS = {
     "lane_not_verifying": "lane 已不在 verifying/merging 状态",
     "lane_changed_after_review": "审查之后 lane 的 base/head/分支/工作树已变化",
     "lane_base_or_head_stale": "main 已前进，或 lane 的 base/head 与审查时不一致（需先基于当前 main 更新 lane）",
+    # EVO-20261125-ae85e805（D）：区分「main 已前进」与「base 不在 main 历史上」。
+    "lane_base_stale_main_advanced": "main 已前进：lane 的 base 是旧 main（main 祖先）；需先把 lane 对齐到当前 main 并更新 head 再审",
+    "lane_base_not_on_main": "lane 的 base 不在 main 历史上（疑似叠在未合入分支）：base 应为 main，待被叠分支合入后重新登记再审",
+    "lane_base_relation_unknown": "无法判定 lane base 与 main 的关系（git 不可用）：先核对 base 与当前 main",
     "independent_review_obligation_unsettled": (
         "同一精确候选在审查义务账本中仍有未结清的阻断性义务（REVISE/进行中/未知/不可用）；"
         "后续 PASS 不会自动覆盖旧义务，须先按现行独立审查规则处理"
