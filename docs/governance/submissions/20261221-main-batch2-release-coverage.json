@@ -1,7 +1,7 @@
 {
   "schema": "lfl.architecture_submission.v0.1",
   "submission_id": "as-20261221-main-batch2-release-coverage",
-  "summary": "2026-12-21 main 第二批（origin/main..main，13 个提交）的 A.5 变更路径补全覆盖：知识入库（163 方法卡 + 41 经验卡）、合并回执与联合 e2e 测试；其余 8 条代码/测试/文档路径已由本次 diff 内既有清单 20261221-workspace-admission-busy.json 覆盖。",
+  "summary": "2026-12-21 main 第二批（origin/main..main，13 个提交 + A.5 补齐与绕行卡删除）的 A.5 变更路径补全覆盖：知识入库（方法卡 + 经验卡）、合并回执与联合 e2e 测试；其余 8 条代码/测试/文档路径已由本次 diff 内既有清单 20261221-workspace-admission-busy.json 覆盖；按独立审查 P1 删除 1 张涉沙箱绕行方法卡。",
   "components": [
     {
       "component_id": "knowledge-method-cards",
@@ -104,7 +104,6 @@
         "data/methods/pivot-to-git-grep-after-broad-content-search-timeout-6ee3ed2d65f5/METHOD.md",
         "data/methods/plan-from-goal-registry-pointers-not-repo-wide-sweeps-86be2d217cae/METHOD.md",
         "data/methods/plan-jargon-instruction-locate-authoritative-plan-doc-before-repo-sweeps-b9c0d54cb837/METHOD.md",
-        "data/methods/policy-vs-credential-boundary-classify-then-os-launcher-channel-452912d4e33b/METHOD.md",
         "data/methods/pre-registered-predicate-stop-rule-close-on-receipt-cc61f64e3a7b/METHOD.md",
         "data/methods/pre-screen-external-artifacts-against-content-gates-before-first-commit-386c9109bfd9/METHOD.md",
         "data/methods/preflight-gated-command-via-deployed-validator-require-chain-614d54a5ebef/METHOD.md",
@@ -172,10 +171,10 @@
       ],
       "control_machinery": false,
       "owning_subsystem": "Knowledge / Method Learning（data/methods 知识卡数据面）",
-      "disposition": "知识入库提交 43d1358b1 新增的 163 张方法卡，纯数据/文档，不含可执行控制逻辑，不改变门禁、权限或运行时状态机。",
+      "disposition": "知识入库提交 43d1358b1 新增的方法卡，纯数据/文档，不含可执行控制逻辑，不改变门禁、权限或运行时状态机；其中 1 张涉沙箱绕行的方法卡已按独立审查 P1 在后续提交删除。",
       "evidence": [
-        "commit 43d1358b1: knowledge: 入库 163 张方法卡与 41 条经验卡（knowledge_flush 2026-12-21）",
-        "git diff --name-only origin/main...main 列出 data/methods/ 路径 163 条"
+        "commit 43d1358b1: knowledge: 入库方法卡与经验卡（knowledge_flush 2026-12-21）",
+        "git diff --name-only origin/main...HEAD 列出的 data/methods/ 路径全部纳入本组件 paths"
       ],
       "verification_level": "knowledge_flush 入库提交；数据文件非代码，无运行时行为变更",
       "model_evidence_veto_recovery_exit": "知识卡不参与运行时门禁判定；回退仅删除/恢复数据文件，不影响执行面。",
@@ -228,10 +227,10 @@
       ],
       "control_machinery": false,
       "owning_subsystem": "Knowledge / Experience 卡片归档（experiences/ 数据面）",
-      "disposition": "知识入库提交 43d1358b1 新增的 41 条经验卡 Markdown 文件，纯文档数据，不含可执行控制逻辑。",
+      "disposition": "知识入库提交 43d1358b1 新增的经验卡 Markdown 文件，纯文档数据，不含可执行控制逻辑。",
       "evidence": [
-        "commit 43d1358b1: knowledge: 入库 163 张方法卡与 41 条经验卡（knowledge_flush 2026-12-21）",
-        "git diff --name-only origin/main...main 列出 experiences/ 路径 41 条"
+        "commit 43d1358b1: knowledge: 入库方法卡与经验卡（knowledge_flush 2026-12-21）",
+        "git diff --name-only origin/main...HEAD 列出的 experiences/ 路径全部纳入本组件 paths"
       ],
       "verification_level": "knowledge_flush 入库提交；Markdown 文档非代码，无运行时行为变更",
       "model_evidence_veto_recovery_exit": "经验卡不参与运行时门禁判定；回退仅恢复文档数据，不影响执行面。",
@@ -282,7 +281,7 @@
       "owning_subsystem": "架构审查（A.5 提交清单）",
       "disposition": "本 A.5 覆盖清单自身，声明本批次新增数据/文档路径并补齐精确覆盖。",
       "evidence": [
-        "scripts/check_architecture_submission.py --base origin/main --head release/main-batch2-20261221 预期 PASS"
+        "提交后本地已执行 scripts/check_architecture_submission.py --base origin/main --head HEAD 校验覆盖通过；PR 的 A.5 CI job 复核"
       ],
       "verification_level": "本地 A.5 机械覆盖检查",
       "model_evidence_veto_recovery_exit": "清单仅用于本次 PR 的 A.5 路径覆盖；回退随本提交删除。",
