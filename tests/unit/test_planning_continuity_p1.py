@@ -21,7 +21,7 @@ from llm_loop.introspection.task_center_projection import task_center_goal_detai
 from llm_loop.introspection.task_store import TaskStore
 from llm_loop.introspection.tools_goal import run_checkpoint_goal, run_get_goal
 from llm_loop.web.autonomy_runtime import continuation_view, projection
-from llm_loop.web.human_turn_queue import HumanTurnQueue, YIELD_CONTINUATION_ORIGIN
+from llm_loop.web.human_turn_queue import YIELD_CONTINUATION_ORIGIN, HumanTurnQueue
 from llm_loop.web.plan_dispatch import confirm_plan, scope_token
 from llm_loop.web.yield_continuation import AUTONOMY_CONTINUATION_MESSAGE
 

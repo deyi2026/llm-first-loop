@@ -1715,6 +1715,7 @@ def _stream_background(
     queue_terminal: Callable[[str, str | None], None] | None = None,
     signed_web_canary: Any = None,
     submission_id: str | None = None,
+    continuation_notice_fn: Callable[[str], str | None] | None = None,
 ) -> Any:
     """后台 run 订阅生成器（EVO 后台 run 改造）：提交 → 消费事件 → 分片 yield SSE.
 
@@ -1904,7 +1905,9 @@ def _stream_background(
                         "session_id": getattr(result, "session_id", session_id),
                         "final_answer": getattr(result, "final_answer", ""),
                         "verification_note": getattr(result, "verification_note", None),
-                        "continuation_notice": _done_continuation_notice(engine, request, session_id),
+                        "continuation_notice": (
+                            continuation_notice_fn(session_id) if continuation_notice_fn else None
+                        ),
                         "rounds": getattr(result, "rounds", 0),
                         "tool_calls": getattr(result, "tool_calls", 0),
                         "truncated": getattr(result, "truncated", False),
@@ -2189,6 +2192,7 @@ def chat_stream(
                 queue_terminal=_queue_terminal,
                 signed_web_canary=_signed_canary,
                 submission_id=payload.submission_id,
+                continuation_notice_fn=lambda _sid: _done_continuation_notice(engine, request, _sid),
             )
             return
         if _resume:

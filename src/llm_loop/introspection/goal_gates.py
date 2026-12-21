@@ -241,7 +241,7 @@ def commit_goal_completion(
     from llm_loop.introspection.task_store import (
         TaskLedgerInconsistentError,
         TaskStore,
-        TaskStoreLockUnavailable,
+        TaskStoreLockUnavailableError,
     )
 
     goal_store = GoalStore(audit_dir)
@@ -315,7 +315,7 @@ def commit_goal_completion(
                 if not isinstance(updated, dict):
                     return CompletionCommitResult("goal_changed", detail="update_returned_none")
                 completed = updated
-    except TaskStoreLockUnavailable as exc:
+    except TaskStoreLockUnavailableError as exc:
         return CompletionCommitResult("lock_unavailable", detail=str(exc))
     except Exception as exc:  # noqa: BLE001 — 写入失败如实返回，不宣称完成
         logger.warning("goal completion write failed for %s", gid, exc_info=True)

@@ -39,7 +39,7 @@ from llm_loop.introspection.task_claim import ClaimStore
 from llm_loop.introspection.task_store import (
     TaskLedgerInconsistentError,
     TaskStore,
-    TaskStoreLockUnavailable,
+    TaskStoreLockUnavailableError,
 )
 from llm_loop.introspection.tools_goal import run_update_goal
 from llm_loop.introspection.tools_task import run_task_create
@@ -180,7 +180,7 @@ def test_lock_unavailable_fails_closed_for_completion_and_task_create(
     )
     assert res2.status == ToolResultStatus.FAILURE and "任务写锁不可用" in res2.content
     assert tasks.count_for_goal(gid) == before
-    with pytest.raises(TaskStoreLockUnavailable):
+    with pytest.raises(TaskStoreLockUnavailableError):
         tasks.create(gid, "y", acceptance=["a"])
 
 

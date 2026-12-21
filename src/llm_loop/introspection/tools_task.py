@@ -26,7 +26,7 @@ from llm_loop.introspection.task_evidence import TaskEvidenceVerificationError
 from llm_loop.introspection.task_store import (
     TASK_LIMIT_PER_GOAL,
     TaskStore,
-    TaskStoreLockUnavailable,
+    TaskStoreLockUnavailableError,
 )
 
 TASK_CREATE_TOOL_DEF: dict = {
@@ -245,7 +245,7 @@ def run_task_create(ctx: Any, host: Any, args: dict) -> ToolResult:
             parent_id=str(args.get("parent_id", "") or ""),
             evidence_required=bool(args.get("evidence_required", False)),
         )
-    except TaskStoreLockUnavailable as exc:
+    except TaskStoreLockUnavailableError as exc:
         return ToolResult(
             ToolResultStatus.FAILURE,
             f"[任务写锁不可用] {exc}；未写入任务（fail-closed）",
@@ -347,7 +347,7 @@ def run_task_update(ctx: Any, host: Any, args: dict) -> ToolResult:
             "",
             name,
         )
-    except TaskStoreLockUnavailable as exc:
+    except TaskStoreLockUnavailableError as exc:
         return ToolResult(
             ToolResultStatus.FAILURE,
             f"[任务写锁不可用] {exc}；本次更新未落盘（fail-closed）",

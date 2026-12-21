@@ -142,7 +142,7 @@ class TaskLedgerInconsistentError(RuntimeError):
     """严格读取发现任务账本损坏或读前读后变化；完成决策不得据此放行。"""
 
 
-class TaskStoreLockUnavailable(OSError):
+class TaskStoreLockUnavailableError(OSError):
     """任务写锁不可用（写路径 fail-closed，不给出成功回执）。"""
 
 
@@ -1034,7 +1034,7 @@ class TaskStore:
             import fcntl
         except ImportError as exc:
             if required:
-                raise TaskStoreLockUnavailable(
+                raise TaskStoreLockUnavailableError(
                     f"task_lock_unavailable: fcntl missing ({lock_path.name})"
                 ) from exc
             with _FALLBACK_LOCK:
@@ -1048,7 +1048,7 @@ class TaskStore:
             if lock_file is not None:
                 lock_file.close()
             if required:
-                raise TaskStoreLockUnavailable(
+                raise TaskStoreLockUnavailableError(
                     f"task_lock_unavailable: {lock_path.name}: {exc}"
                 ) from exc
             logger.warning("Task 存储锁不可用（fail-open）: %s: %s", lock_path, exc)
