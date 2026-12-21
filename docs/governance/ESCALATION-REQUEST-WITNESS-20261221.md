@@ -1,7 +1,7 @@
 # 跨进程 CLI 普通提权申请：Host 见证扩展桥（P0-1 第二步，2026-12-21）
 
 - Goal / Lane：`GOAL-20261221-65a55ed0` / `lane-17e7f77a`（`fix/p0-escalation-witness-20261221`）。
-- 状态：**代码候选**；未安装 Host 签发端、未重启服务、未合并 main（待独审与 owner 安装审批）。
+- 状态：首版已合并并安装；0600 账本的跨账户读取补丁见第 7 节，尚未完成生产验收。
 - 用户选择（2026-12-21）：P0-1 第二步信任锚采用 **Host 见证扩展**（不采用单审批进程/共享审批进程）。
 - 适用范围：CLI 进程发起的 pending `command` 与 `host_grant` 提权申请。`verify_receipt` 仍走
   既有 `verify_receipt_witness` 桥（绑定 Lane/实时 git/义务账本）；`obligation_settle` 不在此路径。
@@ -66,7 +66,7 @@ CLI 进程签发的普通提权申请（`command` / `host_grant`）在 Web 审�
   `escalation_witness_request_invalid`、`escalation_source_untrusted`、`witness_state_changed`、
   `operator_confirmation_unavailable` / `operator_confirmation_mismatch`；同名信封不覆盖。
 
-## 5. 接线与安装（未执行）
+## 5. 接线与安装（首版）
 
 - 代码侧：`src/llm_loop/tools/escalation.py`（新信封核验/发布/发起/复核/别名）、
   `scripts/premerge_host_snapshot_issuer.py`（`--mode issue-escalation-witness` 候选）。
@@ -86,3 +86,35 @@ CLI 进程签发的普通提权申请（`command` / `host_grant`）在 Web 审�
 - 本 Lane 未改 Web 前端：新卡沿用 `command`/`host_grant` 既有待审展示与弹窗（已验证
   `list(status=pending)`/`pending_count` 纳入、原外进程卡仍排除）。
 - 未修改 `verify_receipt_witness` 既有路径；未做生产安装/重启/全量测试。
+
+## 7. 跨账户单条读取（补丁候选，须单独验收）
+
+GOAL-20261221-c3f80099 / lane-7315ac14。旧版已安装的签发器可识别普通见证模式，但独立账户
+无法直接读取 Web 持有的 0600 账本。该账本可能包含其他任务的令牌，禁止改为组可读或复制整本。
+补丁只增加普通见证的显式单条读取选项，不改变 verify_receipt 接口。须先走受管交付、由管理员
+校验并安装包含本节功能的版本。不可用可变工作树代码以见证用户身份运行。
+
+运营者先确认这是真实、仍有必要的待审申请。两个终端均使用同一份安装件、同一份未签名请求和
+同一个生产审计目录的绝对路径。以下以 `PY`、`ISSUER` 指代受信任的 Python 与安装件，
+`REQ`、`SHA`、`AUDIT` 分别为已核对的请求文件、该文件的 SHA-256 和审计目录。
+
+1. 在 Mac 原登录账户的终端执行以下读取命令，保持窗口打开。
+
+   ```sh
+   "$PY" -I -S "$ISSUER" --mode read-escalation-row --request-sha256 "$SHA" --audit-dir "$AUDIT" < "$REQ"
+   ```
+
+2. 在另一终端由管理员按原流程切换至见证账户执行下列命令。`SOCKET` 取第一终端本次输出的路径。
+   请求文件由原登录用户重定向，见证账户无需访问该目录。核对来源、命令和摘要后自行决定是否确认。
+
+   ```sh
+   sudo -u _lfl_dual_witness "$PY" -I -S "$ISSUER" --mode issue-escalation-witness --request-sha256 "$SHA" --audit-dir "$AUDIT" --source-socket "$SOCKET" < "$REQ"
+   ```
+
+3. 临时 Unix 域套接字只接受指定账户，双方使用内核身份核对。目录 0710、套接字 0620，
+   两账户应同属运营者主组。每阶段最多等待连接 180 秒，分别在人工确认前和确认后
+   重新读取权威账本，仅返回请求绑定的单条 pending 记录。两端复核内容摘要和业务绑定。
+   路径、账户、阶段、目录、请求或内容不符时停止。退出清理临时端点，不缓存记录。
+   读取进程无密钥，读取完成不代表已签发。未签发时先查回执，不自动重试。
+4. Web 继续验签、复核当前来源、人工审批。验收需分别记录两账户实测、待审卡可见、人工决定
+   和接续次数。测试模拟的权限拒绝和同账户套接字不替代两账户生产验收。
