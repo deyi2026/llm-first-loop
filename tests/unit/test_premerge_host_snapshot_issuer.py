@@ -891,3 +891,237 @@ def test_witness_issuer_cli_reads_request_from_stdin_and_holds_closed(
     assert out["decision"] == "SIGNED_VERIFY_RECEIPT_WITNESS" and out["approval_authorized"] is False
     assert run(world["request_bytes"]) == 3  # 同名信封已存在：不覆盖
     assert len(list(world["receipts"].iterdir())) == 1
+
+
+# ── 扩展见证（P0-1 第二步 / Host 见证扩展）：command / host_grant 来源卡 ────────────
+
+_ESC_ORIGINATOR = '''
+import hashlib, json, sys
+from pathlib import Path
+from llm_loop.core.run_context import current_session_id, current_workspace_root
+from llm_loop.tools.escalation import EscalationStore, witness_record_digest
+
+audit, owner, goal, generation, workspace, kind, command = sys.argv[1:8]
+store = EscalationStore(
+    Path(audit) / "escalation_requests.json",
+    goal_identity_getter=lambda sid: (goal, generation) if sid == owner else None,
+)
+sid_token = current_session_id.set(owner)
+ws_token = current_workspace_root.set(workspace)
+try:
+    if kind == "command":
+        rec = store.create(
+            tool_name="execute_command", command=command,
+            justification="共享文件需要人工批准后执行；无更安全等价做法。",
+            session_id=owner, kind="command", requested_by="ai", origin_goal_id=goal,
+        )
+    else:
+        display = (
+            f"[host-grant:read] {workspace}/secret.txt\\nfile_sha256=" + "a" * 64
+            + f"\\ncwd={workspace}\\ncommand={command}"
+        )
+        rec = store.create(
+            tool_name="execute_command", command=display,
+            justification="沙盒外读取单个原文文件以核对任务。",
+            session_id=owner, kind="host_grant", requested_by="ai", origin_goal_id=goal,
+            extra={
+                "host_operation": "read",
+                "host_canonical_path": workspace + "/secret.txt",
+                "host_file_sha256": "a" * 64,
+                "host_command_sha256": hashlib.sha256(command.encode("utf-8")).hexdigest(),
+                "host_cwd": workspace, "host_session_id": owner,
+                "host_ttl_s": 600, "host_command_text": command,
+            },
+        )
+finally:
+    current_workspace_root.reset(ws_token)
+    current_session_id.reset(sid_token)
+disk = next(r for r in json.loads((Path(audit) / "escalation_requests.json").read_text(encoding="utf-8"))
+            if r["id"] == rec["id"])
+print(json.dumps({"id": rec["id"], "source_sha": witness_record_digest(disk)}))
+'''
+
+
+def _escalation_witness_world(tmp_path: Path, *, kind: str = "command") -> dict:
+    """另一真实进程写入的外进程来源卡 + 该来源卡的未签名待见证请求 + 见证用户目录。"""
+    from llm_loop.tools.escalation import EscalationStore
+
+    uid = os.geteuid()
+    if uid == 0:
+        pytest.skip("operator UID must be non-root")
+    workspace = (tmp_path / "workspace").resolve()
+    workspace.mkdir()
+    (workspace / "secret.txt").write_text("secret\n", encoding="utf-8")
+    audit = tmp_path / "data" / "audit"
+    script = tmp_path / "esc_originator.py"
+    script.write_text(_ESC_ORIGINATOR, encoding="utf-8")
+    source_root = Path(__file__).resolve().parents[2] / "src"
+    done = subprocess.run(
+        [sys.executable, str(script), str(audit), "session-owner-0001", "GOAL-issuer-test",
+         "gen-issuer-1", str(workspace), kind, "rm -rf /tmp/example --no-preserve-root"],
+        env={**os.environ, "PYTHONPATH": str(source_root), "PYTHONDONTWRITEBYTECODE": "1"},
+        capture_output=True, text=True, timeout=120, check=True)
+    source = json.loads(done.stdout.strip().splitlines()[-1])
+    request = EscalationStore(audit / "escalation_requests.json").escalation_witness_request(
+        source["id"])
+    request_bytes = json.dumps(request, ensure_ascii=False, sort_keys=True, indent=1).encode("utf-8")
+    home, private = tmp_path / "issuer_esc", tmp_path / "issuer_esc" / "private"
+    private.mkdir(parents=True, mode=0o700)
+    (home / "receipts").mkdir(mode=0o750)
+    keygen(private, expected_uid=uid)
+    (home / "trust").mkdir()
+    (home / "trust" / "host-ed25519.pub.pem").write_bytes(
+        (private / "host-ed25519.pub.pem").read_bytes())
+    return {"uid": uid, "workspace": workspace, "audit": audit, "source": source,
+            "request": request, "request_bytes": request_bytes, "home": home,
+            "private": private, "receipts": home / "receipts", "kind": kind}
+
+
+def _issue_esc(world: dict, **changes) -> dict:
+    import premerge_host_snapshot_issuer as issuer
+
+    args = dict(request_bytes=world["request_bytes"],
+                request_sha256=hashlib.sha256(world["request_bytes"]).hexdigest(),
+                audit_dir=world["audit"], private_dir=world["private"],
+                output_dir=world["receipts"], expected_uid=world["uid"],
+                web_uid=world["uid"] + 1, web_group_gid=world["receipts"].stat().st_gid,
+                confirm=lambda sha, facts: None)
+    args.update(changes)
+    return issuer.issue_escalation_witness(**args)
+
+
+def test_escalation_witness_issuer_signs_and_web_adopts_command_card(
+    tmp_path, crypto_for_unit_tests, web_owned, monkeypatch,
+):
+    import premerge_host_snapshot_issuer as issuer
+
+    from llm_loop.tools import escalation as module
+    from llm_loop.tools.escalation import EscalationStore
+
+    world = _escalation_witness_world(tmp_path)
+    seen = []
+    result = _issue_esc(world, confirm=lambda sha, facts: seen.append((sha, facts)) or None)
+    assert result["decision"] == "SIGNED_ESCALATION_WITNESS"
+    assert not result["approval_authorized"] and not result["execution_authorized"]
+    assert not result["r9_skip_authorized"]
+    sha, facts = seen[0]
+    assert sha == hashlib.sha256(world["request_bytes"]).hexdigest()
+    assert facts["source_kind"] == "command" and facts["command_preview"].startswith("rm -rf")
+    path = Path(result["receipt_path"])
+    assert path.name == world["request"]["envelope_name"]
+    assert path.stat().st_mode & 0o777 == 0o640
+    payload = json.loads(path.read_text(encoding="utf-8"))["payload"]
+    assert set(payload) == {"type", "repo", "scope", "target_process_nonce", "checked_at",
+                            "expires_at", *issuer._ESCALATION_WITNESS_BINDINGS}
+    assert payload["type"] == "lfl-escalation-witness-v1" and payload["repo"] == "deyi2026/llm-first-loop"
+    assert payload["scope"] == "pending_escalation"
+    assert 0 < payload["expires_at"] - payload["checked_at"] <= 900
+    assert "escalation_witness_publish_intent" in (
+        world["private"] / "issuer-audit.jsonl").read_text()
+    assert not (world["private"] / "host-ed25519.pem").stat().st_mode & 0o077
+    with pytest.raises(FileExistsError):
+        _issue_esc(world)
+    assert [p.name for p in world["receipts"].iterdir()] == [path.name]
+    # 互操作：真实 Web 宿主（本进程）接受该信封，只发起一张同 kind 待审卡
+    monkeypatch.setattr(module, "WITNESS_TRUST_ROOT", world["home"])
+    monkeypatch.setattr(module, "WITNESS_RECEIPTS_UID", world["uid"])
+    monkeypatch.setattr(module, "WITNESS_TRUST_UID", world["uid"])
+    store = EscalationStore(world["audit"] / "escalation_requests.json")
+    summary = store.scan_escalation_witness_requests()
+    assert len(summary["originated"]) == 1 and summary["held"] == [] and summary["published"] == []
+    card = store.get(summary["originated"][0])
+    assert card["request_kind"] == "command" and card["status"] == "pending"
+    assert card["requested_by"] == "web_host_witness" and card["token"] == ""
+    assert store.pending_count() == 1 and [r["id"] for r in store.list(status="pending")] == [card["id"]]
+    assert store.get(world["source"]["id"])["_sig_unverified"] is True
+
+
+def test_escalation_witness_issuer_accepts_host_grant(
+    tmp_path, crypto_for_unit_tests, web_owned, monkeypatch,
+):
+    from llm_loop.tools import escalation as module
+    from llm_loop.tools.escalation import EscalationStore
+
+    world = _escalation_witness_world(tmp_path, kind="host_grant")
+    result = _issue_esc(world)
+    assert result["decision"] == "SIGNED_ESCALATION_WITNESS"
+    monkeypatch.setattr(module, "WITNESS_TRUST_ROOT", world["home"])
+    monkeypatch.setattr(module, "WITNESS_RECEIPTS_UID", world["uid"])
+    monkeypatch.setattr(module, "WITNESS_TRUST_UID", world["uid"])
+    store = EscalationStore(world["audit"] / "escalation_requests.json")
+    summary = store.scan_escalation_witness_requests()
+    assert len(summary["originated"]) == 1 and summary["held"] == []
+    card = store.get(summary["originated"][0])
+    assert card["request_kind"] == "host_grant" and card["status"] == "pending"
+    assert card["host_request"]["host_operation"] == "read"
+
+
+def test_escalation_witness_issuer_holds_on_untrusted_input(
+    tmp_path, crypto_for_unit_tests, web_owned,
+):
+    world = _escalation_witness_world(tmp_path)
+
+    def hold(reason: str, **changes) -> None:
+        with pytest.raises(IssuerHoldError, match=reason):
+            _issue_esc(world, **changes)
+        assert list(world["receipts"].iterdir()) == []  # 失败一律 HOLD 且零签名
+
+    def rewritten(**changes) -> dict:
+        raw = json.dumps({**world["request"], **changes}).encode()
+        return {"request_bytes": raw, "request_sha256": hashlib.sha256(raw).hexdigest()}
+
+    hold("request_digest_mismatch", request_sha256="f" * 64)
+    hold("issuer_uid_invalid", web_uid=world["uid"])
+    hold("issuer_uid_invalid", expected_uid=world["uid"] + 1)
+    hold("witness_ttl_invalid", ttl_seconds=901)
+    hold("witness_ttl_invalid", ttl_seconds=59)
+    hold("escalation_source_untrusted", **rewritten(command_sha256="0" * 64))
+    hold("escalation_source_untrusted", **rewritten(command_len=1))
+    hold("escalation_source_untrusted", **rewritten(session_id="session-other"))
+    hold("escalation_source_untrusted", **rewritten(origin_goal_id="GOAL-other"))
+    hold("escalation_source_untrusted", **rewritten(request_kind="host_grant"))
+    hold("escalation_source_untrusted", **rewritten(host_request_sha256="a" * 64))
+    for bad in ({"scope": "local_merge"}, {"extra": "x"}, {"target_process_nonce": "0" * 32},
+                {"note": 1}, {"command_len": True}):
+        hold("escalation_witness_request_invalid", **rewritten(**bad))
+
+    def mutate_after_confirm(sha, facts):
+        path = world["audit"] / "escalation_requests.json"
+        rows = json.loads(path.read_text(encoding="utf-8"))
+        for row in rows:
+            if row.get("id") == world["source"]["id"]:
+                row["justification"] += " changed"
+        path.write_text(json.dumps(rows, ensure_ascii=False, indent=1), encoding="utf-8")
+
+    hold("escalation_source_untrusted", confirm=mutate_after_confirm)
+    assert not (world["private"] / "issuer-audit.jsonl").exists()  # HOLD 全程零签名意图
+
+
+def test_escalation_witness_cli_reads_stdin_and_holds_closed(
+    tmp_path, crypto_for_unit_tests, web_owned, monkeypatch, capsys,
+):
+    import premerge_host_snapshot_issuer as issuer
+
+    world = _escalation_witness_world(tmp_path)
+    original = issuer.issue_escalation_witness
+    monkeypatch.setattr(issuer, "_BASE", world["home"])
+    monkeypatch.setattr(issuer, "operator_confirm", lambda sha, facts: None)
+    monkeypatch.setattr(issuer, "issue_escalation_witness", lambda **kw: original(**{
+        **kw, "expected_uid": world["uid"], "web_uid": world["uid"] + 1,
+        "web_group_gid": world["receipts"].stat().st_gid}))
+    digest = hashlib.sha256(world["request_bytes"]).hexdigest()
+    argv = ["--mode", "issue-escalation-witness", "--request-sha256", digest,
+            "--audit-dir", str(world["audit"])]
+
+    def run(payload: bytes) -> int:
+        monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(payload)))
+        return issuer.main(argv)
+
+    assert run(b"{}") == 3
+    held = json.loads(capsys.readouterr().err)
+    assert held["decision"] == "HOLD" and held["signed"] is False
+    assert run(world["request_bytes"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["decision"] == "SIGNED_ESCALATION_WITNESS" and out["approval_authorized"] is False
+    assert run(world["request_bytes"]) == 3  # 同名信封已存在：不覆盖
+    assert len(list(world["receipts"].iterdir())) == 1

@@ -842,10 +842,187 @@ def issue_verify_receipt_resume(*, request_bytes: bytes, request_sha256: str,
             "execution_authorized": False, "r9_skip_authorized": False}
 
 
+# ── 扩展见证：CLI 普通提权申请（command / host_grant）跨进程验签（Host 见证扩展）────────
+# 与 verify-receipt 见证共用同一信任根/密钥与 ≤900 秒时效，但使用独立签名域（type）。
+# 只签「精确来源卡 + 命令绑定」的短时信封：不批准、不授权执行；Web 审批进程复核后另发
+# 本进程待审卡，人工批准与令牌/持久 grant 仍只在 Web 进程内产生。
+_ESCALATION_WITNESS_TYPE = "lfl-escalation-witness-v1"
+_ESCALATION_WITNESS_SCOPE = "pending_escalation"
+_ESCALATION_WITNESS_KINDS = ("command", "host_grant")
+_ESCALATION_WITNESS_BINDINGS = (
+    "request_kind", "tool_name", "source_request_id", "source_record_sha256",
+    "command_sha256", "command_len", "session_id",
+    "origin_goal_id", "origin_goal_generation", "origin_workspace", "host_request_sha256",
+)
+
+
+def check_escalation_witness_request(request: dict[str, Any]) -> None:
+    """The unsigned request is operator input only: exact shape, never authority."""
+    require(isinstance(request, dict) and set(request) == {
+        "type", "repo", "scope", "note", "target_process_nonce", "envelope_name",
+        *_ESCALATION_WITNESS_BINDINGS,
+    }, "escalation_witness_request_invalid")
+    require(all(isinstance(request[key], str) for key in set(request) - {"command_len"})
+            and type(request.get("command_len")) is int
+            and 0 < request["command_len"] <= 1_000_000,
+            "escalation_witness_request_invalid")
+    require(request["type"] == _ESCALATION_WITNESS_TYPE and request["repo"] == _REPO
+            and request["scope"] == _ESCALATION_WITNESS_SCOPE
+            and request["request_kind"] in _ESCALATION_WITNESS_KINDS,
+            "escalation_witness_request_invalid")
+    require(_HEX256.fullmatch(request["source_record_sha256"])
+            and _HEX256.fullmatch(request["command_sha256"])
+            and (request["host_request_sha256"] == ""
+                 or _HEX256.fullmatch(request["host_request_sha256"]))
+            and _WITNESS_ID_RE.fullmatch(request["source_request_id"])
+            and _WITNESS_ID_RE.fullmatch(request["session_id"])
+            and _WITNESS_ID_RE.fullmatch(request["tool_name"]),
+            "escalation_witness_request_invalid")
+    require(all(request[key] == "" or _WITNESS_ID_RE.fullmatch(request[key])
+                for key in ("origin_goal_id", "origin_goal_generation"))
+            and (request["origin_workspace"] == "" or request["origin_workspace"].startswith("/")),
+            "escalation_witness_request_invalid")
+    require(_WITNESS_NONCE_RE.fullmatch(request["target_process_nonce"])
+            and request["envelope_name"] == (
+                f"escalation-witness-{request['source_record_sha256'][:16]}-"
+                f"{request['target_process_nonce']}.json"),
+            "escalation_witness_request_invalid")
+
+
+def escalation_witness_state(request: dict[str, Any], audit_dir: Path, *, owner: int) -> dict[str, Any]:
+    """Re-derive every binding from the Web-owned ledger; the request proves nothing."""
+    try:
+        rows = json.loads(public_bytes(audit_dir / "escalation_requests.json", owner))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise IssuerHoldError("escalation_source_untrusted") from exc
+    source = (next((x for x in reversed(rows) if isinstance(x, dict)
+                    and x.get("id") == request["source_request_id"]), None)
+              if isinstance(rows, list) else None)
+    require(isinstance(source, dict), "escalation_source_untrusted")
+    canonical = json.dumps(source, sort_keys=True, ensure_ascii=False,
+                           separators=(",", ":")).encode()
+    command, host = source.get("command"), source.get("host_request")
+    require(hashlib.sha256(canonical).hexdigest() == request["source_record_sha256"]
+            and source.get("status") == "pending"
+            and source.get("request_kind") == request["request_kind"]
+            and source.get("tool_name") == request["tool_name"]
+            and isinstance(command, str)
+            and hashlib.sha256(command.encode("utf-8")).hexdigest() == request["command_sha256"]
+            and len(command) == request["command_len"]
+            and source.get("command_sha256") == request["command_sha256"]
+            and source.get("command_len") == request["command_len"]
+            and source.get("session_id") == request["session_id"]
+            and str(source.get("origin_goal_id") or "") == request["origin_goal_id"]
+            and str(source.get("origin_goal_generation") or "") == request["origin_goal_generation"]
+            and str(source.get("origin_workspace") or "") == request["origin_workspace"],
+            "escalation_source_untrusted")
+    if request["request_kind"] == "host_grant":
+        raw_command = host.get("host_command_text") if isinstance(host, dict) else None
+        require(isinstance(host, dict) and bool(host)
+                and all(isinstance(k, str) and k.startswith("host_") for k in host)
+                and host.get("host_session_id") == request["session_id"]
+                and host.get("host_operation") in ("read", "write")
+                and isinstance(host.get("host_canonical_path"), str)
+                and host["host_canonical_path"].startswith("/")
+                and isinstance(host.get("host_cwd"), str) and host["host_cwd"].startswith("/")
+                and isinstance(host.get("host_file_sha256"), str)
+                and _HEX256.fullmatch(host["host_file_sha256"])
+                and isinstance(host.get("host_command_sha256"), str)
+                and _HEX256.fullmatch(host["host_command_sha256"])
+                and isinstance(raw_command, str) and bool(raw_command)
+                and hashlib.sha256(raw_command.encode("utf-8")).hexdigest()
+                == host["host_command_sha256"]
+                and type(host.get("host_ttl_s")) is int and 1 <= host["host_ttl_s"] <= 600,
+                "escalation_source_untrusted")
+        host_sha = hashlib.sha256(json.dumps(
+            host, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+    else:
+        require(host is None, "escalation_source_untrusted")
+        host_sha = ""
+    require(host_sha == request["host_request_sha256"], "escalation_source_untrusted")
+    return {"source_kind": request["request_kind"], "command_sha256": request["command_sha256"],
+            "command_preview": command[:2000],
+            "justification_preview": str(source.get("justification") or "")[:2000]}
+
+
+def issue_escalation_witness(*, request_bytes: bytes, request_sha256: str,
+                             audit_dir: Path, private_dir: Path, output_dir: Path,
+                             ttl_seconds: int = _WITNESS_TTL_MAX_S,
+                             expected_uid: int = _ISSUER_UID, web_uid: int = _WEB_UID,
+                             web_group_gid: int = 20, confirm: Any = None) -> dict:
+    """Operator-witnessed adoption of one cross-process command/host_grant escalation.
+
+    Signs only a <=900 s envelope bound to the exact source record and its command
+    binding. No approval/execution/grant is issued here; the Web host re-derives every
+    fact, requires fresh human approval and mints the token/persistent grant itself.
+    """
+    require(os.geteuid() == expected_uid and expected_uid not in (0, web_uid), "issuer_uid_invalid")
+    st, private_st = output_dir.lstat(), private_dir.lstat()
+    require(stat.S_ISDIR(st.st_mode) and st.st_uid == expected_uid and st.st_gid == web_group_gid
+            and st.st_mode & 0o027 == 0, "output_dir_not_isolated")
+    require(stat.S_ISDIR(private_st.st_mode) and private_st.st_uid == expected_uid
+            and private_st.st_mode & 0o077 == 0, "private_dir_not_isolated")
+    require(isinstance(request_sha256, str) and bool(_HEX256.fullmatch(request_sha256))
+            and 0 < len(request_bytes) <= _WITNESS_REQUEST_MAX_BYTES
+            and hashlib.sha256(request_bytes).hexdigest() == request_sha256,
+            "request_digest_mismatch")
+    request = read_json(request_bytes, "escalation_witness_request")
+    check_escalation_witness_request(request)
+    require(_WITNESS_TTL_MIN_S <= ttl_seconds <= _WITNESS_TTL_MAX_S, "witness_ttl_invalid")
+    state = escalation_witness_state(request, audit_dir, owner=web_uid)
+    (confirm or operator_confirm)(request_sha256, {
+        **{key: request[key] for key in _ESCALATION_WITNESS_BINDINGS},
+        "target_process_nonce": request["target_process_nonce"],
+        "ttl_seconds": ttl_seconds, **state,
+    })
+    # Fresh read immediately before signing; any source/state drift HOLDs.
+    require(escalation_witness_state(request, audit_dir, owner=web_uid) == state,
+            "witness_state_changed")
+    now = time.time()
+    payload = {"type": _ESCALATION_WITNESS_TYPE, "repo": _REPO,
+               "scope": _ESCALATION_WITNESS_SCOPE,
+               **{key: request[key] for key in _ESCALATION_WITNESS_BINDINGS},
+               "target_process_nonce": request["target_process_nonce"],
+               "checked_at": now, "expires_at": now + ttl_seconds}
+    envelope = sign_payload(payload, secure_bytes(private_dir / "host-ed25519.pem", expected_uid))
+    target = output_dir / request["envelope_name"]
+    staging = private_dir / (".witness-pending-" + secrets.token_hex(12))
+    fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640)
+    try:
+        os.fchmod(fd, 0o640)  # explicit final mode: survive umask (077 in ci_gate isolated HOME)
+        write_all(fd, (json.dumps(envelope, sort_keys=True, ensure_ascii=False) + "\n").encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    try:
+        audit = {"ts": now, "event": "escalation_witness_publish_intent",
+                 "name": request["envelope_name"], "request_kind": request["request_kind"],
+                 "source_request_id": request["source_request_id"],
+                 "command_sha256": request["command_sha256"],
+                 "target_process_nonce": request["target_process_nonce"],
+                 "key_id": envelope["key_id"]}
+        afd = os.open(private_dir / "issuer-audit.jsonl", os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        try:
+            write_all(afd, (json.dumps(audit, sort_keys=True) + "\n").encode())
+            os.fsync(afd)
+        finally:
+            os.close(afd)
+        os.link(staging, target, follow_symlinks=False)  # no overwrite: one envelope per name
+    finally:
+        staging.unlink(missing_ok=True)
+    return {"decision": "SIGNED_ESCALATION_WITNESS", "receipt_path": str(target),
+            "key_id": envelope["key_id"], "request_kind": request["request_kind"],
+            "source_request_id": request["source_request_id"],
+            "command_sha256": request["command_sha256"],
+            "expires_at": payload["expires_at"], "approval_authorized": False,
+            "execution_authorized": False, "r9_skip_authorized": False}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("keygen", "issue", "issue-recovery", "issue-review-resume",
-                                           "issue-verify-receipt-resume"), required=True)
+                                           "issue-verify-receipt-resume",
+                                           "issue-escalation-witness"), required=True)
     parser.add_argument("--pr", type=int)
     parser.add_argument("--run-id", type=int)
     parser.add_argument("--lane-id")
@@ -878,6 +1055,14 @@ def main(argv: list[str] | None = None) -> int:
                 request_sha256=str(args.request_sha256), review_path=Path(args.review_receipt),
                 audit_dir=Path(args.audit_dir), private_dir=_BASE / "private",
                 output_dir=_BASE / "receipts", repo_root=args.repo_root or "",
+                ttl_seconds=int(args.ttl_seconds))
+        elif args.mode == "issue-escalation-witness":
+            # Same stdin request / tty approval posture; no lane/review material.
+            require(bool(args.request_sha256 and args.audit_dir), "required_argument_missing")
+            result = issue_escalation_witness(
+                request_bytes=sys.stdin.buffer.read(_WITNESS_REQUEST_MAX_BYTES + 1),
+                request_sha256=str(args.request_sha256), audit_dir=Path(args.audit_dir),
+                private_dir=_BASE / "private", output_dir=_BASE / "receipts",
                 ttl_seconds=int(args.ttl_seconds))
         elif args.mode == "issue-review-resume":
             require(bool(args.review_receipt and args.resume_request), "required_argument_missing")
