@@ -714,7 +714,18 @@ class JobRegistry:
                 "body": f"[任务完成] job_id={job_id} 状态={status}{detail}",
                 "status": "pending",
             }
-            (base / fname).write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            target = base / fname
+            # 原子落盘：读方随时 glob pending/*.json；write_text 先创建空文件再写内容，
+            # 读方会读到 0 字节（2026-12-21 CI test_watcher_notifies_killed
+            # JSONDecodeError）。tmp + os.replace 保证可见的 .json 总是完整内容。
+            tmp = base / f".{fname}.{uuid.uuid4().hex[:8]}.tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    stream.write(json.dumps(payload, ensure_ascii=False))
+                os.replace(tmp, target)
+            finally:
+                tmp.unlink(missing_ok=True)
             logger.info("job 终态通知已写入 inbox: job_id=%s status=%s", job_id, status)
         except Exception:  # noqa: BLE001 - notification is best-effort observability
             logger.warning("job 终态通知写入失败（fail-open）: job_id=%s", job_id, exc_info=True)
