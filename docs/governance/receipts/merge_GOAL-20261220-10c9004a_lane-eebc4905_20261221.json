@@ -1,0 +1,41 @@
+{
+  "rule": "RULE-AI-34",
+  "gate": "merge",
+  "reviewed_at": "2026-12-21",
+  "goal_id": "GOAL-20261220-10c9004a",
+  "lane_id": "lane-eebc4905",
+  "branch": "fix/workspace-admission-busy-20261221",
+  "based_on_main": "7051537d03933160e5ace64b7db105e771a4e1e0",
+  "head_sha": "18f432287ca58ac625069f05b0a6c62d22dcbe68",
+  "tree": "fb4d76f87f4839626adc425d53cb9cca4b3e6625",
+  "main_sha_after": "18f432287ca58ac625069f05b0a6c62d22dcbe68",
+  "merge_mode": "ff-only in .worktrees/main-checkout-20261211",
+  "conflicts_resolved": [],
+  "commits": [
+    "18f432287ca58ac625069f05b0a6c62d22dcbe68 fix(runner): epoch-bound workspace admission waits 10s and reports workspace_busy, not false session_busy"
+  ],
+  "branch_disposition": "保留分支及工作树；本地 ff 合入 main，未 push；部署另记 gen550。",
+  "reviewer": "subagent_65377cc78867",
+  "verdict": "PASS",
+  "p0": 0,
+  "p1": 0,
+  "scope": "local_merge",
+  "verify_receipt_id": "lane-eebc4905:7051537d",
+  "approval": "ESC-20261221-c7033987",
+  "queue_id": "mq-8104a88b",
+  "merged_at": "2026-12-21T17:29:26+08:00",
+  "preflight": {
+    "base_main_current": "pass",
+    "merge_tree_clean": "pass",
+    "paths_disjoint": "pass",
+    "verify_covers_base": "pass"
+  },
+  "review_limits": [
+    "CI evidence unavailable at review time (gh_exit_1); reviewer did not execute tests",
+    "content search returned 0 hits in worktree; exhaustive runner.start callsite inventory not performed by reviewer (both epoch-bound callers handled)"
+  ],
+  "gates": {
+    "code_review": "review_admission full_test: subagent_3a6189b73e9f REVISE (tree scope; P1 undeclared-scope = origin/main..HEAD 包含别 lane 已合入的 tty_probe 提交) -> subagent_c90e8edec859 PASS (scope=patch 8 paths; candidate_sha256 f36121bf19ef74f428e11180f3356a0e44f1d874894f39abb517008797a4a61d)",
+    "full_test_gate": "ci_gate --release job-83651472fe3a440dbe0d exit 1 (4 failed / 20027 passed / 210 skipped / 3 xfailed) -- 4 failures were all joint e2e ImportError WorkspaceAdmissionBusyError -> fixed by lane-acdb461f; re-run job-399203842a524c2ebe71 exit 0 (20031 passed / 210 skipped / 3 xfailed)"
+  }
+}

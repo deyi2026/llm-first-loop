@@ -1,0 +1,41 @@
+{
+  "rule": "RULE-AI-34",
+  "gate": "merge",
+  "reviewed_at": "2026-12-21",
+  "goal_id": "GOAL-20261220-10c9004a",
+  "lane_id": "lane-acdb461f",
+  "branch": "fix/workspace-admission-joint-overlay-20261221",
+  "based_on_main": "18f432287ca58ac625069f05b0a6c62d22dcbe68",
+  "head_sha": "44d7bcfad301d1d08343274bfa6aef7b72c78d54",
+  "tree": "5b231cfcbaa265088c7fc625972ae99fca848b00",
+  "main_sha_after": "44d7bcfad301d1d08343274bfa6aef7b72c78d54",
+  "merge_mode": "ff-only in .worktrees/main-checkout-20261211",
+  "conflicts_resolved": [],
+  "commits": [
+    "44d7bcfad301d1d08343274bfa6aef7b72c78d54 test(joint-e2e): overlay B core/loop/runner.py so routes.py's WorkspaceAdmissionBusyError import resolves"
+  ],
+  "branch_disposition": "保留分支及工作树；本地 ff 合入 main，未 push；部署另记 gen550。",
+  "reviewer": "subagent_e0f17817c6ea",
+  "verdict": "PASS",
+  "p0": 0,
+  "p1": 0,
+  "scope": "local_merge",
+  "verify_receipt_id": "lane-acdb461f:18f43228",
+  "approval": "ESC-20261221-b722bb3f",
+  "queue_id": "mq-1f58e15e",
+  "merged_at": "2026-12-21T17:58:39+08:00",
+  "preflight": {
+    "base_main_current": "pass",
+    "merge_tree_clean": "pass",
+    "paths_disjoint": "pass",
+    "verify_covers_base": "pass"
+  },
+  "review_limits": [
+    "CI evidence unavailable at review time (gh_exit_1); reviewer did not execute tests",
+    "first merge review subagent_c60561f1a3a0 PASS was rejected at verify_receipt_request (review_not_structured: verdict text outside JSON) -> merge_review_start re-run subagent_e0f17817c6ea PASS (pure JSON)"
+  ],
+  "gates": {
+    "code_review": "review_admission full_test: subagent_83fe706c4989 PASS (scope=patch 3 test files; candidate_sha256 915e4ec9c8d82cf7785444c6905d0a45b95185175cfee341392844fbbc546171)",
+    "full_test_gate": "ci_gate --release job-399203842a524c2ebe71 exit 0 (20031 passed / 210 skipped / 3 xfailed / 0 failed)"
+  }
+}
