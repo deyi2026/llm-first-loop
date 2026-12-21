@@ -166,6 +166,27 @@ WITNESS_REQUEST_DIRNAME = "verify_receipt_witness_requests"
 _WITNESS_SCAN_ATTEMPTS: dict[str, tuple[float, bool]] = {}  # 来源卡 id → (上次评估时刻 monotonic, 是否已发布)
 _WITNESS_SCAN_LOGGED: dict[str, str] = {}  # 来源卡 id → 上次已记录的拒绝原因（日志去重）
 
+# ── 扩展见证：CLI 发起的普通提权申请（command / host_grant）跨进程验签桥 ──────────
+# P0-1 第二步（用户选定「Host 见证扩展」）：签名密钥仍每进程随机，旧卡不改签名、
+# 不放宽他进程卡验签；既有独立 Host 见证信任根新增一种信封类型，只对精确来源卡
+# （磁盘字节摘要）+ 命令绑定签短时信封。Web 审批进程逐项复核后由本进程另发一张
+# 同 request_kind 的新卡 → 进入既有待审队列/弹窗，人工批准与令牌只在本进程铸造。
+ESCALATION_WITNESS_ENVELOPE_TYPE = "lfl-escalation-witness-v1"
+ESCALATION_WITNESS_SCOPE = "pending_escalation"
+ESCALATION_WITNESS_KINDS = frozenset({"command", "host_grant"})
+ESCALATION_WITNESS_ORIGINATOR = WITNESS_ORIGINATOR
+ESCALATION_WITNESS_NAME_RE = re.compile(r"escalation-witness-[0-9a-f]{16}-[0-9a-f]{32}\.json\Z")
+ESCALATION_WITNESS_REQUEST_DIRNAME = "escalation_witness_requests"
+_ESCALATION_WITNESS_PAYLOAD_KEYS = frozenset({
+    "type", "repo", "scope", "request_kind", "tool_name",
+    "source_request_id", "source_record_sha256",
+    "command_sha256", "command_len", "session_id",
+    "origin_goal_id", "origin_goal_generation", "origin_workspace",
+    "host_request_sha256", "target_process_nonce", "checked_at", "expires_at",
+})
+_ESCALATION_WITNESS_SCAN_ATTEMPTS: dict[str, tuple[float, bool]] = {}
+_ESCALATION_WITNESS_SCAN_LOGGED: dict[str, str] = {}
+
 
 class WitnessError(IssueVerifyError):
     """见证桥拒绝（有界 reason_code；消息不含签名、密钥或账本原文）。
@@ -185,21 +206,29 @@ def witness_canonical(payload: Mapping[str, Any]) -> bytes:
     ).encode("utf-8")
 
 
+def witness_value_digest(value: Mapping[str, Any]) -> str:
+    """规范 JSON 摘要（来源记录、嵌套 host_request 共用同一字节口径）。"""
+    return hashlib.sha256(witness_canonical(value)).hexdigest()
+
+
 def witness_record_digest(record: Mapping[str, Any]) -> str:
     """来源卡在磁盘上的规范摘要（含其原签名，不含任何派生标记）；信封绑定它。"""
-    return hashlib.sha256(witness_canonical(record)).hexdigest()
+    return witness_value_digest(record)
 
 
 def witness_envelope_name(source_record_sha256: str, target_nonce: str) -> str:
     return f"verify-receipt-resume-{source_record_sha256[:16]}-{target_nonce}.json"
 
 
-def verify_witness_envelope(
-    raw: bytes, *, public_key_pem: bytes, expected: Mapping[str, str],
-    target_nonce: str, not_before: float, now_epoch: float,
+def escalation_witness_name(source_record_sha256: str, target_nonce: str) -> str:
+    return f"escalation-witness-{source_record_sha256[:16]}-{target_nonce}.json"
+
+
+def _verify_witness_envelope_header(
+    raw: bytes, *, public_key_pem: bytes, payload_keys: frozenset[str],
+    envelope_type: str, target_nonce: str, not_before: float, now_epoch: float,
 ) -> dict:
-    """纯核验（不读盘、不采信任何自述）：信封格式/key_id/Ed25519/类型/仓库/
-    ≤900 秒时效/目标进程 nonce/逐字段绑定。任一不符即 WitnessError。"""
+    """见证信封共用核验：格式/key_id/Ed25519/类型/仓库/≤900 秒时效/目标进程 nonce。"""
     try:
         from cryptography.exceptions import InvalidSignature
         from cryptography.hazmat.primitives import serialization
@@ -222,8 +251,8 @@ def verify_witness_envelope(
         raise WitnessError("witness_envelope_invalid")
     payload = doc["payload"]
     if (
-        set(payload) != _WITNESS_PAYLOAD_KEYS
-        or payload.get("type") != WITNESS_ENVELOPE_TYPE
+        set(payload) != payload_keys
+        or payload.get("type") != envelope_type
         or payload.get("repo") != WITNESS_REPO
     ):
         raise WitnessError("witness_binding_invalid")
@@ -248,9 +277,61 @@ def verify_witness_envelope(
         raise WitnessError("witness_expired_or_not_yet_valid")
     if payload.get("target_process_nonce") != target_nonce:
         raise WitnessError("witness_process_mismatch")
+    return payload
+
+
+def verify_witness_envelope(
+    raw: bytes, *, public_key_pem: bytes, expected: Mapping[str, str],
+    target_nonce: str, not_before: float, now_epoch: float,
+) -> dict:
+    """纯核验（不读盘、不采信任何自述）：信封格式/key_id/Ed25519/类型/仓库/
+    ≤900 秒时效/目标进程 nonce/逐字段绑定。任一不符即 WitnessError。"""
+    payload = _verify_witness_envelope_header(
+        raw, public_key_pem=public_key_pem, payload_keys=_WITNESS_PAYLOAD_KEYS,
+        envelope_type=WITNESS_ENVELOPE_TYPE, target_nonce=target_nonce,
+        not_before=not_before, now_epoch=now_epoch,
+    )
     for field, value in expected.items():
         if field not in payload or not hmac.compare_digest(
             str(payload[field]).encode("utf-8"), str(value).encode("utf-8"),
+        ):
+            raise WitnessError("witness_binding_mismatch")
+    return dict(payload)
+
+
+def verify_escalation_witness_envelope(
+    raw: bytes, *, public_key_pem: bytes, expected: Mapping[str, Any],
+    target_nonce: str, not_before: float, now_epoch: float,
+) -> dict:
+    """扩展见证（CLI 非见证类提权申请）信封纯核验：签名 / 类型 / 范围 / 逐字段绑定。"""
+    payload = _verify_witness_envelope_header(
+        raw, public_key_pem=public_key_pem, payload_keys=_ESCALATION_WITNESS_PAYLOAD_KEYS,
+        envelope_type=ESCALATION_WITNESS_ENVELOPE_TYPE, target_nonce=target_nonce,
+        not_before=not_before, now_epoch=now_epoch,
+    )
+    if (
+        payload.get("scope") != ESCALATION_WITNESS_SCOPE
+        or payload.get("request_kind") not in ESCALATION_WITNESS_KINDS
+        or type(payload.get("command_len")) is not int or payload["command_len"] < 0
+    ):
+        raise WitnessError("witness_binding_invalid")
+    for key in _ESCALATION_WITNESS_PAYLOAD_KEYS - {"command_len", "checked_at", "expires_at"}:
+        if not isinstance(payload.get(key), str):
+            raise WitnessError("witness_binding_invalid")
+    if (
+        not _SHA256_RE.fullmatch(payload["source_record_sha256"])
+        or not _SHA256_RE.fullmatch(payload["command_sha256"])
+        or (payload["host_request_sha256"] and not _SHA256_RE.fullmatch(payload["host_request_sha256"]))
+        or not payload["source_request_id"] or not payload["session_id"]
+    ):
+        raise WitnessError("witness_binding_invalid")
+    for field, value in expected.items():
+        got = payload.get(field)
+        if isinstance(value, int):
+            if type(got) is not int or got != value:
+                raise WitnessError("witness_binding_mismatch")
+        elif not isinstance(got, str) or not hmac.compare_digest(
+            got.encode("utf-8"), str(value).encode("utf-8"),
         ):
             raise WitnessError("witness_binding_mismatch")
     return dict(payload)
@@ -287,9 +368,10 @@ def _witness_trusted_file(path: Path, owner: int) -> bytes:
 
 def load_witness_envelope(
     name: str, *, trust_root: str | Path | None = None,
+    pattern: re.Pattern[str] = WITNESS_NAME_RE,
 ) -> tuple[bytes, bytes]:
     """从既有信任根读取 (公钥 PEM, 信封原始字节)；根与 trust/ 归 root、receipts/ 归见证用户。"""
-    if not isinstance(name, str) or not WITNESS_NAME_RE.fullmatch(name):
+    if not isinstance(name, str) or not pattern.fullmatch(name):
         raise WitnessError("witness_name_invalid")
     root = WITNESS_TRUST_ROOT if trust_root is None else Path(trust_root)
     trust, receipts = root / "trust", root / "receipts"
@@ -340,11 +422,63 @@ def witness_candidate_facts(worktree: str, *, base: str, head: str, branch: str)
     return hashlib.sha256(diff.encode("utf-8")).hexdigest()
 
 
+# 可被同候选「指定审查 child 的严格更晚 PASS 行」结清的阻断态：均为非结论性义务
+# （未完成 / 重启后未知 / 未取得终态），重开独立审查得到的新 PASS 按规则恢复。
+# revise_or_fail 是真实负面结论，不在本集合——见证路径只有账本字节、无进程内终态
+# 证明，不得凭账本 PASS 行自动覆盖负面结论（后续 PASS 不覆盖旧 BLOCK 义务）。
+_WITNESS_PASS_SETTLEABLE_STATES = frozenset({
+    "in_flight", "unknown_after_restart", "unavailable",
+})
+
+
+def _witness_obligation_key(row: dict) -> tuple[str, str, str]:
+    return (str(row.get("lane_id") or ""), str(row.get("base") or ""),
+            str(row.get("head") or ""))
+
+
+def _witness_pass_settles(
+    latest: dict[str, dict], pass_child_id: str, key: tuple[str, str, str],
+) -> bool:
+    """指定来源 child 的账本末行 PASS 是否（严格更晚地）结清同候选的旧非结论性阻断行。
+
+    判据（任一不成立即 False/fail-closed）：
+      · pass_child_id 的末行属于该精确候选且 state=pass，recorded_at 可解析；
+      · 该候选不存在非 PASS 的其他状态行（任何负面结论绝不被覆盖）；
+      · 每个非 PASS 行都是可结清的非结论性阻断态，recorded_at 可解析且严格早于 PASS。
+    """
+    pass_row = latest.get(pass_child_id)
+    if not isinstance(pass_row, dict):
+        return False
+    if _witness_obligation_key(pass_row) != key or str(pass_row.get("state") or "") != "pass":
+        return False
+    pass_at = _parse_ts(str(pass_row.get("recorded_at") or ""))
+    if pass_at is None:
+        return False
+    for row in latest.values():
+        if _witness_obligation_key(row) != key:
+            continue
+        state = str(row.get("state") or "")
+        if state == "pass":
+            continue
+        if state not in _WITNESS_PASS_SETTLEABLE_STATES:
+            return False
+        at = _parse_ts(str(row.get("recorded_at") or ""))
+        if at is None or not (at < pass_at):
+            return False
+    return True
+
+
 def blocking_review_obligations(
     audit_dir: str | Path, *, lane_id: str, base: str, head: str,
+    pass_child_id: str = "",
 ) -> list[dict]:
     """R6 义务账本的拒绝方向投影：同一精确候选 (lane, base, head) 按 child 末行胜出
-    后仍处于阻断态的行。账本不可读/损坏一律抛 WitnessError（无法证明无义务=有）。"""
+    后仍处于阻断态的行。账本不可读/损坏一律抛 WitnessError（无法证明无义务=有）。
+
+    pass_child_id 非空时，仅当该来源 child 的末行 pass 严格更晚地结清同候选全部
+    非结论性阻断行（见 _witness_pass_settles）才返回 []；缺时间戳/同秒并列/存在
+    负面结论一律维持阻断（fail-closed）。缺省空串 = 不应用结清（最严格口径）。
+    """
     path = Path(audit_dir) / "review_obligations.jsonl"
     if os.path.islink(path):
         raise WitnessError("obligation_ledger_untrusted")
@@ -363,12 +497,15 @@ def blocking_review_obligations(
                     latest[str(row["child_id"])] = row
     except ValueError as exc:
         raise WitnessError("obligation_ledger_corrupt") from exc
-    return [
+    key = (lane_id, base, head)
+    blocking = [
         row for row in latest.values()
-        if (str(row.get("lane_id") or ""), str(row.get("base") or ""),
-            str(row.get("head") or "")) == (lane_id, base, head)
+        if _witness_obligation_key(row) == key
         and str(row.get("state") or "") in _WITNESS_BLOCKING_STATES
     ]
+    if blocking and pass_child_id and _witness_pass_settles(latest, pass_child_id, key):
+        return []
+    return blocking
 
 
 def _witness_facts(source: _ForeignRecord, *, source_rid: str, audit_dir: Path) -> dict:
@@ -422,6 +559,113 @@ def _witness_facts(source: _ForeignRecord, *, source_rid: str, audit_dir: Path) 
             worktree, base=base, head=head, branch=branch,
         ),
     }
+
+
+def _witness_source_managed_wait(source: Mapping[str, Any], facts: Mapping[str, str]) -> dict[str, str] | None:
+    """来源卡的受管等待绑定 → 见证卡可继承的同一绑定；任何不一致即不继承（None）。
+
+    受管等待只是 owner 会话给自己登记的唤醒提示（非授权、非凭证）。见证卡沿用
+    同一绑定后，人工批准经既有 resume_enqueue_once 唤醒原 owner 会话。
+    goal_id 必须等于信封绑定的 facts.goal_id，generation/workspace 必须与来源卡
+    自身的 origin_* 快照逐项一致；否则拒绝继承（fail-closed，不退化为无绑定唤醒）。
+    """
+    wait = source.get("managed_wait")
+    if not isinstance(wait, dict):
+        return None
+    goal_id = str(wait.get("goal_id") or "").strip()
+    generation = str(wait.get("generation") or "").strip()
+    workspace = str(wait.get("workspace") or "").strip()
+    if not goal_id or not generation or not workspace or not os.path.isabs(workspace):
+        return None
+    if (
+        goal_id != str(facts.get("goal_id") or "")
+        or goal_id != str(source.get("origin_goal_id") or "")
+        or generation != str(source.get("origin_goal_generation") or "")
+        or workspace != str(source.get("origin_workspace") or "")
+    ):
+        return None
+    inherited = {"goal_id": goal_id, "generation": generation, "workspace": workspace}
+    at = str(wait.get("at") or "").strip()
+    if at:
+        inherited["at"] = at
+    return inherited
+
+
+def _escalation_host_request_facts(
+    source: Mapping[str, Any], *, kind: str, session: str,
+) -> str:
+    """host_grant 的嵌套 host_request 逐项校验 + 规范摘要；command 不得携带。"""
+    host = source.get("host_request")
+    if kind != "host_grant":
+        if host is not None:
+            raise WitnessError("source_binding_incomplete")
+        return ""
+    if not isinstance(host, dict) or not host or not all(
+        isinstance(k, str) and k.startswith("host_") for k in host
+    ):
+        raise WitnessError("source_host_request_invalid")
+    ttl = host.get("host_ttl_s")
+    raw_command = host.get("host_command_text")
+    if (
+        str(host.get("host_session_id") or "") != session
+        or str(host.get("host_operation") or "") not in ("read", "write")
+        or not os.path.isabs(str(host.get("host_canonical_path") or ""))
+        or not os.path.isabs(str(host.get("host_cwd") or ""))
+        or not _SHA256_RE.fullmatch(str(host.get("host_file_sha256") or ""))
+        or not _SHA256_RE.fullmatch(str(host.get("host_command_sha256") or ""))
+        or not isinstance(raw_command, str) or not raw_command
+        or hashlib.sha256(raw_command.encode("utf-8")).hexdigest()
+        != str(host.get("host_command_sha256") or "")
+        or type(ttl) is not int or not 1 <= ttl <= 600
+    ):
+        raise WitnessError("source_host_request_invalid")
+    try:
+        return witness_value_digest(host)
+    except (TypeError, ValueError) as exc:
+        raise WitnessError("source_host_request_invalid") from exc
+
+
+def _escalation_source_facts(source: _ForeignRecord, *, source_rid: str) -> dict[str, Any]:
+    """来源卡不可信输入：逐项推导信封必须相等的绑定（命令哈希/长度自洽等）。"""
+    kind = str(source.get("request_kind") or "")
+    if kind not in ESCALATION_WITNESS_KINDS:
+        raise WitnessError("source_request_kind_unsupported")
+    command = source.get("command")
+    if not isinstance(command, str) or not command:
+        raise WitnessError("source_command_binding_invalid")
+    sha = hashlib.sha256(command.encode("utf-8")).hexdigest()
+    if (
+        str(source.get("command_sha256") or "") != sha
+        or source.get("command_len") != len(command)
+    ):
+        raise WitnessError("source_command_binding_invalid")
+    tool_name = str(source.get("tool_name") or "").strip()
+    session = str(source.get("session_id") or "").strip()
+    if not tool_name or not session:
+        raise WitnessError("source_binding_incomplete")
+    goal = str(source.get("origin_goal_id") or "")
+    generation = str(source.get("origin_goal_generation") or "")
+    workspace = str(source.get("origin_workspace") or "")
+    if workspace and not os.path.isabs(workspace):
+        raise WitnessError("source_binding_incomplete")
+    host_sha = _escalation_host_request_facts(source, kind=kind, session=session)
+    return {
+        "request_kind": kind, "tool_name": tool_name,
+        "source_request_id": source_rid,
+        "source_record_sha256": witness_record_digest(source._disk_rec),
+        "command_sha256": sha, "command_len": len(command), "session_id": session,
+        "origin_goal_id": goal, "origin_goal_generation": generation,
+        "origin_workspace": workspace, "host_request_sha256": host_sha,
+    }
+
+
+def _is_escalation_witness_card(rec: Mapping[str, Any]) -> bool:
+    """本进程发起的一张 command/host_grant 扩展见证卡（非 verify_receipt 见证）。"""
+    return (
+        rec.get("request_kind") in ESCALATION_WITNESS_KINDS
+        and rec.get("requested_by") == ESCALATION_WITNESS_ORIGINATOR
+        and isinstance(rec.get("host_witness"), dict)
+    )
 
 
 class _ForeignRecord(dict):
@@ -800,16 +1044,17 @@ class EscalationStore:
     def pending_resumes(self, *, now_epoch: float | None = None) -> list[dict]:
         """Signed, live approval candidates; no grant or token consumption.
 
-        开头执行一次有界见证补扫（Web 宿主既有恢复 tick 是它唯一的生产调用方）：
-        只为「他进程签名的 pending verify_receipt」来源卡发布待见证请求、或依据有效
-        见证信封发起一张**待审**新卡；绝不签发凭证（签发只经 HostVerifyAuthority）。
+        开头执行两轮有界见证补扫（Web 宿主既有恢复 tick 是唯一生产调用方）：
+        verify_receipt 来源卡与 command/host_grant 来源卡分别发布待见证请求、或依据
+        有效见证信封发起一张**待审**新卡；绝不签发凭证（签发只经 HostVerifyAuthority）。
         补扫的任何异常都不得让审批接续补扫本身失效。
         """
         now = time.time() if now_epoch is None else now_epoch
-        try:
-            self.scan_witness_requests()
-        except Exception:  # noqa: BLE001 — 旁路补扫永不打断审批接续
-            logger.warning("见证补扫异常（已忽略，不影响审批接续补扫）", exc_info=True)
+        for scan in (self.scan_witness_requests, self.scan_escalation_witness_requests):
+            try:
+                scan()
+            except Exception:  # noqa: BLE001 — 旁路补扫永不打断审批接续
+                logger.warning("见证补扫异常（已忽略，不影响审批接续补扫）", exc_info=True)
         return [r for r in self._load() if r.get("session_id") and approval_resume_active(r, now_epoch=now, audit_dir=self._path.parent)]
 
     def get(self, rid: str) -> dict | None:
@@ -940,6 +1185,14 @@ class EscalationStore:
                         "（展示-审批绑定失败，请重新打开详情后再审批）"
                     )
                     return records
+                if decision == "approved" and _is_escalation_witness_card(r):
+                    # 扩展见证卡：批准前在锁内复核信封时效/来源卡/Git 无关绑定仍成立；
+                    # 失效即拒绝（不改状态、零副作用），由人工拒绝后重新见证。
+                    try:
+                        self.revalidate_escalation_witness(r)
+                    except WitnessError as exc:
+                        reason = f"witness_revalidation_failed: {exc.reason_code}"
+                        return records
                 # verify_receipt is a Host-owned effect, never an escalation
                 # token. Issue under the same pending/CAS lock. A Host rejection
                 # (IssueVerifyError) moves the request to terminal failed with
@@ -1007,11 +1260,18 @@ class EscalationStore:
         return (_public(result) if result is not None else None), reason
 
     def wait_for_decision(self, rid: str, timeout_s: float, poll_s: float = 2.0) -> dict | None:
-        """轮询等待决定（AI 侧闭环接收——批准/拒绝/超时返回当前态）。"""
+        """轮询等待决定（AI 侧闭环接收——批准/拒绝/超时返回当前态）。
+
+        本进程已用 Host 扩展见证把该外进程来源卡接入为同命令/同会话的见证卡时，
+        改等该见证卡（owner 会话仍用原 request_id 即可读到本进程批准后的结果）；
+        CLI 等其它进程没有本进程见证卡，行为不变（_sig_unverified 仍立即失败）。
+        """
+        alias = self._witnessed_escalation_alias(rid)
+        wait_id = str(alias.get("id") or "") if alias is not None else rid
         deadline = time.monotonic() + max(0.0, timeout_s)
         interval = max(0.5, min(poll_s, 2.0))
         while True:
-            rec = self.get(rid)
+            rec = self.get(wait_id)
             # ESC-03（FR-03）: 签名失效记录立即返回（调用方快速失败提示重新
             # 申请），不再静默等满超时让 AI 困在永不可审批的记录上。
             if rec is None or rec.get("_sig_unverified"):
@@ -1169,9 +1429,18 @@ class EscalationStore:
 
     @staticmethod
     def _witness_unblocked(facts: dict, audit_dir: Path) -> None:
-        """R6：同一精确候选存在阻断性审查义务即拒绝（后续 PASS 不覆盖旧义务）。"""
+        """R6：同一精确候选存在未结清的阻断性审查义务即拒绝。
+
+        唯一放行：来源卡绑定的审查 child 本身在账本末行已结算为 pass，且其
+        recorded_at 严格晚于同候选全部非结论性阻断行（in_flight /
+        unknown_after_restart / unavailable），PASS 之后没有更晚的非 PASS 行——
+        进程重启后重开的独立审查得到的新 PASS 由此结清旧尝试。REVISE 等负面
+        结论不在此列（后续 PASS 不覆盖旧义务）；时间戳缺失或同秒并列一律按
+        仍阻断处理（fail-closed）。
+        """
         if blocking_review_obligations(
             audit_dir, lane_id=facts["lane_id"], base=facts["base_sha"], head=facts["head_sha"],
+            pass_child_id=str(facts.get("child_id") or ""),
         ):
             raise WitnessError("independent_review_obligation_unsettled")
 
@@ -1211,30 +1480,10 @@ class EscalationStore:
         facts, request = self._witness_request(source_rid)
         self._witness_unblocked(facts, self._path.parent)
         raw = json.dumps(request, ensure_ascii=False, sort_keys=True, indent=1).encode("utf-8")
-        directory = self._path.parent / WITNESS_REQUEST_DIRNAME
-        directory.mkdir(mode=0o700, exist_ok=True)
-        info = directory.lstat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
-            raise WitnessError("witness_request_dir_untrusted")
-        path = self._witness_request_path(str(request["envelope_name"]))
-        try:
-            if path.is_symlink() or (path.exists() and not path.is_file()):
-                raise WitnessError("witness_request_file_untrusted")
-            if path.is_file() and path.read_bytes() == raw:
-                return request  # 内容未变：不重写、不重复记审计
-        except OSError as exc:
-            raise WitnessError("witness_request_file_untrusted") from exc
-        tmp = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(raw)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(tmp, path)
-        finally:
-            tmp.unlink(missing_ok=True)
+        if not self._write_witness_request(
+            WITNESS_REQUEST_DIRNAME, str(request["envelope_name"]), raw,
+        ):
+            return request  # 内容未变：不重写、不重复记审计
         self._log("witness_request_published", {
             "id": source_rid, "tool_name": "verify_receipt_issue",
             "command_sha256": facts["source_record_sha256"], "status": "witness_request",
@@ -1382,6 +1631,7 @@ class EscalationStore:
                 ).isoformat(timespec="seconds"),
             })
             command = str(source.get("command") or "")
+            managed_wait = _witness_source_managed_wait(source, facts)
             rec = {
                 "id": "ESC-" + now.strftime("%Y%m%d") + "-" + secrets.token_hex(4),
                 "tool_name": str(source.get("tool_name") or "verify_receipt_issue"),
@@ -1397,7 +1647,10 @@ class EscalationStore:
                 "session_id": facts["owner_session_id"], "origin_run_generation": "",
                 "origin_goal_id": facts["goal_id"],
                 "origin_goal_generation": str(source.get("origin_goal_generation") or ""),
-                "origin_workspace": facts["worktree"],
+                # 继承受管等待绑定时对齐到其 workspace（approval_resume_active 逐项相等前提）
+                "origin_workspace": (
+                    managed_wait["workspace"] if managed_wait is not None else facts["worktree"]
+                ),
                 "requested_by": WITNESS_ORIGINATOR, "status": "pending", "created_at": _now(),
                 "decided_at": "", "consumed_at": "", "decided_by": "", "decision_note": "",
                 "token": "", "token_expires_at": "",
@@ -1411,6 +1664,9 @@ class EscalationStore:
                     "frozen_diff_sha256": facts["frozen_diff_sha256"],
                 },
             }
+            if managed_wait is not None:
+                # P0-1：来源卡的受管等待绑定随见证卡继承 → 批准后 existing resume 路径可唤醒 owner。
+                rec["managed_wait"] = managed_wait
             records.append(rec)
             created = rec
             self._log("request_originated", rec, {
@@ -1499,6 +1755,357 @@ class EscalationStore:
             "decision": "approved", "note": note[:300], "decided_by": decided_by,
             "channel": channel, "via": WITNESS_ORIGINATOR,
         })
+        return None
+
+    # ── 扩展见证（P0-1 第二步）：CLI 普通提权申请（command / host_grant）跨进程验签桥 ──
+    def _write_witness_request(
+        self, directory_name: str, envelope_name: str, raw: bytes,
+    ) -> bool:
+        """原子写未签名「待见证请求」；内容未变返回 False（不重写、不重复记审计）。"""
+        directory = self._path.parent / directory_name
+        directory.mkdir(mode=0o700, exist_ok=True)
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise WitnessError("witness_request_dir_untrusted")
+        path = directory / (envelope_name[: -len(".json")] + ".request.json")
+        try:
+            if path.is_symlink() or (path.exists() and not path.is_file()):
+                raise WitnessError("witness_request_file_untrusted")
+            if path.is_file() and path.read_bytes() == raw:
+                return False
+        except OSError as exc:
+            raise WitnessError("witness_request_file_untrusted") from exc
+        tmp = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+        return True
+
+    def _escalation_witness_source(self, source_rid: str) -> _ForeignRecord:
+        """来源卡必须是**他进程签名**的 pending command/host_grant 申请。"""
+        source = next(
+            (r for r in self._load() if isinstance(r, dict) and r.get("id") == source_rid),
+            None,
+        )
+        if source is None:
+            raise WitnessError("source_request_not_found")
+        if not isinstance(source, _ForeignRecord):
+            raise WitnessError("source_not_foreign_signed")
+        if source.get("request_kind") not in ESCALATION_WITNESS_KINDS:
+            raise WitnessError("source_request_kind_unsupported")
+        if source.get("status") != "pending":
+            raise WitnessError("source_request_not_pending")
+        return source
+
+    def _escalation_witness_request(self, source_rid: str) -> tuple[dict, dict]:
+        facts = _escalation_source_facts(
+            self._escalation_witness_source(source_rid), source_rid=source_rid,
+        )
+        return facts, {
+            "type": ESCALATION_WITNESS_ENVELOPE_TYPE, "repo": WITNESS_REPO,
+            "scope": ESCALATION_WITNESS_SCOPE, **facts,
+            "target_process_nonce": _WITNESS_PROCESS_NONCE,
+            "envelope_name": escalation_witness_name(
+                facts["source_record_sha256"], _WITNESS_PROCESS_NONCE,
+            ),
+            "note": "未签名请求：不含任何授权。须由运营者经既有独立 Host 见证签发端核对后签发。",
+        }
+
+    def escalation_witness_request(self, source_rid: str) -> dict:
+        """只读：为外进程 pending command/host_grant 卡导出「待见证」请求（未签名、非授权）。"""
+        return self._escalation_witness_request(source_rid)[1]
+
+    def _escalation_witness_request_path(self, envelope_name: str) -> Path:
+        return (self._path.parent / ESCALATION_WITNESS_REQUEST_DIRNAME
+                / (envelope_name[: -len(".json")] + ".request.json"))
+
+    def publish_escalation_witness_request(self, source_rid: str) -> dict:
+        """把扩展见证「待见证请求」原子写入审计目录（未签名、非授权、不参与任何判定）。"""
+        facts, request = self._escalation_witness_request(source_rid)
+        raw = json.dumps(request, ensure_ascii=False, sort_keys=True, indent=1).encode("utf-8")
+        if self._write_witness_request(
+            ESCALATION_WITNESS_REQUEST_DIRNAME, str(request["envelope_name"]), raw,
+        ):
+            self._log("witness_request_published", {
+                "id": source_rid, "tool_name": facts["tool_name"],
+                "command_sha256": facts["source_record_sha256"], "status": "witness_request",
+            }, {"envelope_name": request["envelope_name"], "scope": ESCALATION_WITNESS_SCOPE})
+        return request
+
+    def _publish_escalation_witness_request(
+        self, source_rid: str, envelope_name: str, clock: float, refresh_s: float,
+    ) -> list[str]:
+        """节流发布扩展见证请求：refresh_s 窗口内不重复评估；已发布文件被删则立即重发。"""
+        path = self._escalation_witness_request_path(envelope_name)
+        last = _ESCALATION_WITNESS_SCAN_ATTEMPTS.get(source_rid)
+        if (last is not None and clock - last[0] < max(0.0, float(refresh_s))
+                and (not last[1] or (path.is_file() and not path.is_symlink()))):
+            return []
+        if len(_ESCALATION_WITNESS_SCAN_ATTEMPTS) >= 256:
+            _ESCALATION_WITNESS_SCAN_ATTEMPTS.clear()
+        _ESCALATION_WITNESS_SCAN_ATTEMPTS[source_rid] = (clock, False)
+        self.publish_escalation_witness_request(source_rid)
+        _ESCALATION_WITNESS_SCAN_ATTEMPTS[source_rid] = (clock, True)
+        return [source_rid]
+
+    @staticmethod
+    def _log_escalation_witness_held(source_rid: str, reason: str) -> None:
+        if _ESCALATION_WITNESS_SCAN_LOGGED.get(source_rid) == reason:
+            return
+        if len(_ESCALATION_WITNESS_SCAN_LOGGED) >= 256:
+            _ESCALATION_WITNESS_SCAN_LOGGED.clear()
+        _ESCALATION_WITNESS_SCAN_LOGGED[source_rid] = reason
+        logger.warning("扩展见证补扫未发起（零副作用）: source=%s reason=%s", source_rid, reason)
+
+    @staticmethod
+    def _escalation_witness_card_pending(
+        records: list[dict], source_rid: str, envelope_name: str,
+    ) -> bool:
+        """同一来源卡已有待审扩展见证卡（同信封幂等；换信封也不重复发卡）。"""
+        for r in records:
+            if not (
+                isinstance(r, dict) and not isinstance(r, _ForeignRecord)
+                and r.get("status") == "pending" and _is_escalation_witness_card(r)
+            ):
+                continue
+            witness = r.get("host_witness") or {}
+            if (str(witness.get("source_request_id") or "") == source_rid
+                    or str(witness.get("envelope_name") or "") == envelope_name):
+                return True
+        return False
+
+    def scan_escalation_witness_requests(
+        self, *, limit: int = WITNESS_SCAN_LIMIT, refresh_s: float = WITNESS_SCAN_REFRESH_S,
+        trust_root: str | Path | None = None,
+    ) -> dict:
+        """有界幂等扩展见证补扫（仅审批进程；只发起待审卡，绝不签发凭证）。
+
+        对每张「他进程签名、pending、command/host_grant」来源卡（新→旧，至多 limit 张）：
+          · 信任根里尚无其信封 → 发布/刷新「待见证请求」（refresh_s 节流）；
+          · 已有信封 → originate_witnessed_escalation 逐项复核后由本进程发起同 kind 新卡。
+        任何单卡失败只计入 summary["held"]（有界原因码），零副作用；信任根未安装/不可信
+        时整轮 inert。本方法不写 verify_receipts.jsonl、不写 grant、不铸令牌。
+        """
+        summary: dict[str, Any] = {
+            "trust_root": "", "scanned": 0, "published": [], "originated": [], "held": [],
+        }
+        root = WITNESS_TRUST_ROOT if trust_root is None else Path(trust_root)
+        try:
+            _witness_trusted_dir(root, WITNESS_TRUST_UID)
+            _witness_trusted_dir(root / "trust", WITNESS_TRUST_UID)
+            _witness_trusted_dir(root / "receipts", WITNESS_RECEIPTS_UID)
+        except WitnessError as exc:
+            summary["trust_root"] = exc.reason_code
+            return summary
+        clock = time.monotonic()
+        records = self._load()
+        for record in reversed(records):
+            if summary["scanned"] >= max(0, int(limit)):
+                break
+            if not (
+                isinstance(record, _ForeignRecord) and record.get("status") == "pending"
+                and record.get("request_kind") in ESCALATION_WITNESS_KINDS
+            ):
+                continue
+            rid = str(record.get("id") or "")
+            name = escalation_witness_name(
+                witness_record_digest(record._disk_rec), _WITNESS_PROCESS_NONCE,
+            )
+            if self._escalation_witness_card_pending(records, rid, name):
+                continue  # 该来源卡的待审扩展见证卡已在：不重复发起、不占单次上限
+            summary["scanned"] += 1
+            try:
+                try:
+                    load_witness_envelope(
+                        name, trust_root=trust_root, pattern=ESCALATION_WITNESS_NAME_RE,
+                    )
+                except WitnessError as exc:
+                    if exc.reason_code != "witness_store_unavailable":
+                        raise  # 信封在但不被信任根接受：不发布请求，按原因码 held
+                    summary["published"] += self._publish_escalation_witness_request(
+                        rid, name, clock, refresh_s,
+                    )
+                    continue
+                card = self.originate_witnessed_escalation(
+                    source_rid=rid, witness_name=name, trust_root=trust_root,
+                )
+                summary["originated"].append(str(card.get("id") or ""))
+                _ESCALATION_WITNESS_SCAN_LOGGED.pop(rid, None)
+            except (WitnessError, OSError, ValueError, RuntimeError) as exc:
+                code = str(getattr(exc, "reason_code", "") or type(exc).__name__)
+                summary["held"].append({"source_request_id": rid, "reason": code})
+                self._log_escalation_witness_held(rid, code)
+        return summary
+
+    def originate_witnessed_escalation(
+        self, *, source_rid: str, witness_name: str, trust_root: str | Path | None = None,
+    ) -> dict:
+        """仅审批进程调用：外进程 pending command/host_grant 卡 + 有效扩展见证信封 → 本进程新卡。
+
+        旧卡原样保留并继续被 decide/consume 拒绝（P0-5 防线不变）；新卡 request_kind 与来源卡
+        相同、由本进程签名，进入既有待审队列/弹窗与令牌铸造路径。每份信封至多一张新卡；
+        同一来源卡已有待审扩展见证卡时不再发第二张。拒绝一律抛 WitnessError、零副作用。
+        """
+        public, raw = load_witness_envelope(
+            witness_name, trust_root=trust_root, pattern=ESCALATION_WITNESS_NAME_RE,
+        )
+        envelope_sha = hashlib.sha256(raw).hexdigest()
+        created: dict | None = None
+
+        def _fn(records: list[dict]) -> list[dict]:
+            nonlocal created
+            for r in records:
+                if isinstance(r, _ForeignRecord):
+                    continue
+                prior = r.get("host_witness") if isinstance(r, dict) else None
+                if isinstance(prior, dict) and prior.get("envelope_sha256") == envelope_sha:
+                    if r.get("status") == "pending":
+                        created = r  # 同一信封幂等：返回已发起的待审卡
+                        return records
+                    raise WitnessError("witness_already_claimed")
+                if (
+                    isinstance(r, dict) and r.get("status") == "pending"
+                    and _is_escalation_witness_card(r)
+                    and str((r.get("host_witness") or {}).get("source_request_id") or "") == source_rid
+                ):
+                    raise WitnessError("witness_source_already_pending")
+            source = self._escalation_witness_source(source_rid)
+            facts = _escalation_source_facts(source, source_rid=source_rid)
+            payload = verify_escalation_witness_envelope(
+                raw, public_key_pem=public, expected=facts,
+                target_nonce=_WITNESS_PROCESS_NONCE,
+                not_before=_WITNESS_PROCESS_STARTED_AT, now_epoch=time.time(),
+            )
+            managed_wait = _witness_source_managed_wait(
+                source, {"goal_id": facts["origin_goal_id"]},
+            )
+            now = system_local_now()
+            command = str(source.get("command") or "")
+            rec = {
+                "id": "ESC-" + now.strftime("%Y%m%d") + "-" + secrets.token_hex(4),
+                "tool_name": facts["tool_name"], "command": command,
+                "command_sha256": facts["command_sha256"], "command_len": facts["command_len"],
+                "justification": (
+                    f"【Web 宿主见证再发起】原申请 {source_rid} 由其他进程签名发起，本面板无法验证其来源；"
+                    "本卡由 Web 审批进程依据独立 Host 扩展见证信封重新发起，来源记录摘要与命令绑定已逐项复核。"
+                    "以下为原申请说明：\n" + str(source.get("justification") or "")
+                )[:2000],
+                "session_id": facts["session_id"],
+                "origin_run_generation": str(source.get("origin_run_generation") or ""),
+                "origin_goal_id": facts["origin_goal_id"],
+                "origin_goal_generation": facts["origin_goal_generation"],
+                "origin_workspace": facts["origin_workspace"],
+                "requested_by": ESCALATION_WITNESS_ORIGINATOR, "status": "pending",
+                "created_at": _now(), "decided_at": "", "consumed_at": "", "decided_by": "",
+                "decision_note": "", "token": "", "token_expires_at": "",
+                "request_kind": facts["request_kind"],
+                "host_witness": {
+                    "envelope_sha256": envelope_sha, "envelope_name": witness_name,
+                    "source_request_id": source_rid,
+                    "source_record_sha256": facts["source_record_sha256"],
+                    "source_kind": facts["request_kind"],
+                    "host_request_sha256": facts["host_request_sha256"],
+                    "checked_at": payload["checked_at"], "expires_at": payload["expires_at"],
+                    "target_process_nonce": _WITNESS_PROCESS_NONCE,
+                },
+            }
+            if facts["request_kind"] == "host_grant":
+                rec["host_request"] = dict(source["host_request"])
+            if managed_wait is not None:
+                rec["managed_wait"] = managed_wait
+            records.append(rec)
+            created = rec
+            self._log("request_originated", rec, {
+                "via": ESCALATION_WITNESS_ORIGINATOR, "source_request_id": source_rid,
+                "envelope_sha256": envelope_sha,
+            })
+            return records
+
+        self._mutate(_fn)
+        return _public(created or {})
+
+    def revalidate_escalation_witness(
+        self, rec: dict, *, trust_root: str | Path | None = None,
+    ) -> dict:
+        """只读复核一张扩展见证卡：信封/来源卡/命令绑定/审批进程仍成立；任一漂移即 WitnessError。"""
+        witness = rec.get("host_witness")
+        kind = rec.get("request_kind")
+        if (
+            kind not in ESCALATION_WITNESS_KINDS
+            or rec.get("requested_by") != ESCALATION_WITNESS_ORIGINATOR
+            or not isinstance(witness, dict)
+        ):
+            raise WitnessError("witness_card_malformed")
+        if witness.get("target_process_nonce") != _WITNESS_PROCESS_NONCE:
+            raise WitnessError("witness_process_changed")
+        public, raw = load_witness_envelope(
+            str(witness.get("envelope_name") or ""), trust_root=trust_root,
+            pattern=ESCALATION_WITNESS_NAME_RE,
+        )
+        if hashlib.sha256(raw).hexdigest() != witness.get("envelope_sha256"):
+            raise WitnessError("witness_envelope_changed")
+        source_id = str(witness.get("source_request_id") or "")
+        source = self._escalation_witness_source(source_id)
+        if witness_record_digest(source._disk_rec) != witness.get("source_record_sha256"):
+            raise WitnessError("source_request_changed")
+        facts = _escalation_source_facts(source, source_rid=source_id)
+        payload = verify_escalation_witness_envelope(
+            raw, public_key_pem=public, expected=facts,
+            target_nonce=_WITNESS_PROCESS_NONCE,
+            not_before=_WITNESS_PROCESS_STARTED_AT, now_epoch=time.time(),
+        )
+        host_request = rec.get("host_request")
+        host_sha = witness_value_digest(host_request) if isinstance(host_request, dict) else ""
+        command = str(rec.get("command") or "")
+        if (
+            payload["checked_at"] != witness.get("checked_at")
+            or payload["expires_at"] != witness.get("expires_at")
+            or facts["request_kind"] != kind
+            or facts["tool_name"] != rec.get("tool_name")
+            or facts["command_sha256"] != rec.get("command_sha256")
+            or facts["command_len"] != rec.get("command_len")
+            or hashlib.sha256(command.encode("utf-8")).hexdigest() != facts["command_sha256"]
+            or facts["session_id"] != rec.get("session_id")
+            or facts["origin_goal_id"] != rec.get("origin_goal_id")
+            or facts["origin_goal_generation"] != rec.get("origin_goal_generation")
+            or facts["origin_workspace"] != rec.get("origin_workspace")
+            or host_sha != facts["host_request_sha256"]
+        ):
+            raise WitnessError("witness_card_binding_changed")
+        return facts
+
+    def _witnessed_escalation_alias(self, rid: str) -> dict | None:
+        """审批进程内：外进程来源 id → 本进程签发的扩展见证卡（同一命令/会话/来源摘要）。
+
+        仅当来源卡仍是 pending 他进程签名、其磁盘摘要与见证绑定逐字节一致、且见证卡为
+        本进程签名（非 _ForeignRecord）时返回；用于 `wait_for_decision` 让 owner 会话用
+        原 request_id 无缝读到本进程批准后的新卡。CLI 等其它进程无本进程见证卡，恒不命中。
+        """
+        records = self._load()
+        target = next((r for r in records if r.get("id") == rid), None)
+        if not isinstance(target, _ForeignRecord) or target.get("status") != "pending":
+            return None
+        digest = witness_record_digest(target._disk_rec)
+        for r in records:
+            if isinstance(r, _ForeignRecord) or r.get("id") == rid:
+                continue
+            witness = r.get("host_witness") if isinstance(r, dict) else None
+            if (
+                isinstance(witness, dict) and _is_escalation_witness_card(r)
+                and witness.get("source_request_id") == rid
+                and witness.get("source_record_sha256") == digest
+                and r.get("command_sha256") == target.get("command_sha256")
+                and r.get("session_id") == target.get("session_id")
+                and r.get("status") in ("pending", "approved")
+            ):
+                return r
         return None
 
 
@@ -2327,7 +2934,10 @@ def approval_resume_active(rec: dict, *, now_epoch: float | None = None,
     kind = rec.get("request_kind", "command")
     if kind == "host_grant":
         return _host_grant_resume_active(rec)
-    if kind == "verify_receipt":
+    if kind in ("verify_receipt", WITNESS_KIND):
+        # 见证卡批准后同样经 Host 签发 verify_ref：凭据有效性判据与 verify_receipt 同源。
+        # 只有携带受管等待绑定（managed_wait）的见证卡能走到这里——绑定由
+        # originate_witnessed_verify 从来源卡逐项核对后继承。
         return _verify_receipt_resume_active(rec, audit_dir)
     if kind != "command":
         return False

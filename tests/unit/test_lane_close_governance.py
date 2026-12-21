@@ -47,12 +47,14 @@ def _mk_lane(audit: Path, *, owner: str = "sess-A", branch: str = "feat/probe") 
     return dataclasses.asdict(entry)
 
 
-def _write_queue_row(audit: Path, lane: dict, *, status: str = "merging") -> None:
+def _write_queue_row(
+    audit: Path, lane: dict, *, status: str = "merging", head_sha: str = "2" * 40
+) -> None:
     row = {
         "queue_id": "mq-test-1",
         "lane_id": lane["lane_id"],
         "branch": lane["branch"],
-        "head_sha": "2" * 40,
+        "head_sha": head_sha,
         "base_main_sha": lane["base_main_sha"],
         "paths": [],
         "verify_ref": "receipt-x",
@@ -160,10 +162,15 @@ def test_old_queue_does_not_close_resumed_lane(tmp_path: Path) -> None:
 
 
 def test_done_without_real_merge_does_not_close_lane(tmp_path: Path) -> None:
+    """P0-3：merge_commit 不在真实 main 上 → done 拒绝登记，队列与 lane 都不动。"""
+    from llm_loop.introspection.merge_queue import MergeQueueStore
+
     host, lanes, lane, entry, _ = _merged_candidate(tmp_path)
     result = _done(host, lane, entry, "f" * 40)
-    assert result.status.value == "success"
+    assert result.status.value == "failure", result.content
+    assert "merge_commit_unknown" in result.content
     assert lanes.get(lane["lane_id"])["status"] == "verifying"
+    assert MergeQueueStore(str(tmp_path / "audit"), create=False).get(lane["lane_id"])["status"] == "merging"
 
 
 def test_done_preserves_new_uncommitted_work(tmp_path: Path) -> None:
@@ -179,15 +186,30 @@ def test_queue_confirm_done_survives_missing_lane_ledger_entry(tmp_path: Path) -
     """队列孤儿（账本无此 lane）：done 仍是事实，不因自动收口失败而回滚。"""
     audit = tmp_path / "audit"
     audit.mkdir()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+    git("init", "-q", "-b", "main")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.invalid")
+    (repo / "ghost.txt").write_text("ghost\n", encoding="utf-8")
+    git("add", "ghost.txt")
+    git("commit", "-qm", "ghost candidate")
+    head = git("rev-parse", "HEAD")
+
     host = _Host(audit)
+    host.repo_root = str(repo)
     ghost = {
         "lane_id": "lane-ghost", "branch": "feat/ghost",
-        "base_main_sha": "1" * 40,
+        "base_main_sha": head, "head_sha": head,
     }
-    _write_queue_row(audit, ghost, status="merging")
+    _write_queue_row(audit, ghost, status="merging", head_sha=head)
     result = run_lane_queue_confirm(None, host, {
         "action": "done", "lane_id": "lane-ghost",
-        "expected_version": 1, "merge_commit": "e" * 40,
+        "expected_version": 1, "merge_commit": head,
     })
     assert result.status.value == "success", result.content
 
@@ -219,18 +241,20 @@ def test_close_by_non_owner_without_facts_is_denied(tmp_path: Path, monkeypatch)
 
 
 def test_close_by_non_owner_allowed_when_queue_merged(tmp_path: Path, monkeypatch) -> None:
-    audit = tmp_path / "audit"
-    audit.mkdir()
-    host = _Host(audit)
-    lane = _mk_lane(audit, owner="sess-A")
-    _write_queue_row(audit, lane, status="merged")
+    host, lanes, lane, _entry, _repo = _merged_candidate(tmp_path)
+    # 队列项落 merged（_merged_candidate 已把真实 refs/heads/main 指向 lane 候选）
+    queue_path = tmp_path / "audit" / "merge_queue.jsonl"
+    row = json.loads(queue_path.read_text(encoding="utf-8").splitlines()[0])
+    row["status"] = "merged"
+    queue_path.write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
     _patch_caller(monkeypatch, "sess-B")
 
     result = run_lane_close(None, host, {
-        "lane_id": lane["lane_id"], "expected_version": 1,
+        "lane_id": lane["lane_id"], "expected_version": lane["version"],
         "status": "merged", "reason": "队列已 merged，代收口（mq-test-1）",
     })
     assert result.status.value == "success", result.content
+    assert lanes.get(lane["lane_id"])["status"] == "merged"
 
 
 def test_close_by_non_owner_allowed_when_idle_over_stale(tmp_path: Path, monkeypatch) -> None:
@@ -271,11 +295,14 @@ def test_close_by_owner_or_unowned_lane_not_gated(tmp_path: Path, monkeypatch) -
     })
     assert r1.status.value == "success", r1.content
 
-    owned = _mk_lane(audit, owner="sess-A", branch="feat/owned")
+    # 属主本人收口 merged：仍须真实 refs/heads/main 已含候选（P0-3）
+    owned_dir = tmp_path / "owned"
+    owned_dir.mkdir()
+    owned_host, _lanes, owned, _entry, _repo = _merged_candidate(owned_dir)
     _patch_caller(monkeypatch, "sess-A")
-    r2 = run_lane_close(None, host, {
-        "lane_id": owned["lane_id"], "expected_version": 1,
-        "status": "merged", "reason": "属主本人收口",
+    r2 = run_lane_close(None, owned_host, {
+        "lane_id": owned["lane_id"], "expected_version": owned["version"],
+        "status": "merged", "reason": "属主本人收口（main 已含候选）",
     })
     assert r2.status.value == "success", r2.content
 

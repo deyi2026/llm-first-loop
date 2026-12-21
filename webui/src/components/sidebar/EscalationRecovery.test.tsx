@@ -31,6 +31,7 @@ afterEach(() => {
   cleanup();
   sessionStore.setSessions([]);
   sessionStore.setCurrentSession("");
+  sessionStore.setNewSessionPending(false);
   conversationStore.setState({ composerPrefill: null });
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -81,5 +82,70 @@ describe("提权来源与恢复", () => {
     await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("无法定位来源会话"));
     expect(sessionStore.getState().currentSessionId).toBe("other-session");
     expect(conversationStore.getState().composerPrefill).toBeNull();
+  });
+});
+
+describe("P0-2 重新发起审批：CLI 来源不再跳回不可交互会话", () => {
+  const sessionMeta = (over: Record<string, unknown> = {}) => ({
+    session_id: "origin-a",
+    title: "来源会话",
+    created_at: "2026-11-24T00:00:00Z",
+    updated_at: "2026-11-24T00:00:00Z",
+    message_count: 1,
+    status: "active",
+    last_message_preview: "",
+    pinned: false,
+    channel: "web",
+    web_reusable: true,
+    ...over,
+  });
+
+  it.each(["expired", "failed"] as const)(
+    "CLI origin（web_reusable=false，%s）→ 进入可交互新会话 + 携带原申请 id 的核对指令",
+    async (status) => {
+      const req = makeReq({ status, session_id: "cli-origin" });
+      mockRequests(req);
+      sessionStore.setSessions([
+        sessionMeta({ session_id: "cli-origin", channel: "cli", web_reusable: false }),
+      ]);
+      sessionStore.setCurrentSession("other-session");
+      render(<EscalationPanel />);
+      await waitFor(() => expect(screen.getByRole("button", { name: "重新发起审批" })).toBeEnabled());
+      fireEvent.click(screen.getByRole("button", { name: "重新发起审批" }));
+      await waitFor(() => expect(conversationStore.getState().composerPrefill?.text).toContain(req.id));
+      // 不再跳进 Web 不能发送消息的 CLI 会话，而是进入可交互的新会话
+      expect(sessionStore.getState().currentSessionId).toBe("");
+      expect(sessionStore.getState().newSessionPending).toBe(true);
+      expect(conversationStore.getState().composerPrefill?.text).not.toContain(req.command);
+    }
+  );
+
+  it("Web origin（web_reusable=true）→ 保持跳回原会话并预填核对指令", async () => {
+    const req = makeReq({ status: "expired", session_id: "web-origin" });
+    mockRequests(req);
+    sessionStore.setSessions([
+      sessionMeta({ session_id: "web-origin", channel: "web", web_reusable: true }),
+    ]);
+    sessionStore.setCurrentSession("other-session");
+    render(<EscalationPanel />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "重新发起审批" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "重新发起审批" }));
+    await waitFor(() => expect(sessionStore.getState().currentSessionId).toBe("web-origin"));
+    expect(conversationStore.getState().composerPrefill?.text).toContain(req.id);
+    expect(sessionStore.getState().newSessionPending).toBe(false);
+  });
+
+  it("web_reusable 缺失（旧元信息）→ 保守保持原有跳回行为", async () => {
+    const req = makeReq({ status: "expired", session_id: "legacy-origin" });
+    mockRequests(req);
+    const legacy = sessionMeta({ session_id: "legacy-origin" });
+    delete (legacy as Record<string, unknown>).web_reusable;
+    sessionStore.setSessions([legacy as never]);
+    sessionStore.setCurrentSession("other-session");
+    render(<EscalationPanel />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "重新发起审批" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "重新发起审批" }));
+    await waitFor(() => expect(sessionStore.getState().currentSessionId).toBe("legacy-origin"));
+    expect(sessionStore.getState().newSessionPending).toBe(false);
   });
 });

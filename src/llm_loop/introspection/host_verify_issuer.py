@@ -161,6 +161,14 @@ _OBLIGATION_PRECEDENCE = (
     _OBLIGATION_COUNTER_UPHELD, _OBLIGATION_OWNER_SETTLED,
     _OBLIGATION_PASS, _OBLIGATION_EXPIRED,
 )
+# 可被同候选「严格更晚的可信独立 PASS」结清的旧义务态：REVISE 沿用既有「更晚可信
+# PASS 结清历史 REVISE」语义；in_flight / unknown_after_restart / unavailable 均不
+# 构成负面结论——进程重启或执行失败后重开独立审查得到的新 PASS 必须能结清旧尝试，
+# 否则该候选会被旧账本行永久钉死（恢复指引里的「重开独立审查」也永远无法兑现）。
+_OBLIGATION_LATER_PASS_SETTLEABLE = frozenset({
+    _OBLIGATION_REVISE_OR_FAIL, _OBLIGATION_IN_FLIGHT,
+    _OBLIGATION_UNKNOWN_AFTER_RESTART, _OBLIGATION_UNAVAILABLE,
+})
 _OBLIGATION_DENIAL = {
     _OBLIGATION_REVISE_OR_FAIL: "independent_review_verdict_requires_rereview",
     _OBLIGATION_IN_FLIGHT: "existing_independent_review_must_settle",
@@ -2974,10 +2982,11 @@ class HostVerifyAuthority:
                     "source": "verify_receipts",
                 }
             return "", {}
-        # 同一精确候选存在更晚的可信独立 PASS 终态时，历史 REVISE 已被后续独立审查
-        # 结清：义务按最新终态（账本末行 recorded_at）结算，不再把已结清的历史 REVISE
-        # 投影成未解决。比较只用账本时间戳；无法证明「更晚」（缺时间戳或同秒并列）
-        # 一律退回既有最严格优先，保持 fail-closed。
+        # 同一精确候选存在更晚的可信独立 PASS 终态时，历史 REVISE 或进程重启/失败后
+        # 遗留的未完成义务（in_flight / unknown_after_restart / unavailable）已被后续
+        # 独立审查结清：义务按最新终态（账本末行 recorded_at）结算，不再把旧义务投影
+        # 成未解决（否则重开独立审查的恢复路径永远无法兑现）。比较只用账本时间戳；
+        # 无法证明「更晚」（缺时间戳或同秒并列）一律退回既有最严格优先，保持 fail-closed。
         recorded_at = {
             child: str(row.get("recorded_at") or "") for child, row in durable
         }
@@ -2986,17 +2995,17 @@ class HostVerifyAuthority:
             child = str(detail.get("plan_child_id") or detail.get("child_id") or "")
             return recorded_at.get(child, "")
 
-        newest_revise = max(
+        newest_block = max(
             (
                 _settle_key(detail) for state, detail in found
-                if state == _OBLIGATION_REVISE_OR_FAIL and _settle_key(detail)
+                if state in _OBLIGATION_LATER_PASS_SETTLEABLE and _settle_key(detail)
             ),
             default="",
         )
-        if newest_revise:
+        if newest_block:
             later_pass = [
                 (_settle_key(detail), detail) for state, detail in found
-                if state == _OBLIGATION_PASS and _settle_key(detail) > newest_revise
+                if state == _OBLIGATION_PASS and _settle_key(detail) > newest_block
             ]
             if later_pass:
                 pass_key, pass_detail = max(later_pass, key=lambda item: item[0])
@@ -4093,6 +4102,11 @@ class HostVerifyAuthority:
         frozen, digest = self._attest_any(child_id, parent)
         if frozen.lane_id != lane_id:
             raise HostVerifyError("review_lane_mismatch")
+        if not frozen.validation_digest and not frozen.reused_from and not frozen.plan_id:
+            # Host 进程内终态已逐字核验该独立审查 PASS（与 _observe_obligation 首次
+            # 投影同一事实）：即时把 PASS 义务行落账，跨进程见证桥的 R6 对账才能按
+            # recorded_at 看到该候选的已结清 PASS，不必等下一次投影。
+            self._record_obligation(child_id, frozen, state=_OBLIGATION_PASS)
         if frozen.plan_id:
             # 同一计划已签发过凭证：不再新建审批卡（避免两张卡并发进入签发临界区）。
             with self._lock:
@@ -4205,6 +4219,7 @@ class HostVerifyAuthority:
         if blocking_review_obligations(
             self.audit_dir, lane_id=lane_id,
             base=str(facts.get("base_sha") or ""), head=str(facts.get("head_sha") or ""),
+            pass_child_id=child_id,
         ):
             raise HostVerifyError("independent_review_obligation_unsettled")
         digest = str(facts.get("review_sha256") or "")

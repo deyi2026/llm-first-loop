@@ -1,0 +1,43 @@
+{
+  "rule": "RULE-AI-34",
+  "gate": "merge",
+  "reviewed_at": "2026-12-21",
+  "goal_id": "GOAL-20261221-65a55ed0",
+  "lane_id": "lane-17e7f77a",
+  "branch": "fix/p0-escalation-witness-20261221",
+  "based_on_main": "cc240c2fd2037bc0e9fc1f75784ac8aac4d2fae3",
+  "head_sha": "89bbd288b2c401517fa59b0782581a7e1bb3580f",
+  "tree": "8974b93fa9312a600bd47e5b267c840168e204ff",
+  "main_sha_after": "89bbd288b2c401517fa59b0782581a7e1bb3580f",
+  "merge_mode": "ff-only in .worktrees/main-checkout-20261211",
+  "conflicts_resolved": [],
+  "commits": [
+    "683c66296 feat(escalation): P0-1 第二步 Host 见证扩展——CLI command/host_grant 提权申请跨进程验签并进入待审队列",
+    "375a68d06 feat(issuer): Host 签发端新增 issue-escalation-witness 扩展见证模式",
+    "89bbd288b docs(governance): record escalation request witness extension design and limits"
+  ],
+  "branch_disposition": "保留分支及工作树；本地 ff 合入 main，未 push、未部署。",
+  "reviewer": "subagent_dfbbb20fd6fd",
+  "verdict": "PASS",
+  "p0": 0,
+  "p1": 0,
+  "scope": "local_merge",
+  "verify_receipt_id": "lane-17e7f77a:cc240c2f",
+  "approval": "ESC-20261221-f293aacd",
+  "queue_id": "mq-aadf2769",
+  "merged_at": "2026-12-21T11:15:23+08:00",
+  "preflight": {
+    "base_main_current": "pass",
+    "merge_tree_clean": "pass",
+    "paths_disjoint": "pass",
+    "verify_covers_base": "pass"
+  },
+  "review_limits": [
+    "审查者 CI 证据拉取失败；本 HEAD 的测试执行未获独立观测",
+    "部分新代码方法体按冻结 diff 审阅，而非逐字节读取",
+    "生产安装与弹窗行为属文档断言"
+  ],
+  "gates": {
+    "full_test_gate": "未跑 Python 全量套件：lane_merge_request 冻结前 R9 环境预检返回 r9_env_unavailable（零写入，lane 保持 verifying）；凭 Host 签发的有效 verify_ref 改走 lane_queue_submit → confirm → ff merge → done"
+  }
+}

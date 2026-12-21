@@ -1,0 +1,92 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "as-20261220-review-obligation-stale-inflight",
+  "summary": "修复进程重启后 stale in_flight 审查义务不可恢复缺口：HostVerifyAuthority 投影与跨进程见证桥 R6 拒绝方向均允许同候选来源 child 的严格更晚可信 PASS 结清旧的非结论性义务（in_flight / unknown_after_restart / unavailable）；verify_receipt_request 在 Host 逐字核验 PASS 后即时落账 PASS 义务行；REVISE 负面结论与缺时间戳/同秒并列仍 fail-closed。适用：lane-a9109afe 遗留 in_flight 导致的跨进程 verify-receipt 见证桥阻断（ESC-20261220-91ebde02）。",
+  "components": [
+    {
+      "component_id": "obligation-stale-inflight-recovery",
+      "paths": [
+        "src/llm_loop/introspection/host_verify_issuer.py",
+        "src/llm_loop/tools/escalation.py"
+      ],
+      "control_machinery": true,
+      "declaration_id": "obligation-stale-inflight-recovery",
+      "owning_subsystem": "Host 审查义务账本（HostVerifyAuthority._independent_review_obligation / _record_obligation）与跨进程 verify-receipt 见证桥 R6 拒绝方向投影（blocking_review_obligations / _witness_unblocked / _issue_witnessed）",
+      "disposition": "窄放宽（有界恢复）：(1) host_verify_issuer 新增 _OBLIGATION_LATER_PASS_SETTLEABLE，把既有「同候选更晚可信 PASS 结清历史 REVISE」的结算对象扩展到 in_flight / unknown_after_restart / unavailable；保留「PASS 必须严格更晚且其后无任何非 PASS 行」守卫与 _OBLIGATION_PRECEDENCE 不变。(2) request() 在 _attest_any 成功（进程内终态逐字核验 PASS）后为普通单一独立审查 child 立即落账 PASS 义务行（与 _observe_obligation 首次投影同一事实）。(3) escalation.blocking_review_obligations 增可选 pass_child_id：缺省空串不结清（最严格）；仅当该来源 child 末行 PASS、recorded_at 可解析且严格晚于同候选每个非 PASS 行，且该候选无任何非 PASS 状态（不覆盖 REVISE），才返回 []；_witness_unblocked 与 _issue_witnessed 传入来源 child。(4) 测试补正反例 17 条 + 真实账本只读复现。除上述窄路径外不放宽任何签发/审批/本地验证边界；不改审批卡签名防线、不新增路由/密钥/状态机。",
+      "evidence": [
+        "src/llm_loop/introspection/host_verify_issuer.py: _OBLIGATION_LATER_PASS_SETTLEABLE / _independent_review_obligation newest_block 结清 / request() PASS 义务行 / _issue_witnessed pass_child_id",
+        "src/llm_loop/tools/escalation.py: _WITNESS_PASS_SETTLEABLE_STATES / _witness_pass_settles / blocking_review_obligations(pass_child_id) / _witness_unblocked",
+        "tests/unit/test_host_verify_review_lifecycle.py +8；tests/unit/test_escalation_cross_process_witness.py +8；tests/unit/test_escalation_witness_wiring.py +1",
+        "tests/unit/test_host_verify_review_lifecycle.py + test_escalation_cross_process_witness.py + test_escalation_witness_wiring.py: 104 passed",
+        "tests/unit/test_host_verify_issuer.py + test_host_verify_counter_review.py + test_host_verify_owner_settle.py + test_review_obligation_contract.py: 273 passed (309.73s)",
+        "tests/unit/test_escalation.py + test_escalation_m1_trust.py + test_escalation_resume_claim_hold.py + test_escalation_resume_served.py + test_review_host_runner_live.py: 68 passed (17.30s)",
+        "真实账本只读复现：lane-a9109afe 候选带 pass_child_id=subagent_e5119802210a 返回 []；不带 pass_child_id 仍返回 [('subagent_964bd2266b48','in_flight')]",
+        "docs/verification/verify-obligation-stale-inflight-20261220.md"
+      ],
+      "verification_level": "定向单测 3 文件 104 passed（含正反例 17 条新增）+ 义务/见证相关回归 273 + 68 passed + ruff 改动文件 All checks passed + 真实账本只读复现（应放/应拦两侧）；官方 R9 与独立 Reviewer 见后续合并证据。",
+      "model_evidence_veto_recovery_exit": "负向判据（REVISE 不覆盖、同秒/更早/缺时间戳不结清、PASS 后更晚非 PASS 不结清、缺省 pass_child_id 维持阻断、账本损坏/不可读抛 WitnessError）均有定向单测锁定；任一不成立/未知 → 原阻断维持（fail-closed）。",
+      "rollback_route": "git revert 本提交：恢复 _independent_review_obligation 仅 newest_revise 结清、删除 request() 落账 PASS 行与 pass_child_id 参数/函数；无存量数据/状态迁移依赖（账本 append-only 原行保留为证据）。"
+    },
+    {
+      "component_id": "obligation-stale-inflight-tests",
+      "paths": [
+        "tests/unit/test_host_verify_review_lifecycle.py",
+        "tests/unit/test_escalation_cross_process_witness.py",
+        "tests/unit/test_escalation_witness_wiring.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "测试",
+      "disposition": "新增 17 条正反例：进程重启 in_flight→更晚可信 PASS 结清（应放）；账本投影 in_flight/unavailable 结清（应放）；同秒/更早/缺时间戳 fail-closed；REVISE 不覆盖与 PASS 后更晚 in_flight 阻断（应拦）；生产 HostVerifyAuthority 见证签发恢复（应放）；契约替身同步传 pass_child_id。",
+      "evidence": [
+        "pytest 定向 104 passed；相关回归 273 + 68 passed；ruff All checks passed"
+      ],
+      "verification_level": "RULE-AI-35 双向实测：应放（带来源 child PASS 与更晚时间戳）与应拦（缺时间戳/同秒/更早/REVISE/更新阻断行/缺省参数）两侧均断言。",
+      "model_evidence_veto_recovery_exit": "仅测试文件；不改变运行时授权。",
+      "rollback_route": "随本提交一并 revert。"
+    },
+    {
+      "component_id": "obligation-stale-inflight-docs",
+      "paths": [
+        "docs/governance/submissions/20261220-review-obligation-stale-inflight.json",
+        "docs/verification/verify-obligation-stale-inflight-20261220.md"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "A.5 架构提交清单与验证凭证",
+      "disposition": "add 本 manifest 与验证凭证：精确覆盖本次变更全部路径。",
+      "evidence": [
+        "scripts/check_architecture_submission.py --base 1cf61b30ee4e873a88ac4a4fcbd2bafff12a879c --head <candidate> 精确覆盖校验通过（提交后实测）。"
+      ],
+      "verification_level": "A.5 机械覆盖检查 + 本地验证文档。",
+      "model_evidence_veto_recovery_exit": "仅元数据，不授予授权、不新增门禁。",
+      "rollback_route": "删除本 manifest 与凭证文档。"
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "obligation-stale-inflight-recovery",
+      "g1": {
+        "necessity": "进程重启后遗留的审查义务 in_flight 行不可恢复：HostVerifyAuthority 只允许更晚可信 PASS 结清 REVISE，in_flight 重启后投影为 unknown_after_restart 且优先级高于 pass，重开独立审查的新 PASS 永远无法解除；见证桥 blocking_review_obligations 读账本末行 in_flight 永久阻断，Web 审批进程无法为外进程 verify_receipt 卡发起/批准/签发（真实样本 lane-a9109afe / ESC-20261220-91ebde02 实测全链卡死）。需引入同候选来源 child 的严格更晚 PASS 结清旧非结论性义务的窄路径。"
+      },
+      "g2": {
+        "authority_owner": "HostVerifyAuthority（唯一审查义务账本写入者与签发权威）+ EscalationStore 见证桥重复使用的既有 R6 拒绝方向投影（blocking_review_obligations）",
+        "relationship": "reuse",
+        "non_duplication": "复用既有 _independent_review_obligation 结清守卫与 recorded_at 排序、既有 _record_obligation / _observe_obligation 账本行格式、既有见证桥 _witness_unblocked/revalidate_witness/_issue_witnessed 与人工批准链；不新增状态/账本/密钥/路由，不放宽审批签名防线与本地验证禁令，不改变 _OBLIGATION_PRECEDENCE 与 _WITNESS_BLOCKING_STATES 集合。"
+      },
+      "g3": {
+        "model_evidence": [
+          "真实账本只读复现（worktree 代码）：lane-a9109afe 候选带 pass_child_id=subagent_e5119802210a 返回 []，不带仍返回 [('subagent_964bd2266b48','in_flight')]。",
+          "新增正反例 17 条（RULE-AI-35 双向）：应放 in_flight/unknown_after_restart/unavailable + 严格更晚来源 child PASS；应拦 同秒/更早/缺时间戳、REVISE、PASS 后更晚非 PASS、缺省 pass_child_id。",
+          "定向 3 文件 104 passed；义务/见证相关回归 273 + 68 passed；ruff 改动 5 个 py 文件 All checks passed。"
+        ],
+        "recovery_or_reason": "任一判据不成立（时间戳缺失/不可解析/非严格更晚、存在负面结论或任何非 PASS 行、来源 child 非 pass、ledger 损坏/不可读/符号链接）一律维持原阻断或抛 WitnessError（fail-closed）；PASS 后出现更晚的 in_flight 仍阻断（L123 守卫有定向用例）。"
+      },
+      "g4": {
+        "rollback": "git revert 本提交：移除 _OBLIGATION_LATER_PASS_SETTLEABLE / newest_block 泛化 / request() 落账 PASS / pass_child_id 参数与 _witness_pass_settles；账本 append-only 原行保留为证据，无数据迁移。",
+        "verification": [
+          "独立合并审查（merge_review_start / current candidate 独立只读 Reviewer PASS）与官方 R9 见后续合并证据。",
+          "应拦输入实测：同秒/更早/缺时间戳/REVISE/PASS 后更晚 in_flight/缺省参数 → 维持阻断或仍 unknown_after_restart（定向单测已跑）。"
+        ]
+      }
+    }
+  ]
+}
