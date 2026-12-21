@@ -608,3 +608,32 @@ def test_autonomy_facts_unavailable_exposes_reason_without_handoff(
     assert unavailable[0]["detail"] == "progress_digest_unavailable"
     assert GoalStore(tmp_path / "audit").get(gid)["status"] == "active"
 
+
+def test_autonomy_goal_switch_during_conflict_blocks_without_handoff(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = _Store()
+    engine = _engine(tmp_path, store)
+    sid = engine.session.create()
+    gid, gen = _done_goal(tmp_path, sid)
+    _mandate(tmp_path, sid, gid, gen)
+    original = engine._autonomy_goal_facts_with_reason
+    calls = {"n": 0}
+
+    def injected(session_id: str, m: dict) -> Any:
+        facts, reason = original(session_id, m)
+        calls["n"] += 1
+        if calls["n"] == 1:
+            goals = GoalStore(tmp_path / "audit")
+            goals.checkpoint(gid, what="并发 checkpoint")
+            goals.create("切换到新目标", session_id=sid)
+        return facts, reason
+
+    monkeypatch.setattr(engine, "_autonomy_goal_facts_with_reason", injected)
+    engine.run(sid, "任务", ingress=issue_test_ingress())
+    assert store.payloads("run.yield_handoff") == []
+    blocked = store.payloads("autonomy.goal_completion_blocked")
+    assert len(blocked) == 1
+    assert "goal_id_mismatch" in blocked[0]["detail"]
+    assert store.payloads("autonomy.goal_completed") == []
+
