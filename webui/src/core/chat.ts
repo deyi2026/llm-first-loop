@@ -1417,6 +1417,7 @@ export function buildAssistantNote(data: ChatDoneData): string | null {
   if (outputTruncated) note.push("（回答被截断，已有输出保留在对话中。发送“继续”可让模型接着输出。）");
   else if (data.run_incomplete) note.push("（本轮未完整收口，请查看具体原因。）");
   if (data.verification_note) note.push(data.verification_note);
+  if (data.continuation_notice) note.push(data.continuation_notice);
   if (data.fallback_receipt) {
     const from = data.fallback_receipt.from ?? "";
     const to = data.fallback_receipt.to ?? "";

@@ -144,6 +144,7 @@ export interface ChatDoneData {
   projection_rebuilt?: boolean;
   projection_cannot_fit?: boolean;
   verification_note?: string | null;
+  continuation_notice?: string | null;
   model_used?: string;
   tokens_in?: number;
   tokens_out?: number;

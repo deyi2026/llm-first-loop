@@ -21,7 +21,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from llm_loop.timekeeping import system_local_now
 
@@ -308,14 +308,23 @@ class GoalStore:
         next_step: str = "",
         expected_version: int | None = None,
         requirements_scope: dict[str, str] | None = None,
+        evidence_refs: list[str] | None = None,
     ) -> dict | None:
         """里程碑 checkpoint（四要素: What/Evidence/Path/Next）.
 
         仅 active 目标可 checkpoint；complete/blocked 返回 None（如实不写入）。
         返回更新后的 goal dict（含新 checkpoint），无此 goal 返回 None。
+        ``evidence_refs`` 可选：保存可回读的证据引用（供接手读取，不是授权）。
         """
         if not what:
             raise ValueError("checkpoint 必填 'what'（本里程碑变化）")
+        refs: list[str] = []
+        if evidence_refs is not None:
+            refs = [str(r).strip() for r in evidence_refs if str(r).strip()]
+            bad = [r for r in refs if not re.match(r"^evidence://\S+$", r)]
+            if bad:
+                raise ValueError(f"evidence_refs 格式非法（须 evidence:// 开头）: {bad[:2]}")
+            refs = refs[:8]
         if requirements_scope is not None:
             if expected_version is None:
                 raise ValueError("requirements_scope binding requires expected_version CAS")
@@ -366,13 +375,15 @@ class GoalStore:
                         if entry.get("requirements_scope"):
                             raise ValueError("requirements_scope is immutable once bound")
                         entry["requirements_scope"] = dict(requirements_scope)
-                    cp = {
+                    cp: dict[str, Any] = {
                         "ts": system_local_now().isoformat(),
                         "what": what,
                         "evidence": evidence,
                         "path": path,
                         "next": next_step,
                     }
+                    if refs:
+                        cp["evidence_refs"] = list(refs)
                     entry.setdefault("checkpoints", []).append(cp)
                     entry["updated_at"] = system_local_now().isoformat()
                     entry["version"] = self.version_of(entry) + 1
@@ -392,6 +403,7 @@ class GoalStore:
         *,
         spec_archive: dict | None = None,
         expected_version: int | None = None,
+        reconcile: bool = True,
     ) -> dict | None:
         """状态流转: active→complete/blocked；blocked→archived（归档出口）；terminal 同状态幂等、跨终态拒绝。"""
         if status not in {"complete", "blocked", "archived"}:
@@ -469,7 +481,9 @@ class GoalStore:
                 raise self._corruption_error(malformed_lines, "update 目标未命中")
             if changed:
                 self._atomic_rewrite(out)
-        if target:
+        # 授权对账在 Goal 文件锁释放之后执行；调用方若还持有 Task 写锁（完成短写入
+        # 路径）须传 reconcile=False，由其在释放全部锁后调用同一 reconcile。
+        if target and reconcile:
             try:
                 from llm_loop.core.autonomy_ledger import AutonomyMandateStore
 

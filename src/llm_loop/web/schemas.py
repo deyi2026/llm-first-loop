@@ -90,6 +90,7 @@ class ChatResponse(BaseModel):
     reasoning_supported: bool = False
     reasoning_effective: bool = False
     reasoning_tokens: int | None = None
+    continuation_notice: str | None = None  # 与本次 run 同会话/同目标/同代次的接续状态（独立展示）
 
 
 class ChatCancelRequest(BaseModel):

@@ -1,0 +1,82 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "as-20261221-scheduler-inbox-atomic",
+  "summary": "修复 scheduler interop inbox 通知文件的非原子写入竞态：同目录临时文件写完完整 JSON 后 os.replace 发布。",
+  "components": [
+    {
+      "component_id": "scheduler-inbox-atomic",
+      "paths": [
+        "src/llm_loop/core/scheduler.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "调度器 interop 通知写入（scheduler）",
+      "disposition": "将 _notify_via_interop 的 write_text 替换为同目录临时文件 + os.replace 原子发布，读方 glob pending/*.json 时只看到完整 JSON。",
+      "evidence": [
+        "tests/unit/test_scheduler.py::test_notify_via_interop_publishes_inbox_file_atomically 验证临时文件写完完整 JSON 后才 os.replace 且无 .tmp 残留。",
+        "tests/unit/test_scheduler.py 与 tests/unit/test_arch_guards.py 共 75 passed；ruff/pyright static diagnostics PASS。"
+      ],
+      "verification_level": "单元回归测试与静态检查",
+      "model_evidence_veto_recovery_exit": "若临时文件创建或 os.replace 失败，沿用既有异常路径；不新增回退流程。",
+      "rollback_route": "回退该提交恢复 write_text 写法；无需数据迁移。",
+      "declaration_id": "scheduler-inbox-atomic"
+    },
+    {
+      "component_id": "scheduler-inbox-atomic-regression",
+      "paths": [
+        "tests/unit/test_scheduler.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "调度器回归测试",
+      "disposition": "验证 inbox 通知以完整 JSON 原子发布，读方不会看到 0 字节文件。",
+      "evidence": [
+        "tests/unit/test_scheduler.py::test_notify_via_interop_publishes_inbox_file_atomically 通过。",
+        "tests/unit/test_scheduler.py 与 tests/unit/test_arch_guards.py 共 75 passed。"
+      ],
+      "verification_level": "单元回归测试与静态检查",
+      "model_evidence_veto_recovery_exit": "若测试失败，按断言定位通知发布路径，不放宽断言。",
+      "rollback_route": "与生产修复同一提交回退。"
+    },
+    {
+      "component_id": "scheduler-inbox-atomic-submission",
+      "paths": [
+        "docs/governance/submissions/20261221-scheduler-inbox-atomic.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "架构审查",
+      "disposition": "记录本次 scheduler inbox 原子写改动的路径、权限边界和回退步骤。",
+      "evidence": [
+        "scripts/check_architecture_submission.py 本地校验通过（base=origin/main, head=本分支头）。"
+      ],
+      "verification_level": "A.5 机械 presence/coverage 校验",
+      "model_evidence_veto_recovery_exit": "若 manifest 校验失败，按脚本输出补齐缺失路径或字段，不绕过门禁。",
+      "rollback_route": "回退本 manifest 提交；不影响生产代码。"
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "scheduler-inbox-atomic",
+      "g1": {
+        "necessity": "scheduler 通知经 pending/*.json 供 interop 读方轮询；write_text 先创建空文件再写内容，读方会读到 0 字节并解析失败。"
+      },
+      "g2": {
+        "authority_owner": "既有 scheduler 通知写入逻辑与 data_dir 绑定，不新增授权入口。",
+        "relationship": "replace",
+        "non_duplication": "仅将单个文件写入原语替换为同目录临时文件 + os.replace，不新增通知通道或状态机。"
+      },
+      "g3": {
+        "model_evidence": [
+          "tests/unit/test_scheduler.py::test_notify_via_interop_publishes_inbox_file_atomically 验证临时文件先写完完整 JSON 再 os.replace 且无 .tmp 残留。",
+          "tests/unit/test_scheduler.py 与 tests/unit/test_arch_guards.py 共 75 passed；ruff/pyright static diagnostics PASS。"
+        ],
+        "recovery_or_reason": "若写盘失败，既有异常路径返回失败，不产生可见的半写 .json 文件。"
+      },
+      "g4": {
+        "rollback": "回退本次提交恢复 write_text；无需数据迁移。",
+        "verification": [
+          "tests/unit/test_scheduler.py 通过。",
+          "scripts/check_static_diagnostics.py --tool ruff 与 --tool pyright PASS。"
+        ]
+      }
+    }
+  ]
+}

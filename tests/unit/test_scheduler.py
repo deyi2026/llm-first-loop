@@ -145,6 +145,33 @@ def test_schedule_notify_effect_identity_is_stable_per_occurrence(tmp_path):
     assert [f.name for f in inbox.glob("*.json")] == ["notify-sched-stable1-occ-0.json"]
 
 
+def test_notify_via_interop_publishes_inbox_file_atomically(tmp_path, monkeypatch):
+    """inbox 读方只应看到完整 JSON：tmp + os.replace 发布后才出现 .json（无空文件窗口）."""
+    import llm_loop.core.scheduler as mod
+
+    entry = ScheduleEntry(
+        sid="sched-atomic", message="原子通知", trigger_at=time.time(), count=0
+    )
+    inbox = tmp_path / "interop" / "lfl_to_dsh" / "pending"
+    original_replace = mod.os.replace
+    published: list[dict] = []
+
+    def spy_replace(src, dst):
+        src_path, dst_path = Path(src), Path(dst)
+        if inbox in dst_path.parents:
+            assert dst_path.suffix == ".json" and not dst_path.exists()
+            assert src_path.parent == inbox and src_path.name.endswith(".tmp")
+            published.append(json.loads(src_path.read_text(encoding="utf-8")))
+        return original_replace(src, dst)
+
+    monkeypatch.setattr(mod.os, "replace", spy_replace)
+    out = SchedulerThread._notify_via_interop(entry, data_dir=tmp_path)
+    payload = json.loads(Path(out).read_text(encoding="utf-8"))
+    assert payload["id"] == "schedule:sched-atomic:0"
+    assert len(published) == 1 and published[0]["id"] == payload["id"]
+    assert list(inbox.glob("*.tmp")) == []
+
+
 def test_due_sees_other_store_add(tmp_path):
     """BUGFIX(2026-08-27) oracle: 运行中 Store A 必须看到另一实例 B 后注册的提醒.
 

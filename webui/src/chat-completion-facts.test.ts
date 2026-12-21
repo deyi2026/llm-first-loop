@@ -38,4 +38,11 @@ describe("completion facts", () => {
     expect(msg.note).toContain("effective=true");
     expect(msg.note).toContain("tokens=12");
   });
+
+  it("continuation notice is shown separately from the original answer", () => {
+    const note = buildAssistantNote({
+      continuation_notice: "目标仍在进行，完成状态写入冲突。尚未确认下一次接续。",
+    });
+    expect(note).toContain("尚未确认下一次接续");
+  });
 });
