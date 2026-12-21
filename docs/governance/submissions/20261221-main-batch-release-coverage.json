@@ -1,0 +1,182 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "as-20261221-main-batch-release-coverage",
+  "summary": "2026-12-21 main 批次（origin/main..main，11 个提交）的 A.5 变更路径补全覆盖：为 P0-3 合并登记 main 核验、P0-2 CLI 来源重新发起审批的会话接续 UI、见证扩展单测与治理回执补声明。其余路径已由本次 diff 内既有 lane 级清单（20261220-review-obligation-stale-inflight、20261221-issuer-tty-fix）覆盖；本清单只声明未被它们覆盖的 14 条路径加自身。",
+  "components": [
+    {
+      "component_id": "p0-3-merge-main-verification",
+      "paths": [
+        "src/llm_loop/introspection/merge_queue.py",
+        "src/llm_loop/introspection/tools_lane.py",
+        "src/llm_loop/introspection/tools_merge_queue.py"
+      ],
+      "control_machinery": true,
+      "declaration_id": "p0-3-merge-main-verification",
+      "owning_subsystem": "合并队列 / lane 终态登记的 refs/heads/main 核验（MergeQueueStore.mark_merged/complete_merged、lane_close(status=merged)、lane_queue_confirm(done)；新增 verify_head_on_main / verify_merge_lands_on_main 与 MergeQueueProofError）",
+      "disposition": "窄修复（P0-3）：合并登记前必须证明 lane 候选 head_sha 已在真实 refs/heads/main 历史中（ff 祖先或包含候选的 merge commit）；detached HEAD 上 merge --ff-only 只移动 HEAD 不算完成，无法判定按未通过处理。新增只读 git 历史核验函数与 MergeQueueProofError 具体 reason_code；lane_close(status=merged) 与 queue confirm done 在证明失败时拒绝登记（保留原状态）；不新增权限/路由/账本，不放宽任何既有闸门。",
+      "evidence": [
+        "git show edce47ee2 --stat：merge_queue.py、tools_lane.py、tools_merge_queue.py 及 3 个测试文件（+650/-29）",
+        "merge_queue.verify_head_on_main：解析真实 refs/heads/main 并做祖先核验；verify_merge_lands_on_main：核验 merge_commit 已在 main 且包含候选 head",
+        "tools_lane._merged_close_proof：lane_close(status=merged) 先过证明，失败返回具体 reason_code；tools_merge_queue.run_lane_queue_confirm 捕获 MergeQueueProofError 保留 reason_code",
+        "tests/unit/test_merge_main_verification.py：8 个用例覆盖应拒（detached HEAD merge、merge_commit 不含候选、缺/坏 merge_commit、main 不可判定）与放行（ff 祖先、包含候选的 merge commit）"
+      ],
+      "verification_level": "定向单测 tests/unit/test_merge_main_verification.py（8 用例）+ tests/unit/test_lane_close_governance.py + tests/unit/test_merge_queue.py；合并前由 PR 的 required CI 门禁（pytest+ruff+pyright）复核。",
+      "model_evidence_veto_recovery_exit": "负向判据（任一即拒绝、lane/queue 保持非终态并带 reason_code）：detached HEAD merge 未更新 refs/heads/main；merge_commit 不在真实 main 或不包含 lane 候选；merge_commit 缺失/格式非法；main ref 不可解析或非 git 仓库（fail-closed）。",
+      "rollback_route": "git revert edce47ee2；纯代码回退，无数据/账本格式迁移（既有 lane/queue 记录结构不变）。"
+    },
+    {
+      "component_id": "p0-3-merge-main-verification-tests",
+      "paths": [
+        "tests/unit/test_merge_main_verification.py",
+        "tests/unit/test_lane_close_governance.py",
+        "tests/unit/test_merge_queue.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "合并队列 / lane close 单测",
+      "disposition": "新增 P0-3 main 核验的应拒/放行用例（test_merge_main_verification.py）并同步既有 lane_close 治理与 merge_queue 用例的夹具/预期（新增证明前置）。",
+      "evidence": [
+        "test_merge_main_verification.py 8 用例：detached HEAD merge 拒绝、merge_commit 不含 lane head 拒绝、缺 merge_commit 拒绝、complete_merged 需在 main、queue confirm done 报 merge_not_on_main、lane_close 未落 main 前拒绝、ff/merge commit 接受、main 不可判定 fail-closed",
+        "test_lane_close_governance.py / test_merge_queue.py 仅同步夹具与预期"
+      ],
+      "verification_level": "随主修复在 PR required CI 运行。",
+      "model_evidence_veto_recovery_exit": "测试失败即阻断 PR 合并（CI 门禁）。",
+      "rollback_route": "随 edce47ee2 revert。"
+    },
+    {
+      "component_id": "p0-2-escalation-cli-recovery-ui",
+      "paths": [
+        "webui/src/components/sidebar/EscalationCenter.tsx"
+      ],
+      "control_machinery": true,
+      "declaration_id": "p0-2-escalation-cli-recovery-ui",
+      "owning_subsystem": "Web 审批中心 EscalationOrigin 的「重新发起审批」会话接续路径（webui/src/components/sidebar/EscalationCenter.tsx）",
+      "disposition": "窄修复（P0-2）：来源会话 web_reusable === false（CLI 等不可交互来源）时不再跳回 Web 只能只读浏览的会话，而是进入新建可交互 Web 会话（newSessionPending）并预填携带原申请 id 的核对指令；web_reusable === true 保持跳回原会话并预填；web_reusable 缺失（旧元信息）保守保持原有跳回行为。不改后端接口、不改审批/授权判据、不新增权限。",
+      "evidence": [
+        "EscalationCenter.tsx EscalationOrigin：定位会话后若 web_reusable === false 且 recover → mainViewStore.setView('chat') + setCurrentSession('') + setNewSessionPending(true) + prefillComposer(含原申请 id 的核对指令)",
+        "web_reusable === true 或缺失：保持原 setCurrentSession(sid) + prefillComposer 路径，newSessionPending=false",
+        "核对指令文本只含原申请 id 与处理要求，不含原命令（测试断言 prefill 不含 req.command）"
+      ],
+      "verification_level": "vitest EscalationRecovery.test.tsx（新增 4 个断言用例：CLI expired/failed 两参数化 + Web origin + web_reusable 缺失）；PR required CI 复核。",
+      "model_evidence_veto_recovery_exit": "locator 请求失败/未授权仍走既有错误提示且不产生新会话；web_reusable 缺失按旧行为（fail-closed 保守）；不改变后端审批状态机。",
+      "rollback_route": "git revert 03c212ca0；纯前端回退，无状态迁移。"
+    },
+    {
+      "component_id": "p0-2-escalation-cli-recovery-tests",
+      "paths": [
+        "webui/src/components/sidebar/EscalationRecovery.test.tsx"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "Web 审批中心来源恢复单测（vitest）",
+      "disposition": "新增 P0-2 用例：CLI 来源（web_reusable=false，expired/failed）进入可交互新会话并预填原申请 id 的核对指令、不跳回只读会话；Web origin 保持跳回；web_reusable 缺失保守保持旧行为；afterEach 重置 newSessionPending。",
+      "evidence": [
+        "EscalationRecovery.test.tsx 新增 describe「P0-2 重新发起审批：CLI 来源不再跳回不可交互会话」共 4 个 it（含 it.each 两参数）"
+      ],
+      "verification_level": "随前端测试在 PR required CI 运行。",
+      "model_evidence_veto_recovery_exit": "测试失败即阻断 PR 合并。",
+      "rollback_route": "随 03c212ca0 revert。"
+    },
+    {
+      "component_id": "escalation-witness-tests",
+      "paths": [
+        "tests/unit/test_escalation_request_witness.py",
+        "tests/unit/test_escalation_witness_resume.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "P0-1 Host 见证扩展（escalation-witness）新增单测",
+      "disposition": "为 P0-1 第二步 Host 见证扩展新增单测：请求/来源绑定复核与拒绝矩阵、见证卡继承 managed_wait 与批准后 WITNESS_KIND 自动接续；主实现文件（escalation.py 等）已由既有 lane 级 A.5 清单 20261220-witness-host-wiring 覆盖。",
+      "evidence": [
+        "tests/unit/test_escalation_request_witness.py（452 行）",
+        "tests/unit/test_escalation_witness_resume.py（296 行）"
+      ],
+      "verification_level": "随 PR required CI 的 pytest 门禁运行。",
+      "model_evidence_veto_recovery_exit": "测试失败即阻断 PR 合并。",
+      "rollback_route": "随 lane-17e7f77a 提交 revert。"
+    },
+    {
+      "component_id": "governance-docs-and-receipts",
+      "paths": [
+        "docs/governance/ESCALATION-REQUEST-WITNESS-20261221.md",
+        "docs/governance/receipts/20261221-issuer-tty-merge.md",
+        "docs/governance/receipts/merge_GOAL-20261220-1dfc17a2_lane-83169b1a_20261221.json",
+        "docs/governance/receipts/merge_GOAL-20261221-65a55ed0_lane-17e7f77a_20261221.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "治理文档与合并回执（RULE-AI-34 合并闸）",
+      "disposition": "记录 P0-1 见证扩展的设计与限制、issuer TTY 修复合并回执、两条 lane 的 ff 合并回执（含审查结论与未核验项）；只记录已发生事实，无代码行为。",
+      "evidence": [
+        "各 JSON/MD 回执文件正文（verdict=PASS、p0=0、p1=0、verify_receipt_id、queue_id、merged_at 等）"
+      ],
+      "verification_level": "文档记录，供独立审查与后续对账核对；与命令回执不一致时以回执为准（fail-closed）。",
+      "model_evidence_veto_recovery_exit": "文档声明与实际回执不一致时以命令回执/账本为准。",
+      "rollback_route": "随主批次 revert。"
+    },
+    {
+      "component_id": "batch-submission-manifest",
+      "paths": [
+        "docs/governance/submissions/20261221-main-batch-release-coverage.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "A.5 架构提交清单（本文件）",
+      "disposition": "本次为 main 批次推送新增的 A.5 补覆盖清单，只声明本文件自身及上述缺失路径，不改变任何运行时行为。",
+      "evidence": [
+        "scripts/check_architecture_submission.py --base origin/main --head HEAD 输出（PASS，changed_paths 覆盖）"
+      ],
+      "verification_level": "机械 presence/coverage 校验（CI A.5 作业复核）。",
+      "model_evidence_veto_recovery_exit": "清单不覆盖或校验失败即阻断 PR 合并（fail-closed）。",
+      "rollback_route": "随本提交 revert。"
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "p0-3-merge-main-verification",
+      "g1": {
+        "necessity": "2026-12-21 00:08 实证：lane 合并曾只在 detached HEAD 上 fast-forward，只移动了 HEAD 而 refs/heads/main 未动；queue 在登记 done 前记录的 reported SHA 与真实 main 不一致，随后 00:11 重新核验后才对齐。合并登记必须以真实 refs/heads/main 历史为判据，detached HEAD merge 不算完成，否则会把未落 main 的候选登记为已合并。"
+      },
+      "g2": {
+        "authority_owner": "merge_queue 合并登记核验（verify_head_on_main / verify_merge_lands_on_main）、lane_close(status=merged) 与 lane_queue_confirm(done) 的终态门",
+        "relationship": "reuse",
+        "non_duplication": "复用既有 lane/queue 记录与 git refs 历史作为唯一判据（只读祖先/Merge commit 核验），不新增授权通道、不新增账本或状态字段；detached 或无法判定一律 fail-closed 拒绝并保留既有 reason_code 通道。"
+      },
+      "g3": {
+        "model_evidence": [
+          "tests/unit/test_merge_main_verification.py：detached HEAD merge 拒绝、merge_commit 不含 lane head 拒绝、缺 merge_commit 拒绝、complete_merged 需真实在 main、queue confirm done 报 merge_not_on_main、lane_close 未落 main 前拒绝、ff/merge commit 接受、main 不可判定 fail-closed",
+          "tools_lane._merged_close_proof 与 run_lane_queue_confirm 的 MergeQueueProofError 处理均在改动内"
+        ],
+        "recovery_or_reason": "无法解析真实 main ref / 非 git 仓库 / 无法证明 → 拒绝登记（lane 保持非终态），不静默放行；修复仅让真实已落 main 的候选通过。"
+      },
+      "g4": {
+        "rollback": "git revert edce47ee2；无数据/账本迁移。",
+        "verification": [
+          "应拦输入实测（单测）：detached HEAD ff merge、merge_commit 不含候选、缺 merge_commit、main 不可判定 → 拒绝",
+          "放行输入实测（单测）：候选是真实 main 祖先 / 含候选的 merge commit → 接受",
+          "PR required CI 门禁（pytest 含上述单测）"
+        ]
+      }
+    },
+    {
+      "declaration_id": "p0-2-escalation-cli-recovery-ui",
+      "g1": {
+        "necessity": "CLI 来源提权申请挂起后，Web 审批中心「重新发起审批」会跳回 Web 只能只读浏览的 CLI 会话（web_reusable=false），无法继续交互处理，用户要求 CLI 来源的重新发起审批进入可交互 Web 新会话。"
+      },
+      "g2": {
+        "authority_owner": "Web 审批中心 EscalationOrigin 的「重新发起审批」会话接续交互路径（webui/src/components/sidebar/EscalationCenter.tsx）",
+        "relationship": "reuse",
+        "non_duplication": "复用既有 sessionStore/mainViewStore/prefillComposer 与既有 session-locator 调用；仅对 recover && web_reusable === false 分支改为新建可交互会话并预填原核对指令；不改后端审批/授权判据与 API，web_reusable=true 或缺失保持既有行为。"
+      },
+      "g3": {
+        "model_evidence": [
+          "EscalationRecovery.test.tsx：CLI 来源（web_reusable=false，expired/failed）→ currentSessionId=''、newSessionPending=true、prefill 含原申请 id 且不含原命令",
+          "EscalationRecovery.test.tsx：Web origin（web_reusable=true）→ 保持跳回原会话并预填；web_reusable 缺失 → 保守保持原跳回行为"
+        ],
+        "recovery_or_reason": "locator 失败/未授权仍走既有错误提示且不产生新会话；web_reusable 缺失按旧行为（保守）；审批状态机与后端不变。"
+      },
+      "g4": {
+        "rollback": "git revert 03c212ca0；纯前端回退。",
+        "verification": [
+          "vitest EscalationRecovery.test.tsx：新增 P0-2 describe（含 it.each 两参数）+ 既有 Web origin/缺失用例",
+          "PR required CI 门禁复核"
+        ]
+      }
+    }
+  ]
+}
