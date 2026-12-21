@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -137,6 +138,33 @@ class Task:
         return t
 
 
+class TaskLedgerInconsistentError(RuntimeError):
+    """严格读取发现任务账本损坏或读前读后变化；完成决策不得据此放行。"""
+
+
+class TaskStoreLockUnavailable(OSError):
+    """任务写锁不可用（写路径 fail-closed，不给出成功回执）。"""
+
+
+@dataclass(frozen=True)
+class TaskLedgerSnapshot:
+    """一次任务账本读取的机械快照。
+
+    ``complete`` 为 False 表示普通浏览已降级（坏行/读前读后变化），调用方必须
+    明确标注不完整；严格模式（``strict=True``）不返回不完整快照而是直接拒绝。
+    """
+
+    goal_id: str
+    tasks: dict[str, Task]
+    exists: bool
+    stamp: tuple[int, int, int] | None
+    sha256: str
+    complete: bool = True
+    bad_lines: int = 0
+    changed_during_read: bool = False
+    reason: str = ""
+
+
 def _now() -> str:
     return system_local_now().isoformat()
 
@@ -251,6 +279,7 @@ class TaskStore:
                     f"deadline_at 必须是 ISO 时间（如 2026-11-02T12:00:00+08:00）: {deadline}"
                 ) from exc
         with self._write_ctx(goal_id, xdeps=xdeps):
+            self._assert_goal_active_locked(goal_id)
             if xdeps:
                 # 环检测必须在锁内（P1-4）：两条反向边并发创建时，后写者必须看见先写者
                 cycle = self._detect_cross_goal_cycle(goal_id, xdeps)
@@ -319,7 +348,8 @@ class TaskStore:
         done→非done 重开保留一个机械显式位 ``confirm``。程序不解析用户措辞，
         也不维护第二套授权 token；是否得到当前用户授权由模型依据 RULE-AI-23 判断。
         """
-        with self._file_lock(goal_id):
+        with self._file_lock(goal_id, required=True):
+            self._assert_goal_active_locked(goal_id)
             # E-1 观测点（DESIGN-20261103 §6.6）：从取得写锁到落笔完成算一次
             # 「校验+落笔临界区」耗时。PR-0 阶段没有 claim 层，这里的 latency 是
             # replay + append 的实测值，不是 claim 校验耗时——不得混同。
@@ -469,28 +499,103 @@ class TaskStore:
     def _path(self, goal_id: str) -> Path:
         return self._tasks_dir / f"{safe_goal_id(goal_id)}.jsonl"
 
-    def _replay(self, goal_id: str) -> dict[str, Task]:
-        """last-wins 重放；坏行跳过+告警（§6 crash 容错，诚实降级不阻断）."""
+    def snapshot(self, goal_id: str, *, strict: bool = False) -> TaskLedgerSnapshot:
+        """一次读取的任务账本快照；严格模式拒绝坏行/所属目标不符/读前后变化.
+
+        普通浏览（strict=False）仍可降级，但返回 ``complete=False`` 与原因，
+        由 frontier/render/summary 明确标注不完整；严格模式（完成决策入口）
+        抛 TaskLedgerInconsistentError，不返回可被误当作完整的旧快照。
+        """
         path = self._path(goal_id)
+        try:
+            before = path.stat()
+        except FileNotFoundError:
+            return TaskLedgerSnapshot(goal_id, {}, False, None, "", True)
+        except OSError as exc:
+            if strict:
+                raise TaskLedgerInconsistentError(f"task_ledger_stat_failed: {exc}") from exc
+            raise
+        before_stamp = (before.st_ino, before.st_size, before.st_mtime_ns)
+        try:
+            raw = path.read_bytes()
+            after = path.stat()
+            text = raw.decode("utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            if strict:
+                raise TaskLedgerInconsistentError(
+                    f"task_ledger_unreadable: {type(exc).__name__}: {exc}"
+                ) from exc
+            raise
+        after_stamp = (after.st_ino, after.st_size, after.st_mtime_ns)
+        changed = before_stamp != after_stamp
+        digest = hashlib.sha256(raw).hexdigest()
         tasks: dict[str, Task] = {}
-        if not path.exists():
-            return tasks
         bad = 0
-        with path.open("r", encoding="utf-8") as f:
-            for line in f:
-                raw = line.strip()
-                if not raw:
+        reason = ""
+        for line in text.splitlines():
+            raw_line = line.strip()
+            if not raw_line:
+                continue
+            try:
+                row = json.loads(raw_line)
+            except json.JSONDecodeError:
+                bad += 1
+                reason = reason or "bad_json"
+                continue
+            if not isinstance(row, dict):
+                bad += 1
+                reason = reason or "row_not_object"
+                continue
+            tid = str(row.get("task_id", "") or "")
+            row_goal = str(row.get("goal_id", "") or "")
+            if not tid:
+                bad += 1
+                reason = reason or "missing_task_id"
+                continue
+            if row_goal != goal_id:
+                # 所属目标不符：严格模式拒绝整份账本；普通浏览沿用旧 last-wins
+                # 行为但不静默——计入 bad_lines，frontier 标 ledger_complete=False。
+                bad += 1
+                reason = reason or "goal_id_mismatch"
+                if strict:
                     continue
-                try:
-                    d = json.loads(raw)
-                    tid = str(d.get("task_id", ""))
-                    if tid:
-                        tasks[tid] = Task.from_dict(d)
-                except json.JSONDecodeError:
-                    bad += 1
-        if bad:
-            logger.warning("Task 存储含 %d 坏行已跳过（last-wins 取最后有效行）: %s", bad, path)
-        return tasks
+            try:
+                tasks[tid] = Task.from_dict(row)
+            except (TypeError, ValueError):
+                bad += 1
+                reason = reason or "row_invalid"
+                continue
+        if changed:
+            reason = reason or "changed_during_read"
+        complete = bad == 0 and not changed
+        snap = TaskLedgerSnapshot(
+            goal_id=goal_id,
+            tasks=tasks,
+            exists=True,
+            stamp=after_stamp,
+            sha256=digest,
+            complete=complete,
+            bad_lines=bad,
+            changed_during_read=changed,
+            reason=reason if not complete else "",
+        )
+        if not complete:
+            if strict:
+                raise TaskLedgerInconsistentError(
+                    f"task_ledger_inconsistent: {path.name} reason={snap.reason} bad_lines={bad}"
+                )
+            logger.warning(
+                "Task 存储降级读取不完整（坏行=%d changed=%s reason=%s，last-wins 取最后有效行）: %s",
+                bad, changed, snap.reason, path,
+            )
+        return snap
+
+    def _replay(self, goal_id: str, *, strict: bool = False) -> dict[str, Task]:
+        """last-wins 重放；坏行跳过+告警（§6 crash 容错，诚实降级不阻断）.
+
+        ``strict=True`` 时任何坏行/所属目标不符/读前后变化都拒绝（完成决策输入）。
+        """
+        return self.snapshot(goal_id, strict=strict).tasks
 
     def list_for_goal(self, goal_id: str) -> list[Task]:
         return list(self._replay(goal_id).values())
@@ -619,9 +724,16 @@ class TaskStore:
 
     # ---------- frontier 计算（纯函数区） ----------
 
-    def compute_frontier(self, goal_id: str, *, now_ts: str = "") -> dict:
+    def compute_frontier(
+        self,
+        goal_id: str,
+        *,
+        now_ts: str = "",
+        snapshot: TaskLedgerSnapshot | None = None,
+    ) -> dict:
         """每轮注入用 frontier（§3）。ready=派生态；含环/依赖failed 检测与 stalled 标记."""
-        tasks = self._replay(goal_id)
+        snap = snapshot if snapshot is not None else self.snapshot(goal_id)
+        tasks = snap.tasks
         by_id = tasks
         done_ids = {t.task_id for t in tasks.values() if t.status == "done"}
         # now_ts 可能不带偏移（调用方传朴素本地时间）：统一走 _iso_key 补本地时区，
@@ -741,11 +853,19 @@ class TaskStore:
             # 纯增量字段；空 = 无任务或无 updated_at，调用方回落 goal.updated_at。
             # 按解析后时刻比较：账本跨机器，混 +08:00/+00:00 时字符串 max 会选错（P2-5）。
             "last_activity": _latest_iso(t.updated_at for t in tasks.values() if t.updated_at),
+            # 普通浏览可降级但不静默：坏行/读前后变化 → complete=False + 原因。
+            "ledger_complete": snap.complete,
+            "ledger_incomplete_reason": snap.reason,
         }
 
-    def goal_completion_ready(self, goal_id: str) -> tuple[bool, str]:
-        """goal→complete 前置校验（§2.1）: 无 open 任务（blocked 可 waive 由上层提示）."""
-        fr = self.compute_frontier(goal_id)
+    def goal_completion_ready(
+        self, goal_id: str, *, snapshot: TaskLedgerSnapshot | None = None
+    ) -> tuple[bool, str]:
+        """goal→complete 前置校验（§2.1）: 无 open 任务（blocked 可 waive 由上层提示）.
+
+        ``snapshot`` 允许完成门把同一版严格快照传入，避免重读/混用不同版本任务图。
+        """
+        fr = self.compute_frontier(goal_id, snapshot=snapshot)
         if fr["open_count"] == 0:
             return True, ""
         detail = (
@@ -804,6 +924,10 @@ class TaskStore:
             lines.append(f"  ⚠ unreachable-pending {ids} | reason=dependency_cycle_or_failed_dependency")
         for t in fr["premise_stale"]:
             lines.append(f"  ◇ premise_stale {t.task_id} {t.title[:40]}")
+        if not fr.get("ledger_complete", True):
+            lines.append(
+                f"  ⚠ task_ledger_incomplete reason={str(fr.get('ledger_incomplete_reason') or '')[:80]}"
+            )
         return "\n".join(lines)
 
     def summary_line(self, goal_id: str) -> str:
@@ -825,6 +949,8 @@ class TaskStore:
             parts.append(f"xwait={len(fr['waiting_cross_goal'])}")
         if fr.get("blocked_upstream"):
             parts.append(f"⛔xgoal={len(fr['blocked_upstream'])}")
+        if not fr.get("ledger_complete", True):
+            parts.append("⚠task_ledger_incomplete")
         return " | ".join(parts)
 
     # ---------- 内部 ----------
@@ -836,37 +962,81 @@ class TaskStore:
             f.flush()
             os.fsync(f.fileno())
 
+    def _assert_goal_active_locked(self, goal_id: str) -> None:
+        """实际写锁内复查 Goal 仍 active（堵住先读 active、完成写入后才落笔的反向时序）.
+
+        只在 Goal 记录存在时施加约束：直接使用 TaskStore 的历史/测试用法（无 Goal
+        记录）保持原行为；工具层入口已先行验证 Goal 存在。Goal 存在但非 active、
+        为聚合计划或账本损坏 → 拒绝写入，不落任何任务行。
+        """
+        try:
+            from llm_loop.introspection.goal import GoalStore, GoalStoreCorruptionError
+
+            goal = GoalStore(str(self._dir)).get(goal_id)
+        except GoalStoreCorruptionError as exc:
+            raise ValueError(f"goal 存储损坏: {exc}") from exc
+        except OSError as exc:
+            raise ValueError(f"goal 存储不可读: {exc}") from exc
+        if goal is None:
+            return
+        if GoalStore.is_dispatch_plan(goal):
+            raise ValueError("总体计划不是执行会话 Goal；请在对应子 Goal 下操作任务。")
+        if str(goal.get("status") or "") != "active":
+            raise ValueError(
+                f"goal 非 active: {goal_id} status={goal.get('status')}"
+                "（重开 goal 任务请人工/新建 goal）"
+            )
+
     @contextmanager
-    def _file_lock(self, goal_id: str) -> Iterator[None]:
-        path = self._path(goal_id)
-        with self._lock(path.with_suffix(path.suffix + ".lock")):
+    def completion_lock(self, goal_id: str) -> Iterator[None]:
+        """完成写入临界区：与任务创建/更新共用同一 Goal 的 Task 写锁（fail-closed）.
+
+        锁序：Task 写锁 → Goal 锁（GoalStore.update 内部获取并释放）。现有代码没有
+        Goal 锁 → Task 锁的反向路径（dispatch finalize 在 Goal 锁内只读文件 stat）。
+        锁内只做版本核对与必要写入；授权对账/证据探测等放在锁外。
+        """
+        with self._file_lock(goal_id, required=True):
             yield
 
     @contextmanager
-    def _write_ctx(self, goal_id: str, *, xdeps: list[str]) -> Iterator[None]:
+    def _file_lock(self, goal_id: str, *, required: bool = False) -> Iterator[None]:
+        path = self._path(goal_id)
+        with self._lock(path.with_suffix(path.suffix + ".lock"), required=required):
+            yield
+
+    @contextmanager
+    def _write_ctx(
+        self, goal_id: str, *, xdeps: list[str], required: bool = True
+    ) -> Iterator[None]:
         """写事务：涉及跨 goal 依赖时先取全局协调锁再取本 goal 锁（固定顺序防死锁）."""
         if xdeps:
-            with self._coord_lock(), self._file_lock(goal_id):
+            with self._coord_lock(required=required), self._file_lock(goal_id, required=required):
                 yield
             return
-        with self._file_lock(goal_id):
+        with self._file_lock(goal_id, required=required):
             yield
 
     @contextmanager
-    def _coord_lock(self) -> Iterator[None]:
+    def _coord_lock(self, *, required: bool = False) -> Iterator[None]:
         """跨 goal 依赖图互斥：环检测与写入必须同一临界区，否则反向边并发可双双通过.
 
         两把锁缺一不可：flock 挡跨进程，进程内 threading 锁挡同进程多线程
         （macOS 实测 flock 对同进程多 fd 的自冲突不保证）。
         """
-        with _COORD_PROCESS_LOCK, self._lock(self._tasks_dir / ".cross_goal.lock"):
+        with _COORD_PROCESS_LOCK, self._lock(
+            self._tasks_dir / ".cross_goal.lock", required=required
+        ):
             yield
 
     @contextmanager
-    def _lock(self, lock_path: Path) -> Iterator[None]:
+    def _lock(self, lock_path: Path, *, required: bool = False) -> Iterator[None]:
         try:
             import fcntl
-        except ImportError:
+        except ImportError as exc:
+            if required:
+                raise TaskStoreLockUnavailable(
+                    f"task_lock_unavailable: fcntl missing ({lock_path.name})"
+                ) from exc
             with _FALLBACK_LOCK:
                 yield
             return
@@ -877,6 +1047,10 @@ class TaskStore:
         except OSError as exc:
             if lock_file is not None:
                 lock_file.close()
+            if required:
+                raise TaskStoreLockUnavailable(
+                    f"task_lock_unavailable: {lock_path.name}: {exc}"
+                ) from exc
             logger.warning("Task 存储锁不可用（fail-open）: %s: %s", lock_path, exc)
             yield
             return

@@ -2,28 +2,115 @@
 
 语义与 EVO-20260923-6bcc4880 完全一致：complete 是终局裁决书写，任务图未收口或
 证据未过真实性校验一律拒绝书写；账本不可读时 fail-closed（拒绝而非照写）。
+
+REQ-CLOSE-01：complete_gate 在调用边界捕获同一版任务图与 Goal 的一致快照
+（CompletionProof）；两个普通完成入口（模型 update_goal 与自动收口）共用
+commit_goal_completion 短写入路径：在 Task 写锁内复核快照与版本后做 Goal
+版本条件写，授权对账在锁外执行。
 """
 
 from __future__ import annotations
 
+import logging
+from dataclasses import dataclass
 from typing import Any
 
 from llm_loop.core.message import ToolResult, ToolResultStatus
 
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class CompletionProof:
+    """完成门的已验证快照绑定（Goal 身份/版本 + Task 账本文件标记）."""
+
+    goal_id: str
+    goal_generation: str
+    goal_version: int
+    task_exists: bool
+    task_stamp: tuple[int, int, int] | None
+    task_sha256: str
+
+
+@dataclass(frozen=True)
+class CompletionCommitResult:
+    """短写入路径结果；outcome 为机器可判定的分类，不伪造成功."""
+
+    outcome: str  # completed|already_complete|version_conflict|task_ledger_changed|goal_changed|goal_inactive|lock_unavailable|error
+    goal: dict | None = None
+    expected: int | None = None
+    current: int | None = None
+    owner_session_id: str = ""
+    last_checkpoint: dict | None = None
+    detail: str = ""
+
+
+def _host_verifier(host: Any) -> Any:
+    """证据校验器（工具宿主挂 host.ctx.task_evidence_verifier；引擎宿主可直接挂载）."""
+    verifier = getattr(getattr(host, "ctx", None), "task_evidence_verifier", None)
+    if verifier is None:
+        verifier = getattr(host, "task_evidence_verifier", None)
+    return verifier
+
+
+def _last_checkpoint(goal: dict) -> dict:
+    cps = goal.get("checkpoints") or []
+    return cps[-1] if cps and isinstance(cps[-1], dict) else {}
+
 
 def complete_gate(host: Any, gid: str, args: dict) -> ToolResult | None:
     """complete 前置两道门（任务图收口 + 终局证据）；None = 放行."""
-    if not getattr(host, "audit_dir", None):
-        return None
-    try:
-        from llm_loop.introspection.plan_goal_gate import dispatch_completion_reason
-        from llm_loop.introspection.task_store import TaskStore
+    gate, _proof = complete_gate_with_proof(host, gid, args)
+    return gate
 
-        plan_reason = dispatch_completion_reason(str(host.audit_dir), gid)
+
+def complete_gate_with_proof(
+    host: Any, gid: str, args: dict
+) -> tuple[ToolResult | None, CompletionProof | None]:
+    """执行完成门并捕获一致快照；门拒绝时返回 (ToolResult, None)."""
+    if not getattr(host, "audit_dir", None):
+        return None, None
+    try:
+        from llm_loop.introspection.goal import GoalStore
+        from llm_loop.introspection.plan_goal_gate import dispatch_completion_reason
+        from llm_loop.introspection.task_store import (
+            TaskLedgerInconsistentError,
+            TaskStore,
+        )
+
+        audit_dir = str(host.audit_dir)
+        plan_reason = dispatch_completion_reason(audit_dir, gid)
         if plan_reason:
-            return ToolResult(ToolResultStatus.BLOCKED, f"[计划验收门] reason_code={plan_reason}", "", "update_goal")
-        _ts = TaskStore(str(host.audit_dir))
-        _ok, _detail = _ts.goal_completion_ready(gid)
+            return ToolResult(
+                ToolResultStatus.BLOCKED,
+                f"[计划验收门] reason_code={plan_reason}",
+                "",
+                "update_goal",
+            ), None
+        goal_store = GoalStore(audit_dir)
+        goal_before = goal_store.get(gid)
+        if not isinstance(goal_before, dict):
+            return ToolResult(
+                ToolResultStatus.BLOCKED,
+                "[终局证据门] reason_code=probe_unavailable\n"
+                f"goal {gid} 目标记录不存在或不可读；complete 拒绝书写（fail-closed）。",
+                "",
+                "update_goal",
+            ), None
+        _ts = TaskStore(audit_dir)
+        try:
+            # 同一版任务图：严格读取（坏行/所属目标不符/读前后文件变化一律拒绝）。
+            snap = _ts.snapshot(gid, strict=True)
+        except TaskLedgerInconsistentError as exc:
+            return ToolResult(
+                ToolResultStatus.BLOCKED,
+                "[终局证据门] reason_code=probe_unavailable\n"
+                f"goal {gid} 任务账本严格读取失败（{exc}）；complete 拒绝书写（fail-closed）。\n"
+                "出口: 修复账本可读性/损坏行后重试，或请人工确认 waive。",
+                "",
+                "update_goal",
+            ), None
+        _ok, _detail = _ts.goal_completion_ready(gid, snapshot=snap)
         if not _ok:
             return ToolResult(
                 ToolResultStatus.FAILURE,
@@ -32,8 +119,8 @@ def complete_gate(host: Any, gid: str, args: dict) -> ToolResult | None:
                 "残留如需放弃，转 cancelled 并在 goal reason 说明，或请人工确认 waive。",
                 "",
                 "update_goal",
-            )
-        _tasks = _ts.list_for_goal(gid)
+            ), None
+        _tasks = list(snap.tasks.values())
         # EVO-20261105-b86bda1c（人工批准 executing）: cancelled 任务豁免
         # evidence verified 要求——supersede/放弃语义下被取代任务本无"完成
         # 证据"可言，且验证器只在 →done 时置位（task_store），对 cancelled
@@ -58,7 +145,7 @@ def complete_gate(host: Any, gid: str, args: dict) -> ToolResult | None:
                 "证据 verified 前 complete 拒绝书写。",
                 "",
                 "update_goal",
-            )
+            ), None
         if not any(t.status == "done" for t in _tasks):
             # 零依托终局（空任务图/全非 done）: 自报 evidence_refs 过 verifier 才可书写
             _refs = [str(r) for r in args["evidence_refs"]] if args.get("evidence_refs") else []
@@ -71,8 +158,8 @@ def complete_gate(host: Any, gid: str, args: dict) -> ToolResult | None:
                     "出口: 带已核验证据 refs 重试、建任务图推进后收口，或请人工确认 waive。",
                     "",
                     "update_goal",
-                )
-            _verifier = getattr(getattr(host, "ctx", None), "task_evidence_verifier", None)
+                ), None
+            _verifier = _host_verifier(host)
             if _verifier is None:
                 return ToolResult(
                     ToolResultStatus.BLOCKED,
@@ -81,7 +168,7 @@ def complete_gate(host: Any, gid: str, args: dict) -> ToolResult | None:
                     "complete 拒绝书写（fail-closed）。\n出口: 修复装配后重试，或请人工确认 waive。",
                     "",
                     "update_goal",
-                )
+                ), None
             _report = _verifier.verify(_refs)
             if getattr(_report, "status", "") != "verified":
                 return ToolResult(
@@ -91,7 +178,35 @@ def complete_gate(host: Any, gid: str, args: dict) -> ToolResult | None:
                     "出口: 修正引用后重试，或请人工确认 waive。",
                     "",
                     "update_goal",
-                )
+                ), None
+        _req = _requirements_completion_gate(host, gid)
+        if _req is not None:
+            return _req, None
+        # 检查期间 Goal 被并发修改 → 已验证快照作废（不覆盖新版本、不静默刷新）。
+        goal_after = goal_store.get(gid)
+        if (
+            not isinstance(goal_after, dict)
+            or GoalStore.generation_of(goal_after) != GoalStore.generation_of(goal_before)
+            or GoalStore.version_of(goal_after) != GoalStore.version_of(goal_before)
+            or str(goal_after.get("status") or "") != str(goal_before.get("status") or "")
+        ):
+            return ToolResult(
+                ToolResultStatus.FAILURE,
+                "[收口拒绝] reason_code=goal_changed\n"
+                f"goal {gid} 在验收检查期间发生变化（版本/代次/状态）；本次未写入。\n"
+                "出口: get_goal 重新读取最新版本与事实后重试。",
+                "",
+                "update_goal",
+            ), None
+        proof = CompletionProof(
+            goal_id=gid,
+            goal_generation=GoalStore.generation_of(goal_before),
+            goal_version=GoalStore.version_of(goal_before),
+            task_exists=snap.exists,
+            task_stamp=snap.stamp,
+            task_sha256=snap.sha256,
+        )
+        return None, proof
     except Exception as exc:  # noqa: BLE001 — EVO-20260923: 账本不可读 → 不写终局（fail-closed）
         return ToolResult(
             ToolResultStatus.BLOCKED,
@@ -99,8 +214,128 @@ def complete_gate(host: Any, gid: str, args: dict) -> ToolResult | None:
             "complete 拒绝书写（fail-closed）。\n出口: 修复账本可读性后重试，或请人工确认 waive。",
             "",
             "update_goal",
+        ), None
+
+
+def commit_goal_completion(
+    host: Any,
+    gid: str,
+    *,
+    proof: CompletionProof | None,
+    expected_version: int | None = None,
+    reason: str = "",
+    spec_archive: dict | None = None,
+) -> CompletionCommitResult:
+    """两条普通完成入口共用的短写入路径（REQ-CLOSE-01）.
+
+    锁序：Task 写锁（与 task_create/task_update 共用）→ Goal 文件锁（update 内部）。
+    锁内只做快照标记/Goal 版本核对与必要写入；授权对账（reconcile）在 Task 锁
+    释放后执行。任何核验失败都不写 Goal，不静默刷新调用方或已验证快照的版本。
+    """
+    if proof is None or proof.goal_id != gid:
+        return CompletionCommitResult("goal_changed", detail="completion_proof_missing")
+    audit_dir = str(getattr(host, "audit_dir", "") or "")
+    if not audit_dir:
+        return CompletionCommitResult("lock_unavailable", detail="audit_dir_missing")
+    from llm_loop.introspection.goal import GoalStore, GoalVersionConflictError
+    from llm_loop.introspection.task_store import (
+        TaskLedgerInconsistentError,
+        TaskStore,
+        TaskStoreLockUnavailable,
+    )
+
+    goal_store = GoalStore(audit_dir)
+    task_store = TaskStore(audit_dir)
+    completed: dict | None = None
+    already = False
+    try:
+        with task_store.completion_lock(gid):
+            try:
+                snap = task_store.snapshot(gid, strict=True)
+            except TaskLedgerInconsistentError as exc:
+                return CompletionCommitResult("task_ledger_changed", detail=str(exc))
+            if (
+                snap.exists != proof.task_exists
+                or snap.stamp != proof.task_stamp
+                or snap.sha256 != proof.task_sha256
+            ):
+                return CompletionCommitResult(
+                    "task_ledger_changed",
+                    detail="任务图在验收后发生变化（账本标记不一致）；本次未写入",
+                )
+            current = goal_store.get(gid)
+            if not isinstance(current, dict):
+                return CompletionCommitResult("goal_changed", detail="goal_missing")
+            current_version = GoalStore.version_of(current)
+            if GoalStore.generation_of(current) != proof.goal_generation:
+                return CompletionCommitResult("goal_changed", detail="goal_generation_changed")
+            status = str(current.get("status") or "")
+            if status == "complete":
+                completed = current
+                already = True
+            elif status != "active":
+                return CompletionCommitResult("goal_inactive", detail=f"status={status}")
+            else:
+                if expected_version is not None and current_version != int(expected_version):
+                    return CompletionCommitResult(
+                        "version_conflict",
+                        expected=int(expected_version),
+                        current=current_version,
+                        owner_session_id=str(current.get("session_id") or ""),
+                        last_checkpoint=_last_checkpoint(current),
+                    )
+                if current_version != proof.goal_version:
+                    return CompletionCommitResult(
+                        "version_conflict",
+                        expected=int(proof.goal_version),
+                        current=current_version,
+                        owner_session_id=str(current.get("session_id") or ""),
+                        last_checkpoint=_last_checkpoint(current),
+                        detail="verified_snapshot_stale",
+                    )
+                try:
+                    updated = goal_store.update(
+                        gid,
+                        "complete",
+                        reason=reason,
+                        spec_archive=spec_archive,
+                        expected_version=current_version,
+                        reconcile=False,
+                    )
+                except GoalVersionConflictError as exc:
+                    return CompletionCommitResult(
+                        "version_conflict",
+                        expected=exc.expected,
+                        current=exc.current,
+                        owner_session_id=exc.owner_session_id,
+                        last_checkpoint=exc.last_checkpoint,
+                    )
+                except ValueError as exc:
+                    return CompletionCommitResult("goal_inactive", detail=str(exc))
+                if not isinstance(updated, dict):
+                    return CompletionCommitResult("goal_changed", detail="update_returned_none")
+                completed = updated
+    except TaskStoreLockUnavailable as exc:
+        return CompletionCommitResult("lock_unavailable", detail=str(exc))
+    except Exception as exc:  # noqa: BLE001 — 写入失败如实返回，不宣称完成
+        logger.warning("goal completion write failed for %s", gid, exc_info=True)
+        return CompletionCommitResult("error", detail=f"{type(exc).__name__}: {exc}")
+    # 授权对账：Task 写锁与 Goal 写锁均已释放；失败不撤销已提交的 Goal complete。
+    reconcile_error = ""
+    try:
+        from llm_loop.core.autonomy_ledger import AutonomyMandateStore
+
+        AutonomyMandateStore(audit_dir).reconcile(
+            completed, generation=GoalStore.generation_of(completed)
         )
-    return _requirements_completion_gate(host, gid)
+    except Exception as exc:  # noqa: BLE001 — Goal 已提交，恢复巡检按同一代次重试
+        reconcile_error = f"{type(exc).__name__}: {exc}"
+        logger.exception("autonomy reconciliation deferred for %s", gid)
+    return CompletionCommitResult(
+        "already_complete" if already else "completed",
+        goal=completed,
+        detail=(f"reconcile_failed:{reconcile_error}" if reconcile_error else ""),
+    )
 
 
 def _requirements_completion_gate(host: Any, gid: str) -> ToolResult | None:
@@ -124,7 +359,7 @@ def _requirements_completion_gate(host: Any, gid: str) -> ToolResult | None:
             return None
         if not isinstance(scope, dict) or set(scope) != {"design_path", "design_sha256"}:
             raise ValueError("pinned requirements scope malformed")
-        verifier = getattr(getattr(host, "ctx", None), "task_evidence_verifier", None)
+        verifier = _host_verifier(host)
         if verifier is None:
             raise ValueError("trusted evidence verifier unavailable")
         design = resolve_design_path(audit_dir, scope["design_path"])

@@ -392,6 +392,7 @@ class GoalStore:
         *,
         spec_archive: dict | None = None,
         expected_version: int | None = None,
+        reconcile: bool = True,
     ) -> dict | None:
         """状态流转: active→complete/blocked；blocked→archived（归档出口）；terminal 同状态幂等、跨终态拒绝。"""
         if status not in {"complete", "blocked", "archived"}:
@@ -469,7 +470,9 @@ class GoalStore:
                 raise self._corruption_error(malformed_lines, "update 目标未命中")
             if changed:
                 self._atomic_rewrite(out)
-        if target:
+        # 授权对账在 Goal 文件锁释放之后执行；调用方若还持有 Task 写锁（完成短写入
+        # 路径）须传 reconcile=False，由其在释放全部锁后调用同一 reconcile。
+        if target and reconcile:
             try:
                 from llm_loop.core.autonomy_ledger import AutonomyMandateStore
 

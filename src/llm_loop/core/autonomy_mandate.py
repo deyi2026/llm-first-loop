@@ -124,17 +124,25 @@ def goal_unfinished_facts(audit_dir: str | Path, session_id: str, *, host: Any =
         if host is None:
             out["reason"] = "completion_gate_host_unavailable"
             return out
-        from llm_loop.introspection.goal_gates import complete_gate
+        from llm_loop.introspection.goal_gates import complete_gate_with_proof
 
-        gate = complete_gate(host, goal_id, {"evidence_refs": []})
-        if gate is None and not str(goal.get("spec_change_ref") or "").strip():
+        gate, proof = complete_gate_with_proof(host, goal_id, {"evidence_refs": []})
+        if gate is None and proof is not None and not str(goal.get("spec_change_ref") or "").strip():
             out.update({"status": "known", "completion_ready": True})
+            # 保存完成门同一版快照，供自动收口走共享短写入路径（不重新采样任务图）。
+            out["completion_proof"] = proof
+            out["goal_version"] = int(proof.goal_version)
+            out["goal_generation"] = str(proof.goal_generation or out["goal_generation"])
         else:
             out.update(
                 {
                     "status": "known",
                     "completion_ready": False,
-                    "completion_gate": (str(gate.content or "")[:400] if gate is not None else "spec_archive_required"),
+                    "completion_gate": (
+                        str(gate.content or "")[:400]
+                        if gate is not None
+                        else ("completion_proof_unavailable" if proof is None else "spec_archive_required")
+                    ),
                 }
             )
         return out

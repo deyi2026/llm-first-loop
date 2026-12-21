@@ -20,7 +20,11 @@ from llm_loop.introspection.goal import (
     GoalStoreCorruptionError,
     GoalVersionConflictError,
 )
-from llm_loop.introspection.goal_gates import archive_gate, complete_gate
+from llm_loop.introspection.goal_gates import (
+    archive_gate,
+    commit_goal_completion,
+    complete_gate_with_proof,
+)
 from llm_loop.timekeeping import system_local_now
 
 CREATE_GOAL_TOOL_DEF: dict = {
@@ -614,6 +618,45 @@ def run_get_goal(ctx: Any, host: Any, args: dict) -> ToolResult:
     return ToolResult(ToolResultStatus.SUCCESS, "\n".join(lines), "", "get_goal")
 
 
+def _completion_commit_failure(gid: str, commit: Any) -> ToolResult | None:
+    """完成短写入路径失败的如实回执；成功（completed/already_complete）返回 None."""
+    if commit.outcome in ("completed", "already_complete"):
+        return None
+    if commit.outcome == "version_conflict":
+        exc = GoalVersionConflictError(
+            goal_id=gid,
+            expected=int(commit.expected if commit.expected is not None else -1),
+            current=int(commit.current if commit.current is not None else -1),
+            owner_session_id=commit.owner_session_id,
+            last_checkpoint=commit.last_checkpoint,
+        )
+        return ToolResult(ToolResultStatus.FAILURE, _version_conflict_text(exc), "", "update_goal")
+    messages = {
+        "task_ledger_changed": (
+            "[收口拒绝] reason_code=task_ledger_changed\n"
+            f"goal {gid} 任务图在验收后发生变化（{commit.detail[:160]}）；本次未写入。\n"
+            "出口: task_frontier 重新读取最新任务图后重试。"
+        ),
+        "goal_changed": (
+            "[收口拒绝] reason_code=goal_changed\n"
+            f"goal {gid} 在验收后发生变化（{commit.detail[:160]}）；本次未写入。\n"
+            "出口: get_goal 重新读取最新目标事实后重试。"
+        ),
+        "goal_inactive": f"[状态更新拒绝] {commit.detail[:200] or 'goal 非 active'}",
+        "lock_unavailable": (
+            "[收口拒绝] reason_code=lock_unavailable\n"
+            "任务写锁不可用，完成状态未写入（fail-closed）；请稍后重试或检查审计目录写权限。"
+        ),
+        "error": f"[收口失败] goal {gid} 完成状态写入失败（{commit.detail[:200]}）；未宣称完成。",
+    }
+    return ToolResult(
+        ToolResultStatus.FAILURE,
+        messages.get(commit.outcome, f"[收口失败] {commit.outcome}: {commit.detail[:200]}"),
+        "",
+        "update_goal",
+    )
+
+
 def run_update_goal(ctx: Any, host: Any, args: dict) -> ToolResult:
     store = _store(ctx, str(host.audit_dir) if host.audit_dir else None)
     if store is None:
@@ -653,8 +696,9 @@ def run_update_goal(ctx: Any, host: Any, args: dict) -> ToolResult:
     # EVO-20260923-6bcc4880 §步骤2: 终局证据硬门——complete 是终局裁决书写，
     # 无程序可验证据即 BLOCKED 拒绝书写（拒绝的是书写，不是记录：ToolResult 进历史/事件流）；
     # blocked/archived 是出口，不走此门。账本不可读时 fail-closed（不写终局，非照写）。
+    _completion_proof = None
     if status == "complete":
-        _gate = complete_gate(host, gid, args)
+        _gate, _completion_proof = complete_gate_with_proof(host, gid, args)
         if _gate is not None:
             return _gate
     # EVO-20261002-daa84575 §3: spec 吸收归档门（G5，可见性轴）。
@@ -723,25 +767,39 @@ def run_update_goal(ctx: Any, host: Any, args: dict) -> ToolResult:
                     "note": f"checker_failure: {exc}",
                 }
                 _spec_note = "\nspec_archive 已记录（pending_verification: 校验器故障 fail-open）"
-    try:
-        g = store.update(
+    if status == "complete" and _completion_proof is not None:
+        _commit = commit_goal_completion(
+            host,
             gid,
-            status,
+            proof=_completion_proof,
+            expected_version=_expected,
             reason=str(args.get("reason", "")).strip(),
             spec_archive=_spec_archive_record,
-            expected_version=_expected,
         )
-    except GoalVersionConflictError as exc:
-        return ToolResult(ToolResultStatus.FAILURE, _version_conflict_text(exc), "", "update_goal")
-    except GoalStoreCorruptionError as exc:
-        return ToolResult(
-            ToolResultStatus.FAILURE,
-            f"[goal 存储损坏] {exc}",
-            "",
-            "update_goal",
-        )
-    except ValueError as exc:
-        return ToolResult(ToolResultStatus.FAILURE, f"[状态更新拒绝] {exc}", "", "update_goal")
+        _failed = _completion_commit_failure(gid, _commit)
+        if _failed is not None:
+            return _failed
+        g = _commit.goal
+    else:
+        try:
+            g = store.update(
+                gid,
+                status,
+                reason=str(args.get("reason", "")).strip(),
+                spec_archive=_spec_archive_record,
+                expected_version=_expected,
+            )
+        except GoalVersionConflictError as exc:
+            return ToolResult(ToolResultStatus.FAILURE, _version_conflict_text(exc), "", "update_goal")
+        except GoalStoreCorruptionError as exc:
+            return ToolResult(
+                ToolResultStatus.FAILURE,
+                f"[goal 存储损坏] {exc}",
+                "",
+                "update_goal",
+            )
+        except ValueError as exc:
+            return ToolResult(ToolResultStatus.FAILURE, f"[状态更新拒绝] {exc}", "", "update_goal")
     if g is None:
         return ToolResult(ToolResultStatus.FAILURE, f"[更新失败] 目标 {gid} 不存在", "", "update_goal")
     return ToolResult(

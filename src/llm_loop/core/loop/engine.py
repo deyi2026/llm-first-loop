@@ -1156,31 +1156,42 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
             logger.warning("autonomy mandate ledger unreadable (fail-closed)", exc_info=True)
             return None
 
-    def _autonomy_goal_facts(
+    def _autonomy_goal_facts_with_reason(
         self, session_id: str, mandate: dict[str, Any]
-    ) -> dict[str, Any] | None:
-        """授权绑定的 Goal 仍未收口的机械事实；任一不可读/不匹配即 None。"""
+    ) -> tuple[dict[str, Any] | None, str]:
+        """授权绑定的 Goal 仍未收口的机械事实 + 不可用原因（供事件如实暴露）。"""
 
         audit_dir = self._autonomy_audit_dir()
         if not audit_dir:
-            return None
-        goal = goal_unfinished_facts(
-            audit_dir, session_id, host=getattr(self, "corrections", None)
-        )
-        if str(goal.get("status") or "") != "known":
-            return None
+            return None, "audit_dir_unavailable"
+        try:
+            goal = goal_unfinished_facts(
+                audit_dir, session_id, host=getattr(self, "corrections", None)
+            )
+        except Exception as exc:  # noqa: BLE001 — 事实不可读即未知
+            return None, f"goal_facts_unreadable:{type(exc).__name__}"
+        status = str(goal.get("status") or "")
+        if status != "known":
+            return None, f"goal_facts_{status}:{str(goal.get('reason') or '')}"
         if str(goal.get("goal_id") or "") != str(mandate.get("goal_id") or ""):
-            return None
+            return None, "goal_id_mismatch"
         if str(goal.get("goal_generation") or "") != str(mandate.get("goal_generation") or ""):
-            return None
+            return None, "goal_generation_mismatch"
         if str(goal.get("goal_status") or "") != "active":
-            return None
+            return None, f"goal_status:{str(goal.get('goal_status') or '')}"
         digest = progress_digest(
             audit_dir, session_id, event_store=getattr(self, "_event_store", None)
         )
         if digest is None:
-            return None
-        return {"goal": goal, "digest": digest}
+            return None, "progress_digest_unavailable"
+        return {"goal": goal, "digest": digest}, ""
+
+    def _autonomy_goal_facts(
+        self, session_id: str, mandate: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """授权绑定的 Goal 仍未收口的机械事实；任一不可读/不匹配即 None。"""
+        facts, _reason = self._autonomy_goal_facts_with_reason(session_id, mandate)
+        return facts
 
     def _autonomy_handoff_block(
         self, mandate: dict[str, Any], goal: dict[str, Any], digest: str, session_id: str
@@ -1211,49 +1222,226 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
             str(row.get("id", "") or "") for row in rows if isinstance(row, dict)
         ][:20]
 
-    def _autonomy_close_goal(
-        self, session_id: str, mandate: dict[str, Any], goal: dict[str, Any]
-    ) -> bool:
-        """终局证据门已通过 → 程序按用户授权写 complete（门本身不放宽）。"""
+    def _autonomy_commit_completion(
+        self,
+        session_id: str,
+        mandate: dict[str, Any],
+        goal: dict[str, Any],
+        proof: Any,
+    ) -> Any:
+        """调用共享短写入路径 commit_goal_completion（与工具 update_goal 同一实现）."""
+        from llm_loop.introspection.goal_gates import (
+            CompletionCommitResult,
+            commit_goal_completion,
+        )
 
-        audit_dir = self._autonomy_audit_dir()
         goal_id = str(goal.get("goal_id") or "")
+        raw_version = goal.get("goal_version")
         try:
-            goal_store = GoalStore(audit_dir)
-            current = goal_store.get(goal_id)
-            if not isinstance(current, dict) or str(current.get("status") or "") != "active":
-                return False
-            if str(current.get("spec_change_ref") or "").strip():
-                # 声明了 spec 吸收的 Goal 需模型按 spec 归档门收口，程序不代填。
-                return False
-            updated = goal_store.update(
+            expected_version = int(raw_version) if raw_version else None
+        except (TypeError, ValueError):
+            expected_version = None
+        try:
+            return commit_goal_completion(
+                getattr(self, "corrections", None),
                 goal_id,
-                "complete",
+                proof=proof,
+                expected_version=expected_version,
                 reason="autonomy_mandate: 任务图收口且终局证据门通过",
-                expected_version=int(goal.get("goal_version") or 0) or None,
             )
-            if not updated:
-                return False
+        except Exception as exc:  # noqa: BLE001 — 写入失败如实返回，不宣称完成
+            logger.warning("autonomy goal completion write failed", exc_info=True)
+            return CompletionCommitResult("error", detail=f"{type(exc).__name__}: {exc}")
+
+    def _autonomy_finalize_completed(
+        self,
+        session_id: str,
+        mandate: dict[str, Any],
+        goal_id: str,
+        outcome: Any,
+    ) -> None:
+        """Goal 已确认 complete 后的记账：对账授权 + 事件；失败不重派任务."""
+
+        mandate_id = str(mandate.get("mandate_id") or "")
+        bookkeeping = "ok"
+        try:
             store = self._autonomy_store()
-            if store is not None:
-                store.mark_completed(
-                    str(mandate.get("mandate_id") or ""), reason="goal_completed"
+            if store is not None and mandate_id:
+                row = store.get(mandate_id)
+                same_generation = (
+                    isinstance(row, dict)
+                    and str(row.get("goal_generation") or "")
+                    == str(mandate.get("goal_generation") or "")
                 )
+                if same_generation and effective_status(row) == "active":
+                    goal_record = getattr(outcome, "goal", None)
+                    if isinstance(goal_record, dict):
+                        store.reconcile(
+                            goal_record, generation=GoalStore.generation_of(goal_record)
+                        )
+                    else:
+                        store.mark_completed(mandate_id, reason="goal_completed")
+        except Exception as exc:  # noqa: BLE001 — 写入已成功，记账失败不撤销完成
+            bookkeeping = f"failed:{type(exc).__name__}"
+            logger.warning("autonomy bookkeeping after goal completion failed", exc_info=True)
             self._event_append(
                 session_id,
-                "autonomy.goal_completed",
+                "autonomy.goal_completion_bookkeeping_failed",
                 {
                     "session_id": session_id,
                     "goal_id": goal_id,
-                    "mandate_id": str(mandate.get("mandate_id") or ""),
-                    "evidence": "goal_gates.complete_gate",
+                    "mandate_id": mandate_id,
+                    "detail": f"{type(exc).__name__}: {exc}"[:200],
                 },
             )
-            self._record_action("autonomy.run_end", "goal_completed", f"goal={goal_id}")
-            return True
-        except Exception:  # noqa: BLE001 — 收口写入失败如实不宣称完成
-            logger.warning("autonomy goal auto-close failed", exc_info=True)
-            return False
+            self._record_action(
+                "autonomy.run_end", "goal_completed_bookkeeping_failed", f"goal={goal_id}"
+            )
+        event = self._event_append(
+            session_id,
+            "autonomy.goal_completed",
+            {
+                "session_id": session_id,
+                "goal_id": goal_id,
+                "mandate_id": mandate_id,
+                "evidence": "goal_gates.complete_gate",
+                "outcome": str(getattr(outcome, "outcome", "")),
+                "reconcile": str(getattr(outcome, "detail", ""))[:160],
+            },
+        )
+        if event is None:
+            self._record_action(
+                "autonomy.run_end", "goal_completed_event_not_persisted", f"goal={goal_id}"
+            )
+        self._record_action(
+            "autonomy.run_end", "goal_completed", f"goal={goal_id};bookkeeping={bookkeeping}"
+        )
+
+    def _autonomy_completion_blocked(
+        self,
+        session_id: str,
+        mandate: dict[str, Any],
+        goal_id: str,
+        reason_code: str,
+        detail: str = "",
+    ) -> dict[str, Any]:
+        """完成写入不可成立：在既有事件流暴露具体原因，不新增领取、不伪造交接."""
+
+        self._record_action(
+            "autonomy.run_end",
+            "goal_completion_blocked",
+            f"goal={goal_id};reason={reason_code}",
+        )
+        self._event_append(
+            session_id,
+            "autonomy.goal_completion_blocked",
+            {
+                "session_id": session_id,
+                "goal_id": goal_id,
+                "mandate_id": str(mandate.get("mandate_id") or ""),
+                "reason_code": reason_code,
+                "detail": str(detail)[:300],
+            },
+        )
+        return {"status": "blocked", "reason_code": reason_code, "detail": detail}
+
+    def _autonomy_close_goal(
+        self, session_id: str, mandate: dict[str, Any], goal: dict[str, Any]
+    ) -> dict[str, Any]:
+        """终局证据门已通过 → 共享短写入路径写 complete；冲突只复核一次（REQ-CLOSE-02）."""
+        goal_id = str(goal.get("goal_id") or "")
+        first = self._autonomy_commit_completion(
+            session_id, mandate, goal, goal.get("completion_proof")
+        )
+        if first.outcome in ("completed", "already_complete"):
+            self._autonomy_finalize_completed(session_id, mandate, goal_id, first)
+            return {"status": "completed"}
+        first_code = str(first.outcome)
+        first_detail = str(getattr(first, "detail", "") or "")
+        # 复读授权：撤销/过期/暂停/换目标 → 不新增领取
+        fresh_mandate = self._autonomy_mandate(session_id)
+        if fresh_mandate is None or str(fresh_mandate.get("mandate_id") or "") != str(
+            mandate.get("mandate_id") or ""
+        ):
+            return self._autonomy_completion_blocked(
+                session_id,
+                mandate,
+                goal_id,
+                "mandate_inactive_or_changed",
+                f"outcome={first_code};detail={first_detail[:160]}",
+            )
+        # 复读绑定 Goal 的最新事实（无副作用；只做一次）
+        fresh, reason = self._autonomy_goal_facts_with_reason(session_id, fresh_mandate)
+        if fresh is None:
+            return self._autonomy_completion_blocked(
+                session_id,
+                fresh_mandate,
+                goal_id,
+                "facts_unavailable",
+                f"outcome={first_code};reason={reason}",
+            )
+        fresh_goal = fresh["goal"]
+        if (
+            str(fresh_goal.get("goal_id") or "") != goal_id
+            or str(fresh_goal.get("goal_generation") or "")
+            != str(goal.get("goal_generation") or "")
+            or str(fresh_goal.get("goal_status") or "") != "active"
+        ):
+            return self._autonomy_completion_blocked(
+                session_id,
+                fresh_mandate,
+                goal_id,
+                "goal_changed",
+                f"outcome={first_code};status={fresh_goal.get('goal_status')}",
+            )
+        digest = str(fresh.get("digest") or "")
+        if not bool(fresh_goal.get("completion_ready")):
+            # 出现新待办/新证据缺口 → 落回原 goal_unfinished 交接分支
+            return {
+                "status": "unfinished",
+                "goal": fresh_goal,
+                "digest": digest,
+                "reason_code": "new_pending_work",
+            }
+        # 仍满足条件 → 仅一次重新条件写入（不循环）
+        second = self._autonomy_commit_completion(
+            session_id, fresh_mandate, fresh_goal, fresh_goal.get("completion_proof")
+        )
+        if second.outcome in ("completed", "already_complete"):
+            self._autonomy_finalize_completed(session_id, fresh_mandate, goal_id, second)
+            return {"status": "completed"}
+        if second.outcome in ("goal_changed", "goal_inactive"):
+            return self._autonomy_completion_blocked(
+                session_id,
+                fresh_mandate,
+                goal_id,
+                str(second.outcome),
+                str(getattr(second, "detail", "") or "")[:200],
+            )
+        # 持续冲突/锁不可用/写入错误：暴露具体原因后落回既有队列退避与复核
+        self._event_append(
+            session_id,
+            "autonomy.goal_completion_conflict",
+            {
+                "session_id": session_id,
+                "goal_id": goal_id,
+                "mandate_id": str(fresh_mandate.get("mandate_id") or ""),
+                "first_outcome": first_code,
+                "second_outcome": str(second.outcome),
+                "detail": str(getattr(second, "detail", "") or first_detail)[:300],
+            },
+        )
+        self._record_action(
+            "autonomy.run_end",
+            "goal_completion_conflict",
+            f"goal={goal_id};first={first_code};second={second.outcome}",
+        )
+        return {
+            "status": "unfinished",
+            "goal": fresh_goal,
+            "digest": digest,
+            "reason_code": "completion_conflict",
+        }
 
     def _autonomy_run_end(
         self,
@@ -1282,10 +1470,22 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
                     sess, rounds, self._runtime_max_iterations()
                 )
             return
-        facts = self._autonomy_goal_facts(session_id, mandate)
+        facts, facts_reason = self._autonomy_goal_facts_with_reason(session_id, mandate)
         if facts is None:
             self._record_action(
-                "autonomy.run_end", "facts_unavailable", f"reason={run_end_reason}"
+                "autonomy.run_end",
+                "facts_unavailable",
+                f"reason={run_end_reason};detail={facts_reason}",
+            )
+            self._event_append(
+                session_id,
+                "autonomy.goal_facts_unavailable",
+                {
+                    "session_id": session_id,
+                    "mandate_id": str(mandate.get("mandate_id") or ""),
+                    "run_end_reason": str(run_end_reason),
+                    "detail": str(facts_reason)[:200],
+                },
             )
             if run_end_reason == "max_iterations":
                 self._record_round_budget_exhausted_handoff(
@@ -1294,11 +1494,35 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
             return
         goal = facts["goal"]
         digest = str(facts["digest"])
+        completion_reason = ""
         if bool(goal.get("completion_ready")):
-            self._autonomy_close_goal(session_id, mandate, goal)
-            return
+            close = self._autonomy_close_goal(session_id, mandate, goal)
+            if close.get("status") == "completed":
+                return
+            if close.get("status") != "unfinished" or not isinstance(close.get("goal"), dict):
+                # blocked：目标切换/授权失效/事实不可信；原因已由 _autonomy_completion_blocked 记录
+                return
+            goal = close["goal"]
+            digest = str(close.get("digest") or digest)
+            completion_reason = str(close.get("reason_code") or "")
         store = self._autonomy_store()
         if store is None:
+            self._record_action(
+                "autonomy.run_end",
+                "handoff_not_recorded",
+                f"reason={run_end_reason};detail=mandate_store_unavailable",
+            )
+            self._event_append(
+                session_id,
+                "autonomy.continuation_handoff_not_recorded",
+                {
+                    "session_id": session_id,
+                    "goal_id": str(goal.get("goal_id") or ""),
+                    "mandate_id": str(mandate.get("mandate_id") or ""),
+                    "reason_code": "mandate_store_unavailable",
+                    "completion_reason": completion_reason,
+                },
+            )
             return
         try:
             mandate = store.note_run_end(
@@ -1306,8 +1530,25 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
                 progress_digest=digest,
                 rounds=int(rounds or 0),
             )
-        except Exception:  # noqa: BLE001 — 进展事实写不回即不接续
+        except Exception as exc:  # noqa: BLE001 — 进展事实写不回即不接续
             logger.warning("autonomy progress note failed (fail-closed)", exc_info=True)
+            self._record_action(
+                "autonomy.run_end",
+                "handoff_not_recorded",
+                f"reason={run_end_reason};detail=progress_note_failed",
+            )
+            self._event_append(
+                session_id,
+                "autonomy.continuation_handoff_not_recorded",
+                {
+                    "session_id": session_id,
+                    "goal_id": str(goal.get("goal_id") or ""),
+                    "mandate_id": str(mandate.get("mandate_id") or ""),
+                    "reason_code": "progress_note_failed",
+                    "detail": f"{type(exc).__name__}"[:120],
+                    "completion_reason": completion_reason,
+                },
+            )
             return
         status = effective_status(mandate)
         if status != "active":
@@ -1328,12 +1569,26 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
                     "open_count": int(goal.get("open_count") or 0),
                     "ready_ids": list(goal.get("ready_ids") or []),
                     "in_progress_ids": list(goal.get("in_progress_ids") or []),
+                    "completion_conflict": completion_reason,
                 },
                 "progress_digest": digest,
                 "external_wait": external_wait_evidence(str(session_id), self),
             },
             autonomy_facts=block,
         )
+        if not recorded:
+            self._event_append(
+                session_id,
+                "autonomy.continuation_handoff_not_recorded",
+                {
+                    "session_id": session_id,
+                    "goal_id": str(goal.get("goal_id") or ""),
+                    "mandate_id": str(mandate.get("mandate_id") or ""),
+                    "reason_codes": list(reasons),
+                    "reason_code": "handoff_not_recorded",
+                    "completion_reason": completion_reason,
+                },
+            )
         self._record_action(
             "autonomy.run_end",
             "handoff_recorded" if recorded else "handoff_not_recorded",
