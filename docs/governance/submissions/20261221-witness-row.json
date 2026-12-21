@@ -1,0 +1,105 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "as-20261221-witness-row",
+  "summary": "见证账户无权直接打开私有审批账本。用一次性本机 Unix 套接字按内核身份和请求绑定分两次读取单条待审记录，保留人工确认、签发和 Web 审批。",
+  "components": [
+    {
+      "component_id": "witness-row-0",
+      "paths": [
+        "scripts/premerge_host_snapshot_issuer.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "Host 签发器",
+      "disposition": "见证账户无权直接打开私有审批账本。用一次性本机 Unix 套接字按内核身份和请求绑定分两次读取单条待审记录，保留人工确认、签发和 Web 审批。 同文件的类型收窄保留原拒绝条件。",
+      "evidence": [
+        "生产观测见第 7 节。Web 与见证 UID 不同，审批账本为 0600。",
+        "tests/unit/test_escalation_witness_reader.py 覆盖单条读取、变化、撤销、非法账户、目录和阶段。",
+        "六个定向测试文件共 148 passed。改动 Python 文件 Ruff 和 Pyright 通过。尚未执行双账户生产签发。"
+      ],
+      "verification_level": "定向回归与文件静态检查，正式交付另行核验。",
+      "model_evidence_veto_recovery_exit": "不信任输入、通道异常、超时或账本变化时拒绝签发，核对来源和当前 Web 状态后由运营者决定是否重新见证。",
+      "rollback_route": "停止使用单条读取选项，管理员依照原安装流程恢复先前已审核版本。无需迁移数据或更换密钥。",
+      "declaration_id": "witness-row"
+    },
+    {
+      "component_id": "witness-row-1",
+      "paths": [
+        "tests/unit/test_escalation_witness_reader.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "见证回归",
+      "disposition": "模拟仅见证端直读被拒，验证内核身份和二次读取。",
+      "evidence": [
+        "生产观测见第 7 节。Web 与见证 UID 不同，审批账本为 0600。",
+        "tests/unit/test_escalation_witness_reader.py 覆盖单条读取、变化、撤销、非法账户、目录和阶段。",
+        "六个定向测试文件共 148 passed。改动 Python 文件 Ruff 和 Pyright 通过。尚未执行双账户生产签发。"
+      ],
+      "verification_level": "定向回归与文件静态检查，正式交付另行核验。",
+      "model_evidence_veto_recovery_exit": "不信任输入、通道异常、超时或账本变化时拒绝签发，核对来源和当前 Web 状态后由运营者决定是否重新见证。",
+      "rollback_route": "停止使用单条读取选项，管理员依照原安装流程恢复先前已审核版本。无需迁移数据或更换密钥。"
+    },
+    {
+      "component_id": "witness-row-2",
+      "paths": [
+        "docs/governance/ESCALATION-REQUEST-WITNESS-20261221.md"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "运营说明",
+      "disposition": "记录操作入口、前置条件和验收限制。",
+      "evidence": [
+        "生产观测见第 7 节。Web 与见证 UID 不同，审批账本为 0600。",
+        "tests/unit/test_escalation_witness_reader.py 覆盖单条读取、变化、撤销、非法账户、目录和阶段。",
+        "六个定向测试文件共 148 passed。改动 Python 文件 Ruff 和 Pyright 通过。尚未执行双账户生产签发。"
+      ],
+      "verification_level": "定向回归与文件静态检查，正式交付另行核验。",
+      "model_evidence_veto_recovery_exit": "不信任输入、通道异常、超时或账本变化时拒绝签发，核对来源和当前 Web 状态后由运营者决定是否重新见证。",
+      "rollback_route": "停止使用单条读取选项，管理员依照原安装流程恢复先前已审核版本。无需迁移数据或更换密钥。"
+    },
+    {
+      "component_id": "witness-row-3",
+      "paths": [
+        "docs/governance/submissions/20261221-witness-row.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "A.5 清单",
+      "disposition": "登记这四项变动。",
+      "evidence": [
+        "生产观测见第 7 节。Web 与见证 UID 不同，审批账本为 0600。",
+        "tests/unit/test_escalation_witness_reader.py 覆盖单条读取、变化、撤销、非法账户、目录和阶段。",
+        "六个定向测试文件共 148 passed。改动 Python 文件 Ruff 和 Pyright 通过。尚未执行双账户生产签发。"
+      ],
+      "verification_level": "定向回归与文件静态检查，正式交付另行核验。",
+      "model_evidence_veto_recovery_exit": "不信任输入、通道异常、超时或账本变化时拒绝签发，核对来源和当前 Web 状态后由运营者决定是否重新见证。",
+      "rollback_route": "停止使用单条读取选项，管理员依照原安装流程恢复先前已审核版本。无需迁移数据或更换密钥。"
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "witness-row",
+      "g1": {
+        "necessity": "模型无法凭语义判断确认另一个进程的系统身份。直接放宽 0600 会暴露同一账本中的其他审批凭证。"
+      },
+      "g2": {
+        "authority_owner": "Web 账户持有审批账本，独立见证用户持有签发权，运营者和 Web 用户分别作出人工决定。",
+        "relationship": "reuse",
+        "non_duplication": "仅在现有 Host 安装件增加临时读取方式，复用绑定校验和签发接口，无网络服务或新密钥。"
+      },
+      "g3": {
+        "model_evidence": [
+          "生产观测见第 7 节。Web 与见证 UID 不同，审批账本为 0600。",
+          "tests/unit/test_escalation_witness_reader.py 覆盖单条读取、变化、撤销、非法账户、目录和阶段。",
+          "六个定向测试文件共 148 passed。改动 Python 文件 Ruff 和 Pyright 通过。尚未执行双账户生产签发。"
+        ],
+        "recovery_or_reason": "不信任输入、通道异常、超时或账本变化时拒绝签发，核对来源和当前 Web 状态后由运营者决定是否重新见证。"
+      },
+      "g4": {
+        "rollback": "停止使用单条读取选项，管理员依照原安装流程恢复先前已审核版本。无需迁移数据或更换密钥。",
+        "verification": [
+          "生产观测见第 7 节。Web 与见证 UID 不同，审批账本为 0600。",
+          "tests/unit/test_escalation_witness_reader.py 覆盖单条读取、变化、撤销、非法账户、目录和阶段。",
+          "六个定向测试文件共 148 passed。改动 Python 文件 Ruff 和 Pyright 通过。尚未执行双账户生产签发。"
+        ]
+      }
+    }
+  ]
+}
