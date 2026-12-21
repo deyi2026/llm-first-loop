@@ -1565,5 +1565,15 @@ class SchedulerThread:
             if wake_degraded_payload is not None:
                 payload["wake_degraded_payload"] = dict(wake_degraded_payload)
         target = inbox / fname
-        target.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        # 原子落盘：读方随时 glob pending/*.json；write_text 先创建空文件再写内容，
+        # 读方会读到 0 字节。tmp + os.replace 保证可见的 .json 总是完整内容。
+        tmp = inbox / f".{fname}.{uuid.uuid4().hex[:8]}.tmp"
+        # 0o666 经 umask 收敛，保持与 write_text 相同的 inbox 文件权限语义。
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(json.dumps(payload, ensure_ascii=False))
+            os.replace(tmp, target)
+        finally:
+            tmp.unlink(missing_ok=True)
         return str(target)
