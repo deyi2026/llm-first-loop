@@ -25,6 +25,7 @@ import threading
 import time
 from typing import TYPE_CHECKING, Any, cast
 
+from llm_loop.core.loop.runner import WorkspaceAdmissionBusyError
 from llm_loop.runtime.admission_barrier import task_admission_barrier
 from llm_loop.web.human_turn_queue import (
     YIELD_CONTINUATION_ORIGIN,
@@ -1066,6 +1067,18 @@ class QueueServerFallback:
             # 工作区切换竞态：环境级回滚，不计入目标失败退避（A05 语义分离）
             logger.info(
                 "queue fallback workspace changed, requeued: sid=%s qid=%s",
+                sid[:8],
+                qid,
+            )
+            self._hq.release(sid, qid)
+            return 0
+        except WorkspaceAdmissionBusyError:
+            self._revoke_issued_continuation_claim(
+                claimed, _issued_claim_id, "workspace_admission_busy"
+            )
+            # 工作区准入排队超时：环境级回滚，不计入目标失败退避（A05 语义分离）
+            logger.info(
+                "queue fallback workspace admission busy, requeued: sid=%s qid=%s",
                 sid[:8],
                 qid,
             )

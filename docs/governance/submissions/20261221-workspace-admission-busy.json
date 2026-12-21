@@ -1,0 +1,87 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "as-20261221-workspace-admission-busy",
+  "summary": "并发 new_session 突发时 workspace transition guard 的 snapshot 排队可超过 1.0s 准入预算，导致 BackgroundRunner.start 返回 (None,None) 并被 web 层误报为同会话 session_busy（实机 n=4 3/4、n=8 2/8）。修复：epoch-bound 准入等待预算与 transition 侧对齐为 10s；等锁耗尽改为 WorkspaceAdmissionBusyError（web 回 workspace_busy、队列回滚不留失败退避），不再冒充同会话在生成。",
+  "components": [
+    {
+      "component_id": "runner-admission-budget",
+      "paths": ["src/llm_loop/core/loop/runner.py"],
+      "control_machinery": true,
+      "declaration_id": "workspace-admission-busy",
+      "owning_subsystem": "BackgroundRunner.start 的 epoch-bound workspace 准入（_workspace_transition_guard 等待）",
+      "disposition": "窄修复，不放宽门禁：_WORKSPACE_ADMISSION_WAIT_S 1.0→10.0（对齐 SessionLifecycle.workspace_transition 的 acquire(timeout=10.0)）；等锁超时从 (None,None) 改为 raise WorkspaceAdmissionBusyError；unbound 调用仍 acquire(blocking=False) 立即 fail-fast 返回 (None,None)；epoch 失配仍按原路径 WorkspaceChangedError，同会话 running 仍 (None,None)。",
+      "evidence": [
+        "runner.py: _WORKSPACE_ADMISSION_WAIT_S = 10.0；新增 WorkspaceAdmissionBusyError；start() 在 not acquired_workspace 且 expected_workspace_epoch is not None 时 raise",
+        "tests/unit/test_runner_workspace_admission.py: test_epoch_bound_burst_outlives_former_one_second_contention_budget（guard 持 1.2s，8 路全部准入成功）",
+        "tests/unit/test_runner_workspace_admission.py: test_epoch_bound_wait_is_bounded_and_fail_closed 改为断言 WorkspaceAdmissionBusyError 且无 run 启动"
+      ],
+      "verification_level": "定向单测 6 passed（该文件）+ ruff All checks passed；实机部署后复测待窗口。",
+      "model_evidence_veto_recovery_exit": "预算仍为有界（monkeypatch 0.05s 下 0.8s 内 raise 且不启动 run）；unbound 立即拒绝保持；epoch 变化仍 WorkspaceChangedError；同会话 busy 仍 (None,None)。任一未知保持 fail-closed。",
+      "rollback_route": "git revert 本提交：恢复 1.0s 预算与超时返回 (None,None)；无数据/状态迁移、无账本格式变化。"
+    },
+    {
+      "component_id": "web-workspace-busy-mapping",
+      "paths": ["src/llm_loop/web/routes.py", "src/llm_loop/web/queue_recovery.py"],
+      "control_machinery": false,
+      "owning_subsystem": "Web SSE 后台流与队列兜底派发对 workspace 准入超时的回执语义",
+      "disposition": "_stream_background 捕获 WorkspaceAdmissionBusyError → SSE error=workspace_busy（不落入 session_busy 文案）；queue_recovery 捕获后回滚 claimed 条目留队，不计目标失败退避（同 WorkspaceChangedError 语义）。",
+      "evidence": [
+        "tests/web/test_stream_endpoint.py: test_chat_stream_workspace_admission_busy_is_not_session_busy → error=workspace_busy 且 detail 不含「正在生成中」",
+        "tests/web/test_queue_recovery.py: test_workspace_admission_busy_rolls_back_without_fail_streak → 条目回 queued 且 quarantine_status == {}"
+      ],
+      "verification_level": "定向 web 测试 73 passed（stream_endpoint + queue_recovery）+ ruff All checks passed。",
+      "model_evidence_veto_recovery_exit": "只有 WorkspaceAdmissionBusyError 走新分支；其他异常仍按既有 error_code 路径；不吞异常、不改队列 FIFO/退避既有判据。",
+      "rollback_route": "随主修复 git revert。"
+    },
+    {
+      "component_id": "workspace-admission-tests-docs",
+      "paths": [
+        "tests/unit/test_runner_workspace_admission.py",
+        "tests/web/test_stream_endpoint.py",
+        "tests/web/test_queue_recovery.py",
+        "docs/governance/submissions/20261221-workspace-admission-busy.json",
+        "docs/verification/verify-workspace-admission-busy-20261221.md"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "回归测试与验证记录（RULE-AI-34 / A.5）",
+      "disposition": "补齐并发准入回归、web 语义回归、队列回滚回归与验证记录；不含部署与发布。",
+      "evidence": [
+        "pytest: 6 passed / 73 passed / 76 passed / 126 passed（四个定向集合）",
+        "docs/verification/verify-workspace-admission-busy-20261221.md"
+      ],
+      "verification_level": "定向回归 + ruff；官方 R9 与独立 merge Reviewer 见后续合并证据。",
+      "model_evidence_veto_recovery_exit": "测试断言方向未放宽；任何新失败按红处理不跳过。",
+      "rollback_route": "随主提交 revert。"
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "workspace-admission-busy",
+      "g1": {
+        "necessity": "实机 8 路并发 new_session（2026-12-21 07:59–08:10）中 3/4、2/8 被误报 session_busy：workspace_snapshot 临界区 0.2–0.6 s/请求、排队超过 1.0 s 准入预算，runner.start 返回 (None,None) 被 web 统一映射为「该会话正在生成中」。需修正预算与超时语义，否则 N3 be8d2942 缺项 ①/② 的并发采样被假 session_busy 干扰。"
+      },
+      "g2": {
+        "authority_owner": "BackgroundRunner.start 的 epoch-bound workspace 准入等待；Web SSE 错误映射；队列兜底派发回滚",
+        "relationship": "reuse",
+        "non_duplication": "复用既有 _workspace_transition_guard / WorkspaceChangedError / session_busy 与 workspace_busy 既有语义；仅调预算常量并新增一个 typed 异常分支，不新增锁、不新增权限/状态机/账本字段。"
+      },
+      "g3": {
+        "model_evidence": [
+          "实机失败回执：{\"error\":\"session_busy\",\"detail\":\"该会话正在生成中...\",\"status\":{}}（T5 根因记录；两个失败会话 created_at 08:04:46.747 / 08:04:47.109，均 0 消息）",
+          "同批 8 个新会话 created_at 间隔 0.19–1.10 s（单请求 snapshot 临界区约 0.2–0.6 s）",
+          "tests/unit/test_runner_workspace_admission.py 6 passed（含 1.2 s 并发预算回归）；tests/web 73 passed；其余定向 76 passed / 126 passed；ruff All checks passed"
+        ],
+        "recovery_or_reason": "等待仍有界（10 s）；耗尽时 raise WorkspaceAdmissionBusyError（fail-closed，不启动 run）；unbound 调用保持 blocking=False 立即拒绝；epoch 变化仍 WorkspaceChangedError。"
+      },
+      "g4": {
+        "rollback": "git revert 本 lane 提交即可恢复旧常量与 (None,None) 返回；无数据/状态迁移。",
+        "verification": [
+          "tests/unit/test_runner_workspace_admission.py::test_epoch_bound_burst_outlives_former_one_second_contention_budget",
+          "tests/unit/test_runner_workspace_admission.py::test_epoch_bound_wait_is_bounded_and_fail_closed",
+          "tests/web/test_stream_endpoint.py::test_chat_stream_workspace_admission_busy_is_not_session_busy",
+          "tests/web/test_queue_recovery.py::test_workspace_admission_busy_rolls_back_without_fail_streak"
+        ]
+      }
+    }
+  ]
+}

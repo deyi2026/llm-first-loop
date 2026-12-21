@@ -30,6 +30,7 @@ from llm_loop.core.loop.runner import (
     QueuedIngressDurabilityError,
     RunGenerationMismatchError,
     SessionBusyError,
+    WorkspaceAdmissionBusyError,
 )
 from llm_loop.core.session import SessionExternalResourceBusyError, SessionMutationBusyError
 from llm_loop.feedback.honesty import (
@@ -1742,6 +1743,11 @@ def _stream_background(
                 "actual_run_generation": exc.actual_run_generation,
             },
         )
+        return
+    except WorkspaceAdmissionBusyError as exc:
+        # 工作区过渡/准入排队超时：目标会话并没有在生成，不得沿用 session_busy
+        # 文案（"该会话正在生成中"）；如实回 workspace_busy 供前端重试。
+        yield _sse("error", {"error": "workspace_busy", "detail": str(exc)})
         return
     if handle is not None:
         # First provider-independent receipt.  The browser records this before any model

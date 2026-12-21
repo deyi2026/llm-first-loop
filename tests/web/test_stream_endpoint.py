@@ -702,6 +702,33 @@ def test_chat_stream_rejects_session_if_workspace_changes_before_background_admi
     assert not (engine.settings.sessions_dir / "epoch-b" / f"{sid}.json").exists()
 
 
+def test_chat_stream_workspace_admission_busy_is_not_session_busy(
+    build_test_engine, monkeypatch
+):
+    """workspace 准入等锁超时（WorkspaceAdmissionBusyError）→ workspace_busy，不误报 session_busy。"""
+    from llm_loop.core.loop.runner import BackgroundRunner, WorkspaceAdmissionBusyError
+
+    engine, _ = build_test_engine([])
+    sid = engine.session.create()
+    runner = BackgroundRunner(engine, enabled=True)
+    engine.runner = runner
+
+    def admission_busy(*args, **kwargs):
+        raise WorkspaceAdmissionBusyError("工作区切换/准入排队占用中，本次发送未启动；请稍后重试")
+
+    monkeypatch.setattr(runner, "start", admission_busy)
+    client = _make_client(engine)
+    resp = client.post(
+        "/api/v1/chat/stream",
+        json={"message": "retry later", "session_id": sid},
+    )
+    events = _parse_sse(resp.text)
+
+    assert events[-1]["type"] == "error"
+    assert events[-1]["data"]["error"] == "workspace_busy"
+    assert "正在生成中" not in events[-1]["data"]["detail"]
+
+
 def test_chat_stream_rejects_cli_origin_session_before_run(build_test_engine):
     from llm_loop.core.trace_leak.ingress_token import issue_ingress
 
