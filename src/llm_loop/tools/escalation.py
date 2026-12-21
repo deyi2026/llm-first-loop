@@ -479,6 +479,36 @@ def _witness_facts(source: _ForeignRecord, *, source_rid: str, audit_dir: Path) 
     }
 
 
+def _witness_source_managed_wait(source: Mapping[str, Any], facts: Mapping[str, str]) -> dict[str, str] | None:
+    """来源卡的受管等待绑定 → 见证卡可继承的同一绑定；任何不一致即不继承（None）。
+
+    受管等待只是 owner 会话给自己登记的唤醒提示（非授权、非凭证）。见证卡沿用
+    同一绑定后，人工批准经既有 resume_enqueue_once 唤醒原 owner 会话。
+    goal_id 必须等于信封绑定的 facts.goal_id，generation/workspace 必须与来源卡
+    自身的 origin_* 快照逐项一致；否则拒绝继承（fail-closed，不退化为无绑定唤醒）。
+    """
+    wait = source.get("managed_wait")
+    if not isinstance(wait, dict):
+        return None
+    goal_id = str(wait.get("goal_id") or "").strip()
+    generation = str(wait.get("generation") or "").strip()
+    workspace = str(wait.get("workspace") or "").strip()
+    if not goal_id or not generation or not workspace or not os.path.isabs(workspace):
+        return None
+    if (
+        goal_id != str(facts.get("goal_id") or "")
+        or goal_id != str(source.get("origin_goal_id") or "")
+        or generation != str(source.get("origin_goal_generation") or "")
+        or workspace != str(source.get("origin_workspace") or "")
+    ):
+        return None
+    inherited = {"goal_id": goal_id, "generation": generation, "workspace": workspace}
+    at = str(wait.get("at") or "").strip()
+    if at:
+        inherited["at"] = at
+    return inherited
+
+
 class _ForeignRecord(dict):
     """他进程签名记录的只读视图（R1 / M1.1 复审）.
 
@@ -1446,6 +1476,7 @@ class EscalationStore:
                 ).isoformat(timespec="seconds"),
             })
             command = str(source.get("command") or "")
+            managed_wait = _witness_source_managed_wait(source, facts)
             rec = {
                 "id": "ESC-" + now.strftime("%Y%m%d") + "-" + secrets.token_hex(4),
                 "tool_name": str(source.get("tool_name") or "verify_receipt_issue"),
@@ -1461,7 +1492,10 @@ class EscalationStore:
                 "session_id": facts["owner_session_id"], "origin_run_generation": "",
                 "origin_goal_id": facts["goal_id"],
                 "origin_goal_generation": str(source.get("origin_goal_generation") or ""),
-                "origin_workspace": facts["worktree"],
+                # 继承受管等待绑定时对齐到其 workspace（approval_resume_active 逐项相等前提）
+                "origin_workspace": (
+                    managed_wait["workspace"] if managed_wait is not None else facts["worktree"]
+                ),
                 "requested_by": WITNESS_ORIGINATOR, "status": "pending", "created_at": _now(),
                 "decided_at": "", "consumed_at": "", "decided_by": "", "decision_note": "",
                 "token": "", "token_expires_at": "",
@@ -1475,6 +1509,9 @@ class EscalationStore:
                     "frozen_diff_sha256": facts["frozen_diff_sha256"],
                 },
             }
+            if managed_wait is not None:
+                # P0-1：来源卡的受管等待绑定随见证卡继承 → 批准后 existing resume 路径可唤醒 owner。
+                rec["managed_wait"] = managed_wait
             records.append(rec)
             created = rec
             self._log("request_originated", rec, {
@@ -2391,7 +2428,10 @@ def approval_resume_active(rec: dict, *, now_epoch: float | None = None,
     kind = rec.get("request_kind", "command")
     if kind == "host_grant":
         return _host_grant_resume_active(rec)
-    if kind == "verify_receipt":
+    if kind in ("verify_receipt", WITNESS_KIND):
+        # 见证卡批准后同样经 Host 签发 verify_ref：凭据有效性判据与 verify_receipt 同源。
+        # 只有携带受管等待绑定（managed_wait）的见证卡能走到这里——绑定由
+        # originate_witnessed_verify 从来源卡逐项核对后继承。
         return _verify_receipt_resume_active(rec, audit_dir)
     if kind != "command":
         return False
