@@ -131,6 +131,36 @@ def test_watcher_notifies_killed(tmp_path, monkeypatch):
     assert "killed" in msg["body"]
 
 
+def test_watcher_notifies_killed_publishes_inbox_file_atomically(tmp_path, monkeypatch):
+    """inbox 读方只应看到完整 JSON（2026-12-21 CI：write_text 空文件窗口 → JSONDecodeError）."""
+    from llm_loop.tools.builtin import job_registry as job_registry_module
+
+    reg = _fresh_registry(monkeypatch, data_dir=tmp_path)
+    job_id = reg.create(_FakeProc(exit_code=-15), "sleep 100")
+    entry = reg.get(job_id)
+    with entry._lock:
+        entry.killed = True
+    inbox = tmp_path / "interop" / "lfl_to_dsh" / "pending"
+    original_replace = job_registry_module.os.replace
+    published: list[dict] = []
+
+    def spy_replace(src, dst):
+        src_path, dst_path = Path(src), Path(dst)
+        if inbox in dst_path.parents:
+            assert dst_path.suffix == ".json" and not dst_path.exists()
+            assert src_path.parent == inbox and src_path.name.endswith(".tmp")
+            published.append(json.loads(src_path.read_text(encoding="utf-8")))
+        return original_replace(src, dst)
+
+    monkeypatch.setattr(job_registry_module.os, "replace", spy_replace)
+    reg.start_readers(job_id)
+    _wait_for(lambda: _inbox_files(tmp_path) != [], timeout=10)
+    msg = json.loads(_inbox_files(tmp_path)[0].read_text(encoding="utf-8"))
+    assert "killed" in msg["body"]
+    assert len(published) == 1 and "killed" in published[0]["body"]
+    assert list(inbox.glob("*.tmp")) == []
+
+
 def test_notify_fail_open_no_inbox_dir(tmp_path, monkeypatch, caplog):
     """LFL_DATA_DIR 不可写 → 通知失败仅日志（fail-open），job 状态不受影响."""
     blocked = tmp_path / "blocked"
