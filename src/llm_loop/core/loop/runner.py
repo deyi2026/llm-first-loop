@@ -39,8 +39,12 @@ logger = logging.getLogger(__name__)
 
 _RUNNER_CONFIG = business_config_snapshot("runner")
 
-# Epoch-bound requests may wait briefly for another session lookup/admission.
-_WORKSPACE_ADMISSION_WAIT_S = 1.0
+# Epoch-bound requests may wait for another session lookup/admission: concurrent
+# new_session bursts serialise through the same workspace transition guard
+# (session create + shared-current write ≈ 0.2–0.6 s each live), so the bound
+# matches the transition side's own 10 s guard acquire. Exhausting it is a
+# workspace-level busy fault, never a same-session "generating" busy Run.
+_WORKSPACE_ADMISSION_WAIT_S = 10.0
 
 # EVO-20260825（任务12 §5.12）: 残留 run 巡检/清理配置（spec §6.11）
 _STALE_RUN_INSPECT_HOURS = float(_RUNNER_CONFIG.get("STALE_RUN_INSPECT_HOURS", "24"))
@@ -63,6 +67,16 @@ class SessionBusyError(RuntimeError):
     """同会话已有进行中的后台 run（跨入口互斥，设计 B5/B7）.
 
     engine.run_stream 入口检查抛出；调用方（web /chat、飞书、CLI）捕获转友好提示。
+    """
+
+
+class WorkspaceAdmissionBusyError(RuntimeError):
+    """Epoch-bound run admission did not enter the workspace guard within the bound.
+
+    Distinct from SessionBusyError: the target session has no generating run —
+    workspace transition/snapshot contention outlasted
+    ``_WORKSPACE_ADMISSION_WAIT_S``. Callers must surface a workspace-level
+    busy/retry state instead of the "该会话正在生成中" misreport.
     """
 
 
@@ -840,6 +854,10 @@ class BackgroundRunner:
           返回 (None, 新订阅队列)；缺失/不匹配 fail-closed，绝不订阅该 session 的
           "当前最新 run"。done 后 handle 已移除 → 返回 (None, None)。
         - disabled → (None, None)
+        - epoch-bound admission（expected_workspace_epoch 非 None）在
+          _WORKSPACE_ADMISSION_WAIT_S 内等不到 workspace transition guard →
+          raise WorkspaceAdmissionBusyError（工作区级 busy，区别于同会话
+          session_busy 的 (None, None)）。
         - ingress: R8.24-D D-D2（DT-1.3④盘点补齐）——后台 run 的 user 写入同样
           需要人类通道凭据（web 通道由 routes 调用方签发传入；fail-closed 下
           无凭据写入将被 guard 拒绝）。
@@ -850,7 +868,7 @@ class BackgroundRunner:
         acquired_workspace = True
         if workspace_guard is not None:
             # The Web/queue caller resolved this session under a workspace epoch.
-            # Brief snapshot/admission contention is not a same-session busy Run.
+            # Snapshot/admission contention is not a same-session busy Run.
             # Wait only for an epoch-bound request, then recheck the epoch below;
             # unbound callers retain the original fail-fast admission semantics.
             if expected_workspace_epoch is not None:
@@ -858,6 +876,10 @@ class BackgroundRunner:
             else:
                 acquired_workspace = workspace_guard.acquire(blocking=False)
         if not acquired_workspace:
+            if expected_workspace_epoch is not None:
+                raise WorkspaceAdmissionBusyError(
+                    "工作区切换/准入排队占用中，本次发送未启动；请稍后重试"
+                )
             return None, None
         try:
             if (
@@ -1052,6 +1074,7 @@ class BackgroundRunner:
 
 __all__ = [
     "SessionBusyError",
+    "WorkspaceAdmissionBusyError",
     "QueuedIngressDurabilityError",
     "RunHandle",
     "EventBus",

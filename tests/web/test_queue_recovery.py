@@ -460,6 +460,30 @@ def test_workspace_epoch_transition_rolls_back_and_keeps_queued(tmp_path: Path) 
     assert hq.snapshot_items()[0]["status"] == "queued"  # 回滚保持 FIFO，等待下个 epoch
 
 
+def test_workspace_admission_busy_rolls_back_without_fail_streak(tmp_path: Path) -> None:
+    """准入等锁超时（WorkspaceAdmissionBusyError）是环境级占用，不是目标失败：回滚留队、不计退避。"""
+    from llm_loop.core.loop.runner import WorkspaceAdmissionBusyError
+
+    class AdmissionBusyRunner(_FakeRunner):
+        def start(self, sid, message, **kwargs):
+            raise WorkspaceAdmissionBusyError("工作区切换/准入排队占用中")
+
+    runner = AdmissionBusyRunner()
+    engine = SimpleNamespace(
+        runner=runner,
+        settings=SimpleNamespace(data_dir=str(tmp_path / "data")),
+        _workspace_epoch=1,
+    )
+    hq = _hq(tmp_path)
+    hq.enqueue(SID, "准入排队消息")
+    fb = _fallback(engine, hq)
+    fb.tick_once()
+
+    assert runner.starts == []  # 准入超时：不启动
+    assert hq.snapshot_items()[0]["status"] == "queued"  # 回滚保持 FIFO
+    assert fb.quarantine_status() == {}  # 环境级占用不计 A05 目标失败退避
+
+
 def test_restart_same_workspace_resumes_dispatch_with_new_epoch(tmp_path: Path) -> None:
     hq = HumanTurnQueue(tmp_path / "data", workspace_scope="/ws/a")
     hq.enqueue(SID, "重启前排队")

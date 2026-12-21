@@ -1,0 +1,39 @@
+{
+  "rule": "RULE-AI-34",
+  "gate": "merge",
+  "reviewed_at": "2026-12-21",
+  "goal_id": "GOAL-20261221-c3f80099",
+  "lane_id": "lane-7315ac14",
+  "branch": "fix/witness-row-20261221",
+  "based_on_main": "7af13b9c6af0f9122ed7d4f2ade68e2d23010b5c",
+  "head_sha": "2e069558d150ff0712ca93a449066bec49a4d331",
+  "tree": "4450f19ca43261e361281f139fc3e8b829f5b6f4",
+  "main_sha_after": "2e069558d150ff0712ca93a449066bec49a4d331",
+  "merge_mode": "ff-only in .worktrees/main-checkout-20261211",
+  "conflicts_resolved": [],
+  "commits": [
+    "27dd16a5a fix(escalation): 见证账户单条申请只读核验",
+    "2e069558d merge: 同步本地 main 基线到 fix/witness-row-20261221"
+  ],
+  "branch_disposition": "保留分支及工作树；本地 ff 合入 main，未 push、未部署。",
+  "reviewer": "subagent_c34c01b50c21",
+  "verdict": "PASS",
+  "p0": 0,
+  "p1": 0,
+  "scope": "local_merge",
+  "verify_receipt_id": "lane-7315ac14:7af13b9c",
+  "approval": "ESC-20261221-4ea6b648",
+  "queue_id": "mq-cd7d14d1",
+  "merged_at": "2026-12-21T15:05:31+08:00",
+  "preflight": {
+    "base_main_current": "pass",
+    "merge_tree_clean": "pass",
+    "paths_disjoint": "pass",
+    "verify_covers_base": "pass"
+  },
+  "review_limits": [],
+  "gates": {
+    "code_review": "PASS: review_admission child subagent_8085d41424a5, candidate_sha256=94baea78af0c30d30ff066bb1d0eba46fbdfd17276a6ea89dd1a51953cc50b38, scope=patch (4 files)",
+    "full_test_gate": "PASS: scripts/ci_gate.sh --release job-18484fbb1641423a9dfa exit 0; post-commit official bash scripts/ci_gate.sh job-7de3d70ad5bf430db5ae exit 0 (20028 passed / 210 skipped / 3 xfailed)"
+  }
+}

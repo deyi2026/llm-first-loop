@@ -1,12 +1,13 @@
 """Distinct epoch-bound Run admissions must not be lost to short workspace locks."""
 
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
 
-from llm_loop.core.loop.runner import BackgroundRunner
+from llm_loop.core.loop.runner import BackgroundRunner, WorkspaceAdmissionBusyError
 from llm_loop.workspace.store import WorkspaceChangedError
 
 
@@ -111,7 +112,44 @@ def test_epoch_bound_wait_is_bounded_and_fail_closed(monkeypatch):
         guard.lock.acquire()
         try:
             future = pool.submit(runner.start, "held", "go", expected_workspace_epoch=1)
-            assert future.result(timeout=0.8) == (None, None)
+            with pytest.raises(WorkspaceAdmissionBusyError):
+                future.result(timeout=0.8)
         finally:
             guard.lock.release()
     assert not runner.is_running("held")
+
+
+def test_epoch_bound_burst_outlives_former_one_second_contention_budget():
+    """实机 8 路并发 new_session 的 snapshot 排队可超过旧 1.0s 上限：epoch-bound 准入必须全部成功。
+
+    旧实现（_WORKSPACE_ADMISSION_WAIT_S=1.0）在 guard 被持有 1.2s 时全部返回
+    (None, None)（被误报为 session_busy）；现在必须等到锁释放并正常准入。
+    """
+    engine = _Engine()
+    runner = BackgroundRunner(engine, enabled=True)
+    guard = engine._workspace_transition_guard
+    holding = threading.Event()
+
+    def hold_guard_then_release():
+        guard.lock.acquire()
+        holding.set()
+        time.sleep(1.2)
+        guard.lock.release()
+
+    holder = threading.Thread(target=hold_guard_then_release, daemon=True)
+    holder.start()
+    assert holding.wait(1.0)
+    try:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futures = [
+                pool.submit(runner.start, f"burst-{i}", "go", expected_workspace_epoch=1)
+                for i in range(8)
+            ]
+            started = [future.result(timeout=5) for future in futures]
+            assert all(handle is not None and q is not None for handle, q in started)
+    finally:
+        engine.finish.set()
+    holder.join(timeout=2.0)
+    for _, q in started:
+        assert q.get(timeout=5)["type"] == "delta"
+        assert q.get(timeout=5)["type"] == "done"
