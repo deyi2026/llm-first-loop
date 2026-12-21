@@ -177,7 +177,8 @@ def _tool_outcome_fingerprints(event_store: Any, session_id: str) -> list[str] |
             return None
         reader = getattr(event_store, "read_matching", None)
         if callable(reader):
-            events = list(reader(session_id, _progress_tool_event) or [])
+            raw_events: Any = reader(session_id, _progress_tool_event)
+            events = list(raw_events or [])
         else:
             events = [e for e in (event_store.read(session_id) or []) if _progress_tool_event(e)]
     except Exception:  # noqa: BLE001
@@ -235,7 +236,7 @@ def _checkpoint_content_fingerprint(goal: dict[str, Any]) -> str:
     if not checkpoints or not isinstance(checkpoints[-1], dict):
         return ""
     last = checkpoints[-1]
-    payload = {k: str(last.get(k) or "") for k in ("what", "evidence", "path", "next")}
+    payload: dict[str, Any] = {k: str(last.get(k) or "") for k in ("what", "evidence", "path", "next")}
     payload["evidence_refs"] = [str(r) for r in (last.get("evidence_refs") or []) if str(r)]
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()

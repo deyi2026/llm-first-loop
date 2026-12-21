@@ -21,7 +21,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from llm_loop.timekeeping import system_local_now
 
@@ -375,7 +375,7 @@ class GoalStore:
                         if entry.get("requirements_scope"):
                             raise ValueError("requirements_scope is immutable once bound")
                         entry["requirements_scope"] = dict(requirements_scope)
-                    cp = {
+                    cp: dict[str, Any] = {
                         "ts": system_local_now().isoformat(),
                         "what": what,
                         "evidence": evidence,

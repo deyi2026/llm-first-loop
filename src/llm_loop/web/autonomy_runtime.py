@@ -101,7 +101,8 @@ def _matching_handoffs(scan: dict[str, Any], sid: str, gid: str, gen: str) -> li
         payload = row.get("payload") if isinstance(row, dict) else None
         if not isinstance(payload, dict):
             continue
-        auto = payload.get("autonomy") if isinstance(payload.get("autonomy"), dict) else {}
+        raw_auto = payload.get("autonomy")
+        auto: dict[str, Any] = raw_auto if isinstance(raw_auto, dict) else {}
         if (
             str(payload.get("session_id") or "") == sid
             and str(auto.get("status") or "") == "known"
@@ -148,7 +149,8 @@ def _handoff_link_state(
                 continue
             if str(item.get("origin") or "") != YIELD_CONTINUATION_ORIGIN:
                 continue
-            handoff = item.get("handoff") if isinstance(item.get("handoff"), dict) else {}
+            raw_handoff = item.get("handoff")
+            handoff: dict[str, Any] = raw_handoff if isinstance(raw_handoff, dict) else {}
             try:
                 seq = int(handoff.get("handoff_seq") or 0)
             except (TypeError, ValueError):
