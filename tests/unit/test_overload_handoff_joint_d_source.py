@@ -40,6 +40,11 @@ _B_WEB_FILES = (
 # web/attachments.py 重导出的 AttachmentTooLargeError 定义在 memory/attachments.py
 # （B 侧新增）；只覆盖 web 会在 import 期 ImportError，故同树带上 B 的 memory 版本。
 _B_MEMORY_FILES = ("attachments.py",)
+# routes.py 现从 llm_loop.core.loop.runner 导入 WorkspaceAdmissionBusyError（B 侧新增：
+# epoch-bound workspace 准入等锁超时不再冒充 session_busy）；组合树若只覆盖 B 的 web
+# 文件，D 的旧 runner 没有该符号 → import 期 ImportError，故同树带上 B 的
+# core/loop/runner.py。
+_B_CORE_LOOP_FILES = ("runner.py",)
 _D_PROVENANCE_FILES = (
     "core/loop/engine.py",
     "factory.py",
@@ -370,6 +375,10 @@ def test_joint_d_real_source_with_b_real_web(tmp_path):
         src = _B_WORKTREE / "src" / "llm_loop" / "memory" / name
         shutil.copy2(src, overlay / "memory" / name)
         provenance[f"B:memory/{name}"] = _sha256(src)
+    for name in _B_CORE_LOOP_FILES:
+        src = _B_WORKTREE / "src" / "llm_loop" / "core" / "loop" / name
+        shutil.copy2(src, overlay / "core" / "loop" / name)
+        provenance[f"B:core/loop/{name}"] = _sha256(src)
     assert "_record_overload_exhaustion_handoff" in (overlay / "core" / "loop" / "engine.py").read_text(
         encoding="utf-8"
     )
@@ -435,6 +444,11 @@ def test_d4_joint_contract_xfail_becomes_xpass(tmp_path):
         shutil.copy2(_B_WORKTREE / "src" / "llm_loop" / "web" / name, overlay / "web" / name)
     for name in _B_MEMORY_FILES:
         shutil.copy2(_B_WORKTREE / "src" / "llm_loop" / "memory" / name, overlay / "memory" / name)
+    for name in _B_CORE_LOOP_FILES:
+        shutil.copy2(
+            _B_WORKTREE / "src" / "llm_loop" / "core" / "loop" / name,
+            overlay / "core" / "loop" / name,
+        )
     tests_dir = tmp_path / "tests" / "unit"
     tests_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(contract, tests_dir / contract.name)

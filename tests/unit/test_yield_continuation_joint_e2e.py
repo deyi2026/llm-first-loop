@@ -49,6 +49,11 @@ _B_MEMORY_FILES = ("attachments.py",)
 # llm_loop.core.autonomy_mandate → llm_loop.core.autonomy_ledger）。组合树必须带上这些
 # B 侧依赖，否则在 D 的旧 src 上会在运行期 ModuleNotFoundError。
 _B_CORE_FILES: tuple[str, ...] = ("autonomy_mandate.py", "autonomy_ledger.py")
+# routes.py 现从 llm_loop.core.loop.runner 导入 WorkspaceAdmissionBusyError（B 侧新增：
+# epoch-bound workspace 准入等锁超时不再冒充 session_busy）；组合树若只覆盖 B 的 web
+# 文件，D 的旧 runner 没有该符号 → import 期 ImportError，故同树带上 B 的
+# core/loop/runner.py。
+_B_CORE_LOOP_FILES: tuple[str, ...] = ("runner.py",)
 
 _INNER = r'''
 import hashlib
@@ -551,6 +556,11 @@ def test_yield_continuation_joint_e2e(tmp_path):
         shutil.copy2(_B_WORKTREE / "src" / "llm_loop" / "memory" / name, overlay / "memory" / name)
     for name in _B_CORE_FILES:
         shutil.copy2(_B_WORKTREE / "src" / "llm_loop" / "core" / name, overlay / "core" / name)
+    for name in _B_CORE_LOOP_FILES:
+        shutil.copy2(
+            _B_WORKTREE / "src" / "llm_loop" / "core" / "loop" / name,
+            overlay / "core" / "loop" / name,
+        )
     inner = tmp_path / "inner_e2e.py"
     inner.write_text(_INNER, encoding="utf-8")
     env = dict(os.environ)
