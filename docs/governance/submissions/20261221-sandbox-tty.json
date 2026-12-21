@@ -37,6 +37,22 @@
       "verification_level": "macOS 定向测试与静态检查",
       "model_evidence_veto_recovery_exit": "若沙盒不允许创建 PTY，返回失败原因并停止探测。不得改用宿主 Terminal 启动文稿或代输确认。",
       "rollback_route": "回退本次诊断入口、参数声明及测试，恢复原有命令处理流程。无需迁移数据。"
+    },
+    {
+      "component_id": "submission",
+      "paths": [
+        "docs/governance/submissions/20261221-sandbox-tty.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "架构审查",
+      "disposition": "记录本次诊断改动的路径、权限边界和回退步骤。",
+      "evidence": [
+        "tests/unit/test_execute_command_macos_tty.py 覆盖固定探针、混合命令拒绝以及嵌套 Seatbelt 下的拒绝行为。",
+        "macOS 定向回归 27 项通过，改动的四个 Python 文件通过 Ruff。"
+      ],
+      "verification_level": "macOS 定向测试与静态检查",
+      "model_evidence_veto_recovery_exit": "若沙盒不允许创建 PTY，返回失败原因并停止探测。不得改用宿主 Terminal 启动文稿或代输确认。",
+      "rollback_route": "回退本次诊断入口、参数声明及测试，恢复原有命令处理流程。无需迁移数据。"
     }
   ],
   "declarations": [
