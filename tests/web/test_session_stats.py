@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
@@ -239,3 +240,50 @@ def test_child_stats_reject_old_parent_after_transcript_only_change(
     )
     assert comparison.status_code == 200
     assert comparison.json()["agent_comparison"]["child"]["agent_scope"]["parent_session_id"] == new_parent
+
+
+def test_session_stats_cost_estimate_from_price_table(build_test_engine, tmp_path):
+    """成本仪表盘：价目表完整 → total 估算；未定价模型/缺价目 → None（未知不是 0）."""
+    import json
+
+    engine, _ = build_test_engine([])
+    engine.session._event_store = EventStore(tmp_path / "events")
+    sid = engine.session.create()
+    store = engine.session._event_store
+    store.append(sid, "request.usage", {
+        "model": "deepseek/deepseek-flash",
+        "tokens_in": 1_000_000, "tokens_out": 100_000, "cache_hit": 500_000,
+    })
+    client = _make_client(engine)
+
+    # 无价目表 → 未知（不是 0）
+    d = client.get(f"/api/v1/sessions/{sid}/stats").json()
+    assert d["cost"]["complete"] is False
+    assert d["cost"]["total"] is None
+    assert d["cost"]["reason"] == "price_table_missing"
+
+    # 写入价目表 → 估算 total（miss 0.5M*0.30 + hit 0.5M*0.006 + out 0.1M*1.0 = 0.253）
+    table = {
+        "schema": "lfl-pricing/v1", "currency": "USD", "as_of": "2026-10-13",
+        "source": "unit-test",
+        "models": {"deepseek/deepseek-flash": {
+            "input_per_million": 0.30,
+            "cached_input_per_million": 0.006,
+            "output_per_million": 1.0,
+        }},
+    }
+    data_dir = Path(engine.settings.data_dir)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    (data_dir / "pricing.json").write_text(json.dumps(table), encoding="utf-8")
+    d = client.get(f"/api/v1/sessions/{sid}/stats").json()
+    assert d["cost"]["complete"] is True
+    assert d["cost"]["total"] == 0.253
+    assert d["cost"]["currency"] == "USD"
+    assert d["by_model"]["deepseek/deepseek-flash"]["tokens_out"] == 100_000
+
+    # 追加未定价模型 → total 归未知（不把部分之和冒充总额）
+    store.append(sid, "request.usage", {"model": "unknown/model", "tokens_in": 10})
+    d = client.get(f"/api/v1/sessions/{sid}/stats").json()
+    assert d["cost"]["complete"] is False
+    assert d["cost"]["total"] is None
+    assert d["cost"]["unpriced_models"] == ["unknown/model"]

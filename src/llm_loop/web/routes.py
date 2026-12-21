@@ -4859,9 +4859,12 @@ def _stats_for_loaded_session(engine: Any, session_id: str, sess: Any) -> dict[s
                 # （web=minimax / feishu=deepseek）时总命中率被另一模型轮次稀释,
                 # 分模型口径才能正确归因（缓存按 provider 独立预热）。
                 _mdl = str(p.get("model") or "unknown")
-                _b = by_model.setdefault(_mdl, {"tokens_in": 0, "cache_hit": 0})
+                _b = by_model.setdefault(
+                    _mdl, {"tokens_in": 0, "cache_hit": 0, "tokens_out": 0}
+                )
                 _b["tokens_in"] += p.get("tokens_in") or 0
                 _b["cache_hit"] += p.get("cache_hit") or 0
+                _b["tokens_out"] += p.get("tokens_out") or 0
                 tokens_in += p.get("tokens_in") or 0
                 tokens_out += p.get("tokens_out") or 0
                 cache_hit += p.get("cache_hit") or 0
@@ -4896,6 +4899,7 @@ def _stats_for_loaded_session(engine: Any, session_id: str, sess: Any) -> dict[s
         _mdl: {
             "tokens_in": _b["tokens_in"],
             "cache_hit": _b["cache_hit"],
+            "tokens_out": _b.get("tokens_out", 0),
             "cache_hit_rate": round(_b["cache_hit"] / _b["tokens_in"] * 100, 1)
             if _b["tokens_in"] > 0 else 0.0,
         }
@@ -4940,6 +4944,7 @@ def _stats_for_loaded_session(engine: Any, session_id: str, sess: Any) -> dict[s
                     name: {
                         "tokens_in": value["input_tokens"],
                         "cache_hit": value["cached_input_tokens"],
+                        "tokens_out": value["output_tokens"],
                         "cache_hit_rate": value["cache_hit_rate"],
                     }
                     for name, value in physical["by_model"].items()
@@ -4985,6 +4990,14 @@ def session_stats(
         engine, session_id,
         lambda: _stats_for_loaded_session(engine, session_id, engine.session.load(session_id)),
     )
+    # 成本仪表盘（dsh-cost-meter 借鉴）：按操作者价目表估算 token 费用，每次请求现算
+    # （价目变更即时生效，不进 stats 投影缓存）；价目缺失/未定价 → None（未知），不以 0 冒充。
+    from llm_loop.introspection.cost_meter import estimate_cost, load_price_table
+
+    price_table = load_price_table(getattr(engine.settings, "data_dir", None))
+    result["cost"] = estimate_cost(
+        result.get("by_model"), price_table, tokens_in_total=int(result.get("tokens_in") or 0)
+    )
     if child_id is not None:
         if (
             not child_id.startswith("subagent_")
@@ -5002,6 +5015,10 @@ def session_stats(
             return UTF8JSONResponse(
                 status_code=404, content={"error": "child_session_not_found"},
             )
+        child_stats["cost"] = estimate_cost(
+            child_stats.get("by_model"), price_table,
+            tokens_in_total=int(child_stats.get("tokens_in") or 0),
+        )
         result["agent_comparison"] = {
             "parent": dict(result),
             "child": child_stats,
