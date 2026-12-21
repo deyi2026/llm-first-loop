@@ -680,7 +680,7 @@ def yield_fact_verdict(
                 mandate_active = mandate_probe(session_id, str(autonomy.get("goal_id") or ""))
             except Exception:  # noqa: BLE001 — 授权事实不可读即未知
                 mandate_active = None
-            from llm_loop.web.autonomy_runtime import Decision
+            from llm_loop.web.autonomy_decision import Decision
 
             if isinstance(mandate_active, Decision):
                 if mandate_active.mandate_id != autonomy.get("mandate_id"):

@@ -3,21 +3,13 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from llm_loop.core.autonomy_mandate import AutonomyMandateStore, effective_status
 from llm_loop.introspection.goal import GoalStore
 from llm_loop.introspection.task_store import TaskStore
-
-
-@dataclass(frozen=True)
-class Decision:
-    mandate_id: str
-    state: str
-    reason: str
-    revision: int = 0
+from llm_loop.web.autonomy_decision import Decision
 
 
 def _review_running(sid: str) -> bool:
