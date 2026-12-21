@@ -719,7 +719,8 @@ class JobRegistry:
             # 读方会读到 0 字节（2026-12-21 CI test_watcher_notifies_killed
             # JSONDecodeError）。tmp + os.replace 保证可见的 .json 总是完整内容。
             tmp = base / f".{fname}.{uuid.uuid4().hex[:8]}.tmp"
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            # 0o666 经 umask 收敛，保持与 write_text 相同的 inbox 文件权限语义。
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as stream:
                     stream.write(json.dumps(payload, ensure_ascii=False))
