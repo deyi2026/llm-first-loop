@@ -1,0 +1,142 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "as-20261221-sandbox-tty",
+  "summary": "在 macOS 沙盒内用固定 PTY 探针检查终端能力，兼容指定的旧探测请求，不执行文稿内容；并修复 job 终态 inbox 通知文件的非原子写入竞态。",
+  "components": [
+    {
+      "component_id": "probe",
+      "paths": [
+        "src/llm_loop/tools/builtin/execute_command.py",
+        "src/llm_loop/tools/builtin/macos_tty.py",
+        "src/llm_loop/tools/registry.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "命令执行工具",
+      "disposition": "在 macOS 沙盒内用固定 PTY 探针检查终端能力，兼容指定的旧探测请求，不执行文稿内容。",
+      "evidence": [
+        "tests/unit/test_execute_command_macos_tty.py 覆盖固定探针、混合命令拒绝以及嵌套 Seatbelt 下的拒绝行为。",
+        "macOS 定向回归 27 项通过，改动的四个 Python 文件通过 Ruff。"
+      ],
+      "verification_level": "macOS 定向测试与静态检查",
+      "model_evidence_veto_recovery_exit": "若沙盒不允许创建 PTY，返回失败原因并停止探测。不得改用宿主 Terminal 启动文稿或代输确认。",
+      "rollback_route": "回退本次诊断入口、参数声明及测试，恢复原有命令处理流程。无需迁移数据。",
+      "declaration_id": "sandbox-tty"
+    },
+    {
+      "component_id": "regression",
+      "paths": [
+        "tests/unit/test_execute_command_macos_tty.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "工具回归测试",
+      "disposition": "验证诊断输出和拒绝路径，区分普通 macOS 与嵌套沙盒。",
+      "evidence": [
+        "tests/unit/test_execute_command_macos_tty.py 覆盖固定探针、混合命令拒绝以及嵌套 Seatbelt 下的拒绝行为。",
+        "macOS 定向回归 27 项通过，改动的四个 Python 文件通过 Ruff。"
+      ],
+      "verification_level": "macOS 定向测试与静态检查",
+      "model_evidence_veto_recovery_exit": "若沙盒不允许创建 PTY，返回失败原因并停止探测。不得改用宿主 Terminal 启动文稿或代输确认。",
+      "rollback_route": "回退本次诊断入口、参数声明及测试，恢复原有命令处理流程。无需迁移数据。"
+    },
+    {
+      "component_id": "submission",
+      "paths": [
+        "docs/governance/submissions/20261221-sandbox-tty.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "架构审查",
+      "disposition": "记录本次诊断改动的路径、权限边界和回退步骤。",
+      "evidence": [
+        "tests/unit/test_execute_command_macos_tty.py 覆盖固定探针、混合命令拒绝以及嵌套 Seatbelt 下的拒绝行为。",
+        "macOS 定向回归 27 项通过，改动的四个 Python 文件通过 Ruff。"
+      ],
+      "verification_level": "macOS 定向测试与静态检查",
+      "model_evidence_veto_recovery_exit": "若沙盒不允许创建 PTY，返回失败原因并停止探测。不得改用宿主 Terminal 启动文稿或代输确认。",
+      "rollback_route": "回退本次诊断入口、参数声明及测试，恢复原有命令处理流程。无需迁移数据。"
+    },
+    {
+      "component_id": "job-inbox-atomic",
+      "paths": [
+        "src/llm_loop/tools/builtin/job_registry.py"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "后台任务注册表终态通知（job_registry）",
+      "disposition": "修复 job 终态 inbox 通知文件的非原子写入竞态：同目录临时文件 + os.replace 原子发布，读取方只看到完整 JSON。",
+      "evidence": [
+        "tests/unit/test_job_registry.py::test_watcher_notifies_killed_publishes_inbox_file_atomically 验证临时文件写完完整 JSON 后才 os.replace 且无 .tmp 残留。",
+        "tests/unit/test_job_registry.py 12 passed；ruff/pyright static diagnostics PASS；tests/unit/test_arch_guards.py 53 passed。"
+      ],
+      "verification_level": "单元回归测试与静态检查",
+      "model_evidence_veto_recovery_exit": "若临时文件创建或 os.replace 失败，既有 fail-open 捕获并记日志，通知跳过，job 终态状态不受影响。",
+      "rollback_route": "回退该提交恢复原有 write_text 写法；无需数据迁移。",
+      "declaration_id": "job-inbox-atomic"
+    },
+    {
+      "component_id": "job-inbox-atomic-regression",
+      "paths": [
+        "tests/unit/test_job_registry.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "工具回归测试",
+      "disposition": "验证 inbox 通知以完整 JSON 原子发布，读方不会看到 0 字节文件。",
+      "evidence": [
+        "tests/unit/test_job_registry.py 12 passed；ruff/pyright static diagnostics PASS。"
+      ],
+      "verification_level": "单元回归测试与静态检查",
+      "model_evidence_veto_recovery_exit": "若测试失败，按断言定位通知发布路径，不放宽断言。",
+      "rollback_route": "与生产修复同一提交回退。"
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "sandbox-tty",
+      "g1": {
+        "necessity": "启动 Terminal 文稿可能被沙盒拒绝，TTY 能力需要在实际执行环境中测量。"
+      },
+      "g2": {
+        "authority_owner": "既有执行工具准入和 macOS 沙盒决定能否运行探针。",
+        "relationship": "reuse",
+        "non_duplication": "复用原执行后端，固定探针不接收任意脚本，不新增宿主授权入口。"
+      },
+      "g3": {
+        "model_evidence": [
+          "tests/unit/test_execute_command_macos_tty.py 覆盖固定探针、混合命令拒绝以及嵌套 Seatbelt 下的拒绝行为。",
+          "macOS 定向回归 27 项通过，改动的四个 Python 文件通过 Ruff。"
+        ],
+        "recovery_or_reason": "若沙盒不允许创建 PTY，返回失败原因并停止探测。不得改用宿主 Terminal 启动文稿或代输确认。"
+      },
+      "g4": {
+        "rollback": "回退本次诊断入口、参数声明及测试，恢复原有命令处理流程。无需迁移数据。",
+        "verification": [
+          "tests/unit/test_execute_command_macos_tty.py 覆盖固定探针、混合命令拒绝以及嵌套 Seatbelt 下的拒绝行为。",
+          "macOS 定向回归 27 项通过，改动的四个 Python 文件通过 Ruff。"
+        ]
+      }
+    },
+    {
+      "declaration_id": "job-inbox-atomic",
+      "g1": {
+        "necessity": "job 终态通知经 pending/*.json 供 interop 读方轮询；write_text 先创建空文件再写内容，读方会读到 0 字节并解析失败（2026-12-21 CI 实测）。"
+      },
+      "g2": {
+        "authority_owner": "既有 job_registry 通知写入逻辑与 LFL_DATA_DIR 绑定，不新增授权入口。",
+        "relationship": "replace",
+        "non_duplication": "仅将单个文件写入原语替换为同目录临时文件 + os.replace，不新增通知通道或状态机。"
+      },
+      "g3": {
+        "model_evidence": [
+          "tests/unit/test_job_registry.py::test_watcher_notifies_killed_publishes_inbox_file_atomically 验证临时文件先写完完整 JSON 再 os.replace 且无 .tmp 残留。",
+          "tests/unit/test_job_registry.py 12 passed；ruff/pyright static diagnostics PASS；test_arch_guards 53 passed。"
+        ],
+        "recovery_or_reason": "若写盘失败，既有 fail-open 捕获并记日志，通知跳过，job 终态状态不受影响。"
+      },
+      "g4": {
+        "rollback": "回退本次提交恢复 write_text；无需数据迁移。",
+        "verification": [
+          "tests/unit/test_job_registry.py 12 passed。",
+          "scripts/check_static_diagnostics.py --tool ruff 与 --tool pyright PASS。"
+        ]
+      }
+    }
+  ]
+}
