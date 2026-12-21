@@ -14,6 +14,7 @@ from typing import Any
 
 from llm_loop.introspection.goal import GoalStore
 from llm_loop.introspection.plan_goal_gate import (
+    MAX_FOLLOWUP_ATTEMPTS,
     child_matches,
     child_verified,
     followup_next_due,
@@ -105,6 +106,8 @@ def _plan_dispatch_projection(result, binding, goal_id, snapshot, task_store, qu
                           "child_goal_id":child_id if child else None,"depends_on":planned["depends_on"],
                           "queue_status":receipt.get("status"),"blocked_reason":reason,
                           "followup_attempt":followup_attempt or None,"followup_queue_status":followup_status or None,
+                          # 次数耗尽按持久 reservation 的 attempt 判定，不凭 next_due 为空推断。
+                          "followup_exhausted": bool(followup_attempt >= MAX_FOLLOWUP_ATTEMPTS and state != "verified"),
                           "next_due":next_due})
 
 def _followup_projection(queue, plan_scope, sid, child_id, followup_entry):
@@ -158,7 +161,8 @@ def list_task_center_goals(audit_dir: str | Path, *, allowed_session_ids: Collec
 
 
 def task_center_goal_detail(audit_dir: str | Path, goal_id: str, *,
-                            allowed_session_ids: Collection[str], plan_scope: dict | None = None, queue: Any = None) -> dict[str, Any] | None:
+                            allowed_session_ids: Collection[str], plan_scope: dict | None = None, queue: Any = None,
+                            event_store: Any = None) -> dict[str, Any] | None:
     """Exact goal detail. Missing and unauthorized use the same not-found result."""
     if not _GOAL_ID.fullmatch(goal_id):
         raise ValueError("invalid goal id")
@@ -171,6 +175,24 @@ def task_center_goal_detail(audit_dir: str | Path, goal_id: str, *,
     result = {**_summary(row), "generated_at": system_local_now().isoformat(),
               "task_data_available": False, "tasks": [], "degraded": [],
               "authority": "display_only_not_completion_or_dispatch_authority"}
+    # 接续状态只并入同会话/同目标/同代次的权威事实（复用 autonomy_runtime 投影；
+    # 不可证明时留空，不伪造已排队或已收口）。
+    _cont: dict[str, str] = {}
+    if not GoalStore.is_dispatch_plan(row):
+        try:
+            from llm_loop.web.autonomy_runtime import continuation_view
+
+            _cont = continuation_view(
+                audit,
+                session_id=str(row.get("session_id") or ""),
+                goal=row,
+                queue=queue,
+                event_store=event_store,
+            )
+        except Exception:  # noqa: BLE001 — 展示附加信息不可得即留空
+            _cont = {}
+    result["continuation_notice_code"] = str(_cont.get("notice_code") or "")
+    result["continuation_notice"] = str(_cont.get("notice") or "")
     binding = row.get("dispatch_binding") or {}
     if binding.get("kind") == "plan":
         # A bounded read-only view of the existing child Goal/Task ledgers.

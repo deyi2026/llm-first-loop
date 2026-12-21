@@ -128,6 +128,7 @@ from llm_loop.feedback.honesty import max_iterations_feedback
 from llm_loop.feedback.validator import DeclarationValidator, build_discrepancy_feedback
 from llm_loop.introspection.corrections import CorrectionContext, CorrectionToolRegistry
 from llm_loop.introspection.goal import GoalStore
+from llm_loop.introspection.goal_gates import CompletionCommitResult, commit_goal_completion
 from llm_loop.introspection.status import ArchitectureStatusProvider
 from llm_loop.llm.client import (
     GuardRequestContext,
@@ -1230,11 +1231,6 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
         proof: Any,
     ) -> Any:
         """调用共享短写入路径 commit_goal_completion（与工具 update_goal 同一实现）."""
-        from llm_loop.introspection.goal_gates import (
-            CompletionCommitResult,
-            commit_goal_completion,
-        )
-
         goal_id = str(goal.get("goal_id") or "")
         raw_version = goal.get("goal_version")
         try:
@@ -1290,6 +1286,7 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
                 {
                     "session_id": session_id,
                     "goal_id": goal_id,
+                    "goal_generation": str(mandate.get("goal_generation") or ""),
                     "mandate_id": mandate_id,
                     "detail": f"{type(exc).__name__}: {exc}"[:200],
                 },
@@ -1303,6 +1300,7 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
             {
                 "session_id": session_id,
                 "goal_id": goal_id,
+                "goal_generation": str(mandate.get("goal_generation") or ""),
                 "mandate_id": mandate_id,
                 "evidence": "goal_gates.complete_gate",
                 "outcome": str(getattr(outcome, "outcome", "")),
@@ -1338,6 +1336,7 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
             {
                 "session_id": session_id,
                 "goal_id": goal_id,
+                "goal_generation": str(mandate.get("goal_generation") or ""),
                 "mandate_id": str(mandate.get("mandate_id") or ""),
                 "reason_code": reason_code,
                 "detail": str(detail)[:300],
@@ -1425,6 +1424,7 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
             {
                 "session_id": session_id,
                 "goal_id": goal_id,
+                "goal_generation": str(fresh_mandate.get("goal_generation") or ""),
                 "mandate_id": str(fresh_mandate.get("mandate_id") or ""),
                 "first_outcome": first_code,
                 "second_outcome": str(second.outcome),
@@ -1482,6 +1482,8 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
                 "autonomy.goal_facts_unavailable",
                 {
                     "session_id": session_id,
+                    "goal_id": str(mandate.get("goal_id") or ""),
+                    "goal_generation": str(mandate.get("goal_generation") or ""),
                     "mandate_id": str(mandate.get("mandate_id") or ""),
                     "run_end_reason": str(run_end_reason),
                     "detail": str(facts_reason)[:200],
@@ -1518,6 +1520,7 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
                 {
                     "session_id": session_id,
                     "goal_id": str(goal.get("goal_id") or ""),
+                    "goal_generation": str(mandate.get("goal_generation") or ""),
                     "mandate_id": str(mandate.get("mandate_id") or ""),
                     "reason_code": "mandate_store_unavailable",
                     "completion_reason": completion_reason,
@@ -1543,6 +1546,7 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
                 {
                     "session_id": session_id,
                     "goal_id": str(goal.get("goal_id") or ""),
+                    "goal_generation": str(mandate.get("goal_generation") or ""),
                     "mandate_id": str(mandate.get("mandate_id") or ""),
                     "reason_code": "progress_note_failed",
                     "detail": f"{type(exc).__name__}"[:120],
@@ -1583,6 +1587,7 @@ class LoopEngine(_BuildMixin, _EventsMixin, _KpiMixin, _RunEntrypointMixin):
                 {
                     "session_id": session_id,
                     "goal_id": str(goal.get("goal_id") or ""),
+                    "goal_generation": str(mandate.get("goal_generation") or ""),
                     "mandate_id": str(mandate.get("mandate_id") or ""),
                     "reason_codes": list(reasons),
                     "reason_code": "handoff_not_recorded",

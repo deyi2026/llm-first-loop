@@ -14,6 +14,7 @@ import contextvars
 import hashlib
 import json
 import logging
+import re
 import threading
 import uuid
 from collections.abc import Callable, Iterator
@@ -27,6 +28,49 @@ from llm_loop.core.session import Session, SessionStore, _validate_session_id
 from llm_loop.event_log.model import build_message_payload
 
 logger = logging.getLogger(__name__)
+
+# 进展指纹不把失败回执当作有效进展；状态值来自 ToolResultStatus。
+_FAILURE_RESULT_STATUSES = frozenset({"failure", "error", "timeout", "blocked", "unauthorized"})
+# 倒计时/累计时长类易变片段：同一等待状态不因时间数字变化被误判为新进展。
+_VOLATILE_DURATION_RE = re.compile(
+    r"\d+(?:\.\d+)?\s*(?:ms|s|sec|secs|second|seconds|分钟|秒|分)"
+    r"|(?:elapsed|remaining|duration|waited|cumulative|累计|实际时长|剩余|已等待)[^,;，；\n]{0,24}",
+    re.IGNORECASE,
+)
+
+
+def result_status_value(message: Message | None) -> str:
+    """工具回执状态字符串；不可读返回空串（不伪造）."""
+    if message is None:
+        return ""
+    try:
+        status = getattr(message, "status", None)
+        return str(getattr(status, "value", status) or "")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def result_content_fingerprint(message: Message | None) -> str:
+    """工具结果的稳定内容指纹（不含 execution_id/代次/轮次等本次运行元数据）.
+
+    优先使用工具回执自身声明的 ``metadata.result_fingerprint``；否则对
+    status + 规范化 content 计算 SHA-256。不可读返回空串（调用方按未知处理）。
+    """
+    if message is None:
+        return ""
+    try:
+        metadata = getattr(message, "metadata", None) or {}
+        explicit = str(metadata.get("result_fingerprint") or "")
+        if explicit:
+            return explicit
+        status_text = result_status_value(message)
+        content = str(getattr(message, "content", "") or "")
+        normalized = " ".join(_VOLATILE_DURATION_RE.sub(" ", content).split())
+        return hashlib.sha256(
+            f"{status_text}\x00{normalized}".encode("utf-8", "replace")
+        ).hexdigest()
+    except Exception:  # noqa: BLE001 — 不可读即空
+        return ""
 
 
 class _EffectBinding:
@@ -827,6 +871,9 @@ class ToolExecutionJournal:
                 "tool_call_id": str(tool_call_id or ""),
                 "tool_name": str(tool_name or ""),
                 "result_state_sha256": str(result_state_sha256 or ""),
+                # 稳定内容指纹（不含执行 ID/代次/轮次）与状态：供跨 Run 进展判断复用。
+                "result_status": result_status_value(tool_message),
+                "result_content_sha256": result_content_fingerprint(tool_message),
                 "recovered": bool(recovered),
             },
         )

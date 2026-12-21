@@ -58,6 +58,16 @@ YIELD_SCHEMA = "run.yield_handoff/v1"
 YIELD_CONTINUATION_SCHEMA = "run.yield_continuation/v1"
 RUN_END_EVENT = "run.end"
 HUMAN_INGRESS_EVENT = "message.appended"
+# 自动收口/接续状态的同会话同目标同代次展示事实（只读投影复用，不新开扫描面）。
+AUTONOMY_NOTICE_EVENTS = frozenset(
+    {
+        "autonomy.goal_completion_conflict",
+        "autonomy.goal_completion_blocked",
+        "autonomy.goal_completed",
+        "autonomy.continuation_handoff_not_recorded",
+        "autonomy.goal_facts_unavailable",
+    }
+)
 
 CONTINUATION_MESSAGE = (
     "[系统接续] 上一轮在安全轮边界让出（未宣称完成）。"
@@ -134,6 +144,8 @@ AUTONOMY_BUDGET_SOURCE = "autonomy_mandate"
 AUTONOMY_CONTINUATION_MESSAGE = (
     "[自主接续] 目标仍未收口；本 run 由用户签发的有界自主授权自动启动。"
     "请按 durable 状态继续未完成的工作：已结算的工具调用不得重放；"
+    "开始前先调用 get_goal 读取最新检查点（含下一步与可回读证据引用）；"
+    "任务细节用 task_frontier/task_get，压缩后原文用 task_state 的引用与分页，已具备足够事实时不重复查；"
     "不要停下来询问用户常规决策，自主选择最优方案并直接实施；"
     "若确需用户决策或触及授权边界，调用 update_goal(blocked) 并说明事实。"
 )
@@ -343,6 +355,7 @@ def _relevant(event: Any) -> bool:
         YIELD_CONTINUATION_EVENT,
         RUN_END_EVENT,
         HUMAN_INGRESS_EVENT,
+        *AUTONOMY_NOTICE_EVENTS,
     }
 
 
@@ -355,6 +368,13 @@ def _relevant(event: Any) -> bool:
 _YIELD_SCAN_STATE: dict[str, dict[str, Any]] = {}
 _YIELD_SCAN_STATE_MAX_SESSIONS = 64
 _YIELD_SCAN_LOCK = threading.Lock()
+_SCAN_LIST_KEYS = (
+    "handoffs",
+    "continuations",
+    "run_ends",
+    "human_ingress",
+    "autonomy_notices",
+)
 
 
 def _scan_row(event: Any) -> dict[str, Any]:
@@ -371,6 +391,10 @@ def _append_scan_event(out: dict[str, Any], event: Any) -> None:
         out["run_ends"].append(_scan_row(event))
     elif kind == HUMAN_INGRESS_EVENT and str(_event_payload(event).get("role") or "") == "user":
         out["human_ingress"].append(_scan_row(event))
+    elif kind in AUTONOMY_NOTICE_EVENTS:
+        row = _scan_row(event)
+        row["type"] = kind
+        out["autonomy_notices"].append(row)
 
 
 def scan_yield_facts(event_store: Any, session_id: str) -> dict[str, Any]:
@@ -388,6 +412,7 @@ def scan_yield_facts(event_store: Any, session_id: str) -> dict[str, Any]:
         "continuations": [],
         "run_ends": [],
         "human_ingress": [],
+        "autonomy_notices": [],
     }
     if event_store is None or not bool(getattr(event_store, "enabled", False)):
         out["reason"] = "event_store_disabled"
@@ -437,7 +462,7 @@ def scan_yield_facts(event_store: Any, session_id: str) -> dict[str, Any]:
                     # 残缺=数据丢失）。持锁内合并+深拷贝返回（缓存结构不被污染）。
                     for event in events:
                         _append_scan_event(state["facts"], event)
-                    for key in ("handoffs", "continuations", "run_ends", "human_ingress"):
+                    for key in _SCAN_LIST_KEYS:
                         state["facts"][key].sort(key=lambda r: r["seq"])
                     state["facts"]["reason"] = ""
                     state["facts"]["status"] = "known"
@@ -452,6 +477,7 @@ def scan_yield_facts(event_store: Any, session_id: str) -> dict[str, Any]:
                 "continuations": [],
                 "run_ends": [],
                 "human_ingress": [],
+                "autonomy_notices": [],
             }
             skipped_total = skipped_delta
             for event in events:
@@ -462,9 +488,9 @@ def scan_yield_facts(event_store: Any, session_id: str) -> dict[str, Any]:
                 # 语义一致，不给调用方一半真相）。
                 fresh["reason"] = "event_stream_has_skipped_lines"
                 fresh["status"] = "unknown"
-                for key in ("handoffs", "continuations", "run_ends", "human_ingress"):
+                for key in _SCAN_LIST_KEYS:
                     fresh[key] = []
-            for key in ("handoffs", "continuations", "run_ends", "human_ingress"):
+            for key in _SCAN_LIST_KEYS:
                 fresh[key].sort(key=lambda r: r["seq"])
             if skipped_total == 0 and incremental:
                 # R9 patch 10b076e81ee8 P2-1 修复：缓存存副本、返回原件——防调用方
@@ -498,7 +524,7 @@ def scan_yield_facts(event_store: Any, session_id: str) -> dict[str, Any]:
         return out
     for event in events:
         _append_scan_event(out, event)
-    for key in ("handoffs", "continuations", "run_ends", "human_ingress"):
+    for key in _SCAN_LIST_KEYS:
         out[key].sort(key=lambda r: r["seq"])
     out["status"] = "known"
     return out

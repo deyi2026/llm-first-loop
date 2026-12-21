@@ -10,15 +10,16 @@ const labels: Record<string, string> = {
 const reasons: Record<string, string> = {
   event_pending: "审批已通过，等待专用队列接续",
   approval: "等待审批，批准后由审批队列接续", review: "等待审查结束，随后复核结果",
-  ci: "等待 CI 终态回执", job: "等待后台任务结束", event_queued: "专用接续已入队",
+  ci: "已提交检查，正在等待 CI 回执。", job: "等待后台任务结束", event_queued: "专用接续已入队",
   unverified: "后台任务状态待核实", dependency: "等待可执行任务或依赖解除",
   user_pause: "恢复后重新检查原交接", goal_changed: "原目标已结束或代次已变化",
   recheck: "交接待复查", held: "请查看队列中的交接限制",
 };
 interface Row {
-  state: string; reason: string; goal_id: string; mandate_id: string; revision: number;
+  state: string; reason: string; goal_id: string; goal_generation?: string; mandate_id: string; revision: number;
   runs_used: number; max_runs: number; recheck_at: number; controllable: boolean;
   no_progress_streak: number; no_progress_limit: number; expires_at: number;
+  notice_code?: string; notice?: string;
 }
 
 export function AutonomyStatus({ sessionId, running }: { sessionId: string; running: boolean }) {
@@ -74,7 +75,7 @@ export function AutonomyStatus({ sessionId, running }: { sessionId: string; runn
     <section aria-label="自主运行" style={{ padding: "6px 14px", fontSize: 13, display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
       <strong aria-live="polite">自主运行 · {labels[row.state] ?? "状态待核实"}</strong>
       <span>接续 {row.runs_used}/{row.max_runs}</span>
-      <span>{reasons[row.reason] ?? (row.state === "active" ? "等待有效交接，定期复查" : "")}</span>
+      <span>{row.notice || (reasons[row.reason] ?? (row.state === "active" ? "等待有效交接，定期复查" : ""))}</span>
       {row.recheck_at > 0 && <time>复查时间 {new Date(row.recheck_at * 1000).toLocaleString()}</time>}
       <details>
         <summary>授权详情</summary>

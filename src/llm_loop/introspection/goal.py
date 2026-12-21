@@ -308,14 +308,23 @@ class GoalStore:
         next_step: str = "",
         expected_version: int | None = None,
         requirements_scope: dict[str, str] | None = None,
+        evidence_refs: list[str] | None = None,
     ) -> dict | None:
         """里程碑 checkpoint（四要素: What/Evidence/Path/Next）.
 
         仅 active 目标可 checkpoint；complete/blocked 返回 None（如实不写入）。
         返回更新后的 goal dict（含新 checkpoint），无此 goal 返回 None。
+        ``evidence_refs`` 可选：保存可回读的证据引用（供接手读取，不是授权）。
         """
         if not what:
             raise ValueError("checkpoint 必填 'what'（本里程碑变化）")
+        refs: list[str] = []
+        if evidence_refs is not None:
+            refs = [str(r).strip() for r in evidence_refs if str(r).strip()]
+            bad = [r for r in refs if not re.match(r"^evidence://\S+$", r)]
+            if bad:
+                raise ValueError(f"evidence_refs 格式非法（须 evidence:// 开头）: {bad[:2]}")
+            refs = refs[:8]
         if requirements_scope is not None:
             if expected_version is None:
                 raise ValueError("requirements_scope binding requires expected_version CAS")
@@ -373,6 +382,8 @@ class GoalStore:
                         "path": path,
                         "next": next_step,
                     }
+                    if refs:
+                        cp["evidence_refs"] = list(refs)
                     entry.setdefault("checkpoints", []).append(cp)
                     entry["updated_at"] = system_local_now().isoformat()
                     entry["version"] = self.version_of(entry) + 1

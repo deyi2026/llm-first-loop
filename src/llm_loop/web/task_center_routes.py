@@ -58,7 +58,7 @@ def goal_detail(goal_id: str, request: Request):
     engine, store, root, workspace, audit = _scope(request)
     try:
         queue = (getattr(request.app.state,"human_turn_queues",None) or {}).get(str(audit.parent.resolve()))
-        result = task_center_goal_detail(audit, goal_id, allowed_session_ids=_allowed(store), plan_scope=scope_binding(engine) if enabled(engine) else None,queue=queue)
+        result = task_center_goal_detail(audit, goal_id, allowed_session_ids=_allowed(store), plan_scope=scope_binding(engine) if enabled(engine) else None,queue=queue,event_store=getattr(engine,"_event_store",None))
     except ValueError as exc:
         raise HTTPException(400, "invalid_goal_id") from exc
     except (OSError, RuntimeError) as exc:
