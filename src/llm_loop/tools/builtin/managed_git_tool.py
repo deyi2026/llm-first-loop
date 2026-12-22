@@ -136,12 +136,12 @@ class ManagedGitTool:
             return self._fail("managed_git_operation_invalid")
         if set(kwargs) - _ALLOWED_KEYS[operation]:
             return self._fail("managed_git_arguments_invalid")
-        worktree = self._resolve_worktree(kwargs.get("worktree"))
-        if not worktree:
-            return self._fail("managed_git_arguments_invalid")
         if current_task_execution.get() is not None and operation in ("merge", "commit"):
             return self._fail("git_task_lease_context_denied")
         try:
+            worktree = self._resolve_worktree(kwargs.get("worktree"))
+            if not worktree:
+                return self._fail("managed_git_arguments_invalid")
             if operation == "fetch":
                 remote = kwargs.get("remote")
                 if not isinstance(remote, str):

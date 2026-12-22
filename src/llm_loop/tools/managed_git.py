@@ -337,7 +337,7 @@ class ManagedGitAdapter:
             _git(worktree, "add", "--", *checked)
             self._preflight(item)
             staged = tuple(
-                path.decode("utf-8")
+                os.fsdecode(path)
                 for path in _git(worktree, "diff", "--cached", "--name-only", "-z").split(b"\x00")
                 if path
             )
@@ -389,24 +389,42 @@ def _valid_commit_message(message: object) -> bool:
     )
 
 
-def _assert_no_tracked_filters(worktree: str) -> None:
-    """Deny a merge checkout when any tracked path carries a filter attribute.
-
-    A merge updates the working tree and could trigger a smudge filter command
-    defined in repository config. Same policy as ``_assert_no_filters`` for
-    commits, but covering every tracked path because a merge may touch any.
-    """
-    raw = _git(worktree, "ls-files", "-z")
-    names = [os.fsdecode(item) for item in raw.split(b"\x00") if item]
+def _check_no_filter_attrs(
+    worktree: str, names: Sequence[str], *, source: str | None = None
+) -> None:
     for start in range(0, len(names), 500):
         chunk = names[start:start + 500]
-        out = _git(worktree, "check-attr", "-z", "filter", "--", *chunk)
+        args = ["check-attr", "-z", "filter"]
+        if source is not None:
+            args += ["--source", source]
+        args += ["--", *chunk]
+        out = _git(worktree, *args)
         fields = out.split(b"\x00")
         if not fields or fields[-1] != b"" or (len(fields) - 1) != 3 * len(chunk):
             raise ManagedGitError("git_filter_inspection_invalid")
         for index in range(2, len(fields) - 1, 3):
             if fields[index] not in (b"unspecified", b"unset"):
                 raise ManagedGitError("git_external_filter_denied")
+
+
+def _assert_no_merge_filters(worktree: str, target: str) -> None:
+    """Deny a merge checkout when current or incoming attributes set a filter.
+
+    A merge updates the working tree and could run a smudge filter command
+    defined in repository config. Both attribute views matter: the current
+    index/working tree, and the incoming target tree whose ``.gitattributes``
+    can add or change filter attributes for paths it introduces (or for paths
+    that already exist). Every path from both trees is checked under both
+    views (``check-attr --source=<target>``); any value other than
+    unspecified/unset fails closed.
+    """
+    index_raw = _git(worktree, "ls-files", "-z")
+    index_names = [os.fsdecode(item) for item in index_raw.split(b"\x00") if item]
+    tree_raw = _git(worktree, "ls-tree", "-r", "-z", "--name-only", target)
+    tree_names = [os.fsdecode(item) for item in tree_raw.split(b"\x00") if item]
+    names = sorted(set(index_names) | set(tree_names))
+    _check_no_filter_attrs(worktree, names)
+    _check_no_filter_attrs(worktree, names, source=target)
 
 
 class LinkedWorktreeGitAdapter:
@@ -443,8 +461,8 @@ class LinkedWorktreeGitAdapter:
         gitdir, common = _git_metadata(wt)
         for path in (wt, gitdir, common):
             if any(
-                path == root or path.startswith(root.rstrip("/") + "/")
-                for root in self._protected
+                path == protected or path.startswith(protected.rstrip("/") + "/")
+                for protected in self._protected
             ):
                 raise ManagedGitError("git_protected_path_denied")
         return wt, gitdir, common
@@ -507,7 +525,7 @@ class LinkedWorktreeGitAdapter:
         if not _SHA_RE.fullmatch(commit):
             raise ManagedGitError("git_merge_target_unknown")
         old_head = _git_line(wt, "rev-parse", "HEAD")
-        _assert_no_tracked_filters(wt)
+        _assert_no_merge_filters(wt, commit)
         if ff_only:
             args = ("merge", "--ff-only", commit)
         else:
@@ -556,7 +574,7 @@ class LinkedWorktreeGitAdapter:
         _assert_no_filters(wt, checked)
         _git(wt, "add", "--", *checked)
         staged = tuple(
-            item.decode("utf-8")
+            os.fsdecode(item)
             for item in _git(wt, "diff", "--cached", "--name-only", "-z").split(b"\x00")
             if item
         )

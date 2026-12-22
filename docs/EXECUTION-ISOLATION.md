@@ -179,8 +179,10 @@ sandbox-exec/bwrap 的可写根以 workdir 为界，因此在该 worktree 内直
 - 在可信 Host 进程执行：复用 `_safe_env`/`_git`（`core.hooksPath=/dev/null`、
   `core.fsmonitor=false`、`GIT_CONFIG_NOSYSTEM=1`、`GIT_CONFIG_GLOBAL=/dev/null`、
   `GIT_TERMINAL_PROMPT=0`）；fetch 追加 `protocol.ext.allow=never`、`core.sshCommand=ssh`、
-  `remote.<name>.uploadpack=git-upload-pack`、`--no-recurse-submodules`；merge 检查全部
-  已跟踪路径的 `filter` 属性，commit 仅提交显式列出的常规文件（拒绝 symlink/硬链接/`.git*`）。
+  `remote.<name>.uploadpack=git-upload-pack`、`--no-recurse-submodules`；merge 对当前索引与
+  目标树全部路径，按工作树与目标树（`check-attr --source=<target>`）两份属性视图检查
+  `filter` 属性（非 unspecified/unset 即拒绝），commit 仅提交显式列出的常规文件
+  （拒绝 symlink/硬链接/`.git*`，staged 名用 `os.fsdecode` 兼容非 UTF-8 路径）。
 - 每次调用重新探测 canonical worktree / gitdir / common-dir；worktree 必须位于当前工作区根
   或其下（缺省=当前工作区根）；受限 write scope（子代理）下只允许自己的树、逐路径校验收窄，
   且不允许 merge；命中受管审计根（`protected_roots`）拒绝。

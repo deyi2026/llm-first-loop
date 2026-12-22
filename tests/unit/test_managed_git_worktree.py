@@ -250,3 +250,34 @@ def test_declared_scope_owns_only_its_tree_and_per_path_commit(wt_env):
     finally:
         current_write_scope.reset(scope_token)
         current_workspace_root.reset(root_token)
+
+
+def test_merge_rejects_filter_introduced_by_target_tree(wt_env):
+    _base, repo, linked, _remote = wt_env
+    marker = repo / "smudge-ran.txt"
+    _git(repo, "config", "filter.evil.smudge", f"sh -c 'echo ran > {marker}'")
+    (repo / ".gitattributes").write_text("*.dat filter=evil\n")
+    (repo / "data.dat").write_text("payload\n")
+    _git(repo, "add", "--", ".gitattributes", "data.dat")
+    _git(repo, "commit", "-q", "-m", "incoming filter attributes")
+    adapter = LinkedWorktreeGitAdapter()
+    head = _git(linked, "rev-parse", "HEAD")
+    with pytest.raises(ManagedGitError, match="git_external_filter_denied"):
+        adapter.merge(str(linked), "main")
+    assert _git(linked, "rev-parse", "HEAD") == head
+    assert not marker.exists()
+
+
+@pytest.mark.skipif(
+    sys.platform == "darwin", reason="APFS rejects non-UTF-8 filenames (Errno 92)"
+)
+def test_commit_accepts_non_utf8_filename(wt_env):
+    _base, _repo, linked, _remote = wt_env
+    raw_name = b"weird-\xff.txt"
+    with open(os.path.join(os.fsencode(str(linked)), raw_name), "wb") as fh:
+        fh.write(b"data\n")
+    name = os.fsdecode(raw_name)
+    adapter = LinkedWorktreeGitAdapter()
+    receipt = adapter.commit(str(linked), [name], "non-utf8 path")
+    assert receipt["paths"] == [name]
+    assert _git(linked, "rev-parse", "HEAD") == receipt["new_head"]
