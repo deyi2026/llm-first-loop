@@ -1228,6 +1228,9 @@ export function ProviderManager({ onCatalogChanged }: { onCatalogChanged?: () =>
       ) : null}
       {flash ? <p className="v2-provider-ok" role="status">{flash}</p> : null}
       {readOnly && snapshot ? <p className="v2-provider-readonly-note">{T.envReadonly}</p> : null}
+      {snapshot?.source === "dotenv" && snapshot.mutable ? (
+        <p className="v2-provider-readonly-note">{T.envFileManaged}</p>
+      ) : null}
 
       {snapshot ? (
         <div className="v2-provider-overview">

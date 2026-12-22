@@ -643,6 +643,17 @@ describe("provider admin contract（§9.3）", () => {
     expect(screen.getByRole("button", { name: "编辑模型 m1" })).toBeDisabled();
   });
 
+  it("source=dotenv 可写：提示将迁入本地快照，写入口保持启用", async () => {
+    stubFetch(() => undefined, snapshot({ source: "dotenv", mutable: true }));
+
+    render(<ProviderManager />);
+    await screen.findByTestId("provider-alpha");
+    expect(screen.getByText(/自动迁入 data\/providers\.local\.json/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "+ 添加服务商" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "启停 m1" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "编辑模型 m1" })).toBeEnabled();
+  });
+
   it("版本冲突 409：展示冲突 banner，刷新按钮重新拉取真实快照", async () => {
     const calls = stubFetch((call) =>
       call.url === "/api/v1/providers/alpha" && call.method === "PATCH"

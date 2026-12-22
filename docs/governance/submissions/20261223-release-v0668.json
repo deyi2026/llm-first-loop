@@ -1,0 +1,32 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261223-release-v0668",
+  "summary": "Prepare LFL v0.6.68 from public main 4581aeca3fcb. Update package, Web version, changelog and installation/release documentation for the formal GitHub release.",
+  "components": [
+    {
+      "component_id": "release-v0668",
+      "paths": [
+        "CHANGELOG.md",
+        "README.en.md",
+        "README.md",
+        "docs/governance/submissions/20261223-release-v0668.json",
+        "docs/installation.md",
+        "docs/releasing.md",
+        "pyproject.toml",
+        "src/llm_loop/web/routes.py",
+        "uv.lock"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "Package and Web version metadata, release and installation documentation",
+      "disposition": "Synchronize all product version fields to 0.6.68 and update public release/installation documentation for the v0.6.68 GitHub release.",
+      "evidence": [
+        "Public base 4581aeca3 is the merged main after PR #215; prior formal release is v0.6.64.",
+        "Version surfaces are synchronized across pyproject.toml, SERVICE_VERSION, uv.lock, README/README.en and CHANGELOG; tests/unit/test_version_consistency.py guards them."
+      ],
+      "verification_level": "Version consistency test, architecture coverage check, full CI gate, protected PR and tagged release workflow.",
+      "model_evidence_veto_recovery_exit": "Existing release finalize gates, platform manifests and installer checks remain authoritative; no release qualification is synthesized.",
+      "rollback_route": "Retain previous verified installations; use the documented installer rollback. Do not move or reuse published tags."
+    }
+  ],
+  "declarations": []
+}

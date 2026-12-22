@@ -308,6 +308,12 @@ LLM_MODEL(.env)
 | FR-14 | **并发安全**：所有写操作走现有锁 + CAS；冲突不覆盖 | 两写一成功一 409；文件只写一次 |
 | FR-15 | **回滚**：Registry 加载失败时恢复修改前文件与运行 Registry | 注入非法配置；接口 4xx/5xx；文件与 registry 仍为旧值 |
 
+> **2026-12-22 修订（FR-12 边界澄清）**：进程外部环境（如 systemd `Environment=` 或 shell
+> export）设置的 `MODEL_PROVIDERS` 仍为最高优先级，Web 只读并解释原因；应用根 `.env`
+> 文件内的 `MODEL_PROVIDERS` 被视为应用自有本地配置，快照标记 `source=dotenv` 且可写，
+> 首次写入时原子迁移到 `data/providers.local.json`、移除该 `.env` 行并更新运行 Settings，
+> Registry 重载失败则同时回滚本地文件、`.env` 与进程环境。
+
 ### 4.3 非功能需求
 
 | ID | 需求 |

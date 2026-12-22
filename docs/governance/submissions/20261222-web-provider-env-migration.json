@@ -1,0 +1,81 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261222-web-provider-env-migration",
+  "summary": "Linux Web 模型与服务商面板配置迁移修复：应用根 .env 中的 MODEL_PROVIDERS 不再整体锁死 Web 只读，而是视为本地可写来源（source=dotenv）；首次保存服务商/模型改动时在写锁与 CAS 下原子迁入 data/providers.local.json、保留被覆盖旧本地快照备份、移除 .env 中的 MODEL_PROVIDERS 行并更新运行 Settings，Registry 重载失败则回滚本地文件/.env/进程环境。进程外部环境（systemd Environment=/shell export）保持最高优先级与只读。同步版本身份 0.6.67 供 Deepin 受管升级。",
+  "components": [
+    {
+      "component_id": "web-provider-dotenv-migration",
+      "paths": [
+        "src/llm_loop/web/provider_admin.py",
+        "tests/web/test_provider_admin.py",
+        "webui/src/components/layout/ProviderManager.tsx",
+        "webui/src/core/api.ts",
+        "webui/src/i18n/zh.ts",
+        "webui/src/provider-admin.test.tsx"
+      ],
+      "control_machinery": true,
+      "declaration_id": "web-provider-dotenv-migration",
+      "owning_subsystem": "Web provider/model admin control plane (provider_admin.py) and model settings panel",
+      "disposition": "Distinguish app .env MODEL_PROVIDERS from external process environment: app .env source becomes writable (source=dotenv), lazy-migrates to providers.local.json on first mutation with rollback and backup; external env stays read-only. UI reflects source and keeps write controls enabled for dotenv.",
+      "evidence": [
+        "Deepin 0.6.66 .env has MODEL_PROVIDERS while data/providers.local.json is stale; snapshot source=env makes all Web write controls disabled.",
+        "New regression tests cover dotenv mutable + first-write migration/backup, shadowing by different external env remains read-only, and rollback on Registry reload failure.",
+        "Targeted pytest tests/web/test_provider_admin.py 36 passed; webui provider-admin.test.tsx 44 passed; ruff and pyright clean on modified Python."
+      ],
+      "verification_level": "Targeted backend and frontend regression tests plus full R9 gate on frozen candidate; real Deepin cutover acceptance pending.",
+      "model_evidence_veto_recovery_exit": "External process environment remains authoritative and read-only; malformed/conflicting config still fails closed; UI explains why read-only applies. Atomic migration rollback restores .env, local snapshot and runtime settings on failure.",
+      "rollback_route": "git revert this slice; previously migrated installs keep data/providers.local.json (valid effective config) and can restore the removed .env line from the pre-change config if needed."
+    },
+    {
+      "component_id": "version-identity-and-docs",
+      "paths": [
+        "CHANGELOG.md",
+        "README.md",
+        "README.en.md",
+        "docs/installation.md",
+        "docs/DESIGN-20261028-web-model-admin-dsh-alignment.md",
+        "pyproject.toml",
+        "src/llm_loop/web/routes.py",
+        "uv.lock",
+        "docs/governance/submissions/20261222-web-provider-env-migration.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "Version identity surfaces, installation/design documentation and A.5 submission manifest",
+      "disposition": "Document app .env MODEL_PROVIDERS migration semantics and read-only external env boundary; synchronize 0.6.67 version identity for managed Deepin upgrade candidate.",
+      "evidence": [
+        "Version surfaces synchronized: pyproject.toml, src/llm_loop/web/routes.py SERVICE_VERSION, uv.lock, README.md, README.en.md, CHANGELOG.md.",
+        "docs/installation.md and design FR-12 addendum describe migration and external-env read-only boundary."
+      ],
+      "verification_level": "tests/unit/test_version_consistency.py and A.5 mechanical coverage check on frozen candidate.",
+      "model_evidence_veto_recovery_exit": "Version/docs changes carry no runtime behavior; existing version consistency test and independent review remain authoritative.",
+      "rollback_route": "Revert this slice together with the code slice or bump a new version; retain 0.6.66 release for Deepin rollback."
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "web-provider-dotenv-migration",
+      "g1": {
+        "necessity": "Web cannot safely mutate providers by itself when env shadows the local file; program must distinguish app .env ownership from external process env and perform atomic multi-file migration/rollback so saved changes actually take effect without silent divergence."
+      },
+      "g2": {
+        "authority_owner": "Existing Web provider admin control plane and write lock/CAS; existing provider registry priority chain",
+        "relationship": "replace",
+        "non_duplication": "Replaces the blanket env read-only gate only for app .env-sourced MODEL_PROVIDERS; external process environment authority, auth/CSRF, CAS and rollback mechanisms are reused unchanged."
+      },
+      "g3": {
+        "model_evidence": [
+          "Deepin live config check: MODEL_PROVIDERS in ~/.local/share/lfl/.env differs from stale data/providers.local.json; snapshot source=env mutable=false.",
+          "Reproduced as regression tests: dotenv env file detected as source=dotenv mutable=true; first write migrates; external shadow stays read-only; reload failure rolls back."
+        ],
+        "recovery_or_reason": "Fail closed on malformed env JSON, external process env ownership, CAS conflict or registry reload failure; rollback restores prior files and process/runtime settings."
+      },
+      "g4": {
+        "rollback": "Revert the code slice; migration rollback covers failed writes; operator can restore .env from backup/system copy if needed.",
+        "verification": [
+          "Run tests/web/test_provider_admin.py and webui provider-admin.test.tsx; run full scripts/ci_gate.sh on committed candidate.",
+          "After deployment, verify Deepin Web snapshot shows mutable=true and save migrates .env entry to providers.local.json with backup."
+        ]
+      }
+    }
+  ]
+}

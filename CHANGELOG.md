@@ -2,6 +2,22 @@
 
 > 此处记录源码与发行候选的变更，**不等于 GitHub 已正式发布版本列表**；实际稳定版以 [GitHub releases/latest](https://github.com/deyi2026/llm-first-loop/releases/latest) 为准。
 
+## v0.6.68 — 2026-12-23
+
+[下载与发行说明](https://github.com/deyi2026/llm-first-loop/releases/tag/v0.6.68) · [安装与升级](docs/installation.md)
+
+- Web「模型与服务商」面板支持把应用 `.env` 中的 `MODEL_PROVIDERS` 原子迁移到本地配置后在面板编辑；进程外部环境变量设置的配置仍保持只读优先。
+- 规划连续性、成本仪表盘与 reasoning-only 护栏落地，`followup_limit` 改由后端下发；Web 工具调用默认折叠，开关置于底部。
+- 提权审批见证支持跨进程接续与 Host 签发接线；协助收件箱自动收口并自动派发 `help_request`；目标新增 blocked→archived 归档出口。
+- 新增 linked-worktree 受管 Git 适配器与 git 2.98 anchor 修复；调度收件箱通知改为原子发布；审查/合并契约与知识门禁超时处理修复。
+- 已安装本地构建的同版本用户请保留原安装。安装器会拒绝用不同摘要的安装包覆盖同一版本。
+
+## v0.6.67 — Web 模型面板迁移 .env 配置与 Deepin 受管升级候选（2026-12-22，未正式发行）
+
+- Linux 安装的 Web「模型与服务商」面板不再因应用根 `.env` 中的 `MODEL_PROVIDERS` 被整体锁为只读：应用 `.env` 内的该变量视为本地可写配置，快照标记 `source=dotenv`，首次保存服务商/模型改动时原子迁移到 `data/providers.local.json`，移除 `.env` 中的 `MODEL_PROVIDERS` 行并更新运行 Settings；若有被覆盖的旧本地快照则先保留 `providers.local.json.bak-env-migration-*` 备份。Registry 重载失败时同时回滚本地文件、`.env` 与进程环境。
+- 进程外部环境（如 systemd 显式 `Environment=` 或 shell export）设置的 `MODEL_PROVIDERS` 仍保持最高优先级，Web 只读并说明原因。界面在 `source=dotenv` 时提示当前配置来源与迁移语义。
+- 基于本地 main `dec7357fb` 及上述修复，同步版本身份到 `0.6.67`。Deepin 当前 `0.6.66`（Generation 28）；新工件仍需受管交付和实机验收，本条不表示已正式发行。
+
 ## v0.6.66 — Deepin 受管升级版本身份候选（2026-12-22，未正式发行）
 
 - 基于已合并本地 main `221d152b4`，仅同步版本身份，不新增功能逻辑。基线包含已合入的协助收件箱自动收口与 help_request 自动派发、审查/修复批次、linked-worktree Git 适配器与 git 2.98 anchor 修复等。

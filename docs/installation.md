@@ -2,7 +2,7 @@
 
 此文描述 Linux 用户级稳定发行、macOS Apple Silicon 安装包与源码/uv wheel 安装。可下载的稳定版本以 GitHub 已公开发布且包含 wheel 和 `SHA256SUMS` 的 Release 为准；Draft/Prerelease 不可安装。已有源码安装继续使用原入口。当前不承诺独立桌面客户端、自动更新、包仓库上架或 Windows 运行支持。macOS Apple Silicon `.pkg` 是否完成签名、公证并可供普通用户安装，以同版本 GitHub 公开稳定 Release 的实际资产和验收结果为准；发布前的本地候选不得分发或绕过 Gatekeeper。
 
-**安装 v0.6.64**　从 [v0.6.64 发行页](https://github.com/deyi2026/llm-first-loop/releases/tag/v0.6.64) 选择对应平台的文件。也可查看 [当前最新稳定版](https://github.com/deyi2026/llm-first-loop/releases/latest)。请勿混用不同版本的安装脚本、软件包和校验清单。
+**安装 v0.6.68**　从 [v0.6.68 发行页](https://github.com/deyi2026/llm-first-loop/releases/tag/v0.6.68) 选择对应平台的文件。也可查看 [当前最新稳定版](https://github.com/deyi2026/llm-first-loop/releases/latest)。请勿混用不同版本的安装脚本、软件包和校验清单。
 
 ## Linux 用户级安装器（稳定发行）
 
@@ -27,7 +27,7 @@ lfl start
 
 ### 指定版本与已有安装
 
-使用 `bash lfl-install.sh --version 0.6.64` 安装指定的公开版本。升级前请备份配置和数据，停止正在使用旧版的进程。如果已安装本地构建的 `0.6.64`，请先比对 wheel 的 SHA-256。摘要不同时保留现有版本，等待下一版本升级，避免破坏回滚目录。
+使用 `bash lfl-install.sh --version 0.6.68` 安装指定的公开版本。升级前请备份配置和数据，停止正在使用旧版的进程。如果已安装本地构建的 `0.6.68`，请先比对 wheel 的 SHA-256。摘要不同时保留现有版本，等待下一版本升级，避免破坏回滚目录。
 
 使用自定义 systemd 用户配置时，请检查 Web、飞书和 Learning 的 `LFL_RUNTIME_ROOT` 与受管运行目录是否一致。独立工作区可通过 `LFL_WORKSPACE_ROOT` 保留。切换前确认各服务读取的配置和数据目录符合预期。
 
@@ -126,7 +126,7 @@ bash lfl-install.sh --enable-dev
 
 ~~~bash
 LFL_DEV_SOURCE_URL=https://github.com/deyi2026/llm-first-loop.git  # 源码仓库（https://、ssh://、git@host:path）
-LFL_DEV_SOURCE_REF=v0.6.64          # 覆盖默认 ref（tag/分支/SHA；拒绝以 - 开头或含 .. 的值）
+LFL_DEV_SOURCE_REF=v0.6.68          # 覆盖默认 ref（tag/分支/SHA；拒绝以 - 开头或含 .. 的值）
 LFL_DEV_SOURCE_ALLOW_FILE=1         # 仅在离线镜像或测试时允许 file:// 本地仓库
 ~~~
 
@@ -159,9 +159,9 @@ echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
 
 ## 普通 macOS 用户：保持安装简单
 
-在 Apple Silicon Mac 上，请从 [v0.6.64 发行页](https://github.com/deyi2026/llm-first-loop/releases/tag/v0.6.64) 安装已签名并公证的版本。
+在 Apple Silicon Mac 上，请从 [v0.6.68 发行页](https://github.com/deyi2026/llm-first-loop/releases/tag/v0.6.68) 安装已签名并公证的版本。
 
-1. 下载单个 `LFL-0.6.64-macos-arm64-signed.pkg`，双击打开 macOS 安装器。
+1. 下载单个 `LFL-0.6.68-macos-arm64-signed.pkg`，双击打开 macOS 安装器。
 2. 按系统安装器提示点“继续/安装”完成安装；不需要自己准备 Python、uv、Git 或 Node。
 3. 双击 `/Applications/LFL Start.command`，在终端向导中填写模型服务地址、模型名（可留空）和隐藏输入的 API Key。最后只需确认一次 `yes`；配置通过本机诊断后，向导会启动 Web。
 
@@ -296,6 +296,13 @@ web 复用原有 Web 入口、认证与生命周期清理，默认绑定本机�
 
 验证：`lfl doctor --online` 复检，或直接发一条消息，不再返回"模型不存在"即注册生效。
 
+Web 面板（模型与服务商）可直接管理 `data/providers.local.json`。若旧安装把
+`MODEL_PROVIDERS` 写在应用根 `.env` 中，Web 面板会将其视为本地可写配置：首次保存
+时把该 JSON 原子迁入 `data/providers.local.json`（若已有被覆盖的旧本地快照，会先
+保留 `providers.local.json.bak-env-migration-*` 备份），并移除 `.env` 中的
+`MODEL_PROVIDERS` 行。若 `MODEL_PROVIDERS` 来自进程外部环境（如 systemd 显式
+`Environment=`），仍保持环境变量最高优先级，Web 只读并明确提示。
+
 ## 安装后的会话上下文
 
 安装完成后，每次会话的稳定前缀除 SOUL 与通用核心认知外，还会加载一份**有界索引**
@@ -340,8 +347,8 @@ web 复用原有 Web 入口、认证与生命周期清理，默认绑定本机�
 
 ~~~bash
 lfl upgrade --plan --json
-lfl upgrade --plan --candidate /absolute/private/llm_first_loop-0.6.64-py3-none-any.whl --expected-sha256 SHA256 --json
-lfl upgrade --plan --candidate /absolute/private/llm_first_loop-0.6.64-py3-none-any.whl --expected-sha256 SHA256 --require-trust --json
+lfl upgrade --plan --candidate /absolute/private/llm_first_loop-0.6.68-py3-none-any.whl --expected-sha256 SHA256 --json
+lfl upgrade --plan --candidate /absolute/private/llm_first_loop-0.6.68-py3-none-any.whl --expected-sha256 SHA256 --require-trust --json
 lfl backup --plan --json
 # 先从运行态核对并停止受影响 Web/Feishu/Learning 与其他持久化写入进程
 lfl backup --to /absolute/private/snapshots/before-upgrade --confirm-services-stopped
