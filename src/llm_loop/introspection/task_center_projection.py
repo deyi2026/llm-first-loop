@@ -174,6 +174,8 @@ def task_center_goal_detail(audit_dir: str | Path, goal_id: str, *,
         return None
     result = {**_summary(row), "generated_at": system_local_now().isoformat(),
               "task_data_available": False, "tasks": [], "degraded": [],
+              # 补证询问上限由后端唯一常量下发，前端不再硬编码次数。
+              "followup_limit": MAX_FOLLOWUP_ATTEMPTS,
               "authority": "display_only_not_completion_or_dispatch_authority"}
     # 接续状态只并入同会话/同目标/同代次的权威事实（复用 autonomy_runtime 投影；
     # 不可证明时留空，不伪造已排队或已收口）。

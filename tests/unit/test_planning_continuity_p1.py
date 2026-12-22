@@ -17,6 +17,7 @@ from llm_loop.core.message import ToolResultStatus
 from llm_loop.core.run_context import current_session_id
 from llm_loop.core.tool_execution_journal import result_content_fingerprint
 from llm_loop.introspection.goal import GoalStore
+from llm_loop.introspection.plan_goal_gate import MAX_FOLLOWUP_ATTEMPTS
 from llm_loop.introspection.task_center_projection import task_center_goal_detail
 from llm_loop.introspection.task_store import TaskStore
 from llm_loop.introspection.tools_goal import run_checkpoint_goal, run_get_goal
@@ -320,7 +321,7 @@ def _task(i: int, sid: str, deps: tuple[str, ...] = ()) -> dict:
     }
 
 
-def test_task_center_followup_exhausted_uses_attempt_not_next_due(tmp_path: Path) -> None:
+def test_task_center_followup_exhausted_uses_attempt_not_next_due(tmp_path: Path, monkeypatch) -> None:
     metas = {
         sid: SimpleNamespace(session_id=sid, title=sid, status="active", origin_channel="web")
         for sid in ("owner", "a")
@@ -349,17 +350,21 @@ def test_task_center_followup_exhausted_uses_attempt_not_next_due(tmp_path: Path
     child_id = parent["id"] + "-T1"
     queue = HumanTurnQueue(tmp_path, workspace_scope=str(tmp_path))
 
-    def detail_row() -> dict:
-        detail = task_center_goal_detail(
+    def detail() -> dict:
+        found = task_center_goal_detail(
             tmp_path / "audit",
             parent["id"],
             allowed_session_ids={"owner", "a"},
             plan_scope=scope,
             queue=queue,
         )
-        assert detail is not None
-        return detail["dispatch_plan"][0]
+        assert found is not None
+        return found
 
+    def detail_row() -> dict:
+        return detail()["dispatch_plan"][0]
+
+    assert detail()["followup_limit"] == MAX_FOLLOWUP_ATTEMPTS
     for n in (1, 2):
         assert goals.mark_plan_followup(
             parent["id"], child_id, scope=scope, generation=gen, desired_attempt=n
@@ -374,6 +379,13 @@ def test_task_center_followup_exhausted_uses_attempt_not_next_due(tmp_path: Path
     assert row3["followup_attempt"] == 3
     assert row3["followup_exhausted"] is True
     assert row3["next_due"] is None  # 次数耗尽按 attempt 判定，不靠 next_due 为空
+    # 上限来自后端唯一常量：常量变化时投影字段/判定跟随（前端不再硬编码 3）
+    import llm_loop.introspection.task_center_projection as tcp
+
+    monkeypatch.setattr(tcp, "MAX_FOLLOWUP_ATTEMPTS", 4)
+    detail4 = detail()
+    assert detail4["followup_limit"] == 4
+    assert detail4["dispatch_plan"][0]["followup_exhausted"] is False
 
 
 # ---------- REQ-PROGRESS-01 ----------
