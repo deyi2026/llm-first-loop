@@ -11,6 +11,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -53,8 +54,8 @@ def _make_session_file(data_dir: Path, sid: str, ingress: str) -> None:
 def test_compose_wake_message_provenance_and_antichain() -> None:
     text = session_wake.compose_wake_message("s1", "m1", "info", "T", "B" * 2000)
     assert "机器注入" in text and "m1" in text and "禁止链式唤醒" in text
-    assert "B" * session_wake._BODY_SUMMARY_CAP in text  # 摘要保留至截断上限
-    assert len(text) < 1500  # 截断生效
+    assert "B" * 100 not in text  # F5-5 瘦身：不内联 body 摘要（正文由 help_inbox 自读）
+    assert len(text) < 800
 
 
 def test_compose_wake_message_heartbeat_provenance() -> None:
@@ -362,7 +363,7 @@ def test_patrol_legacy_missing_wake_targeted_is_auto(tmp_path: Path, monkeypatch
 def test_patrol_first_discovery_enqueues_all_targeted_pending(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """心跳首次发现多个定向 pending（同目标）逐条入队，不被目标冷却吞掉."""
+    """心跳首次发现同目标多条定向 pending → F5-3 合并为一条注入消息列出全部 id."""
     _make_session_file(tmp_path, "sidweb", "web")
     inbox = HelpInbox(tmp_path)
     m1 = inbox.post(topic="a", body="b", from_session="s1", to_session="sidweb")
@@ -375,9 +376,15 @@ def test_patrol_first_discovery_enqueues_all_targeted_pending(
 
     monkeypatch.setattr(session_wake, "_enqueue", _fake_enqueue)
     out = session_wake.patrol_pending_help_wakes(str(tmp_path))
-    assert out["attempted"] == 2 and out["enqueued"] == 2 and len(calls) == 2
-    seen_ids = {m1["id"], m2["id"]}
-    assert all(any(mid in call[2] for call in calls) for mid in seen_ids)
+    assert out["attempted"] == 1 and out["enqueued"] == 1 and len(calls) == 1
+    assert m1["id"] in calls[0][2] and m2["id"] in calls[0][2]
+    # 两条都被标记已入队（同一 queue_id），下一 tick 不重复唤醒
+    hw = session_wake.load_ledger(str(tmp_path))["help_wakes"]
+    assert hw[m1["id"]]["status"] == "wake_enqueued"
+    assert hw[m2["id"]]["status"] == "wake_enqueued"
+    assert hw[m2["id"]]["queue_id"] == "q-multi-1"
+    again = session_wake.patrol_pending_help_wakes(str(tmp_path))
+    assert again["attempted"] == 0 and len(calls) == 1
 
 
 def test_patrol_queues_while_target_busy(tmp_path: Path, monkeypatch) -> None:
@@ -639,3 +646,242 @@ def test_patrol_time_budget_stops_attempts(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(session_wake, "_enqueue", _fake_enqueue)
     out = session_wake.patrol_pending_help_wakes(str(tmp_path), time_budget_s=0.0)
     assert out["attempted"] == 0 and not calls
+
+
+# ---------------- F2: 跨进程互斥（预占/回收/token 校验） ----------------
+
+def test_concurrent_attempt_wake_same_help_single_enqueue(tmp_path: Path, monkeypatch) -> None:
+    """F2: 两路并发 attempt_wake 同一 help id → 只有一个触网入队，日计数只 +1。"""
+    _make_session_file(tmp_path, "sidweb", "web")
+    msg = {"id": "m-race", "need": "info", "topic": "t", "body": "b"}
+    calls: list = []
+    calls_lock = threading.Lock()
+
+    def _fake_enqueue(*a, **k):  # noqa: ANN002, ANN003
+        with calls_lock:
+            calls.append(a)
+        time.sleep(0.05)  # 放大 HTTP 窗口，让另一路撞上 reserving
+        return {"http_status": 202, "queue_id": "q-race", "position": 0}
+
+    monkeypatch.setattr(session_wake, "_enqueue", _fake_enqueue)
+    barrier = threading.Barrier(2)
+    results: list[dict] = []
+    errors: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            barrier.wait(timeout=5)
+            results.append(session_wake.attempt_wake(str(tmp_path), "s1", "sidweb", msg))
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors, errors
+    assert len(calls) == 1
+    statuses = sorted(r["status"] for r in results)
+    assert statuses.count("wake_enqueued") == 1
+    others = [s for s in statuses if s != "wake_enqueued"]
+    assert len(others) == 1
+    assert others[0] in ("wake_skipped_reserving", "wake_skipped_already_enqueued")
+    ledger = session_wake.load_ledger(str(tmp_path))
+    today = session_wake._local_today()
+    assert ledger["targets"]["sidweb"]["days"][today] == 1
+    assert ledger["help_wakes"]["m-race"]["status"] == "wake_enqueued"
+    assert ledger["help_wakes"]["m-race"]["attempts"] == 1
+
+
+def test_reserving_lease_reclaim_after_ttl(tmp_path: Path, monkeypatch) -> None:
+    """F2: 崩溃遗留的 reserving 租约超 TTL 后可被回收；有效期内挡住其他持有者。"""
+    _make_session_file(tmp_path, "sidweb", "web")
+    msg = {"id": "m-lease", "need": "info", "topic": "t", "body": "b"}
+    calls: list = []
+
+    def _fake_enqueue(*a, **k):  # noqa: ANN002, ANN003
+        calls.append(a)
+        return {"http_status": 202, "queue_id": "q-lease", "position": 0}
+
+    monkeypatch.setattr(session_wake, "_enqueue", _fake_enqueue)
+    t0 = time.time()
+
+    def _seed(lg: dict) -> None:
+        lg.setdefault("help_wakes", {})["m-lease"] = {
+            "target": "sidweb", "status": "wake_reserving",
+            "reserved_by": "dead-owner", "reserved_epoch": t0, "attempts": 0,
+        }
+
+    session_wake._commit_ledger(str(tmp_path), _seed)
+    blocked = session_wake.attempt_wake(str(tmp_path), "s1", "sidweb", msg, now=t0 + 5)
+    assert blocked["status"] == "wake_skipped_reserving" and not calls
+    ok = session_wake.attempt_wake(
+        str(tmp_path), "s1", "sidweb", msg, now=t0 + session_wake.WAKE_RESERVE_TTL_S + 1
+    )
+    assert ok["status"] == "wake_enqueued" and len(calls) == 1
+    entry = session_wake.load_ledger(str(tmp_path))["help_wakes"]["m-lease"]
+    assert entry["status"] == "wake_enqueued"
+
+
+def test_stale_holder_writeback_rejected_token_mismatch(tmp_path: Path) -> None:
+    """F2: 租约被回收/他人接管后，旧持有者的迟到回写被拒且不覆盖新状态。"""
+    t0 = time.time()
+
+    def _seed(lg: dict) -> None:
+        lg.setdefault("help_wakes", {})["m-tok"] = {
+            "target": "sidweb", "status": "wake_reserving",
+            "reserved_by": "new-owner", "reserved_epoch": t0, "attempts": 2,
+        }
+
+    session_wake._commit_ledger(str(tmp_path), _seed)
+    recorded = session_wake._finish_wake(
+        str(tmp_path), mid="m-tok", target="sidweb", token="old-owner",
+        now_epoch=t0 + 1, status="wake_enqueued", trigger="help_request",
+        queue_id="q-old",
+    )
+    assert recorded is False
+    entry = session_wake.load_ledger(str(tmp_path))["help_wakes"]["m-tok"]
+    assert entry["reserved_by"] == "new-owner"
+    assert entry["status"] == "wake_reserving"
+    assert entry["attempts"] == 2
+
+
+# ---------------- F5: 终态 skip / 指数退避 / 总上限 / cap / 突发限流 ----------------
+
+def test_patrol_terminal_boundary_skip_not_retried(tmp_path: Path, monkeypatch) -> None:
+    """F5: wake_skipped_ingress_boundary 写为终态后，巡查不再无限重试。"""
+    _make_session_file(tmp_path, "sidcli", "cli")
+    HelpInbox(tmp_path).post(
+        topic="cli", body="b", from_session="s1", to_session="sidcli", wake=True
+    )
+    calls: list = []
+
+    def _fake_enqueue(*a, **k):  # noqa: ANN002, ANN003
+        calls.append(a)
+        return {"http_status": 202}
+
+    monkeypatch.setattr(session_wake, "_enqueue", _fake_enqueue)
+    t0 = time.time()
+    first = session_wake.patrol_pending_help_wakes(str(tmp_path), now=t0)
+    assert first["attempted"] == 1 and first["skipped"] == 1 and not calls
+    entry = next(iter(session_wake.load_ledger(str(tmp_path))["help_wakes"].values()))
+    assert entry.get("terminal") is True
+    later = session_wake.patrol_pending_help_wakes(str(tmp_path), now=t0 + 10 * 86400)
+    assert later["attempted"] == 0 and not calls
+
+
+def test_is_terminal_wake_status_matrix() -> None:
+    assert session_wake._is_terminal_wake_status("wake_failed_http_404", 404)
+    assert session_wake._is_terminal_wake_status("wake_failed_http_409", 409)
+    assert not session_wake._is_terminal_wake_status("wake_failed_http_429", 429)
+    assert not session_wake._is_terminal_wake_status("wake_failed_http_408", 408)
+    assert not session_wake._is_terminal_wake_status("wake_failed_http_500", 500)
+    assert not session_wake._is_terminal_wake_status("wake_failed_web_unreachable")
+
+
+def test_attempt_wake_backoff_and_exhausted(tmp_path: Path, monkeypatch) -> None:
+    """F5: 可重试失败按指数退避；达到总尝试上限后 wake_exhausted 不再自动唤醒。"""
+    _make_session_file(tmp_path, "sidweb", "web")
+    msg = {"id": "m-ex", "need": "info", "topic": "t", "body": "b"}
+    calls: list = []
+
+    def _fake_enqueue(*a, **k):  # noqa: ANN002, ANN003
+        calls.append(a)
+        return {"transport_error": "URLError: refused"}
+
+    monkeypatch.setattr(session_wake, "_enqueue", _fake_enqueue)
+    t0 = time.time()
+    r1 = session_wake.attempt_wake(str(tmp_path), "s1", "sidweb", msg, now=t0)
+    assert r1["status"] == "wake_failed_web_unreachable"
+    entry = session_wake.load_ledger(str(tmp_path))["help_wakes"]["m-ex"]
+    assert entry["attempts"] == 1
+    assert entry["next_retry_epoch"] == t0 + session_wake.WAKE_RETRY_BACKOFF_S[0]
+    # 退避窗内：不触网
+    r2 = session_wake.attempt_wake(str(tmp_path), "s1", "sidweb", msg, now=t0 + 30)
+    assert r2["status"] == "wake_skipped_backoff" and len(calls) == 1
+    now = t0
+    for _ in range(session_wake.WAKE_HELP_MAX_ATTEMPTS - 1):
+        entry = session_wake.load_ledger(str(tmp_path))["help_wakes"]["m-ex"]
+        now = float(entry["next_retry_epoch"]) + 1
+        session_wake.attempt_wake(str(tmp_path), "s1", "sidweb", msg, now=now)
+    assert len(calls) == session_wake.WAKE_HELP_MAX_ATTEMPTS
+    entry = session_wake.load_ledger(str(tmp_path))["help_wakes"]["m-ex"]
+    assert entry.get("exhausted") is True
+    assert entry["status"] == "wake_exhausted"
+    r = session_wake.attempt_wake(str(tmp_path), "s1", "sidweb", msg, now=now + 10**6)
+    assert r["status"] == "wake_skipped_exhausted"
+    assert len(calls) == session_wake.WAKE_HELP_MAX_ATTEMPTS
+
+
+def test_prune_help_wakes_keeps_pending_attempts() -> None:
+    hw = {f"p{i}": {"status": "wake_failed_http_500", "attempts": 3} for i in range(210)}
+    session_wake._prune_help_wakes(hw, set(hw))
+    assert len(hw) == 210  # 仍 pending 的宁可超 cap 也不丢 attempts/退避状态
+    hw2 = {f"p{i}": {"attempts": 1} for i in range(150)}
+    hw2.update({f"x{i}": {"attempts": 1} for i in range(100)})
+    session_wake._prune_help_wakes(hw2, {f"p{i}" for i in range(150)})
+    assert len(hw2) == 200
+    assert all(f"p{i}" in hw2 for i in range(150))
+
+
+def test_immediate_burst_limit_per_target(tmp_path: Path, monkeypatch) -> None:
+    """F5: 即时路径同目标 60s 内最多 WAKE_IMMEDIATE_BURST_MAX 条，超出如实 skipped。"""
+    _make_session_file(tmp_path, "sidweb", "web")
+    calls: list = []
+
+    def _fake_enqueue(*a, **k):  # noqa: ANN002, ANN003
+        calls.append(a)
+        return {"http_status": 202, "queue_id": "q-burst", "position": 0}
+
+    monkeypatch.setattr(session_wake, "_enqueue", _fake_enqueue)
+    t0 = time.time()
+    limit = session_wake.WAKE_IMMEDIATE_BURST_MAX
+    statuses = [
+        session_wake.attempt_wake(
+            str(tmp_path), "s1", "sidweb",
+            {"id": f"m-burst-{i}", "need": "info", "topic": "t", "body": "b"}, now=t0,
+        )["status"]
+        for i in range(limit + 1)
+    ]
+    assert statuses[:limit] == ["wake_enqueued"] * limit
+    assert statuses[limit] == "wake_skipped_burst_limit"
+    assert len(calls) == limit
+    # 突发窗过后恢复
+    after = session_wake.attempt_wake(
+        str(tmp_path), "s1", "sidweb",
+        {"id": "m-burst-after", "need": "info", "topic": "t", "body": "b"},
+        now=t0 + session_wake.WAKE_IMMEDIATE_BURST_WINDOW_S + 1,
+    )
+    assert after["status"] == "wake_enqueued"
+
+
+def test_caller_daily_cap_blocks_extra_wakes(tmp_path: Path, monkeypatch) -> None:
+    """F11-2: 调用方每日唤醒配额用尽后不再触发（回执如实报 caller_daily_cap）。"""
+    _make_session_file(tmp_path, "sidweb", "web")
+    calls: list = []
+
+    def _fake_enqueue(*a, **k):  # noqa: ANN002, ANN003
+        calls.append(a)
+        return {"http_status": 202, "queue_id": "q-cap", "position": 0}
+
+    monkeypatch.setattr(session_wake, "_enqueue", _fake_enqueue)
+    today = session_wake._local_today()
+
+    def _seed(lg: dict) -> None:
+        lg.setdefault("callers", {})["s1"] = {
+            "days": {today: session_wake.WAKE_CALLER_DAILY_CAP}
+        }
+
+    session_wake._commit_ledger(str(tmp_path), _seed)
+    r = session_wake.attempt_wake(
+        str(tmp_path), "s1", "sidweb",
+        {"id": "m-cap", "need": "info", "topic": "t", "body": "b"},
+    )
+    assert r["status"].startswith("wake_skipped_caller_daily_cap") and not calls
+    # 其他调用方仍可唤醒（配额按调用方维度）
+    r2 = session_wake.attempt_wake(
+        str(tmp_path), "s2", "sidweb",
+        {"id": "m-cap-2", "need": "info", "topic": "t", "body": "b"},
+    )
+    assert r2["status"] == "wake_enqueued"

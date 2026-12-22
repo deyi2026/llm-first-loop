@@ -658,9 +658,19 @@ A：会多一个 `lanes.jsonl`，但它只有 4 个写入工具、1 个只读 AP
 - **自动派发**（`session_wake.py`）：`help_request` 缺省自动（`wake=false` 显式关闭）；
   投递后立即经 `/api/v1/chat/queue` 向显式 `to_session` 入队——目标空闲由
   `QueueServerFallback` 事件 poke 即时派发，目标正在执行任务时仍入 FIFO 队列等待
-  当前 run 结束；服务不可达/失败由心跳 tick 巡查按 60s 节流补扫（巡查重试受
+  当前 run 结束；服务不可达/失败由心跳 tick 巡查按退避补扫（巡查重试受
   15m 目标冷却 + 每日 8 次上限；已入队但 30m 仍未收口的 pending 允许复查重触发；
   广播/自唤醒/非 Web 边界一律不唤醒，注入消息带来源声明并禁止链式唤醒）。
+- **唤醒互斥与成本护栏（2026-12-22 review F2/F5/F11-2）**：检查+预占在 `_ledger_mutex`
+  锁内完成（`help_wakes[mid]` 写 `wake_reserving` + `reserved_by/reserved_epoch`，租约
+  `WAKE_RESERVE_TTL_S=30s`，超时可回收且旧持有者 token 不匹配的回写被拒）；预占成功者才触网。
+  终态 skip（边界/自唤醒/HTTP 4xx 除 408/429）写入 `terminal` 后巡查不再选中；可重试失败走
+  指数退避 `WAKE_RETRY_BACKOFF_S`（60s→5m→30m→2h）+ 每 help id 总尝试上限
+  `WAKE_HELP_MAX_ATTEMPTS=5`（超限 `wake_exhausted`，保留 pending 供人工）；`_HELP_WAKE_STATE_CAP`
+  只淘汰不在 pending 的条目（仍 pending 的不丢 attempts/退避）；同目标多条 pending 合并为
+  一条注入消息列出所有 id；即时路径同目标 60s 内最多 `WAKE_IMMEDIATE_BURST_MAX=3` 条；
+  调用方每日 `WAKE_CALLER_DAILY_CAP=20` + 全局每日 `WAKE_GLOBAL_DAILY_CAP=100` 唤醒预算；
+  注入消息不内联 body 摘要（正文由 `help_inbox` 自读）。
 
 ### 15.2 S1 第 8 条已可判定
 
