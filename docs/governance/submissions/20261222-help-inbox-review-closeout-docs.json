@@ -1,0 +1,40 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "as-20261222-help-inbox-review-closeout-docs",
+  "summary": "2026-12-22 help-inbox 审查收尾文档批次（3 条路径）：REVIEW-20261222-help-inbox-wake §9.6 推送/完整 R9 收尾记录 + docs/queues/OPT-QUEUE 新登记 OPT-13..16 残项 + 本清单。",
+  "components": [
+    {
+      "component_id": "help-inbox-review-closeout-docs",
+      "paths": [
+        "docs/analysis/REVIEW-20261222-help-inbox-wake.md",
+        "docs/queues/OPT-QUEUE-20261116.md"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "审查文档与待办队列（docs only）",
+      "disposition": "REVIEW-20261222-help-inbox-wake 追加 §9.6：PR #212 合入（origin/main=b4d9fd629）、本地完整 R9 PASS（20155 passed/217 skipped/3 xfailed）、R9/CI 新红修复记录（9e6c7127b/babeafbf1/5c2b87e60/ebba4cfa6）与仍存边界；docs/queues/OPT-QUEUE-20261116.md 追加 OPT-13..16（F9-8/F9-10 规模项、msg_id/need 未转义、late_response LWW、审查者 CI 证据不可达）。不改运行行为。",
+      "evidence": [
+        "git show 3c516bdef --stat（2 files, +20）；REVIEW §9.6 文本与 PR #212 / 本地 R9 回执一致",
+        "check_architecture_submission.py --base b4d9fd629 --head HEAD PASS"
+      ],
+      "verification_level": "文档改动；机械覆盖检查（A.5）+ PR 必需检查。",
+      "model_evidence_veto_recovery_exit": "文档与代码/回执冲突时以命令回执为准；无运行行为改变。",
+      "rollback_route": "git revert 3c516bdef（仅删除文档新增段落）。"
+    },
+    {
+      "component_id": "submission",
+      "paths": [
+        "docs/governance/submissions/20261222-help-inbox-review-closeout-docs.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "架构审查（A.5 提交清单）",
+      "disposition": "本 A.5 覆盖清单自身；声明本 PR 2 条文档路径（加本文件共 3 条）的精确覆盖。",
+      "evidence": [
+        "本地 scripts/check_architecture_submission.py --base b4d9fd629 --head HEAD 校验覆盖"
+      ],
+      "verification_level": "本地 A.5 机械覆盖检查 + PR CI。",
+      "model_evidence_veto_recovery_exit": "覆盖不一致即 CI 拒绝。",
+      "rollback_route": "git revert 本提交（仅删除清单文件）。"
+    }
+  ],
+  "declarations": []
+}
