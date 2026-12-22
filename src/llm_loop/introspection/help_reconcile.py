@@ -12,7 +12,9 @@
 - 其余不动；ts 缺失/非法不按年龄收口（无法证明超时）。
 
 写侧只经 HelpInbox.auto_settle（先 done 独占落盘再删 pending，原字段保留）；
-损坏文件不删、不改，计入 corrupted 如实上报；账本不可读时跳过对应规则并记 degraded。
+pending 残留 + 合法 done 终态回执（崩溃窗口）由 apply 模式幂等补删并计入 cleaned；
+损坏文件不删、不改，计入 corrupted 如实上报；done 回执校验不过如实记 degraded
+（help_terminal_unconfirmed，fail-closed 仍按 pending 计）；账本不可读时跳过对应规则并记 degraded。
 """
 
 from __future__ import annotations
@@ -208,7 +210,7 @@ def reconcile_help_inbox(
     base: dict[str, Any] = {
         "mode": "dry_run" if dry_run else "apply", "dry_run": bool(dry_run),
         "scanned": 0, "matched": 0, "settled": 0, "closed": 0, "expired": 0,
-        "skipped": 0, "corrupted": 0, "by_reason": {}, "actions": [],
+        "skipped": 0, "cleaned": 0, "corrupted": 0, "by_reason": {}, "actions": [],
         "actions_truncated": False, "degraded": [],
     }
     if not pending_dir.is_dir():
@@ -220,10 +222,16 @@ def reconcile_help_inbox(
         lane_statuses = _load_lane_statuses(audit, degraded)
     try:
         inbox = HelpInbox(data_dir, create=not dry_run)
-        messages = inbox.list_pending()
-        corrupted = inbox.corrupted_count()
+        scan = inbox.scan_pending()
     except OSError as exc:
         return {**base, "degraded": [*degraded, f"help_inbox_unreadable:{type(exc).__name__}"]}
+    messages = sorted(
+        scan.pending, key=lambda m: (str(m.get("ts") or ""), str(m.get("id") or ""))
+    )
+    residues = scan.settled_residue
+    corrupted = scan.corrupted
+    if scan.unconfirmed_ids:
+        degraded.append("help_terminal_unconfirmed")
 
     now_dt = _normalize_now(now)
     actions: list[dict] = []
@@ -231,6 +239,14 @@ def reconcile_help_inbox(
     by_reason: dict[str, int] = {}
     skipped = 0
     matched = 0
+    cleaned = 0
+    # F1: pending 残留 + 合法 done 终态回执 → 幂等补删（读路径不删；apply 对账自愈）。
+    for msg in residues:
+        if dry_run:
+            cleaned += 1
+            continue
+        if inbox.cleanup_settled_residue(str(msg.get("id") or "")):
+            cleaned += 1
     for msg in messages:
         verdict = _classify(msg, goal_statuses, lane_statuses, now_dt, max_age_s)
         if verdict is None:
@@ -258,17 +274,22 @@ def reconcile_help_inbox(
             skipped += 1
             continue
         if settled is None:
-            skipped += 1
+            # 并发/已终态：合法 done 回执存在时补删残留 pending；仍有残留（如 done 损坏）计 skipped。
+            if inbox.cleanup_settled_residue(str(msg.get("id") or "")):
+                cleaned += 1
+            else:
+                skipped += 1
             continue
         counts[state] += 1
         by_reason[reason_code] = by_reason.get(reason_code, 0) + 1
 
     return {
         **base,
-        "scanned": len(messages), "matched": matched,
+        "scanned": len(messages) + len(residues), "matched": matched,
         "settled": counts["closed"] + counts["expired"],
         "closed": counts["closed"], "expired": counts["expired"],
-        "skipped": skipped, "corrupted": corrupted, "by_reason": by_reason,
+        "skipped": skipped, "cleaned": cleaned, "corrupted": corrupted,
+        "by_reason": by_reason,
         "actions": actions, "actions_truncated": matched > len(actions),
         "degraded": degraded,
     }
@@ -283,7 +304,7 @@ def _settle_matching(
     response: str,
 ) -> dict[str, int]:
     """对匹配 predicate 的 pending 消息执行 auto_settle（钩子/定向收口共用）。"""
-    result = {"scanned": 0, "settled": 0, "skipped": 0, "errors": 0}
+    result = {"scanned": 0, "settled": 0, "skipped": 0, "cleaned": 0, "errors": 0}
     audit = Path(audit_dir)
     data_dir = data_dir_for_audit(audit)
     if not _pending_dir(data_dir).is_dir():
@@ -308,7 +329,11 @@ def _settle_matching(
             result["errors"] += 1
             continue
         if settled is None:
-            result["skipped"] += 1
+            # 并发/已终态：合法 done 回执存在时补删残留 pending，否则如实计 skipped。
+            if inbox.cleanup_settled_residue(str(msg.get("id") or "")):
+                result["cleaned"] += 1
+            else:
+                result["skipped"] += 1
         else:
             result["settled"] += 1
     return result
@@ -319,7 +344,7 @@ def reconcile_help_for_goal(audit_dir: str | Path, goal_id: str, goal_status: st
     gid = str(goal_id or "").strip()
     status = str(goal_status or "").strip()
     if not gid or status not in TERMINAL_GOAL_STATUSES:
-        return {"scanned": 0, "settled": 0, "skipped": 0, "errors": 0}
+        return {"scanned": 0, "settled": 0, "skipped": 0, "cleaned": 0, "errors": 0}
     return _settle_matching(
         audit_dir,
         lambda m: str(m.get("goal_id") or "").strip() == gid,
@@ -333,7 +358,7 @@ def reconcile_help_for_lane(audit_dir: str | Path, lane_id: str, lane_status: st
     lid = str(lane_id or "").strip()
     status = str(lane_status or "").strip()
     if not lid or status not in TERMINAL_LANE_STATUSES:
-        return {"scanned": 0, "settled": 0, "skipped": 0, "errors": 0}
+        return {"scanned": 0, "settled": 0, "skipped": 0, "cleaned": 0, "errors": 0}
     return _settle_matching(
         audit_dir,
         lambda m: str(m.get("lane_id") or "").strip() == lid,

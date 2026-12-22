@@ -13,8 +13,12 @@
   生命周期自动收口置 "closed"（关联 Goal/Lane 已终态）或 "expired"（超 TTL 未应答）。
   （S1 第 8 条机检 lane_gate._check_s1_08 以 need=="block" 且 state=="pending" 判定阻塞，
   本存储是该检查的数据源。）
-- 每条消息一个独立文件: post 用 tmp + os.replace 原子落盘（与 lane.py 同构），
+- 每条消息一个独立文件: post 用唯一 tmp + os.replace 原子落盘（与 lane.py 同构），
   id 取 uuid4 保证分片互不冲突，多线程并发 post 不丢消息、无需整账本锁。
+- done/ 回执为终态权威（写序: 先独占创建 done → 再删 pending）。文件名 stem 即消息身份，
+  内容 id 必须与之一致（否则按损坏 fail-closed）。pending 残留 + 合法 done 回执时：
+  list_pending/counts 跳过该条（读路径零写副作用，不 unlink）；清理走写路径
+  （resolve/auto_settle 幂等补删）与对账路径（reconcile_help_inbox 补删）。
 - 损坏判定与 LaneStore 不同但同为如实口径: 单文件不可解析只影响该文件自身，
   list_pending/counts 跳过并经 corrupted_count() 如实计数（不静默失败、也不整体拒绝）；
   resolve 遇损坏文件拒绝应答（fail-closed: 无法安全判定就不改）。
@@ -23,12 +27,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
 import re
 import uuid
 from pathlib import Path
+from typing import NamedTuple
 
 from llm_loop.timekeeping import system_local_now
 
@@ -71,6 +77,21 @@ class HelpInboxNotFoundError(HelpInboxError):
 
 class HelpInboxCorruptionError(HelpInboxError):
     """消息文件损坏，无法安全应答（resolve fail-closed）。"""
+
+
+class HelpInboxScan(NamedTuple):
+    """pending/ 扫描结果（读路径零写副作用）。
+
+    - pending: 计入未决的消息
+    - settled_residue: done 已有合法终态回执但仍残留的 pending 条目
+    - unconfirmed_ids: done 存在但校验不过（fail-closed，仍计 pending）的 id
+    - corrupted: pending 文件损坏数
+    """
+
+    pending: list[dict]
+    settled_residue: list[dict]
+    unconfirmed_ids: list[str]
+    corrupted: int
 
 
 class HelpInbox:
@@ -148,9 +169,10 @@ class HelpInbox:
 
         - decision 仅允许 {"resolved","declined"}；非法 → HelpInboxError。
         - 消息不在 pending/ 且不在 done/ → HelpInboxNotFoundError。
-        - 已在 done/ → 幂等返回既有终态记录（重复应答不覆写历史）。
-        - 损坏文件 → HelpInboxCorruptionError（不删原文、不改 state）。
-        - 写序: 先落 done/ 再删 pending/（崩溃窗口内两处并存时 done/ 为权威）。
+        - 已在 done/（合法终态回执）→ 幂等返回既有记录并补删残留 pending；不覆写历史。
+        - 损坏 done/ 或损坏 pending → HelpInboxCorruptionError（不删原文、不改 state）。
+        - 写序: 独占创建 done/（uuid tmp → fsync → os.link）再删 pending/；
+          并发同 id 的应答只有一个生效，其余读回既有终态（不写坏 done）。
         """
         msg_id = str(msg_id or "").strip()
         if not msg_id:
@@ -158,14 +180,13 @@ class HelpInbox:
         if decision not in HELP_DECISIONS:
             raise HelpInboxError(f"decision 仅允许 {HELP_DECISIONS}: {decision!r}")
 
-        # done/ 优先：先落 done 再删 pending 的写序下，删 pending 失败会留下两份并存，
-        # 此时若先读 pending 就会重写 done、覆盖既有应答（幂等失效）。done 存在即为终态。
-        done = self.done_path(msg_id)
-        if done.exists():
-            entry = self._load_message(done)
-            if entry is not None:
-                return entry  # 幂等: 已终态，原样返回
-            raise HelpInboxCorruptionError(f"done 消息文件损坏: {done}")
+        # done/ 优先：done 是终态权威（合法回执需 id 与文件名 stem 一致且 state ∈ 终态）。
+        verdict, existing = self.receipt_verdict(msg_id)
+        if verdict == "valid":
+            self._discard_pending(self.pending_path(msg_id))  # 幂等补删崩溃残留
+            return existing
+        if verdict == "invalid":
+            raise HelpInboxCorruptionError(f"done 消息文件损坏: {self.done_path(msg_id)}")
         src = self.pending_path(msg_id)
         if not src.exists():
             raise HelpInboxNotFoundError(f"协助请求不存在: {msg_id}")
@@ -178,12 +199,14 @@ class HelpInbox:
         entry["response"] = str(response or "")
         entry["by_session"] = str(by_session or "").strip()
         entry["resolved_at"] = system_local_now().isoformat()
-        self._atomic_write_json(self.done_path(msg_id), entry)
-        try:
-            src.unlink()
-        except OSError:
-            # done/ 已是权威记录; pending 残留只会让该条多显示一次，不丢数据。
-            logger.warning("pending 残留删除失败（done 已落盘）: %s", src, exc_info=True)
+        created, existing = self._claim_done_exclusive(msg_id, entry)
+        if not created:
+            # 并发：另一路 resolve/auto_settle 已落 done —— 不覆盖既有权威回执。
+            if existing is None:
+                raise HelpInboxCorruptionError(f"done 消息文件损坏: {self.done_path(msg_id)}")
+            self._discard_pending(src)
+            return existing
+        self._discard_pending(src)
         return entry
 
     def auto_settle(
@@ -200,7 +223,8 @@ class HelpInbox:
 
         这不是某会话的应答，而是收口对账（关联 Goal/Lane 已终态，或 pending 超 TTL）。
         原字段全部保留，仅追加 state/reason_code/response/by_session/resolved_at/
-        auto_settled。已存在 done 回执或并发抢先落盘时返回 None，不覆盖既有终态。
+        auto_settled。已存在合法 done 回执或并发抢先落盘时返回 None，不覆盖既有终态，
+        并幂等补删残留 pending；既有 done 损坏则不覆盖、不删 pending（fail-closed）。
         写序与 resolve 同构：先 done（独占创建）再删 pending，done/ 为权威。
         """
         if state not in HELP_AUTO_STATES:
@@ -208,9 +232,12 @@ class HelpInbox:
         msg_id = str(msg.get("id") or "").strip()
         if not msg_id:
             raise HelpInboxError("消息缺少 id")
-        done = self.done_path(msg_id)
-        if done.exists():
+        verdict, _existing = self.receipt_verdict(msg_id)
+        if verdict == "valid":
+            self._discard_pending(self.pending_path(msg_id))  # F1: 幂等补删残留
             return None
+        if verdict == "invalid":
+            return None  # 损坏 done 不覆盖、不删 pending
         entry = dict(msg)
         entry["state"] = state
         entry["reason_code"] = str(reason_code or "")
@@ -218,32 +245,41 @@ class HelpInbox:
         entry["by_session"] = str(by_session or "").strip()
         entry["resolved_at"] = str(now) if now else system_local_now().isoformat()
         entry["auto_settled"] = True
-        tmp = done.with_name(f"{done.name}.{uuid.uuid4().hex}.tmp")
-        try:
-            with tmp.open("w", encoding="utf-8") as fh:
-                fh.write(json.dumps(entry, ensure_ascii=False))
-                fh.flush()
-                os.fsync(fh.fileno())
-            try:
-                os.link(tmp, done)  # 独占创建: 已有终态/并发落盘者赢，不覆盖历史
-            except FileExistsError:
-                return None
-        finally:
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                logger.debug("help_inbox auto_settle 临时文件清理失败: %s", tmp, exc_info=True)
-        src = self.pending_path(msg_id)
-        try:
-            src.unlink()
-        except FileNotFoundError:
-            pass
-        except OSError:
-            # done/ 已是权威记录; pending 残留会被 board 的 done 回执检查跳过。
-            logger.warning("pending 残留删除失败（done 已落盘）: %s", src, exc_info=True)
+        created, _existing = self._claim_done_exclusive(msg_id, entry)
+        if not created:
+            return None
+        self._discard_pending(self.pending_path(msg_id))
         return entry
 
     # ---------------- 读取（零写副作用） ----------------
+
+    def scan_pending(self) -> HelpInboxScan:
+        """扫 pending/ 并判定每条消息的终态回执权威（读路径零写副作用）。
+
+        - 损坏（不可读/不可解析/非 dict/缺 id/内容 id ≠ 文件名 stem）→ corrupted 计数；
+        - done/ 有合法终态回执（可解析、内容 id == 文件名 stem、state ∈ 终态）→
+          归入 settled_residue（不再计未决；读路径不 unlink，清理见 cleanup_settled_residue）；
+        - done/ 存在但校验不过 → fail-closed 仍按 pending 计，并记入 unconfirmed_ids。
+        """
+        if not self._pending_dir.is_dir():
+            return HelpInboxScan([], [], [], 0)
+        pending: list[dict] = []
+        settled: list[dict] = []
+        unconfirmed: list[str] = []
+        corrupted = 0
+        for path in sorted(self._pending_dir.glob("*.json")):
+            entry = self._load_message(path)
+            if entry is None:
+                corrupted += 1
+                continue
+            verdict, _receipt = self.receipt_verdict(path.stem)
+            if verdict == "valid":
+                settled.append(entry)
+                continue
+            if verdict == "invalid":
+                unconfirmed.append(path.stem)
+            pending.append(entry)
+        return HelpInboxScan(pending, settled, unconfirmed, corrupted)
 
     def list_pending(
         self,
@@ -255,8 +291,9 @@ class HelpInbox:
         - need 过滤: 精确匹配（None 或空串 = 不过滤）。
         - to_session 过滤: 精确命中或广播消息（to_session 为空）。
         - 损坏文件跳过且计数（见 corrupted_count），不整体失败。
+        - 已有合法 done 终态回执的 pending 残留跳过（读路径零写副作用，见 scan_pending）。
         """
-        msgs, _corrupted = self._scan(self._pending_dir)
+        msgs = self.scan_pending().pending
         if need:
             msgs = [m for m in msgs if str(m.get("need") or "") == need]
         if to_session:
@@ -270,7 +307,7 @@ class HelpInbox:
 
     def counts(self) -> dict:
         """{"pending": 可解析未决数, "blocking": need==block 且 state==pending 数}."""
-        msgs, _corrupted = self._scan(self._pending_dir)
+        msgs = self.scan_pending().pending
         blocking = sum(
             1
             for m in msgs
@@ -280,54 +317,118 @@ class HelpInbox:
         return {"pending": len(msgs), "blocking": blocking}
 
     def corrupted_count(self) -> int:
-        """pending/ 下不可读/不可解析/缺 id 的文件数（健康口径，供上游如实报告）。"""
-        _msgs, corrupted = self._scan(self._pending_dir)
-        return corrupted
+        """pending/ 下不可读/不可解析/缺 id/id 与文件名不一致的文件数（健康口径）."""
+        return self.scan_pending().corrupted
+
+    def list_settled_residue(self) -> list[dict]:
+        """pending/ 中 done 已有合法终态回执、但 pending 文件仍残留的条目（只读）."""
+        return self.scan_pending().settled_residue
+
+    def receipt_unconfirmed_count(self) -> int:
+        """done/ 存在但校验不过（损坏/id 不一致/非终态）的 pending 数（fail-closed 仍计 pending）."""
+        return len(self.scan_pending().unconfirmed_ids)
+
+    # ---------------- 终态回执权威 + 幂等清理 ----------------
+
+    def receipt_verdict(self, msg_id: str) -> tuple[str, dict | None]:
+        """判定 done/<id>.json 是否构成合法终态回执。
+
+        返回 (verdict, entry): verdict ∈ {"absent","valid","invalid"}。
+        valid 需同时满足: 可解析为 dict、内容 id == 文件名 stem、state ∈ HELP_TERMINAL_STATES。
+        invalid 表示文件存在但校验不过（fail-closed: 不据此跳过 pending，也不删 pending）。
+        """
+        msg_id = _safe_id(msg_id)
+        done = self.done_path(msg_id)
+        try:
+            entry = json.loads(done.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return "absent", None
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return "invalid", None
+        if not isinstance(entry, dict):
+            return "invalid", None
+        if str(entry.get("id") or "") != msg_id:
+            return "invalid", None
+        if str(entry.get("state") or "") not in HELP_TERMINAL_STATES:
+            return "invalid", None
+        return "valid", entry
+
+    def cleanup_settled_residue(self, msg_id: str) -> bool:
+        """写/对账路径的幂等补删：仅当合法 done 终态回执存在时删除残留 pending。
+
+        返回 True 表示确实删掉了残留文件；无合法回执或文件已不存在返回 False。
+        """
+        msg_id = _safe_id(msg_id)
+        verdict, _entry = self.receipt_verdict(msg_id)
+        if verdict != "valid":
+            return False
+        return self._discard_pending(self.pending_path(msg_id))
+
+    def _discard_pending(self, src: Path) -> bool:
+        try:
+            src.unlink()
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError:
+            # done/ 已是权威记录; pending 残留会被 list_pending/counts 按合法回执跳过。
+            logger.warning("pending 残留删除失败（done 已落盘）: %s", src, exc_info=True)
+            return False
 
     # ---------------- 内部 ----------------
 
     @staticmethod
     def _load_message(path: Path) -> dict | None:
-        """读取单条消息; 不可读/不可解析/非 dict/缺 id → None（按损坏计）。"""
+        """读取单条消息; 不可读/不可解析/非 dict/缺 id/id 与文件名 stem 不一致 → None."""
         try:
             entry = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return None
         if not isinstance(entry, dict) or not entry.get("id"):
             return None
+        if str(entry.get("id")) != path.stem:
+            return None  # 身份以文件名 stem 为准；内容不一致按损坏 fail-closed
         return entry
 
-    def _scan(self, directory: Path) -> tuple[list[dict], int]:
-        """全量扫描一个消息目录: (可解析消息, 损坏计数)。
-
-        目录不存在 → ([], 0)，与 LaneStore.list「账本文件不存在 → 空」同口径；
-        *.json.tmp 原子写中间文件不参与扫描。
-        """
-        if not directory.is_dir():
-            return [], 0
-        msgs: list[dict] = []
-        corrupted = 0
-        for path in sorted(directory.glob("*.json")):
-            if path.name.endswith(".tmp"):
-                continue
-            entry = self._load_message(path)
-            if entry is None:
-                corrupted += 1
-                continue
-            msgs.append(entry)
-        return msgs, corrupted
-
-    def _atomic_write_json(self, path: Path, payload: dict) -> None:
-        """tmp + os.replace 原子落盘（与 lane.py 的 _atomic_rewrite 同构，单消息粒度）。"""
-        tmp = path.with_name(path.name + ".tmp")
+    def _write_tmp_json(self, path: Path, payload: dict) -> Path:
+        """写唯一命名 tmp（fsync）；调用方负责 os.replace 或 os.link 并清理."""
+        tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
         try:
             with tmp.open("w", encoding="utf-8") as fh:
                 fh.write(json.dumps(payload, ensure_ascii=False))
                 fh.flush()
                 os.fsync(fh.fileno())
+        except Exception:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
+            raise
+        return tmp
+
+    def _claim_done_exclusive(self, msg_id: str, entry: dict) -> tuple[bool, dict | None]:
+        """独占创建 done/<id>.json（uuid tmp → fsync → os.link）。
+
+        返回 (created, existing_entry):
+        - created=True: 本次写入生效（entry）；
+        - created=False: done 已存在（并发/既有终态），existing 为合法回执或 None（损坏）。
+        """
+        done = self.done_path(msg_id)
+        tmp = self._write_tmp_json(done, entry)
+        try:
+            try:
+                os.link(tmp, done)
+                return True, None
+            except FileExistsError:
+                verdict, existing = self.receipt_verdict(msg_id)
+                return False, existing if verdict == "valid" else None
+        finally:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
+
+    def _atomic_write_json(self, path: Path, payload: dict) -> None:
+        """唯一 tmp + os.replace 原子落盘（单消息粒度；并发写互不踩同一 tmp）."""
+        tmp = self._write_tmp_json(path, payload)
+        try:
             os.replace(tmp, path)
         finally:
-            try:
+            with contextlib.suppress(OSError):
                 tmp.unlink(missing_ok=True)
-            except OSError:
-                logger.debug("help_inbox 临时文件清理失败: %s", tmp, exc_info=True)

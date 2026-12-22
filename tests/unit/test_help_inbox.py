@@ -233,3 +233,190 @@ def test_resolve_rejects_path_traversal(tmp_path: Path) -> None:
         inbox.resolve("../../etc/passwd", "x")
     with pytest.raises(HelpInboxError):
         inbox.resolve("a/b", "x")
+
+
+# ---------------- F1: done 回执权威 + 残留清理（读路径零写副作用） ----------------
+
+def _write_terminal_done(inbox: HelpInbox, msg: dict, *, state: str = "closed") -> None:
+    row = dict(msg)
+    row["state"] = state
+    row["auto_settled"] = True
+    inbox.done_path(msg["id"]).write_text(json.dumps(row, ensure_ascii=False), encoding="utf-8")
+
+
+def test_done_receipt_residue_is_hidden_from_reads_without_unlink(inbox: HelpInbox) -> None:
+    """F1 残留态：合法 done + 仍存在的 pending → 读路径跳过且不删文件。"""
+    msg = inbox.post(**_payload(need="block"))
+    _write_terminal_done(inbox, msg)
+    assert inbox.pending_path(msg["id"]).exists()
+
+    assert inbox.list_pending() == []
+    assert inbox.counts() == {"pending": 0, "blocking": 0}
+    assert inbox.corrupted_count() == 0
+    assert inbox.receipt_unconfirmed_count() == 0
+    assert [m["id"] for m in inbox.list_settled_residue()] == [msg["id"]]
+    # 读路径零写副作用：文件仍在磁盘上
+    assert inbox.pending_path(msg["id"]).exists()
+
+
+def test_cleanup_settled_residue_removes_only_with_valid_receipt(inbox: HelpInbox) -> None:
+    msg = inbox.post(**_payload())
+    _write_terminal_done(inbox, msg, state="expired")
+    assert inbox.cleanup_settled_residue(msg["id"]) is True
+    assert not inbox.pending_path(msg["id"]).exists()
+    assert inbox.cleanup_settled_residue(msg["id"]) is False  # 幂等
+
+    live = inbox.post(**_payload())
+    assert inbox.cleanup_settled_residue(live["id"]) is False  # 无合法 done 回执不删
+    assert inbox.pending_path(live["id"]).exists()
+
+
+def test_resolve_on_existing_done_cleans_pending_residue(inbox: HelpInbox) -> None:
+    msg = inbox.post(**_payload())
+    row = dict(msg)
+    row.update(state="resolved", response="first", by_session="s2")
+    inbox.done_path(msg["id"]).write_text(json.dumps(row, ensure_ascii=False), encoding="utf-8")
+
+    entry = inbox.resolve(msg["id"], "second", by_session="s3")
+    assert entry["state"] == "resolved" and entry["response"] == "first"
+    assert not inbox.pending_path(msg["id"]).exists()  # 幂等返回 + 补删残留
+
+
+def test_auto_settle_on_existing_valid_done_cleans_pending_residue(inbox: HelpInbox) -> None:
+    msg = inbox.post(**_payload())
+    _write_terminal_done(inbox, msg, state="closed")
+    assert inbox.auto_settle(
+        msg, state="expired", reason_code="ttl_expired", response="x"
+    ) is None
+    assert not inbox.pending_path(msg["id"]).exists()
+    assert json.loads(inbox.done_path(msg["id"]).read_text())["state"] == "closed"
+
+
+def test_invalid_done_receipt_keeps_pending_fail_closed(inbox: HelpInbox) -> None:
+    """损坏/校验不过的 done 不算权威：仍是 pending，不删原文。"""
+    corrupt = inbox.post(**_payload(need="block"))
+    inbox.done_path(corrupt["id"]).write_text("{broken", encoding="utf-8")
+    wrong_id = inbox.post(**_payload(need="block"))
+    inbox.done_path(wrong_id["id"]).write_text(
+        json.dumps({"id": "someone-else", "state": "closed"}), encoding="utf-8"
+    )
+    wrong_state = inbox.post(**_payload(need="block"))
+    inbox.done_path(wrong_state["id"]).write_text(
+        json.dumps({"id": wrong_state["id"], "state": "pending"}), encoding="utf-8"
+    )
+
+    assert inbox.counts() == {"pending": 3, "blocking": 3}
+    assert inbox.receipt_unconfirmed_count() == 3
+    # cleanup 不因非法 done 删 pending
+    assert inbox.cleanup_settled_residue(corrupt["id"]) is False
+    assert inbox.pending_path(corrupt["id"]).exists()
+    with pytest.raises(HelpInboxError):
+        inbox.resolve(corrupt["id"], "x")
+    # auto_settle 不覆盖损坏 done、不删 pending
+    assert inbox.auto_settle(corrupt, state="closed", reason_code="r", response="x") is None
+    assert inbox.done_path(corrupt["id"]).read_text(encoding="utf-8") == "{broken"
+    assert inbox.pending_path(corrupt["id"]).exists()
+
+
+def test_pending_stem_content_id_mismatch_is_corrupted(inbox: HelpInbox) -> None:
+    """F9-15：文件名 stem 是身份；内容 id 不一致按损坏 fail-closed。"""
+    inbox.pending_path("aaa").write_text(
+        json.dumps({"id": "bbb", "state": "pending", "need": "block"}), encoding="utf-8"
+    )
+    assert inbox.list_pending() == []
+    assert inbox.counts() == {"pending": 0, "blocking": 0}
+    assert inbox.corrupted_count() == 1
+    with pytest.raises(HelpInboxError):
+        inbox.resolve("aaa", "x")
+
+
+# ---------------- F10: 同一 id 并发 resolve / resolve × auto_settle ----------------
+
+def _parallel_resolve_round(
+    inbox: HelpInbox, msg_id: str
+) -> tuple[list[dict], list[BaseException]]:
+    barrier = threading.Barrier(2)
+    results: list[dict] = []
+    errors: list[BaseException] = []
+    lock = threading.Lock()
+
+    def worker(i: int) -> None:
+        try:
+            barrier.wait(timeout=5)
+            out = inbox.resolve(msg_id, f"resp-{i}", by_session=f"s{i}")
+            with lock:
+                results.append(out)
+        except BaseException as exc:  # noqa: BLE001 — 测试捕获线程异常
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return results, errors
+
+
+def test_concurrent_resolve_same_id_no_torn_done(inbox: HelpInbox) -> None:
+    """F10：两路同时对同一 id resolve → done 是合法 JSON，唯一赢家，不撕裂。"""
+    for round_no in range(5):
+        msg = inbox.post(**_payload(topic=f"race-{round_no}"))
+        results, errors = _parallel_resolve_round(inbox, msg["id"])
+        assert not errors, errors
+        assert len(results) == 2
+        done = json.loads(inbox.done_path(msg["id"]).read_text(encoding="utf-8"))
+        assert done["id"] == msg["id"]
+        assert done["state"] == "resolved"
+        assert done["response"] in ("resp-0", "resp-1")
+        # 两路回执都指向同一个权威赢家（不覆盖、不撕裂）
+        assert {r["response"] for r in results} == {done["response"]}
+        assert not inbox.pending_path(msg["id"]).exists()
+        assert not list(inbox.done_path(msg["id"]).parent.glob("*.tmp"))
+
+
+def _race_resolve_auto_round(inbox: HelpInbox, msg: dict) -> dict:
+    barrier = threading.Barrier(2)
+    outcome: dict = {}
+    errors: list[BaseException] = []
+
+    def do_resolve() -> None:
+        try:
+            barrier.wait(timeout=5)
+            outcome["resolve"] = inbox.resolve(msg["id"], "manual", by_session="s9")
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def do_auto() -> None:
+        try:
+            barrier.wait(timeout=5)
+            outcome["auto"] = inbox.auto_settle(
+                msg, state="closed", reason_code="goal_complete", response="auto"
+            )
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=do_resolve), threading.Thread(target=do_auto)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    outcome["errors"] = errors
+    return outcome
+
+
+def test_resolve_and_auto_settle_race_single_terminal(inbox: HelpInbox) -> None:
+    """F10：resolve 与 auto_settle 同时写同一 id → done 单一终态且合法。"""
+    for round_no in range(5):
+        msg = inbox.post(**_payload(topic=f"race-as-{round_no}"))
+        outcome = _race_resolve_auto_round(inbox, msg)
+        errors = outcome["errors"]
+        assert not errors, errors
+        done = json.loads(inbox.done_path(msg["id"]).read_text(encoding="utf-8"))
+        assert done["state"] in ("resolved", "closed")
+        if done["state"] == "closed":
+            assert outcome["auto"] is not None and outcome["auto"]["auto_settled"] is True
+            assert outcome["resolve"]["state"] == "closed"
+        else:
+            assert outcome["auto"] is None
+            assert outcome["resolve"]["state"] == "resolved"
+        assert not inbox.pending_path(msg["id"]).exists()

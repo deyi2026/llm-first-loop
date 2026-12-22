@@ -402,3 +402,69 @@ def test_lane_store_idempotent_close_retries_help_reconcile(tmp_path: Path) -> N
     assert not inbox.pending_path(late["id"]).exists()
     done = json.loads(inbox.done_path(late["id"]).read_text())
     assert done["state"] == "closed" and done["reason_code"] == "lane_closed"
+
+
+# ---------------- F1: done+pending 崩溃残留态（读跳过 / 不阻塞 / 不唤醒 / 对账清理） ----------------
+
+def test_crashed_residue_done_plus_pending_reconciled(tmp_path: Path) -> None:
+    """F1 实测场景：done 已落盘、pending 残留 → 读路径跳过、S1-08 pass、patrol 不唤醒、apply 清理。"""
+    from llm_loop.introspection.session_wake import patrol_pending_help_wakes
+
+    data = tmp_path / "data"
+    audit = data / "audit"
+    audit.mkdir(parents=True)
+    inbox = HelpInbox(data)
+    msg = inbox.post(topic="crash", body="b", need="block", to_session="sidweb")
+    row = dict(msg)
+    row["state"] = "closed"
+    row["auto_settled"] = True
+    inbox.done_path(msg["id"]).write_text(json.dumps(row, ensure_ascii=False), encoding="utf-8")
+    assert inbox.pending_path(msg["id"]).exists()
+
+    assert inbox.list_pending() == []
+    assert inbox.counts() == {"pending": 0, "blocking": 0}
+    assert inbox.pending_path(msg["id"]).exists()  # 读路径零写副作用
+
+    host = _Host(data, tmp_path)
+    assert _s1_08(host)["verdict"] == "pass"
+
+    patrol = patrol_pending_help_wakes(str(data))
+    assert patrol["attempted"] == 0 and patrol["scanned"] == 0
+
+    result = reconcile_help_inbox(audit, now=NOW)
+    assert result["cleaned"] == 1
+    assert result["settled"] == 0 and result["matched"] == 0
+    assert not inbox.pending_path(msg["id"]).exists()
+    assert json.loads(inbox.done_path(msg["id"]).read_text())["state"] == "closed"
+
+
+def test_corrupt_done_receipt_reports_degraded_and_keeps_pending(tmp_path: Path) -> None:
+    """F1 fail-closed：损坏 done 不算权威 → 仍计 pending、degraded 如实报告、不误删。"""
+    audit = tmp_path / "audit"
+    audit.mkdir(parents=True)
+    inbox = HelpInbox(tmp_path)
+    msg = inbox.post(topic="t", body="b", need="block")
+    inbox.done_path(msg["id"]).write_text("{broken", encoding="utf-8")
+
+    assert inbox.counts() == {"pending": 1, "blocking": 1}
+    assert inbox.receipt_unconfirmed_count() == 1
+
+    result = reconcile_help_inbox(audit, now=NOW, max_age_s=None)
+    assert "help_terminal_unconfirmed" in result["degraded"]
+    assert result["cleaned"] == 0
+    assert inbox.pending_path(msg["id"]).exists()  # 不被误删
+
+
+def test_reconcile_dry_run_reports_residue_without_deleting(tmp_path: Path) -> None:
+    audit = tmp_path / "audit"
+    audit.mkdir(parents=True)
+    inbox = HelpInbox(tmp_path)
+    msg = inbox.post(topic="t", body="b")
+    row = dict(msg)
+    row["state"] = "closed"
+    inbox.done_path(msg["id"]).write_text(json.dumps(row), encoding="utf-8")
+
+    result = reconcile_help_inbox(audit, now=NOW, dry_run=True)
+    assert result["cleaned"] == 1
+    assert result["scanned"] == 1
+    assert inbox.pending_path(msg["id"]).exists()  # dry-run 零写
