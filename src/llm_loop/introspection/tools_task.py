@@ -23,7 +23,11 @@ from llm_loop.introspection.task_claim import (
     overlapping_paths,
 )
 from llm_loop.introspection.task_evidence import TaskEvidenceVerificationError
-from llm_loop.introspection.task_store import TASK_LIMIT_PER_GOAL, TaskStore
+from llm_loop.introspection.task_store import (
+    TASK_LIMIT_PER_GOAL,
+    TaskStore,
+    TaskStoreLockUnavailableError,
+)
 
 TASK_CREATE_TOOL_DEF: dict = {
     "name": "task_create",
@@ -241,6 +245,13 @@ def run_task_create(ctx: Any, host: Any, args: dict) -> ToolResult:
             parent_id=str(args.get("parent_id", "") or ""),
             evidence_required=bool(args.get("evidence_required", False)),
         )
+    except TaskStoreLockUnavailableError as exc:
+        return ToolResult(
+            ToolResultStatus.FAILURE,
+            f"[任务写锁不可用] {exc}；未写入任务（fail-closed）",
+            "",
+            name,
+        )
     except ValueError as exc:
         return ToolResult(ToolResultStatus.FAILURE, f"[拒绝] {exc}", "", name)
     dep_note = f" | deps: {','.join(task.dependencies)}" if task.dependencies else ""
@@ -333,6 +344,13 @@ def run_task_update(ctx: Any, host: Any, args: dict) -> ToolResult:
         return ToolResult(
             ToolResultStatus.FAILURE,
             f"[claim 拒绝] reason_code={exc.code} | {exc.message}",
+            "",
+            name,
+        )
+    except TaskStoreLockUnavailableError as exc:
+        return ToolResult(
+            ToolResultStatus.FAILURE,
+            f"[任务写锁不可用] {exc}；本次更新未落盘（fail-closed）",
             "",
             name,
         )

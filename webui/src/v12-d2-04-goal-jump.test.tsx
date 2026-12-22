@@ -249,4 +249,36 @@ describe("V12-D2-04 UI-01：目标详情跳转真实接线", () => {
     const urls = fetchMock.mock.calls.map(([input]) => String(input));
     expect(urls.filter((u) => u.includes("/api/v1/task-center/goals?")).length).toBe(1);
   });
+
+  it("GoalProgress：接续冲突提示与补证询问用尽文案按投影事实展示", async () => {
+    installFetch((url) => {
+      if (url.includes("/api/v1/task-center/goals?")) return jsonResponse(goalPage([]));
+      if (url.endsWith("/api/v1/task-center/goals/GOAL-P1")) {
+        return jsonResponse({
+          ...goalDetail("GOAL-P1"),
+          continuation_notice_code: "completion_conflict",
+          continuation_notice: "目标仍在进行，完成状态写入冲突。尚未确认下一次接续。",
+          dispatch_plan: [
+            {
+              id: "T1",
+              title: "子任务",
+              state: "followup_sent",
+              followup_attempt: 3,
+              followup_queue_status: "completed",
+              followup_exhausted: true,
+              next_due: null,
+            },
+          ],
+        });
+      }
+      return jsonResponse({});
+    });
+    render(<GoalProgress openSession={() => {}} knownSessionIds={new Set(["s1"])} canAssist={() => false} onAssist={() => {}} />);
+    await screen.findByText("当前快照没有匹配目标");
+    act(() => goalFocusStore.request("GOAL-P1"));
+    const byId = await screen.findByTestId("goal-detail-by-id");
+    await waitFor(() => expect(byId).toHaveTextContent("目标仍在进行，完成状态写入冲突。尚未确认下一次接续。"));
+    expect(byId).toHaveTextContent("已用完 3 次补证询问。系统仍会检查新证据，不再自动催问。");
+    expect(byId).not.toHaveTextContent("后台巡查持续跟进");
+  });
 });

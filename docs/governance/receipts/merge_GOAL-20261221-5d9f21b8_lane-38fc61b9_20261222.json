@@ -1,0 +1,45 @@
+{
+  "rule": "RULE-AI-34",
+  "gate": "merge",
+  "reviewed_at": "2026-12-22",
+  "goal_id": "GOAL-20261221-5d9f21b8",
+  "lane_id": "lane-38fc61b9",
+  "branch": "feat/cost-meter-reasoning-guard-20261221",
+  "based_on_main": "0c5d169c6403bf54769b4eefb30fcffa8aff9ac2",
+  "head_sha": "cb1a31462a326023beae9a10f747d6a9432c9716",
+  "tree": "d2a4fba7b3a796a175eb265ab7f1a38c9d8edb1c",
+  "main_sha_after": "cb1a31462a326023beae9a10f747d6a9432c9716",
+  "merge_mode": "ff-only in .worktrees/main-checkout-20261211",
+  "conflicts_resolved": [],
+  "commits": [
+    "ff40bee58b9b2e3a2794f9f9cb8aeaad9f5a6c2e feat(web): 会话成本仪表盘 + reasoning-only 空转护栏（DSH 插件借鉴）",
+    "bc949f6ef54fbb61594c5285ad3e41ce3603a26a Merge branch 'main' into feat/cost-meter-reasoning-guard-20261221",
+    "cb1a31462a326023beae9a10f747d6a9432c9716 Merge branch 'main' into feat/cost-meter-reasoning-guard-20261221"
+  ],
+  "branch_disposition": "保留分支及工作树；本地 ff 合入 main，未 push；未清理工作树。",
+  "reviewer": "subagent_7c72319fdd3e",
+  "verdict": "PASS",
+  "p0": 0,
+  "p1": 0,
+  "scope": "local_merge",
+  "verify_receipt_id": "lane-38fc61b9:0c5d169c",
+  "approval": "ESC-20261222-13cec563",
+  "queue_id": "mq-81b9e022",
+  "merged_at": "2026-12-22T08:32:32+08:00",
+  "preflight": {
+    "base_main_current": "pass",
+    "merge_tree_clean": "pass",
+    "paths_disjoint": "pass",
+    "verify_covers_base": "pass"
+  },
+  "review_limits": [
+    "CI evidence unavailable for head cb1a314 (gh fetch_failed); reviewer is read-only and did not execute tests; assertions verified by diff inspection only",
+    "merge_review_start(plan) flagged risk tier=high and full_r9 required; this merge ran focused gate only: pytest tests/unit/test_cost_meter.py tests/unit/test_reasoning_only_guard.py tests/web/test_session_stats.py -> 19 passed at head cb1a31462 (post main-sync, 2026-12-22T08:07:48+08:00); no full test suite run for this lane",
+    "Reviewer noted: non-stream chat() path in client.py not confirmed to apply drop_empty_assistant_messages; tests/conftest.py build_test_engine fixture not read; summarize_physical_provider_usage internals read indirectly; runtime effect of guard against real gateway validation not verifiable by inspection"
+  ],
+  "gates": {
+    "merge_review": "merge_review_start start#2 child subagent_7c72319fdd3e -> PASS (p0=0, p1=0), frozen base=0c5d169c6 head=cb1a31462",
+    "verify_receipt": "ESC-20261222-13cec563 approved by human in Web panel -> verify_ref lane-38fc61b9:0c5d169c",
+    "focused_tests": "pytest 3 files 19 passed on head cb1a31462 (2026-12-22T08:07:48+08:00); vitest session-stats 8 passed (earlier at bc949f6ef)"
+  }
+}

@@ -40,6 +40,7 @@ _B_WEB_FILES = (
     "yield_continuation.py",
     "autonomy_recovery.py",
     "autonomy_runtime.py",
+    "autonomy_decision.py",
 )
 # web/attachments.py 重导出的 AttachmentTooLargeError 定义在 memory/attachments.py
 # （B 侧新增）；只覆盖 web 会在 import 期 ImportError，故同树带上 B 的 memory 版本。

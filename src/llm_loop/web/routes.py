@@ -344,6 +344,24 @@ def _human_turn_queue(request: Request) -> HumanTurnQueue:
     return q
 
 
+def _done_continuation_notice(engine: Any, request: Request, session_id: str) -> str | None:
+    """done 回执的最新接续状态（同会话/同目标/同代次；无可靠信息返回 None）.
+
+    历史答复保持原样；该状态只在 done 回执/独立状态条展示，合并进下一条消息的
+    注释而不改写已生成的回答正文。
+    """
+    try:
+        from llm_loop.web.autonomy_runtime import projection
+
+        row = projection(engine, _human_turn_queue(request), session_id)
+        if not isinstance(row, dict):
+            return None
+        notice = str(row.get("notice") or "").strip()
+        return notice or None
+    except Exception:  # noqa: BLE001 — 展示附加信息失败不阻断 done 回执
+        return None
+
+
 def _poke_queue_fallback(request: Request, session_id: str) -> bool:
     """M1 事件唤醒挂点（SA-M1M3-20261125-1236，fail-open）：入队/run 终态后
     请兜底线程即时派发该目标，不等 15s tick + 60s min_age（正常空闲路径
@@ -1539,6 +1557,7 @@ def chat(
         reasoning_supported=result.reasoning_supported,
         reasoning_effective=result.reasoning_effective,
         reasoning_tokens=result.reasoning_tokens,
+        continuation_notice=_done_continuation_notice(engine, request, result.session_id),
     )
 
 
@@ -1696,6 +1715,7 @@ def _stream_background(
     queue_terminal: Callable[[str, str | None], None] | None = None,
     signed_web_canary: Any = None,
     submission_id: str | None = None,
+    continuation_notice_fn: Callable[[str], str | None] | None = None,
 ) -> Any:
     """后台 run 订阅生成器（EVO 后台 run 改造）：提交 → 消费事件 → 分片 yield SSE.
 
@@ -1885,6 +1905,9 @@ def _stream_background(
                         "session_id": getattr(result, "session_id", session_id),
                         "final_answer": getattr(result, "final_answer", ""),
                         "verification_note": getattr(result, "verification_note", None),
+                        "continuation_notice": (
+                            continuation_notice_fn(session_id) if continuation_notice_fn else None
+                        ),
                         "rounds": getattr(result, "rounds", 0),
                         "tool_calls": getattr(result, "tool_calls", 0),
                         "truncated": getattr(result, "truncated", False),
@@ -2169,6 +2192,7 @@ def chat_stream(
                 queue_terminal=_queue_terminal,
                 signed_web_canary=_signed_canary,
                 submission_id=payload.submission_id,
+                continuation_notice_fn=lambda _sid: _done_continuation_notice(engine, request, _sid),
             )
             return
         if _resume:
@@ -2293,6 +2317,7 @@ def chat_stream(
                 "session_id": result.session_id,
                 "final_answer": result.final_answer,
                 "verification_note": result.verification_note,
+                "continuation_notice": _done_continuation_notice(engine, request, result.session_id),
                 "rounds": result.rounds,
                 "tool_calls": result.tool_calls,
                 "truncated": result.truncated,
@@ -4859,9 +4884,12 @@ def _stats_for_loaded_session(engine: Any, session_id: str, sess: Any) -> dict[s
                 # （web=minimax / feishu=deepseek）时总命中率被另一模型轮次稀释,
                 # 分模型口径才能正确归因（缓存按 provider 独立预热）。
                 _mdl = str(p.get("model") or "unknown")
-                _b = by_model.setdefault(_mdl, {"tokens_in": 0, "cache_hit": 0})
+                _b = by_model.setdefault(
+                    _mdl, {"tokens_in": 0, "cache_hit": 0, "tokens_out": 0}
+                )
                 _b["tokens_in"] += p.get("tokens_in") or 0
                 _b["cache_hit"] += p.get("cache_hit") or 0
+                _b["tokens_out"] += p.get("tokens_out") or 0
                 tokens_in += p.get("tokens_in") or 0
                 tokens_out += p.get("tokens_out") or 0
                 cache_hit += p.get("cache_hit") or 0
@@ -4896,6 +4924,7 @@ def _stats_for_loaded_session(engine: Any, session_id: str, sess: Any) -> dict[s
         _mdl: {
             "tokens_in": _b["tokens_in"],
             "cache_hit": _b["cache_hit"],
+            "tokens_out": _b.get("tokens_out", 0),
             "cache_hit_rate": round(_b["cache_hit"] / _b["tokens_in"] * 100, 1)
             if _b["tokens_in"] > 0 else 0.0,
         }
@@ -4940,6 +4969,7 @@ def _stats_for_loaded_session(engine: Any, session_id: str, sess: Any) -> dict[s
                     name: {
                         "tokens_in": value["input_tokens"],
                         "cache_hit": value["cached_input_tokens"],
+                        "tokens_out": value["output_tokens"],
                         "cache_hit_rate": value["cache_hit_rate"],
                     }
                     for name, value in physical["by_model"].items()
@@ -4985,6 +5015,14 @@ def session_stats(
         engine, session_id,
         lambda: _stats_for_loaded_session(engine, session_id, engine.session.load(session_id)),
     )
+    # 成本仪表盘（dsh-cost-meter 借鉴）：按操作者价目表估算 token 费用，每次请求现算
+    # （价目变更即时生效，不进 stats 投影缓存）；价目缺失/未定价 → None（未知），不以 0 冒充。
+    from llm_loop.introspection.cost_meter import estimate_cost, load_price_table
+
+    price_table = load_price_table(getattr(engine.settings, "data_dir", None))
+    result["cost"] = estimate_cost(
+        result.get("by_model"), price_table, tokens_in_total=int(result.get("tokens_in") or 0)
+    )
     if child_id is not None:
         if (
             not child_id.startswith("subagent_")
@@ -5002,6 +5040,10 @@ def session_stats(
             return UTF8JSONResponse(
                 status_code=404, content={"error": "child_session_not_found"},
             )
+        child_stats["cost"] = estimate_cost(
+            child_stats.get("by_model"), price_table,
+            tokens_in_total=int(child_stats.get("tokens_in") or 0),
+        )
         result["agent_comparison"] = {
             "parent": dict(result),
             "child": child_stats,

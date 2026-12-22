@@ -47,3 +47,21 @@ it("does not substitute stopped for an unreadable ledger", async () => {
   expect(await screen.findByText(/状态暂不可用/)).toBeTruthy();
   expect(api).not.toHaveBeenCalled();
 });
+
+it("shows continuation notice and CI wait text from projection", async () => {
+  vi.mocked(fetchRead).mockResolvedValue({
+    status: 200,
+    data: { autonomy: { ...row, state: "active", reason: "", goal_generation: "g1",
+      notice_code: "completion_conflict",
+      notice: "目标仍在进行，完成状态写入冲突。尚未确认下一次接续。" } },
+  });
+  render(<AutonomyStatus sessionId="s1" running={false} />);
+  expect(await screen.findByText("目标仍在进行，完成状态写入冲突。尚未确认下一次接续。")).toBeTruthy();
+  cleanup();
+  vi.mocked(fetchRead).mockResolvedValue({
+    status: 200,
+    data: { autonomy: { ...row, state: "waiting", reason: "ci", notice_code: "ci_wait", notice: "" } },
+  });
+  render(<AutonomyStatus sessionId="s1" running={false} />);
+  expect(await screen.findByText("已提交检查，正在等待 CI 回执。")).toBeTruthy();
+});

@@ -635,6 +635,33 @@ def _tool_call_projection_parts(
     return name, None, "tool_call_arguments_not_object"
 
 
+def drop_empty_assistant_messages(messages: list[dict]) -> tuple[list[dict], int]:
+    """reasoning-only guard（借鉴 DSH dsh-reasoning-only-guard）.
+
+    仅思考、无正文、无工具调用的一轮会被持久化成 content="" 的 assistant 消息；
+    这条消息零信息，却被后续每次请求原样回放——部分网关对
+    "content or tool_calls must be set" 的严格校验会拒绝整条请求（400），
+    会话从此不可用。LFL 的持久化保留真实空输出（empty_output 标记，不改写历史），
+    这里只在**提交视图**做机械清洗：content 为空、无 tool_calls、无 reasoning_content、
+    无 provider_replay 的 assistant 消息整条剔除并计数（fail-open，不改其它行）。
+    """
+    out: list[dict] = []
+    dropped = 0
+    for message in messages:
+        if (
+            isinstance(message, dict)
+            and message.get("role") == "assistant"
+            and not str(message.get("content") or "").strip()
+            and not message.get("tool_calls")
+            and not message.get("reasoning_content")
+            and not message.get("_provider_replay")
+        ):
+            dropped += 1
+            continue
+        out.append(message)
+    return (out, dropped) if dropped else (messages, 0)
+
+
 def provider_structure_violations(
     messages: list[dict], *, expected_active_ingress_ref: str = ""
 ) -> list[str]:
@@ -2186,6 +2213,15 @@ class LLMClient:
             model=actual_model,
         )
         messages, tools, _guard_ctx = project_guard_request(messages, tools, _guard_ctx)
+        # reasoning-only guard（借鉴 DSH dsh-reasoning-only-guard）：提交视图不携带
+        # 零信息的空 assistant 消息（空回答轮持久化产物），防网关 400 毒死整条会话。
+        messages, _dropped_empty_assistant = drop_empty_assistant_messages(messages)
+        if _dropped_empty_assistant:
+            logger.warning(
+                "reasoning-only guard: 提交视图剔除 %d 条空 assistant 消息"
+                "（content 空、无 tool_calls）",
+                _dropped_empty_assistant,
+            )
         # cache_guard（MCP 出入口——唯一出入口）: 发送前规则校验（fail-open）
         self._guard_start_ts = 0
         if self.guard_enabled:

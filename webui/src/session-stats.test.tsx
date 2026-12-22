@@ -87,3 +87,53 @@ describe("SessionStats polling load", () => {
     expect(fetchMock.mock.calls[1][1].signal?.aborted).toBe(true);
   });
 });
+
+describe("SessionStats cost meter (dsh-cost-meter borrow)", () => {
+  it("renders the estimated cost when the price table is complete", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+      turns: 1, steps: 1, tokens_in: 1000, tokens_out: 100, cache_hit: 500,
+      cache_hit_rate: 50, llm_ms: 1000, tool_ms: 10, ttft_avg_ms: 100, tok_s: 10,
+      cost: {
+        currency: "USD", total: 0.253, complete: true, as_of: "2026-10-13",
+        source: "unit-test", unpriced_models: [], reason: null,
+      },
+    }), { status: 200 })));
+    render(<SessionStats sessionId="s1" />);
+    const cost = await screen.findByTestId("session-cost");
+    expect(cost).toHaveTextContent("估算费用 USD 0.253");
+  });
+
+  it("shows unpriced instead of 0 when a model has no price", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+      turns: 1, steps: 1, tokens_in: 1000, tokens_out: 100, cache_hit: 500,
+      cost: {
+        currency: "USD", total: null, complete: false, as_of: null, source: null,
+        unpriced_models: ["minimax/DeepSeek-Flash"], reason: null,
+      },
+    }), { status: 200 })));
+    render(<SessionStats sessionId="s1" />);
+    const cost = await screen.findByTestId("session-cost");
+    expect(cost).toHaveTextContent("费用 未定价（1 个模型无价目）");
+    expect(cost.textContent).not.toMatch(/0\.000000|NaN|undefined/);
+  });
+
+  it("shows price_table_missing and renders nothing when cost is absent", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+      turns: 1, steps: 1, tokens_in: 1000, tokens_out: 100,
+      cost: {
+        currency: null, total: null, complete: false, as_of: null, source: null,
+        unpriced_models: [], reason: "price_table_missing",
+      },
+    }), { status: 200 })));
+    const view = render(<SessionStats sessionId="s1" />);
+    expect(await screen.findByTestId("session-cost")).toHaveTextContent("费用 未配置价目表");
+    view.unmount();
+
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+      turns: 1, steps: 1, tokens_in: 1000, tokens_out: 100,
+    }), { status: 200 })));
+    render(<SessionStats sessionId="s2" />);
+    await screen.findByTestId("session-stats");
+    expect(screen.queryByTestId("session-cost")).toBeNull();
+  });
+});

@@ -1,5 +1,15 @@
 import { useEffect, useState } from "react";
 
+interface SessionCost {
+  currency: string | null;
+  total: number | null;
+  complete: boolean;
+  as_of: string | null;
+  source: string | null;
+  unpriced_models: string[];
+  reason: string | null;
+}
+
 interface SessionStats {
   turns: number;
   steps: number;
@@ -13,10 +23,45 @@ interface SessionStats {
   tool_ms: number;
   ttft_avg_ms: number;
   tok_s: number;
+  cost: SessionCost | null;
 }
 
 function finiteNumber(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+/** 成本仪表盘（dsh-cost-meter 借鉴）：价目缺失 / 未定价一律显示未知，绝不显示 0. */
+function normalizeCost(value: unknown): SessionCost | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const c = value as Record<string, unknown>;
+  return {
+    currency: typeof c.currency === "string" ? c.currency : null,
+    total: typeof c.total === "number" && Number.isFinite(c.total) ? c.total : null,
+    complete: c.complete === true,
+    as_of: typeof c.as_of === "string" ? c.as_of : null,
+    source: typeof c.source === "string" ? c.source : null,
+    unpriced_models: Array.isArray(c.unpriced_models)
+      ? c.unpriced_models.filter((row): row is string => typeof row === "string") : [],
+    reason: typeof c.reason === "string" ? c.reason : null,
+  };
+}
+
+function fmtCost(total: number): string {
+  if (total >= 10) return total.toFixed(2);
+  if (total >= 1) return total.toFixed(3);
+  if (total >= 0.01) return total.toFixed(4);
+  return total.toFixed(6);
+}
+
+function costLabel(cost: SessionCost): string {
+  if (cost.complete && cost.total !== null) {
+    return `估算费用 ${(cost.currency ?? "") + " "}${fmtCost(cost.total)}`.replace(/\s+/g, " ").trim();
+  }
+  if (cost.reason === "price_table_missing") return "费用 未配置价目表";
+  if (cost.unpriced_models.length > 0) {
+    return `费用 未定价（${cost.unpriced_models.length} 个模型无价目）`;
+  }
+  return "费用 未知";
 }
 
 /** HTTP JSON 是运行时输入：旧端点/部分响应不得把 NaN/undefined 泄漏到 UI。 */
@@ -41,6 +86,7 @@ function normalizeSessionStats(value: unknown): SessionStats | null {
     tool_ms: finiteNumber(raw.tool_ms),
     ttft_avg_ms: finiteNumber(raw.ttft_avg_ms),
     tok_s: finiteNumber(raw.tok_s),
+    cost: normalizeCost(raw.cost),
   };
 }
 
@@ -131,6 +177,21 @@ export function SessionStats({ sessionId }: { sessionId: string }) {
       </span>
       <span className="v2-stats-sep">|</span>
       <span>输入 {fmtTok(stats.tokens_in)} tok · 输出 {fmtTok(stats.tokens_out)} tok</span>
+      {stats.cost ? (
+        <>
+          <span className="v2-stats-sep">|</span>
+          <span
+            className={stats.cost.complete ? "" : "v2-stats-warn"}
+            data-testid="session-cost"
+            title={stats.cost.complete
+              ? `按 data/pricing.json 价目估算（as_of ${stats.cost.as_of ?? "未知"}），估算非账单；source: ${stats.cost.source ?? "未标注"}`
+              : "价目缺失或模型未定价 → 未知，不按 0 计；未定价模型："
+                + (stats.cost.unpriced_models.join(", ") || "—")}
+          >
+            {costLabel(stats.cost)}
+          </span>
+        </>
+      ) : null}
     </div>
   );
 }
