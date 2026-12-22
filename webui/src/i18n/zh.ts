@@ -221,6 +221,7 @@ export const providerAdminZh = {
   restartRequired: "需重启",
   restartHint: "运行中的进程仍用旧配置：重启服务或新会话后生效。",
   envReadonly: "配置由 MODEL_PROVIDERS 环境变量拥有，Web 只读；改配置请编辑 .env。",
+  envFileManaged: "配置来自 .env 的 MODEL_PROVIDERS；保存服务商/模型改动时会自动迁入 data/providers.local.json，之后由 Web 面板管理。",
   readonlyNote: "只读快照",
   degraded: "快照降级：部分字段缺失，已用兼容字段回退。",
   refresh: "刷新",

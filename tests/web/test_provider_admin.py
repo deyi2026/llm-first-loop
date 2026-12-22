@@ -204,6 +204,144 @@ def test_provider_admin_refuses_file_mutation_when_model_providers_env_owns_sour
     assert refused.json()["error"] == "provider_config_managed_by_env"
 
 
+def _env_providers_json() -> str:
+    return json.dumps(
+        {
+            "envp": {
+                "base_url": "https://env.example/v1",
+                "api_key_env": "",
+                "default_model": "e1",
+                "models": {"e1": {"context": 131072}},
+            }
+        }
+    )
+
+
+def test_provider_admin_dotenv_model_providers_is_mutable_and_migrates_on_write(
+    build_test_engine, tmp_path, monkeypatch
+) -> None:
+    """App .env ownership is editable via Web: first write moves it to providers.local.json."""
+    import dataclasses
+    import hashlib
+    import os
+
+    engine, _ = build_test_engine([])
+    env_file = tmp_path / ".env"
+    raw = _env_providers_json()
+    env_file.write_text(f"KEEP_ME=1\nMODEL_PROVIDERS={raw}\n", encoding="utf-8")
+    monkeypatch.setenv("LFL_ENV_FILE", str(env_file))
+    monkeypatch.setenv("MODEL_PROVIDERS", raw)
+    engine.settings = dataclasses.replace(engine.settings, model_providers_raw=raw)
+    stale_local = Path(engine.settings.data_dir) / "providers.local.json"
+    stale_local.write_text(json.dumps({"oldlocal": {"base_url": "https://stale.example/v1"}}), encoding="utf-8")
+
+    client = _client(engine)
+    snap = client.get("/api/v1/providers")
+    assert snap.status_code == 200
+    body = snap.json()
+    assert body["source"] == "dotenv"
+    assert body["mutable"] is True
+    assert body["config_version"] == hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    created = client.post(
+        "/api/v1/providers",
+        json={"expected_version": body["config_version"], "provider": _provider("demo")},
+    )
+    assert created.status_code == 201, created.text
+    after = created.json()
+    assert after["source"] == "local"
+    assert after["mutable"] is True
+    assert {"envp", "demo"} <= {p["id"] for p in after["providers"]}
+
+    payload = json.loads(stale_local.read_text(encoding="utf-8"))
+    assert {"envp", "demo"} <= set(payload)
+    backups = sorted(stale_local.parent.glob("providers.local.json.bak-env-migration-*"))
+    assert len(backups) == 1
+    assert "oldlocal" in json.loads(backups[0].read_text(encoding="utf-8"))
+    env_text = env_file.read_text(encoding="utf-8")
+    assert "MODEL_PROVIDERS" not in env_text
+    assert "KEEP_ME=1" in env_text
+    assert "MODEL_PROVIDERS" not in os.environ
+    assert engine.settings.model_providers_raw == ""
+
+
+def test_provider_admin_dotenv_shadowed_by_external_env_stays_readonly(
+    build_test_engine, tmp_path, monkeypatch
+) -> None:
+    """A different process environment value still owns the registry and stays read-only."""
+    import dataclasses
+
+    engine, _ = build_test_engine([])
+    env_file = tmp_path / ".env"
+    env_file.write_text(f"MODEL_PROVIDERS={_env_providers_json()}\n", encoding="utf-8")
+    external = json.dumps(
+        {
+            "ext": {
+                "base_url": "https://ext.example/v1",
+                "api_key_env": "",
+                "default_model": "x1",
+                "models": {"x1": {"context": 131072}},
+            }
+        }
+    )
+    monkeypatch.setenv("LFL_ENV_FILE", str(env_file))
+    monkeypatch.setenv("MODEL_PROVIDERS", external)
+    engine.settings = dataclasses.replace(engine.settings, model_providers_raw=external)
+    client = _client(engine)
+    snap = client.get("/api/v1/providers")
+    assert snap.status_code == 200
+    assert snap.json()["source"] == "env"
+    assert snap.json()["mutable"] is False
+    assert [p["id"] for p in snap.json()["providers"]] == ["ext"]
+
+
+def test_provider_admin_dotenv_migration_rolls_back_on_reload_failure(
+    build_test_engine, tmp_path, monkeypatch
+) -> None:
+    import dataclasses
+    import os
+
+    import llm_loop.llm.providers as providers_module
+
+    engine, _ = build_test_engine([])
+    env_file = tmp_path / ".env"
+    raw = _env_providers_json()
+    env_file.write_text(f"KEEP_ME=1\nMODEL_PROVIDERS={raw}\n", encoding="utf-8")
+    before_env_bytes = env_file.read_bytes()
+    monkeypatch.setenv("LFL_ENV_FILE", str(env_file))
+    monkeypatch.setenv("MODEL_PROVIDERS", raw)
+    engine.settings = dataclasses.replace(engine.settings, model_providers_raw=raw)
+    client = _client(engine)
+    body = client.get("/api/v1/providers").json()
+    before_registry = engine.llm_pool.registry_snapshot()
+
+    original_load = providers_module.load_registry
+
+    def broken_load(_settings):
+        raise RuntimeError("injected migration reload failure")
+
+    monkeypatch.setattr(providers_module, "load_registry", broken_load)
+    failed = client.post(
+        "/api/v1/providers",
+        json={"expected_version": body["config_version"], "provider": _provider("demo")},
+    )
+    assert failed.status_code == 500
+    assert failed.json()["error"] == "provider_reload_failed"
+    assert env_file.read_bytes() == before_env_bytes
+    assert os.environ["MODEL_PROVIDERS"] == raw
+    assert engine.settings.model_providers_raw == raw
+    assert not (Path(engine.settings.data_dir) / "providers.local.json").exists()
+    assert engine.llm_pool.registry_snapshot() is before_registry
+
+    monkeypatch.setattr(providers_module, "load_registry", original_load)
+    retried = client.post(
+        "/api/v1/providers",
+        json={"expected_version": body["config_version"], "provider": _provider("demo")},
+    )
+    assert retried.status_code == 201, retried.text
+    assert retried.json()["source"] == "local"
+
+
 def test_provider_credential_does_not_override_external_environment(
     build_test_engine, tmp_path, monkeypatch
 ) -> None:

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import dataclasses
 import hashlib
 import json
 import logging
@@ -29,7 +30,7 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 _SECRET_ENV_SUFFIXES = ("_API_KEY", "_TOKEN", "_SECRET")
@@ -163,6 +164,38 @@ def _read_json_object(path: Path) -> tuple[dict[str, Any], bytes]:
     return parsed, raw
 
 
+def _dotenv_model_providers_raw(engine: Any) -> str:
+    """Read MODEL_PROVIDERS from the app-managed .env without touching os.environ."""
+    path = env_file_path(engine)
+    if not path.exists():
+        return ""
+    try:
+        from llm_loop.config import read_env_file_values
+
+        return str(read_env_file_values(path).get("MODEL_PROVIDERS", "") or "").strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+def _model_providers_from_dotenv(
+    engine: Any, effective_raw: str, effective_parsed: dict[str, Any]
+) -> bool:
+    """True only when the effective env JSON is identical to the app .env entry.
+
+    An external process environment value wins over .env in ``load_env_file``. If
+    the two differ, ownership stays external and Web remains read-only.
+    """
+    file_raw = _dotenv_model_providers_raw(engine)
+    if not file_raw:
+        return False
+    if file_raw == effective_raw:
+        return True
+    try:
+        return json.loads(file_raw) == effective_parsed
+    except json.JSONDecodeError:
+        return False
+
+
 def _effective_config(engine: Any) -> tuple[dict[str, Any], str, str, Path | None]:
     settings = _engine_settings(engine)
     raw_env = str(getattr(settings, "model_providers_raw", "") or os.environ.get("MODEL_PROVIDERS", "")).strip()
@@ -181,7 +214,17 @@ def _effective_config(engine: Any) -> tuple[dict[str, Any], str, str, Path | Non
                 "MODEL_PROVIDERS 顶层不是 object；Web 仅能只读观察。",
                 status_code=409,
             )
-        return parsed, _sha(raw_env.encode("utf-8")), "env", None
+        source = (
+            "dotenv"
+            if _model_providers_from_dotenv(engine, raw_env, parsed)
+            else "env"
+        )
+        return (
+            parsed,
+            _sha(raw_env.encode("utf-8")),
+            source,
+            env_file_path(engine) if source == "dotenv" else None,
+        )
 
     local = local_provider_path(engine)
     if local.exists():
@@ -196,14 +239,18 @@ def _effective_config(engine: Any) -> tuple[dict[str, Any], str, str, Path | Non
     return {}, "missing", "missing", None
 
 
+def _managed_by_env_error() -> ProviderAdminError:
+    return ProviderAdminError(
+        "provider_config_managed_by_env",
+        "当前 MODEL_PROVIDERS 环境变量拥有最高优先级；Web 修改本地文件不会生效，因此已拒绝写入。",
+        status_code=409,
+    )
+
+
 def _ensure_mutable(engine: Any) -> None:
-    settings = _engine_settings(engine)
-    if str(getattr(settings, "model_providers_raw", "") or os.environ.get("MODEL_PROVIDERS", "")).strip():
-        raise ProviderAdminError(
-            "provider_config_managed_by_env",
-            "当前 MODEL_PROVIDERS 环境变量拥有最高优先级；Web 修改本地文件不会生效，因此已拒绝写入。",
-            status_code=409,
-        )
+    _raw, _version, source, _path = _effective_config(engine)
+    if source == "env":
+        raise _managed_by_env_error()
 
 
 def _atomic_write(path: Path, raw: bytes, *, mode: int | None = None) -> None:
@@ -508,8 +555,9 @@ def _seed_for_mutation(engine: Any) -> tuple[dict[str, Any], str]:
     _ensure_mutable(engine)
     raw, version, source, _ = _effective_config(engine)
     # Mutations always land in the ignored full local snapshot. If source is the tracked base,
-    # copy its exact semantic content first rather than modifying the tracked seed.
-    if source not in {"base", "local", "missing"}:
+    # copy its exact semantic content first rather than modifying the tracked seed. App .env
+    # MODEL_PROVIDERS is also a local writable source and migrates on first write.
+    if source not in {"base", "local", "missing", "dotenv"}:
         raise ProviderAdminError("provider_config_readonly", "当前 Provider 配置不可由 Web 修改。", status_code=409)
     return copy.deepcopy(raw), version
 
@@ -519,9 +567,25 @@ def _apply_local_config(engine: Any, payload: dict[str, Any], *, expected_versio
         return _apply_local_config_locked(engine, payload, expected_version=expected_version)
 
 
+def _backup_local_before_migration(target: Path, old_bytes: bytes, payload: dict[str, Any]) -> Path | None:
+    """Keep the shadowed prior local snapshot once, before env-owned config takes over."""
+    new_bytes = (json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    if old_bytes == new_bytes:
+        return None
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    backup = target.with_name(f"{target.name}.bak-env-migration-{stamp}")
+    suffix = 1
+    while backup.exists():
+        backup = target.with_name(f"{target.name}.bak-env-migration-{stamp}-{suffix}")
+        suffix += 1
+    _atomic_write(backup, old_bytes, mode=0o600)
+    logger.info("provider_admin: prior local snapshot backed up to %s", backup.name)
+    return backup
+
+
 def _apply_local_config_locked(engine: Any, payload: dict[str, Any], *, expected_version: str) -> dict[str, Any]:
-    current, current_version = _seed_for_mutation(engine)
-    del current  # caller already built payload from a version-checked mutation base
+    _ensure_mutable(engine)
+    _raw, current_version, source, _path = _effective_config(engine)
     if expected_version != current_version:
         raise ProviderAdminError(
             "provider_config_conflict",
@@ -531,17 +595,33 @@ def _apply_local_config_locked(engine: Any, payload: dict[str, Any], *, expected
         )
     target = local_provider_path(engine)
     old_bytes = target.read_bytes() if target.exists() else None
+    migrating = source == "dotenv"
+    env_path = env_file_path(engine) if migrating else None
+    old_env_bytes: bytes | None = None
+    old_settings: Any = None
+    backup_path: Path | None = None
+    if migrating:
+        assert env_path is not None
+        old_env_bytes = env_path.read_bytes() if env_path.exists() else None
+        old_settings = _engine_settings(engine)
+        if old_bytes is not None:
+            backup_path = _backup_local_before_migration(target, old_bytes, payload)
     _atomic_write_json(target, payload)
-    pool = getattr(engine, "llm_pool", None)
-    if pool is None:
-        if old_bytes is None:
-            target.unlink(missing_ok=True)
-        else:
-            _atomic_write(target, old_bytes)
-        raise ProviderAdminError(
-            "provider_admin_unavailable", "模型客户端池未装配，配置未应用。", status_code=503
-        )
     try:
+        if migrating:
+            assert env_path is not None
+            _clear_dotenv_value(engine, "MODEL_PROVIDERS")
+            if (
+                old_settings is not None
+                and not isinstance(old_settings, type)
+                and dataclasses.is_dataclass(old_settings)
+            ):
+                engine.settings = dataclasses.replace(cast(Any, old_settings), model_providers_raw="")
+        pool = getattr(engine, "llm_pool", None)
+        if pool is None:
+            raise ProviderAdminError(
+                "provider_admin_unavailable", "模型客户端池未装配，配置未应用。", status_code=503
+            )
         from llm_loop.llm.providers import load_registry
 
         registry = load_registry(_engine_settings(engine))
@@ -557,6 +637,19 @@ def _apply_local_config_locked(engine: Any, payload: dict[str, Any], *, expected
             target.unlink(missing_ok=True)
         else:
             _atomic_write(target, old_bytes)
+        if migrating:
+            assert env_path is not None
+            if old_env_bytes is None:
+                env_path.unlink(missing_ok=True)
+            else:
+                _atomic_write(env_path, old_env_bytes, mode=0o600)
+                from llm_loop.config import load_env_file
+
+                load_env_file(env_path)
+            if old_settings is not None:
+                engine.settings = old_settings
+            if backup_path is not None:
+                backup_path.unlink(missing_ok=True)
         if isinstance(exc, ProviderAdminError):
             raise
         raise ProviderAdminError(
