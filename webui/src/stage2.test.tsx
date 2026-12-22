@@ -239,24 +239,36 @@ describe("MessageItem", () => {
     expect(body.querySelector("math")).toBeNull();
   });
 
-  it("工具活动：执行中自动展开；完成后默认折叠；普通界面不暴露 tool_call_id", () => {
-    const { rerender } = render(
+  it("工具活动：流式执行中默认折叠且开关在底部，思考链保持可见；完成后同样默认折叠；不暴露 tool_call_id", () => {
+    const { unmount } = render(
       <MessageItem
         msg={{
           role: "assistant",
           content: "",
+          reasoningContent: "正在分析当前证据",
           streaming: true,
           toolCalls: [{ id: "c1-secret-id", name: "read_file", arguments: { path: "/tmp/a" } }],
           toolActivities: [{ id: "c1-secret-id", name: "read_file", status: "running", argsSummary: '{"path":"/tmp/a"}' }],
         }}
       />
     );
-    expect(screen.getByTestId("tool-activity")).toBeInTheDocument();
-    expect(screen.getByText(/正在使用工具/)).toBeInTheDocument();
-    expect(screen.getByText("读取文件")).toBeInTheDocument();
+    const panel = screen.getByTestId("tool-activity");
+    const toggle = panel.querySelector(".v2-tool-activity-toggle")!;
+    expect(screen.getByText("正在使用工具 · 读取文件")).toBeInTheDocument();
+    expect(screen.queryByText("读取文件")).not.toBeInTheDocument();
+    expect(panel.querySelector(".v2-tool-activity-list")).toBeNull();
+    expect(panel.lastElementChild).toBe(toggle);
+    expect(screen.getByTestId("think-block").textContent).toContain("正在分析当前证据");
     expect(document.body.textContent).not.toContain("c1-secret-id");
 
-    rerender(
+    fireEvent.click(toggle);
+    expect(screen.getByText("读取文件")).toBeInTheDocument();
+    const list = panel.querySelector(".v2-tool-activity-list")!;
+    expect(panel.firstElementChild).toBe(list);
+    expect(panel.lastElementChild).toBe(toggle);
+    unmount();
+
+    render(
       <MessageItem
         msg={{
           role: "assistant",
@@ -360,10 +372,13 @@ describe("MessageItem", () => {
         msg={{ role: "tool", content: "[执行中断] legacy receipt", toolCallId: "legacy-orphan", toolName: "read_file" }}
       />
     );
+    expect(screen.getByText("工具执行有异常 · 1 个工具")).toBeInTheDocument();
+    expect(screen.queryByText("已中断")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("tool-activity").querySelector(".v2-tool-activity-toggle")!);
     expect(screen.getByText("已中断")).toBeInTheDocument();
   });
 
-  it("工具活动：失败项保持展开且清楚显示失败", () => {
+  it("工具活动：失败摘要默认折叠可见，展开后清楚显示失败", () => {
     render(
       <MessageItem
         msg={{
@@ -374,6 +389,8 @@ describe("MessageItem", () => {
       />
     );
     expect(screen.getByText("工具执行有异常 · 1 个工具")).toBeInTheDocument();
+    expect(screen.queryByText("运行命令")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("tool-activity").querySelector(".v2-tool-activity-toggle")!);
     expect(screen.getByText("运行命令")).toBeInTheDocument();
     expect(screen.getByText("失败")).toBeInTheDocument();
   });

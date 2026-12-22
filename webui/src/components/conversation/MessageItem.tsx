@@ -275,18 +275,14 @@ function ToolActivityRow({ activity }: { activity: ToolActivity }) {
   );
 }
 
-function ToolActivityPanel({ activities, streaming }: { activities: ToolActivity[]; streaming?: boolean }) {
+function ToolActivityPanel({ activities }: { activities: ToolActivity[] }) {
   const hasIssue = activities.some((activity) =>
     ["failure", "error", "blocked", "unauthorized", "timeout", "cancelled", "interrupted", "unknown"].includes(activity.status)
   );
   const hasRunning = activities.some((activity) => activity.status === "running");
   const hasUncertain = activities.some((activity) => activity.status === "completed");
-  const [open, setOpen] = useState(Boolean(streaming || hasRunning || hasIssue));
-
-  useEffect(() => {
-    if (streaming || hasRunning || hasIssue) setOpen(true);
-    else setOpen(false);
-  }, [streaming, hasRunning, hasIssue]);
+  // 工具调用默认折叠：让思考链保持主阅读面；展开/收起开关固定放在工具块底部。
+  const [open, setOpen] = useState(false);
 
   const summary = hasRunning
     ? activities.length === 1
@@ -298,6 +294,11 @@ function ToolActivityPanel({ activities, streaming }: { activities: ToolActivity
 
   return (
     <div className={`v2-tool-activity ${hasIssue ? "has-issue" : ""}`} data-testid="tool-activity">
+      {open ? (
+        <div className="v2-tool-activity-list">
+          {activities.map((activity) => <ToolActivityRow key={activity.id} activity={activity} />)}
+        </div>
+      ) : null}
       <button
         type="button"
         className="v2-tool-activity-toggle"
@@ -310,11 +311,6 @@ function ToolActivityPanel({ activities, streaming }: { activities: ToolActivity
         <span>{summary}</span>
         <span className="v2-tool-arrow">{open ? "▾" : "▸"}</span>
       </button>
-      {open ? (
-        <div className="v2-tool-activity-list">
-          {activities.map((activity) => <ToolActivityRow key={activity.id} activity={activity} />)}
-        </div>
-      ) : null}
     </div>
   );
 }
@@ -831,7 +827,7 @@ function MessageItemImpl({
           <ThinkingBlock text={msg.reasoningContent} streaming={msg.streaming} />
         ) : null}
         {Array.isArray(msg.toolActivities) && msg.toolActivities.length > 0 ? (
-          <ToolActivityPanel activities={msg.toolActivities} streaming={msg.streaming} />
+          <ToolActivityPanel activities={msg.toolActivities} />
         ) : null}
         {Array.isArray(msg.toolCalls) && msg.toolCalls.length > 0 ? (
           /* 出产物（对齐 DSH deliverables）：编辑的文件即时可见可打开 */
