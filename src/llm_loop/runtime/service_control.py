@@ -51,6 +51,7 @@ from llm_loop.runtime.admission_barrier import (
     BarrierConflictError,
 )
 from llm_loop.runtime.feishu_compensation_reader import read_compensation_records
+from llm_loop.runtime.git_anchor import with_git_anchor
 from llm_loop.runtime.learning_idle import learning_busy_reason, learning_busy_reason_for_display
 from llm_loop.runtime.package_identity import installed_identity
 from llm_loop.runtime.service_control_derivation import (
@@ -3933,7 +3934,7 @@ def _control_subprocess_env(
     resolved_python_src = Path(python_src) if python_src is not None else Path(code_root) / "src"
     env = {
         "HOME": account_home,
-        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "PATH": with_git_anchor("/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"),
         "LANG": "C.UTF-8",
         "LFL_WORKSPACE_ROOT": code_root,
         "LFL_RUNTIME_ROOT": runtime_root,

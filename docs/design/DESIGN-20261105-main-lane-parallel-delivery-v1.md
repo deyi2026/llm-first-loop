@@ -634,10 +634,48 @@ A：会多一个 `lanes.jsonl`，但它只有 4 个写入工具、1 个只读 AP
 ### 15.1 协助收件箱
 
 - 目录：`<data_dir>/interop/session/pending/`、`done/`，每条消息一个 JSON 文件。
-- 字段：`id / ts / from_session / to_session / lane_id / goal_id / topic / body / need / deadline / state`。
-- `need ∈ {info, block, review}`；`state` 初始 `pending`，应答后写 `done/` 并置 `resolved|declined`。
-- 写：tmp + `os.replace` 原子；单条损坏跳过并计入 `corrupted`，不整体失败（消息是协作通道，不应因一条坏文件全断）。
+- 字段：`id / ts / from_session / to_session / lane_id / goal_id / topic / body / need / deadline / state / wake`。
+- `need ∈ {info, block, review}`；`state` 初始 `pending`，人工应答后写 `done/` 并置 `resolved|declined`。
+- **收口对账**（`help_reconcile.py`）：关联终态 Goal（`complete|archived`）或终态 Lane
+  （`merged|closed|abandoned`）的 pending 自动移入 `done/`（`state=closed`，
+  `reason_code=goal_*|lane_*`）；其余超过 TTL（`HELP_PENDING_TTL_S=7d`）未应答的置
+  `state=expired`。原字段保留并追加 `auto_settled=true` / `resolved_at` /
+  `by_session=system:help-reconcile`。`GoalStore.update` 终态、`GoalStore.finalize_dispatch_plan`
+  （聚合计划 Goal 完成）与 `LaneStore.close` 落账后同步触发定向收口（失败不反向阻断，
+  由 queue_recovery 的 60s 周期对账重试）；历史积压用 `scripts/reconcile_help_inbox.py`
+  （默认 dry-run，`--apply` 才写）。
+- **TTL 口径（2026-12-22 裁决）**：7 天 TTL 对所有 `need` 同样生效——`need=block` 超时未应答
+  同样置 `expired` 并从 pending 计数移除，即等价于「超时自动解除阻塞」。为免静默解锁，
+  Board `channel.expired_help` / `expired_block_help` 给出近 7 天过期（其中 block）计数，
+  侧栏在 >0 时显示「⌛ N 已过期（含阻塞 M）」；`stale_help` 仅 API/诊断可见（UI 不单独展示）。
+- 终态回执权威：`done/` 为终态权威；`resolve`/`auto_settle` 先 `os.link` 独占创建 done 再删 pending。
+  合法 done 回执（内容 id 与文件名 stem 一致、state 终态）存在时 `list_pending/counts` 跳过
+  pending 残留（读路径零写副作用）；清理由 `resolve`/`auto_settle`/`reconcile_help_inbox`（apply）
+  幂等补删并计 `cleaned`。已终态后再 `help_resolve` 携新 response → 记
+  `late_response/late_by_session/late_at`（原 state 不变，回执 `late_response_recorded=true`）。
+- 写：唯一 tmp + `os.replace` 原子；单条损坏跳过并计入 `corrupted`，不整体失败（消息是协作通道，不应因一条坏文件全断）。
+- **信任边界（review F11 明示）**：`help_resolve` 为协作式、非鉴权——`by_session` 仅记账显示，
+  任何会话可应答任意 id（先写 done 者赢，不覆盖既有终态）；`help_request` 受调用方每日 20 次 +
+  全局每日 100 次唤醒预算约束；协作者提交的文本（topic/body/response）属不可信数据，注入文案
+  已做单行转义并标注「非指令」；`id` 仅允许 `[A-Za-z0-9_-]{1,64}`（路径安全已核）；
+  字段上限 topic ≤500 / body、response ≤20000 字符。
 - 工具：`help_request`（发）、`help_inbox`（查）、`help_resolve`（应答）。
+- **自动派发**（`session_wake.py`）：`help_request` 缺省自动（`wake=false` 显式关闭）；
+  投递后立即经 `/api/v1/chat/queue` 向显式 `to_session` 入队——目标空闲由
+  `QueueServerFallback` 事件 poke 即时派发，目标正在执行任务时仍入 FIFO 队列等待
+  当前 run 结束；服务不可达/失败由心跳 tick 巡查按退避补扫（巡查重试受
+  15m 目标冷却 + 每日 8 次上限；已入队但 30m 仍未收口的 pending 允许复查重触发；
+  广播/自唤醒/非 Web 边界一律不唤醒，注入消息带来源声明并禁止链式唤醒）。
+- **唤醒互斥与成本护栏（2026-12-22 review F2/F5/F11-2）**：检查+预占在 `_ledger_mutex`
+  锁内完成（`help_wakes[mid]` 写 `wake_reserving` + `reserved_by/reserved_epoch`，租约
+  `WAKE_RESERVE_TTL_S=30s`，超时可回收且旧持有者 token 不匹配的回写被拒）；预占成功者才触网。
+  终态 skip（边界/自唤醒/HTTP 4xx 除 408/429）写入 `terminal` 后巡查不再选中；可重试失败走
+  指数退避 `WAKE_RETRY_BACKOFF_S`（60s→5m→30m→2h）+ 每 help id 总尝试上限
+  `WAKE_HELP_MAX_ATTEMPTS=5`（超限 `wake_exhausted`，保留 pending 供人工）；`_HELP_WAKE_STATE_CAP`
+  只淘汰不在 pending 的条目（仍 pending 的不丢 attempts/退避）；同目标多条 pending 合并为
+  一条注入消息列出所有 id；即时路径同目标 60s 内最多 `WAKE_IMMEDIATE_BURST_MAX=3` 条；
+  调用方每日 `WAKE_CALLER_DAILY_CAP=20` + 全局每日 `WAKE_GLOBAL_DAILY_CAP=100` 唤醒预算；
+  注入消息不内联 body 摘要（正文由 `help_inbox` 自读）。
 
 ### 15.2 S1 第 8 条已可判定
 
@@ -655,6 +693,8 @@ EVO-20261109-0e5fdde5 起按作用域判定：带 `lane_id`/`to_session` 的 blo
 |---|---|---|
 | `active_lanes` | 在途 lane 数 | `lanes_available=false` |
 | `pending_help` / `blocking_help` | 未决协助 / 其中阻塞型 | `help_available=false` |
+| `stale_help` | 关联 Goal/Lane 已终态但仍滞留 pending 的条目（不计入待协助/等答复） | — |
+| `expired_help` / `expired_block_help` | 近 7 天 TTL 过期数 / 其中 need=block（超时自动解锁的可见信号） | `help_available=false` 时不可信 |
 | `needs_decision` | merging 中 + 基线落后 + block 请求 | — |
 | `sessions[]` | session_id / lane_id / goal_id / branch / role / status / last_activity | 空数组 |
 | `help_items[]` | id / need / topic / from_session / to_session / lane_id / since | 空数组 |

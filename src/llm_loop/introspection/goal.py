@@ -214,33 +214,52 @@ class GoalStore:
         if binding.get("scope") != scope or binding.get("acceptance_mode") != "confirmed_graph":
             return None
         if parent.get("status") == "complete":
-            return parent if parent.get("plan_completion_receipt") else None
+            if not parent.get("plan_completion_receipt"):
+                return None
+            # 幂等分支同样补 reconcile（历史 finalize 路径未挂钩子，残留由这里/周期对账清理）。
+            self._reconcile_help_on_complete(goal_id)
+            return parent
         if parent.get("status") != "active" or parent.get("requirements_scope") or parent.get("spec_change_ref"):
             return None
         if task_store._path(goal_id).exists():
             return None  # no second independent task graph
         receipt, stamps = verified
+        result: dict | None = None
         with self._file_lock(required=True):
             rows = self._dispatch_rows(self._read_lines())
             current = rows.get(goal_id)
             if current is None:
                 return None
             if current != parent:
-                return current if current and current.get("status") == "complete" and current.get("plan_completion_receipt") and self.generation_of(current) == generation and current.get("dispatch_binding") == binding else None
-            if task_store._path(goal_id).exists() or any(rows.get(c["goal_id"]) != snapshot.get(c["goal_id"]) for c in receipt["children"]):
-                return None
-            try:
-                for path, stamp in stamps:
-                    st = path.stat()
-                    if stamp != (st.st_ino,st.st_size,st.st_mtime_ns):
-                        return None
-            except OSError:
-                return None
-            now = system_local_now().isoformat()
-            current.update(status="complete",completed_at=now,updated_at=now,
-                           version=self.version_of(current)+1,plan_completion_receipt=receipt)
-            self._atomic_rewrite([json.dumps(r,ensure_ascii=False) for r in rows.values()])
-            return current
+                result = current if current and current.get("status") == "complete" and current.get("plan_completion_receipt") and self.generation_of(current) == generation and current.get("dispatch_binding") == binding else None
+            else:
+                if task_store._path(goal_id).exists() or any(rows.get(c["goal_id"]) != snapshot.get(c["goal_id"]) for c in receipt["children"]):
+                    return None
+                try:
+                    for path, stamp in stamps:
+                        st = path.stat()
+                        if stamp != (st.st_ino,st.st_size,st.st_mtime_ns):
+                            return None
+                except OSError:
+                    return None
+                now = system_local_now().isoformat()
+                current.update(status="complete",completed_at=now,updated_at=now,
+                               version=self.version_of(current)+1,plan_completion_receipt=receipt)
+                self._atomic_rewrite([json.dumps(r,ensure_ascii=False) for r in rows.values()])
+                result = current
+        # 文件锁释放后再做收口联动（与 GoalStore.update 同构；异常不反向阻断终态）。
+        if result is not None and str(result.get("status") or "") == "complete":
+            self._reconcile_help_on_complete(goal_id)
+        return result
+
+    def _reconcile_help_on_complete(self, goal_id: str) -> None:
+        """Goal 终态后的协助收口联动（失败留给周期对账重试，不反向阻断终态）."""
+        try:
+            from llm_loop.introspection.help_reconcile import reconcile_help_for_goal
+
+            reconcile_help_for_goal(self._dir, goal_id, "complete")
+        except Exception:  # noqa: BLE001 — Goal 已提交，协助收口不反向阻断终态
+            logger.exception("help inbox reconciliation deferred for %s", goal_id)
 
     def mark_plan_followup(self, goal_id: str, child_id: str, *, scope: dict, generation: str, desired_attempt: int) -> int | None:
         """Persist one bounded follow-up attempt for an unverified dispatched child.
@@ -490,6 +509,14 @@ class GoalStore:
                 AutonomyMandateStore(self._dir).reconcile(target, generation=self.generation_of(target))
             except Exception:  # noqa: BLE001 — Goal 已提交，恢复巡检按同一代次重试
                 logger.exception("autonomy reconciliation deferred for %s", goal_id)
+            if str(status) in ("complete", "archived"):
+                # 收口联动：关联的未决协助请求随 Goal 终态自动关闭（失败留给周期对账重试）
+                try:
+                    from llm_loop.introspection.help_reconcile import reconcile_help_for_goal
+
+                    reconcile_help_for_goal(self._dir, goal_id, str(status))
+                except Exception:  # noqa: BLE001 — Goal 已提交，协助收口不反向阻断终态
+                    logger.exception("help inbox reconciliation deferred for %s", goal_id)
         return target
 
     def get(

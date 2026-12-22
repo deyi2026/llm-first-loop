@@ -31,6 +31,10 @@ interface ChannelBlock {
   merging_pending?: number;
   /** 基线已落后 main、合并前必须重验的在途 lane 数（该自己 rebase） */
   baseline_stale?: number;
+  /** 近 7 天 TTL 过期数（含 need=block 超时自动解除阻塞）——静默过期必须可见 */
+  expired_help?: number;
+  /** 其中 need=block 的过期数（等价于超时自动解锁） */
+  expired_block_help?: number;
   sessions: ChannelSession[];
   /** 未决协助条目（后端 channel.help_items）：只给计数等于有数无门 */
   help_items?: Array<{
@@ -121,6 +125,12 @@ export function CoordinationChannel({ collapsed, onNavigate }: { collapsed: bool
           : "") +
         ((channel.baseline_stale ?? 0) > 0
           ? " · 📉 " + channel.baseline_stale + " 待重验"
+          : "") +
+        ((channel.expired_help ?? 0) > 0
+          ? " · ⌛ " + channel.expired_help + " 已过期" +
+            ((channel.expired_block_help ?? 0) > 0
+              ? "（含阻塞 " + channel.expired_block_help + "）"
+              : "")
           : "");
     }
     return (
@@ -223,6 +233,14 @@ export function CoordinationChannel({ collapsed, onNavigate }: { collapsed: bool
             {(channel.baseline_stale ?? 0) > 0 ? (
               <span style={{ color: "#d69e2e" }}>
                 {" · 📉 "}{channel.baseline_stale} 待重验
+              </span>
+            ) : null}
+            {(channel.expired_help ?? 0) > 0 ? (
+              <span style={{ color: "#d69e2e" }}>
+                {" · ⌛ "}{channel.expired_help} 已过期
+                {(channel.expired_block_help ?? 0) > 0
+                  ? "（含阻塞 " + channel.expired_block_help + "）"
+                  : ""}
               </span>
             ) : null}
             <span aria-hidden style={{ opacity: 0.6, float: "right" }}>

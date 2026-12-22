@@ -987,3 +987,29 @@ def test_tick_once_runs_heartbeat_help_wake_patrol(tmp_path: Path, monkeypatch) 
     monkeypatch.setattr(session_wake, "patrol_pending_help_wakes", _fake_patrol)
     fb.tick_once()
     assert seen == [str(tmp_path / "data")]
+
+
+def test_dispatch_waits_when_cross_process_run_lock_active(tmp_path: Path) -> None:
+    """跨进程 run.lock 活跃时队列项保持 queued（不 start/不退避），锁释放后派发."""
+    import fcntl
+    import os
+
+    hq = _hq(tmp_path)
+    hq.enqueue(SID, "忙时入队")
+    runner = _FakeRunner()
+    fb = _fallback(_engine(tmp_path, runner), hq, min_age_s=0.0)
+    lock_dir = tmp_path / "data" / "sessions" / "root1"
+    lock_dir.mkdir(parents=True)
+    lock_path = lock_dir / f"{SID}.run.lock"
+    lock_path.write_text("")
+    fd = os.open(lock_path, os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        assert fb._dispatch_session_now(SID) == 0
+        assert runner.starts == []
+        assert hq.snapshot_items()[0]["status"] == "queued"
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+    assert fb.tick_once() == 1
+    assert runner.starts == [(SID, "忙时入队")]

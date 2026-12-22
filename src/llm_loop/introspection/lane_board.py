@@ -12,10 +12,20 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+from collections.abc import Collection
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from llm_loop.core.read_coalescing import ConcurrentRead
+from llm_loop.introspection.audit_projection import (
+    load_goal_statuses,
+    reduce_lane_rows,
+)
+from llm_loop.introspection.audit_projection import (
+    terminal_goal_ids as _terminal_goal_ids,
+)
+from llm_loop.introspection.help_inbox import HELP_PENDING_TTL_S, HELP_TERMINAL_STATES
 from llm_loop.introspection.lane import TERMINAL_STATUSES, LaneStore
 from llm_loop.timekeeping import system_local_now
 
@@ -23,6 +33,9 @@ from llm_loop.timekeeping import system_local_now
 # `re.fullmatch(r"[0-9a-f]{40}")`。Board 只能接受同形状的完整 SHA——短 sha
 # 或任意长度十六进制都不是"服务实际记录的 identity"（R4 P2-b）。
 _SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+# 近窗 TTL 过期计数窗口（与 HELP_PENDING_TTL_S 同源）：过期条目从 pending 消失后，
+# Board 仍需给出可见信号（尤其 need=block 超时自动解锁）。
+_EXPIRED_HELP_WINDOW_S = HELP_PENDING_TTL_S
 
 
 def _sha40(value: Any) -> str:
@@ -173,99 +186,21 @@ def _desired_strip(doc: dict) -> dict[str, Any]:
     }
 
 
-# 同版本两行的"有意义 payload"：这些字段描述 lane 事实本身，任一不同都说明
-# 账本被两条不同写入分叉（典型：同一 lane 被两个 owner_session 各写一行）。
-# 时间戳/活动时间是易变簿记，不参与比较；完全相同的重复 append 视为幂等重放。
-_TIE_MEANINGFUL_FIELDS = (
-    "goal_id",
-    "branch",
-    "worktree",
-    "status",
-    "base_main_sha",
-    "head_sha",
-    "verify_ref",
-    "paths",
-    "contract_changes",
-    "lane_role",
-    "priority",
-    "owner_session_id",
-)
-
-
-def _payload_fingerprint(row: dict) -> str:
-    return json.dumps(
-        {field: row.get(field) for field in _TIE_MEANINGFUL_FIELDS},
-        sort_keys=True,
-        ensure_ascii=False,
-        default=str,
-    )
-
-
 def _lane_versions(
     rows: list[dict], *, include_terminal: bool, degraded: list[str]
 ) -> tuple[list[dict], dict]:
     """按 lane_id 最高 version 取终态（BUG-14a）；冲突/坏版本 fail-closed.
 
-    账本是 append-only：同一 lane 的历史行会同时存在。按文件顺序取首行会把已
-    closed lane 的早期 active 行当成在途（ghost lane）。version 单调，故「最高
-    version」是确定性终态；同版本且有意义 payload 不同才是真冲突（双写/分叉）
-    → 该 lane 不给结论并降级；完全相同的重复行按幂等重放兼容。
-    version 必须是 >=1 的 int：bool 是 int 子类、0/负数不可能是合法版本号（P2-2）。
-    低版本的历史分叉若已被更高版本决出终态，只留证据、不排除终态（P2-1）。
+    归约逻辑与 help_reconcile 共用 audit_projection.reduce_lane_rows（F7 单一实现）；
+    本函数只负责 Board 的「是否含终态 + 按 last_activity 倒序」选择与展示。
     """
-    latest: dict[str, dict] = {}
-    totals: dict[str, int] = {}
-    seen_fingerprints: dict[str, dict[int, str]] = {}
-    conflicted: dict[str, set[int]] = {}
-    invalid: set[str] = set()
-    for row in rows:
-        lane_id = str(row.get("lane_id") or "").strip()
-        if not lane_id:
-            degraded.append("lane_row_without_id")
-            continue
-        version = row.get("version")
-        if not isinstance(version, int) or isinstance(version, bool) or version < 1:
-            degraded.append(f"lane_version_invalid:{lane_id}")
-            invalid.add(lane_id)
-            continue
-        totals[lane_id] = totals.get(lane_id, 0) + 1
-        fingerprint = _payload_fingerprint(row)
-        per_version = seen_fingerprints.setdefault(lane_id, {})
-        if version in per_version:
-            # P1-B：同版本不等于同事实。只比 status 会让"同一 lane 被两个
-            # owner_session 各写一行"静默取首行；任何有意义字段不同都标记分叉。
-            if per_version[version] != fingerprint:
-                conflicted.setdefault(lane_id, set()).add(version)
-        else:
-            per_version[version] = fingerprint
-        prev = latest.get(lane_id)
-        if prev is None or version > int(prev["version"]):
-            latest[lane_id] = {"version": version, "row": row}
-
-    unresolved = set(invalid)
-    for lane_id, versions in conflicted.items():
-        if int(latest[lane_id]["version"]) in versions:
-            # 最高版本自己分叉：终态不确定，该 lane 不给结论。
-            degraded.append(f"lane_version_conflict:{lane_id}")
-            unresolved.add(lane_id)
-        else:
-            # P2-1：低版本的历史分叉已被更高版本决出终态，保留证据但不排除终态。
-            degraded.append(f"lane_version_conflict_history:{lane_id}:v{max(versions)}")
-
-    selected: list[dict] = []
-    for lane_id, entry in latest.items():
-        row = entry["row"]
-        if lane_id in unresolved:
-            continue
-        if not include_terminal and str(row.get("status") or "") in TERMINAL_STATUSES:
-            continue
-        selected.append(row)
+    resolved, meta = reduce_lane_rows(rows, degraded)
+    selected = [
+        row for row in resolved.values()
+        if include_terminal or str(row.get("status") or "") not in TERMINAL_STATUSES
+    ]
     selected.sort(key=lambda e: str(e.get("last_activity") or ""), reverse=True)
-    return selected, {
-        "lane_rows_total": len(rows),
-        "duplicate_lane_ids": sorted(k for k, v in totals.items() if v > 1),
-        "lane_conflicts": sorted(unresolved),
-    }
+    return selected, meta
 
 
 def _read_latest_deployment(dep_dir: Path) -> tuple[dict, str]:
@@ -364,19 +299,69 @@ def _path_overlaps(lanes: list[dict]) -> list[dict]:
     return out
 
 
-def _read_help_pending(help_dir: Path) -> tuple[dict[str, int], list[dict], str]:
-    """读协助收件箱 pending 统计。返回 (counts, degraded_reason).
+def _load_terminal_goal_ids(audit: Path) -> tuple[frozenset[str], list[str]]:
+    """读 goals.jsonl 的终态 Goal id（complete/archived），供 channel 丢弃已收口协助项。
 
-    刻意不 import introspection.help_inbox：Board 是纯只读投影，直接读目录即可，
-    既不与写入侧耦合，也不会因写入侧未就绪而拖垮 Board。单条损坏跳过，不拖垮统计。
+    只读投影（与 help_reconcile 共用 audit_projection 归约）；账本缺失/不可读/含坏行
+    返回空集合或降级原因（不据此隐藏任何请求——无法证明已收口）。
+    """
+    statuses, reasons = load_goal_statuses(audit)
+    return _terminal_goal_ids(statuses), reasons
+
+
+def _count_recent_expired_help(done_dir: Path) -> tuple[int, int]:
+    """近窗 TTL 过期计数: (expired_help, expired_block_help)，只读 done/ 回执。
+
+    TTL 到期会把请求从 pending 计数移除（need=block 亦然 → 等价于超时自动解除阻塞）；
+    这里给出可见信号，避免静默解锁。窗口 = HELP_PENDING_TTL_S（7 天）。
+    """
+    if not done_dir.is_dir():
+        return 0, 0
+    cutoff = system_local_now().timestamp() - _EXPIRED_HELP_WINDOW_S
+    expired = 0
+    expired_block = 0
+    for path in done_dir.glob("*.json"):
+        try:
+            row = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(row, dict) or str(row.get("state") or "") != "expired":
+            continue
+        try:
+            resolved_ts = datetime.fromisoformat(
+                str(row.get("resolved_at") or "")
+            ).timestamp()
+        except ValueError:
+            continue
+        if resolved_ts < cutoff:
+            continue
+        expired += 1
+        if str(row.get("need") or "") == "block":
+            expired_block += 1
+    return expired, expired_block
+
+
+def _read_help_pending(
+    help_dir: Path,
+    terminal_goal_ids: Collection[str] | None = None,
+    terminal_lane_ids: Collection[str] | None = None,
+) -> tuple[dict[str, int], list[dict], str]:
+    """读协助收件箱 pending 统计。返回 (counts, items, degraded_reason).
+
+    Board 是纯只读投影，直接读目录；仅复用 help_inbox 的终态/状态常量，不调用写入侧。
+    单条损坏跳过，不拖垮统计。关联 Goal/Lane 已终态的 pending 不算「待协助/等答复」，
+    另计 stale_help（写侧收口对账会把它移入 done/）；done 回执已终态时 pending 残留跳过。
     """
     if not help_dir.is_dir():
         return {}, [], "help_inbox_missing"
     pending = 0
     blocking = 0
+    stale = 0
     items: list[dict] = []
     terminal_unconfirmed = False
     done_dir = help_dir.parent / "done"
+    terminal_goals = terminal_goal_ids or ()
+    terminal_lanes = terminal_lane_ids or ()
     try:
         for path in help_dir.glob("*.json"):
             try:
@@ -390,8 +375,8 @@ def _read_help_pending(help_dir: Path) -> tuple[dict[str, int], list[dict], str]
                 continue
             if str(row.get("state") or "pending") != "pending":
                 continue
-            # HelpInbox.resolve commits done first, then unlinks pending. A
-            # crash or unlink failure must not resurrect a resolved request.
+            # HelpInbox.resolve/auto_settle commits done first, then unlinks pending.
+            # A crash or unlink failure must not resurrect a resolved request.
             # Only the same filename/id and valid terminal state are evidence.
             receipt_unconfirmed = False
             try:
@@ -403,10 +388,14 @@ def _read_help_pending(help_dir: Path) -> tuple[dict[str, int], list[dict], str]
             else:
                 if (isinstance(terminal, dict) and row.get("id")
                         and terminal.get("id") == row.get("id")
-                        and terminal.get("state") in ("resolved", "declined")):
+                        and terminal.get("state") in HELP_TERMINAL_STATES):
                     continue
                 receipt_unconfirmed = True
             terminal_unconfirmed = terminal_unconfirmed or receipt_unconfirmed
+            if (str(row.get("goal_id") or "") in terminal_goals
+                    or str(row.get("lane_id") or "") in terminal_lanes):
+                stale += 1
+                continue
             pending += 1
             need = str(row.get("need") or "")
             if need == "block":
@@ -428,8 +417,12 @@ def _read_help_pending(help_dir: Path) -> tuple[dict[str, int], list[dict], str]
             )
     except OSError:
         return {}, [], "help_inbox_unreadable"
-    return {"pending_help": pending, "blocking_help": blocking}, items, (
-        "help_terminal_unconfirmed" if terminal_unconfirmed else ""
+    expired, expired_block = _count_recent_expired_help(done_dir)
+    return (
+        {"pending_help": pending, "blocking_help": blocking, "stale_help": stale,
+         "expired_help": expired, "expired_block_help": expired_block},
+        items,
+        ("help_terminal_unconfirmed" if terminal_unconfirmed else ""),
     )
 
 
@@ -440,6 +433,7 @@ def _build_channel(
     audit: Path,
     help_session_dir: str | Path | None,
     degraded: list[str],
+    terminal_lane_ids: Collection[str] | None = None,
 ) -> dict[str, Any]:
     """总协调通道（§4.5 L3）：多少会话在跑 / 多少待协助 / 多少需决策.
 
@@ -453,7 +447,11 @@ def _build_channel(
         if help_session_dir
         else audit.parent / "interop" / "session" / "pending"
     )
-    help_counts, help_items, help_reason = _read_help_pending(help_dir)
+    terminal_goal_ids, goal_reasons = _load_terminal_goal_ids(audit)
+    degraded.extend(goal_reasons)
+    help_counts, help_items, help_reason = _read_help_pending(
+        help_dir, terminal_goal_ids, terminal_lane_ids,
+    )
     if help_reason:
         degraded.append(help_reason)
 
@@ -486,6 +484,13 @@ def _build_channel(
         "active_lanes": len(lanes),
         "pending_help": help_counts.get("pending_help", 0),
         "blocking_help": blocking_help,
+        # 关联 Goal/Lane 已终态、仍物理滞留 pending 的条目（写侧对账会清理；
+        # 不计入待协助/等答复，避免收口后计数继续虚高）。
+        "stale_help": help_counts.get("stale_help", 0),
+        # 近窗 TTL 过期（含 need=block 超时自动解除阻塞）：过期条目从 pending 消失，
+        # 必须给出可见信号，避免「静默解锁」（review F6）。
+        "expired_help": help_counts.get("expired_help", 0),
+        "expired_block_help": help_counts.get("expired_block_help", 0),
         # 三类性质不同，必须分开给：合并中＝卡在队列等 slot（该看队列），
         # 基线落后＝自己该 rebase（该自己动），等答复＝别人被挡（该回复）。
         # 只给一个合计会让人误判"先处理哪个"。needs_decision 保留为三者之和。
@@ -551,9 +556,19 @@ def _build_board(
             raw_lanes = store.list(include_terminal=True)
         except Exception as exc:  # noqa: BLE001 — 读不到要如实降级，不能让 Board 整体 500
             degraded.append(f"lanes_unreadable:{type(exc).__name__}")
-    lanes, lane_meta = _lane_versions(
-        raw_lanes, include_terminal=include_terminal, degraded=degraded
+    all_lanes, lane_meta = _lane_versions(
+        raw_lanes, include_terminal=True, degraded=degraded
     )
+    # 终态 lane 集合保留给 channel 做收口过滤（关联 lane 已终态的协助请求不计入待协助）
+    terminal_lane_ids = frozenset(
+        str(row.get("lane_id") or "")
+        for row in all_lanes
+        if str(row.get("status") or "") in TERMINAL_STATUSES
+    )
+    lanes = list(all_lanes) if include_terminal else [
+        row for row in all_lanes
+        if str(row.get("status") or "") not in TERMINAL_STATUSES
+    ]
 
     versions = _probe_versions(workspace_root, str(main_head or "").strip(), degraded)
     head = str(versions["main"]["head"])
@@ -598,7 +613,10 @@ def _build_board(
         status = str(row.get("status") or "unknown")
         by_status[status] = by_status.get(status, 0) + 1
 
-    channel = _build_channel(lanes, by_status, head, audit, help_session_dir, degraded)
+    channel = _build_channel(
+        lanes, by_status, head, audit, help_session_dir, degraded,
+        terminal_lane_ids=terminal_lane_ids,
+    )
 
     # in_sync 必须精确：部署记录可能是短 sha 或残缺 sha，startswith 会把
     # "head 只是以它开头"误判成"已部署的就是当前 head"（假绿）。三态显式化，

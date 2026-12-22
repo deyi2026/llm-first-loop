@@ -639,14 +639,19 @@ class ExecuteCommandTool:
 
         现有后端（bwrap/docker/sandbox-exec）包装尾部均为
         ``["/bin/sh"|"sh"|"/bin/bash", "-c"|"-lc", command]``——机械识别后以
-        argv 直替，沙箱内保持不经 shell。结构不认识 → (None, False)：调用方
+        argv 直替，沙箱内保持不经 shell。macOS sandbox-exec 的登录 shell 还会
+        在 command 前置 git 锚点 PATH 复原语句（``with_git_anchor_shell``），
+        该已加前缀的尾串同样识别。结构不认识 → (None, False)：调用方
         确定性拒绝，绝不静默降级回 shell 包装（那会消灭 argv 的结构化语义）。
         """
         if sandbox_cmd is None or exec_argv is None:
             return sandbox_cmd, True
+        from llm_loop.runtime.git_anchor import with_git_anchor_shell
+
+        anchored = with_git_anchor_shell(command)
         if (
             len(sandbox_cmd) >= 3
-            and sandbox_cmd[-1] == command
+            and sandbox_cmd[-1] in (command, anchored)
             and sandbox_cmd[-2] in ("-c", "-lc")
         ):
             return sandbox_cmd[:-3] + list(exec_argv), True

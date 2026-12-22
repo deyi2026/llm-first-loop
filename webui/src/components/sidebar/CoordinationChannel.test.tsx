@@ -178,4 +178,17 @@ describe("Coordination delivery", () => {
     expect(await screen.findByText(/插入请求已受理，等待当前 Run 安全接收/)).toHaveTextContent("q-1");
   });
 
+  it("surfaces recent TTL-expired help counts including expired blocking requests", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+      channel: {
+        active_lanes: 1, pending_help: 0, blocking_help: 0, needs_decision: 0,
+        expired_help: 3, expired_block_help: 2, sessions: [],
+      },
+    }), { status: 200 })));
+    render(<CoordinationChannel collapsed={false} />);
+    const row = await screen.findByTestId("coordination-channel-row");
+    expect(row).toHaveTextContent("⌛ 3 已过期");
+    expect(row).toHaveTextContent("含阻塞 2");
+  });
+
 });

@@ -38,6 +38,19 @@ REPO = "deyi2026/llm-first-loop"
 SITE = Path("/Library/Application Support/LFL-DualAgent/runtime/site")
 HEX40 = re.compile(r"[0-9a-f]{40}\Z")
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
+_GIT_ANCHOR = "/usr/local/lfl-git-2.98/bin/git"
+
+
+def _git_bin() -> str:
+    """root-owned git 2.98 anchor（macOS）优先；无 anchor（如 Linux CI）回退 /usr/bin/git。"""
+    p = Path(_GIT_ANCHOR)
+    try:
+        st = p.stat()
+    except OSError:
+        return "/usr/bin/git"
+    if p.is_file() and st.st_uid == 0 and (st.st_mode & 0o022) == 0:
+        return _GIT_ANCHOR
+    return "/usr/bin/git"
 GRANT_ID = re.compile(r"[a-z0-9][a-z0-9-]{15,63}\Z")
 GOAL_ID = re.compile(r"GOAL-[A-Za-z0-9-]{8,80}\Z")
 REQ_ID = re.compile(r"REQ-[A-Za-z0-9-]{2,80}\Z")
@@ -127,7 +140,7 @@ def _git(root: Path, *args: str) -> str:
     require("\n" not in str(root) and "\r" not in str(root),
             "host_git_path_untrusted")
     result = subprocess.run(
-        ["/usr/bin/git", "-c", f"safe.directory={root}", "-C", str(root), *args],
+        [_git_bin(), "-c", f"safe.directory={root}", "-C", str(root), *args],
         capture_output=True, text=True, timeout=15, check=False,
         env={"PATH": "/usr/bin:/bin", "HOME": "/var/empty",
              "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
@@ -378,7 +391,7 @@ def _staged_tree_readonly(root: Path, *, owner_uid: int,
                 "GIT_OPTIONAL_LOCKS": "0",
                 "GIT_NO_LAZY_FETCH": "1",
             }
-            git_cmd = ["/usr/bin/git", "-c", f"safe.directory={root}",
+            git_cmd = [_git_bin(), "-c", f"safe.directory={root}",
                        "-C", str(root)]
             def diff_paths(*diff_args: str) -> list[str]:
                 result = subprocess.run(

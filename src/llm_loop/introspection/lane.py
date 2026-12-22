@@ -27,6 +27,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from llm_loop.introspection.audit_projection import TERMINAL_LANE_STATUSES
 from llm_loop.introspection.task_claim import overlapping_paths
 from llm_loop.timekeeping import system_local_now
 
@@ -35,7 +36,7 @@ logger = logging.getLogger(__name__)
 _FALLBACK_LOCK = threading.Lock()
 
 LANE_STATUSES = ("open", "active", "verifying", "merging", "merged", "closed", "abandoned")
-TERMINAL_STATUSES = ("merged", "closed", "abandoned")
+TERMINAL_STATUSES = TERMINAL_LANE_STATUSES  # 单一来源：audit_projection（叶子模块）
 # 收口态：进入时记 closing_since（供 push 门的 30min 收口截止判定），离开或
 # 终态时清除。last_activity 每次更新都会刷新，不能拿它当收口计时。
 _CLOSING_STATUSES = frozenset({"verifying", "merging"})
@@ -449,29 +450,36 @@ class LaneStore:
                 )
             current_status = str(entry.get("status") or "open")
             if current_status in TERMINAL_STATUSES:
-                if current_status == status and entry.get("close_reason") == reason:
-                    return entry  # 幂等重复提交
-                raise LaneConstraintError(f"lane 终态不可逆: {current_status} → {status}")
+                if not (current_status == status and entry.get("close_reason") == reason):
+                    raise LaneConstraintError(f"lane 终态不可逆: {current_status} → {status}")
+                # 幂等重复提交不重复落账；锁外仍补一次协助收口（首次 hook 失败可补偿）。
+            else:
+                now = system_local_now().isoformat()
+                entry["status"] = status
+                entry["close_reason"] = reason
+                entry.pop("closing_since", None)
+                entry["version"] = current_version + 1
+                entry["last_activity"] = now
+                rows[idx] = entry
+                self._atomic_rewrite([json.dumps(r, ensure_ascii=False) for r in rows])
+                self._append_event(
+                    {
+                        "event": "lane.closed",
+                        "lane_id": lane_id,
+                        "ts": now,
+                        "status": status,
+                        "reason": reason,
+                        "version": entry["version"],
+                    }
+                )
+        # 收口联动：关联的未决协助请求随 Lane 终态自动关闭（锁外执行；失败留给周期对账重试）
+        try:
+            from llm_loop.introspection.help_reconcile import reconcile_help_for_lane
 
-            now = system_local_now().isoformat()
-            entry["status"] = status
-            entry["close_reason"] = reason
-            entry.pop("closing_since", None)
-            entry["version"] = current_version + 1
-            entry["last_activity"] = now
-            rows[idx] = entry
-            self._atomic_rewrite([json.dumps(r, ensure_ascii=False) for r in rows])
-            self._append_event(
-                {
-                    "event": "lane.closed",
-                    "lane_id": lane_id,
-                    "ts": now,
-                    "status": status,
-                    "reason": reason,
-                    "version": entry["version"],
-                }
-            )
-            return entry
+            reconcile_help_for_lane(self._dir, lane_id, status)
+        except Exception:  # noqa: BLE001 — lane 已落终态，协助收口不反向阻断终态
+            logger.exception("help inbox reconciliation deferred for lane %s", lane_id)
+        return entry
 
     def close_if_live(
         self,

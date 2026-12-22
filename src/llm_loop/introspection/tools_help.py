@@ -18,7 +18,9 @@ from pathlib import Path
 from typing import Any
 
 from llm_loop.core.message import ToolResult, ToolResultStatus
+from llm_loop.introspection.audit_projection import data_dir_for_audit
 from llm_loop.introspection.help_inbox import (
+    HELP_AUTO_STATES,
     HELP_DECISIONS,
     HELP_NEEDS,
     HelpInbox,
@@ -37,19 +39,25 @@ HELP_REQUEST_TOOL_DEF: dict = {
         "need 口径: info=要信息; block=被阻塞; review=请评审。"
         "block 的作用域（2026-11-09 起）: 填了 lane_id/to_session 只挡该 lane/会话的合并；"
         "两者都不填才是全局停工信号（会让所有 lane 合并被 S1-08 拦）——提醒某人收口用 info，别用 block。"
-        "wake=true: 投递后立即尝试经 web durable 队列唤醒显式的 to_session；目标忙/冷却/"
-        "边界不允许时如实返回 skipped/failed，pending 中的 wake=true 请求会由心跳巡查按节流补试"
-        "（仅定向、广播/自唤醒不唤醒；目标需为 Web/飞书可共享边界；同一目标 15 分钟冷却 + 每日 8 次上限）。"
-        "唤醒 ≠ 授权；被唤醒方仍须自查事实。"
+        "自动触发（缺省）: 投递后立即经 web durable 队列派发显式 to_session——目标空闲即入队并"
+        "触发事件路径立即派发；目标正在执行任务时仍入队列队（当前 run 结束后按 FIFO 派发）；"
+        "服务不可达/冷却/边界不允许时如实返回 skipped/failed，pending 会由心跳巡查每 tick 按节流补扫"
+        "（仅定向、广播/自唤醒不唤醒；目标需为 Web/飞书可共享边界；巡查重试受 15 分钟冷却 + 每日 8 次上限；"
+        "同目标 60s 内即时唤醒最多 3 条、调用方每日 20 次、全局每日 100 次；同一 help id 最多自动尝试 5 次，"
+        "超限 wake_exhausted 保留 pending 供人工处理）。"
+        "wake=false 可显式关闭主动唤醒（仅留给收件箱/人工处理）。唤醒 ≠ 授权；被唤醒方仍须自查事实。"
         "何时不用: 只是自查可读状态（用 help_inbox）。"
-        "边界: 收到请求 ≠ 获得写权; 投递即止，不自动派发（被请求方自行认领）。"
+        "边界: 收到请求 ≠ 获得写权; 投递≠授权。"
+        "生命周期: 关联 Goal 达 complete/archived 或关联 Lane 达 merged/closed/abandoned 时"
+        "系统自动收口（done, state=closed）；其余 pending 超过 7 天未应答自动 expired，"
+        "不再占用待协助/阻塞计数。"
         "失败对策: need 非法换合法值重试; inbox_unavailable 表示 data 目录不可写。"
     ),
     "parameters": {
         "type": "object",
         "properties": {
-            "topic": {"type": "string", "description": "主题（必填，一句话可辨识）"},
-            "body": {"type": "string", "description": "详细说明（必填：要什么/为什么/给谁）"},
+            "topic": {"type": "string", "description": "主题（必填，一句话可辨识；上限 500 字符）"},
+            "body": {"type": "string", "description": "详细说明（必填：要什么/为什么/给谁；上限 20000 字符）"},
             "need": {
                 "type": "string",
                 "enum": list(HELP_NEEDS),
@@ -62,8 +70,9 @@ HELP_REQUEST_TOOL_DEF: dict = {
             "wake": {
                 "type": "boolean",
                 "description": (
-                    "投递后唤醒闲置目标会话（缺省 false）。仅显式 to_session 有效；"
-                    "立即尝试 + pending 心跳巡查补试；回执含 wake.status，入队≠已执行"
+                    "是否主动唤醒目标（缺省 true）。仅显式 to_session 有效；"
+                    "目标空闲立即派发、目标忙则列队；发送即触发 + 心跳巡查补扫；"
+                    "显式 false 关闭主动唤醒；回执含 wake.status，入队≠已执行"
                 ),
             },
         },
@@ -104,13 +113,17 @@ HELP_RESOLVE_TOOL_DEF: dict = {
         "response/by_session/resolved_at。decision=resolved（已解决）或 declined（婉拒）。"
         "何时用: 你提供了对方要的信息/评审，或明确不接受该请求时。"
         "幂等: 对已应答 id 重复调用返回既有终态记录，不覆写历史。"
+        "迟到补充: 请求已被自动收口（closed/expired）或已有终态时，新 response 会记入 "
+        "late_response/late_by_session/late_at（原 state 不变），回执带 late_response_recorded=true。"
+        "边界: 应答为协作式、非鉴权——by_session 仅记账显示，任何会话可应答任意 id，"
+        "先写 done 者赢（幂等不覆盖）；id 仅允许 [A-Za-z0-9_-]{1,64}（无路径穿越）。"
         "失败对策: not_found 检查 id; bad_param 检查 decision 取值。"
     ),
     "parameters": {
         "type": "object",
         "properties": {
             "id": {"type": "string", "description": "help_request 回执的消息 id"},
-            "response": {"type": "string", "description": "应答内容（必填）"},
+            "response": {"type": "string", "description": "应答内容（必填；上限 20000 字符）"},
             "decision": {
                 "type": "string",
                 "enum": list(HELP_DECISIONS),
@@ -129,7 +142,7 @@ HELP_TOOL_DEFS = [
 
 
 def _data_dir(host: Any) -> str:
-    """宿主 data_dir 推导（与 tools_lane._store 同源取 host.audit_dir）。
+    """宿主 data_dir 推导（与 help_reconcile 共用 audit_projection.data_dir_for_audit）。
 
     settings.audit_dir ≡ <data_dir>/audit（config.py 同一 property 链），
     故 audit_dir.parent 即 data_dir；宿主未装配或末段不是 audit → './data'
@@ -139,7 +152,7 @@ def _data_dir(host: Any) -> str:
     if audit_dir:
         path = Path(str(audit_dir))
         if path.name == "audit":
-            return str(path.parent)
+            return str(data_dir_for_audit(path))
     return "./data"
 
 
@@ -172,6 +185,25 @@ def _fail(message: str, tool: str, reason_code: str) -> ToolResult:
     )
 
 
+def _parse_wake_flag(value: Any) -> bool | None:
+    """wake 严格解析：bool 原样；字符串/0-1 归一；其余 → None（bad_param）。
+
+    防 bool("false") == True 的静默误判（review F9-5）。
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("true", "1", "yes", "on"):
+            return True
+        if text in ("false", "0", "no", "off", ""):
+            return False
+        return None
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    return None
+
+
 def _ok(payload: Any, tool: str, summary: str) -> ToolResult:
     text = json.dumps(payload, ensure_ascii=False, indent=2, default=str)
     return ToolResult(ToolResultStatus.SUCCESS, f"{summary}\n{text}", "", tool)
@@ -190,14 +222,21 @@ def run_help_request(ctx: Any, host: Any, args: dict) -> ToolResult:
     if need not in HELP_NEEDS:
         return _fail(f"need 仅允许 {HELP_NEEDS}: {need!r}", "help_request", "bad_param")
 
-    wake_requested = bool(args.get("wake", False))
+    wake_parsed = _parse_wake_flag(args.get("wake", True))
+    if wake_parsed is None:
+        return _fail(
+            f"wake 必须为 boolean（接受 true/false）: {args.get('wake')!r}",
+            "help_request", "bad_param",
+        )
+    wake_requested = wake_parsed
+    to_session = str(args.get("to_session", "") or "")
     try:
         msg = inbox.post(
             topic=topic,
             body=body,
             need=need,
             from_session=_session_id(host),
-            to_session=str(args.get("to_session", "") or ""),
+            to_session=to_session,
             lane_id=str(args.get("lane_id", "") or ""),
             goal_id=str(args.get("goal_id", "") or ""),
             deadline=str(args.get("deadline", "") or ""),
@@ -209,7 +248,10 @@ def run_help_request(ctx: Any, host: Any, args: dict) -> ToolResult:
         return _fail(f"收件箱写入失败: {exc}", "help_request", "io_error")
 
     wake_info: dict | None = None
-    if wake_requested:
+    # 发送即触发：显式 to_session 默认自动唤醒（目标空闲立即派发/忙则列队）；
+    # 广播无目标不触网（若调用方显式传 wake=true 仍如实回 wake_skipped_no_target）；
+    # 显式 wake=false 关闭主动唤醒（仅留收件箱/人工处理）。
+    if wake_requested and (to_session.strip() or "wake" in args):
         try:
             from llm_loop.introspection.session_wake import attempt_wake
 
@@ -306,9 +348,29 @@ def run_help_resolve(ctx: Any, host: Any, args: dict) -> ToolResult:
     except OSError as exc:
         return _fail(f"收件箱写入失败: {exc}", "help_resolve", "io_error")
 
-    return _ok(
-        {"id": entry["id"], "state": entry["state"]},
-        "help_resolve",
-        f"[help 已应答] id={entry['id']} state={entry['state']} "
-        f"by={entry.get('by_session') or '-'}",
-    )
+    payload: dict = {"id": entry["id"], "state": entry["state"]}
+    if entry.get("late_response_recorded"):
+        # F3: 终态已存在（自动收口/既有应答）→ 本次 response 作为迟到补充记录，不改原终态。
+        payload["late_response_recorded"] = True
+        if entry.get("resolved_at"):
+            payload["resolved_at"] = entry["resolved_at"]
+        summary = (
+            f"[help 终态已存在·迟到答复已作补充记录] id={entry['id']} "
+            f"state={entry['state']} resolved_at={entry.get('resolved_at') or '-'} "
+            f"by={entry.get('by_session') or '-'}"
+        )
+    elif entry.get("state") in HELP_AUTO_STATES:
+        payload["late_response_recorded"] = False
+        if entry.get("resolved_at"):
+            payload["resolved_at"] = entry["resolved_at"]
+        summary = (
+            f"[help 已有自动收口终态·未写新答复] id={entry['id']} state={entry['state']} "
+            f"resolved_at={entry.get('resolved_at') or '-'} "
+            f"by={entry.get('by_session') or '-'}"
+        )
+    else:
+        summary = (
+            f"[help 已应答] id={entry['id']} state={entry['state']} "
+            f"by={entry.get('by_session') or '-'}"
+        )
+    return _ok(payload, "help_resolve", summary)

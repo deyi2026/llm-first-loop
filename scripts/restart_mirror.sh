@@ -625,6 +625,15 @@ _prep_dsh_env() {
       esac
     fi
   fi
+  # Root-owned self-contained git 2.98 anchor: prepend to the service PATH so
+  # runtime/tool git calls do not depend on the caller shell's PATH order.
+  local lfl_git_bin_dir="/usr/local/lfl-git-2.98/bin"
+  if [[ -x "$lfl_git_bin_dir/git" ]]; then
+    case ":$PATH:" in
+      *":$lfl_git_bin_dir:"*) ;;
+      *) export PATH="$lfl_git_bin_dir:$PATH" ;;
+    esac
+  fi
   export DSH_HOME="$MIRROR_DIR/data/dsh-home"
   mkdir -p "$DSH_HOME"
   unset DSH_SESSION_JSONL DSH_SESSION_ID DSH_SHELL DSH_WEB_URL 2>/dev/null || true

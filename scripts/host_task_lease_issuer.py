@@ -35,6 +35,19 @@ _VERBS = {
     "app": {"observe", "edit"},
     "service": {"status", "restart"},
 }
+_GIT_ANCHOR = "/usr/local/lfl-git-2.98/bin/git"
+
+
+def _git_bin() -> str:
+    """root-owned git 2.98 anchor（macOS）优先；无 anchor（如 Linux CI）回退 /usr/bin/git。"""
+    p = Path(_GIT_ANCHOR)
+    try:
+        st = p.stat()
+    except OSError:
+        return "/usr/bin/git"
+    if p.is_file() and st.st_uid == 0 and (st.st_mode & 0o022) == 0:
+        return _GIT_ANCHOR
+    return "/usr/bin/git"
 
 
 class IssuerHoldError(RuntimeError):
@@ -241,7 +254,7 @@ def _lane_git(worktree: Path, *args: str) -> str:
     except OSError:
         trusted = False
     result = subprocess.run(
-        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-c",
+        [_git_bin(), "-c", "core.hooksPath=/dev/null", "-c",
          "core.fsmonitor=false", "-C", str(worktree), *args],
         env={"PATH": "/usr/bin:/bin", "HOME": "/var/empty", "LC_ALL": "C",
              "GIT_CONFIG_SYSTEM": str(allowlist) if trusted else "/dev/null",

@@ -331,6 +331,17 @@ def commit_goal_completion(
     except Exception as exc:  # noqa: BLE001 — Goal 已提交，恢复巡检按同一代次重试
         reconcile_error = f"{type(exc).__name__}: {exc}"
         logger.exception("autonomy reconciliation deferred for %s", gid)
+    # 协助收口联动：与授权对账同处 Task/Goal 锁释放后；失败留给周期对账重试。
+    try:
+        from llm_loop.introspection.help_reconcile import reconcile_help_for_goal
+
+        completed_status = str(completed.get("status") or "")
+        if completed_status in ("complete", "archived"):
+            reconcile_help_for_goal(audit_dir, gid, completed_status)
+    except Exception as exc:  # noqa: BLE001 — Goal 已提交，协助收口不反向阻断终态
+        if not reconcile_error:
+            reconcile_error = f"{type(exc).__name__}: {exc}"
+        logger.exception("help inbox reconciliation deferred for %s", gid)
     return CompletionCommitResult(
         "already_complete" if already else "completed",
         goal=completed,

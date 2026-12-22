@@ -139,7 +139,18 @@ def compile_task_sandbox(
         # accept it, so apply an exact file deny after all allow rules.
         for path in git_files:
             profile += f'(deny file-write* (literal "{sbx._sbx_escape(path)}"))'
-        argv = (sbx._SANDBOX_EXEC, "-p", profile, "/bin/bash", "-lc", command)
+        from llm_loop.runtime.git_anchor import with_git_anchor_shell
+
+        # macOS login shell re-runs path_helper, which reorders PATH; keep the
+        # trusted git anchor ahead of /usr/bin for the actual command.
+        argv = (
+            sbx._SANDBOX_EXEC,
+            "-p",
+            profile,
+            "/bin/bash",
+            "-lc",
+            with_git_anchor_shell(command),
+        )
         note = "macOS Seatbelt task roots; write isolation only; reads/network unrestricted"
     else:
         if shutil.which("bwrap") is None:
