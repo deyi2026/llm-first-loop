@@ -1,0 +1,26 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261222-longrun-failed-evidence",
+  "summary": "长期运行与故障自恢复专项。超出既有投影预算的失败回执先完整归档，在原 Run 继续处理，保留失败状态。",
+  "components": [
+    {
+      "component_id": "longrun-failed-observation",
+      "paths": [
+        "docs/governance/submissions/20261222-longrun-failed-evidence.json",
+        "src/llm_loop/tools/evidence_enforce.py",
+        "tests/unit/test_longrun_failed_observation.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "ToolRegistry / EvidenceEnforcer",
+      "disposition": "复用原有会话级 Evidence、首尾摘录和精确分页。失败仅作为本次调用的快照，不能充当所请求的文件内容。普通短错误、受阻操作、发送前校验和原接续机制保持不变。",
+      "evidence": [
+        "修复前在 2296985 字符窗口复现 context_capacity_unavailable。修复后同一 Run 可读回 19372693 字符失败回执的中间片段，源工具调用一次，记录一份，核对全文 SHA256。",
+        "回归覆盖跨会话读取拒绝、文件内容隔离和归档异常保留原文。"
+      ],
+      "verification_level": "隔离工作树的引擎回归使用模拟模型、真实 Evidence 账本和读取工具。另用只生成合成错误的本地子进程验证命令路径。",
+      "model_evidence_veto_recovery_exit": "模型可通过 read_evidence 按引用读取完整回执。归档失败则保留原文，仍由既有容量校验决定能否发送。无新增派工或源动作重试。",
+      "rollback_route": "单独回退此增量。已有 Evidence 记录及原会话数据不需迁移。"
+    }
+  ],
+  "declarations": []
+}

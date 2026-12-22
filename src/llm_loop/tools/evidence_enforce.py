@@ -15,10 +15,14 @@ from datetime import datetime
 from llm_loop.core.message import RecoverabilityStatus, ToolCall, ToolResult, ToolResultStatus
 from llm_loop.core.run_context import current_run_generation
 from llm_loop.memory.evidence import (
+    Coverage,
     EvidenceCapture,
     OwnerScope,
     ProjectionEngine,
     Provenance,
+    SourceIdentity,
+    SourceKind,
+    SourceVersionPolicy,
     evidence_origin_facts,
     make_capture_request,
 )
@@ -41,6 +45,39 @@ def _capsule_mode(raw: str = "off") -> str:
     """
     mode = str(raw or "off").strip().lower()
     return mode if mode in {"on", "shadow", "off"} else "off"
+
+
+def _capture_input(
+    call: ToolCall, result: ToolResult, budget: int
+) -> tuple[str, SourceIdentity, Coverage] | None:
+    status = getattr(result, "status", None)
+    if status == ToolResultStatus.SUCCESS:
+        raw = result.raw_observation if result.raw_observation is not None else result.content
+        return raw, *source_for_call(call, result)
+
+    # Keep short failures inline so a failed lookup cannot seed recursive recovery.
+    if status != ToolResultStatus.FAILURE or len(result.content) <= budget:
+        return None
+
+    # A failure describes the invocation, never the requested file or URL.
+    source = SourceIdentity(
+        kind=SourceKind.RUNTIME_SNAPSHOT,
+        locator=f"failure:{call.name}",
+        version_policy=SourceVersionPolicy.SNAPSHOT_ONLY,
+    )
+    coverage = Coverage(unit="observation", start=0, end_exclusive=None, source_complete=True)
+    return result.content, source, coverage
+
+
+def _failure_facts(call: ToolCall, raw: str) -> str:
+    """Count literal permission diagnostics without splitting a large receipt into lines."""
+    facts = f"failure_chars={len(raw)}"
+    offset = max(0, raw.find("\n[stderr] ")) if call.name == "execute_command" else 0
+    for phrase in ("Operation not permitted", "Permission denied"):
+        count = raw.count(phrase, offset)
+        if count:
+            facts += f" {phrase!r} occurrences={count}"
+    return facts
 
 
 class EvidenceEnforcer:
@@ -72,21 +109,17 @@ class EvidenceEnforcer:
         temperature: str = "hot",
     ) -> ToolResult:
         """Capture raw observation first, then replace content with a bounded projection."""
-        # R8.24-C 止血（design D2 status 门）：非 SUCCESS 回执（FAILURE/ERROR/TIMEOUT/BLOCKED，
-        # 含 status 缺失的保守跳过）不再 capture/投影——失败回执附带的 recover 胶囊会构成
-        # 递归诱饵（read_file 误读 evidence:// 死循环实证），且失败内容无恢复价值。
-        _status = getattr(result, "status", None)
-        if _status is None or str(_status) != ToolResultStatus.SUCCESS:
-            return result
-        raw = result.raw_observation if result.raw_observation is not None else result.content
-        source, coverage = source_for_call(call, result)
         budget = max(128, budget_chars or self.projection_budget_chars)
-        owner = self.owner_resolver()
+        observation = _capture_input(call, result, budget)
+        if observation is None:
+            return result
+        raw, source, coverage = observation
+        failed = result.status == ToolResultStatus.FAILURE
+        file_read = not failed and call.name == "read_file"
         run_generation = str(current_run_generation.get() or "")
-        stable_capture_id = (
-            f"run:{run_generation}:{call.id}" if run_generation else call.id
-        )
+        stable_capture_id = f"run:{run_generation}:{call.id}" if run_generation else call.id
         try:
+            owner = self.owner_resolver()
             captured = self.capture.capture(
                 make_capture_request(
                     owner=owner,
@@ -112,7 +145,8 @@ class EvidenceEnforcer:
             result.evidence_ref = None
             result.evidence_representation = None
             result.evidence_projection_complete = None
-            result.content = self._capture_failure_view(raw, budget_chars=budget)
+            if not failed:
+                result.content = self._capture_failure_view(raw, budget_chars=budget)
             return result
 
         # Canonical origin facts come from the committed record rather than a new
@@ -131,7 +165,7 @@ class EvidenceEnforcer:
             )
 
         try:
-            if call.name == "read_file" and len(raw) > budget:
+            if file_read and len(raw) > budget:
                 projection = self.projection.project_contiguous_prefix(
                     raw,
                     evidence_ref=captured.evidence_ref,
@@ -190,7 +224,7 @@ class EvidenceEnforcer:
                 # capsule 模板与 recover= 喊话全部退出，路由由 ref resolver 承载）
                 # R2 P0-3: 截断文案与结构化字段同一构造点产出（exact omitted → read_evidence）
                 result.capability_requirements = ("read_evidence",)
-                if call.name == "read_file" and "recovery_range_type=text_char" in projection.content:
+                if file_read and "recovery_range_type=text_char" in projection.content:
                     # R05/T05 exact-read paging: the projection itself already ends in one
                     # factual continuation line whose next_start matches the exact visible
                     # prefix. Do not append a second, less precise truncation line.
@@ -222,6 +256,9 @@ class EvidenceEnforcer:
                     captured.evidence_ref.ref,
                 )
             result.content = f"{projection.content}\n{projection.model_capsule}"
+        if failed:
+            result.capability_requirements = ("read_evidence",)
+            result.content = f"{_failure_facts(call, raw)}\n{result.content}"
         if origin_error:
             result.content = f"{result.content}\n{origin_error}"
         return result
