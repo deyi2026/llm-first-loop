@@ -198,6 +198,9 @@ class HelpInbox:
         verdict, existing = self.receipt_verdict(msg_id)
         if verdict == "valid":
             self._discard_pending(self.pending_path(msg_id))  # 幂等补删崩溃残留
+            if existing is None:
+                # receipt_verdict 契约：valid ⇒ entry 非 None；显式窄化供类型检查（fail-closed）
+                raise HelpInboxCorruptionError(f"done 消息文件损坏: {self.done_path(msg_id)}")
             return self._record_late_response(msg_id, existing, response, by_session)
         if verdict == "invalid":
             raise HelpInboxCorruptionError(f"done 消息文件损坏: {self.done_path(msg_id)}")
