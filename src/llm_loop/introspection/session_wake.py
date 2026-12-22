@@ -22,8 +22,10 @@
 - 执行器 QueueServerFallback（web/queue_recovery.py）为 web 进程常驻线程；
   HumanTurnQueue 是单进程契约（多进程写同一文件会互相覆盖）——因此跨进程
   入队必须走 HTTP，不得本地构造第二个 HumanTurnQueue 实例。
-- 与 /api/v1/chat 的边界一致: Web 只接管 origin_channel ∈ {web, feishu}
-  （含 legacy web:*/feishu:* 前缀）的会话；边界核验失败一律不唤醒（fail-closed）。
+- 与 /api/v1/chat 边界的关系（review F8 对齐）: 端点对 origin_channel 为空时会回退
+  顶层 channel 判定；本模块**更严格**——要求可核验的人类 ingress 凭据，空 origin
+  一律不唤醒（fail-closed）；origin_channel ∈ {web, feishu}（含 legacy
+  web:*/feishu:* 前缀）的会话才视为可共享边界。
 
 护栏（全部在本层强制，缺证据即不唤醒）:
 1. 仅显式 to_session（广播永不唤醒）; from==target 自唤醒不唤醒;
@@ -105,15 +107,31 @@ def _utc_now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()) + "Z"
 
 
-def _local_today() -> str:
-    return time.strftime("%Y-%m-%d")
+def _local_today(now_epoch: float | None = None) -> str:
+    """本地日期（接受注入的 now_epoch，F9-14：不再只读真实时钟）."""
+    return time.strftime(
+        "%Y-%m-%d", time.localtime(time.time() if now_epoch is None else float(now_epoch))
+    )
 
 
 def web_base_urls() -> list[str]:
-    """候选 web 服务基址（env WEB_PORT 优先，兜底默认 8903）。"""
+    """候选 web 服务基址：统一 runtime 配置（web 服务生效的 WEB_PORT）优先，兜底 env/8903。
+
+    F9-13: 之前只认进程 env WEB_PORT/8903；host 工具进程常未继承 WEB_PORT，
+    web 端口不同时会恒 wake_failed_web_unreachable。现从 runtime resolver 读
+    web 服务的生效值（runtime.toml/.env 等统一口径），读不到再回落 env/默认 8903。
+    """
     ports: list[str] = []
+    try:
+        from llm_loop.runtime.resolver import resolve_effective
+
+        resolved = str(resolve_effective("web").values.get("WEB_PORT") or "").strip()
+        if resolved.isdigit():
+            ports.append(resolved)
+    except Exception:  # noqa: BLE001 — 配置解析失败回落 env/默认端口
+        pass
     env_port = (os.environ.get("WEB_PORT") or "").strip()
-    if env_port.isdigit():
+    if env_port.isdigit() and env_port not in ports:
         ports.append(env_port)
     if "8903" not in ports:
         ports.append("8903")
@@ -125,10 +143,20 @@ def ledger_path(data_dir: str) -> Path:
 
 
 def load_ledger(data_dir: str) -> dict:
+    """读 wake_ledger.json；文件缺失 → 空账本；损坏 → {"targets": {}, "corrupt": True}。
+
+    F9-12: 损坏时不再静默重置成空账本（会清零日上限/冷却/去重）——调用方据 corrupt
+    标记 fail-closed（跳过本次唤醒/巡查并如实回报），不覆盖损坏文件。
+    """
     try:
-        return json.loads(ledger_path(data_dir).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        data = json.loads(ledger_path(data_dir).read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return {"targets": {}}
+    except (OSError, ValueError):
+        return {"targets": {}, "corrupt": True}
+    if not isinstance(data, dict):
+        return {"targets": {}, "corrupt": True}
+    return data
 
 
 def save_ledger(data_dir: str, ledger: dict) -> None:
@@ -182,7 +210,7 @@ def _cooldown_state(
                 return False, f"wake_skipped_cooldown(last_at={last_at})"
         except ValueError:
             pass
-    today = _local_today()
+    today = _local_today(now_epoch)
     count = int(((entry.get("days") or {}).get(today)) or 0)
     if count >= WAKE_DAILY_CAP:
         return False, f"wake_skipped_daily_cap({count}/{WAKE_DAILY_CAP})"
@@ -199,13 +227,19 @@ def _enqueued_recently(entry: object, now_epoch: float) -> bool:
     return now_epoch - float(last) < WAKE_ENQUEUED_RETRY_S
 
 
-def _record_wake(ledger: dict, target: str, status: str, detail: dict) -> None:
+def _record_wake(
+    ledger: dict, target: str, status: str, detail: dict, *, now_epoch: float | None = None
+) -> None:
     targets = ledger.setdefault("targets", {})
     entry = targets.setdefault(target, {"days": {}, "log": []})
-    today = _local_today()
+    today = _local_today(now_epoch)
     if status == "wake_enqueued":
         entry["last_at"] = _utc_now_iso()
-        entry["days"][today] = int((entry.get("days") or {}).get(today) or 0) + 1
+        days = entry.setdefault("days", {})
+        days[today] = int(days.get(today) or 0) + 1
+        if len(days) > 2:  # F9-7: days 只留最近 2 天，防无界增长
+            for key in sorted(days)[:-2]:
+                days.pop(key, None)
     entry.setdefault("log", []).append(
         {"at": _utc_now_iso(), "status": status, **detail}
     )
@@ -257,6 +291,9 @@ def _reserve_wake(
     token = uuid.uuid4().hex
     with _ledger_mutex(data_dir):
         ledger = load_ledger(data_dir)
+        if ledger.get("corrupt"):
+            # F9-12: 账本损坏 fail-closed——不重置为唯一空账本，跳过本次唤醒。
+            return {"ok": False, "status": "wake_skipped_ledger_corrupt"}
         help_wakes = ledger.setdefault("help_wakes", {})
         raw = help_wakes.get(mid) if mid else None
         known = raw if isinstance(raw, dict) else None
@@ -292,7 +329,7 @@ def _reserve_wake(
         if not allowed:
             return {"ok": False, "status": reason}
         # F11-2: 调用方每日配额 + 全局每日总预算（防失控会话耗尽多目标唤醒预算）。
-        today = _local_today()
+        today = _local_today(now_epoch)
         if from_sid:
             caller = (ledger.get("callers") or {}).get(from_sid) or {}
             ccount = int((caller.get("days") or {}).get(today) or 0)
@@ -356,6 +393,8 @@ def _finish_wake(
     terminal = _is_terminal_wake_status(status, http_status)
     with _ledger_mutex(data_dir):
         ledger = load_ledger(data_dir)
+        if ledger.get("corrupt"):
+            return False  # F9-12: 账本损坏 fail-closed——不覆盖损坏文件
         help_wakes = ledger.setdefault("help_wakes", {})
         entry = help_wakes.get(mid) if mid else None
         if (
@@ -366,10 +405,12 @@ def _finish_wake(
         ):
             return False
         attempts = (int(entry.get("attempts") or 0) if isinstance(entry, dict) else 0) + 1
-        _record_wake(ledger, target, status, {"help_id": mid, **(detail or {})})
+        _record_wake(
+            ledger, target, status, {"help_id": mid, **(detail or {})}, now_epoch=now_epoch
+        )
         if status == "wake_enqueued":
             # F11-2: 调用方每日配额 + 全局每日总预算（只在真正入队 +1，失败不扣）。
-            today = _local_today()
+            today = _local_today(now_epoch)
             gdays = ledger.setdefault("global", {}).setdefault("days", {})
             gdays[today] = int(gdays.get(today) or 0) + 1
             if from_sid:
@@ -445,6 +486,8 @@ def _record_guard_skip(
     terminal = _is_terminal_wake_status(status)
     with _ledger_mutex(data_dir):
         ledger = load_ledger(data_dir)
+        if ledger.get("corrupt"):
+            return  # F9-12: 账本损坏 fail-closed——不动损坏账本
         help_wakes = ledger.setdefault("help_wakes", {})
         entry = help_wakes.get(mid)
         if isinstance(entry, dict) and _reserving_active(entry, now_epoch):
@@ -550,7 +593,13 @@ def read_origin_channel(data_dir: str, sid: str) -> str | None:
 
 
 def web_shareable(origin_channel: str) -> bool:
-    """与 web/routes.py._web_session_reusable_meta 同口径。"""
+    """origin_channel 是否属于 Web 可共享边界（review F8 对齐后的严格口径）。
+
+    与 web/routes.py._web_session_reusable_meta 的差异: 端点对 origin 为空会回退顶层
+    channel；本函数只判传入的 origin_channel（空 → False）。read_origin_channel 对
+    「找到会话文件但无 human ingress 凭据」返回 "" → 一律不唤醒（比 endpoint 更严格，
+    fail-closed；不会误唤醒 subagent 等内部会话）。
+    """
     channel = (origin_channel or "").strip()
     return channel in ("web", "feishu") or channel.startswith(_SHARED_INBOUND_PREFIXES)
 
@@ -819,6 +868,12 @@ def patrol_pending_help_wakes(
     pending_ids = {str(m.get("id") or "") for m in pending if m.get("id")}
     now_epoch = time.time() if now is None else float(now)
     ledger = load_ledger(data_dir)
+    if ledger.get("corrupt"):
+        # F9-12: 账本损坏 fail-closed——跳过本 tick 全部巡查，如实回报 degraded。
+        return {
+            "scanned": len(pending), "attempted": 0, "enqueued": 0, "skipped": 0,
+            "failed": 0, "results": [], "degraded": ["wake_ledger_corrupt"],
+        }
     help_wakes = ledger.setdefault("help_wakes", {})
     results: list[dict] = []
     enqueued = skipped = failed = 0

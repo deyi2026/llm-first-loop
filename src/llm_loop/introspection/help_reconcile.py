@@ -19,13 +19,23 @@ pending 残留 + 合法 done 终态回执（崩溃窗口）由 apply 模式幂�
 
 from __future__ import annotations
 
-import json
 import logging
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from llm_loop.introspection.audit_projection import (
+    TERMINAL_GOAL_STATUSES,
+    TERMINAL_LANE_STATUSES,
+    data_dir_for_audit,
+)
+from llm_loop.introspection.audit_projection import (
+    load_goal_statuses as _project_goal_statuses,
+)
+from llm_loop.introspection.audit_projection import (
+    load_lane_statuses as _project_lane_statuses,
+)
 from llm_loop.introspection.help_inbox import (
     HELP_PENDING_TTL_S,
     HelpInbox,
@@ -36,108 +46,11 @@ from llm_loop.timekeeping import system_local_now
 logger = logging.getLogger(__name__)
 
 HELP_RECONCILE_ACTOR = "system:help-reconcile"
-TERMINAL_GOAL_STATUSES = ("complete", "archived")
-TERMINAL_LANE_STATUSES = ("merged", "closed", "abandoned")
 _MAX_ACTIONS = 100
-_LANE_FINGERPRINT_FIELDS = (
-    "goal_id", "branch", "worktree", "status", "base_main_sha", "head_sha",
-    "verify_ref", "paths", "contract_changes", "lane_role", "priority",
-    "owner_session_id",
-)
-
-
-def data_dir_for_audit(audit_dir: str | Path) -> Path:
-    """与 tools_help 同口径: <data_dir>/audit 的父目录即 data_dir。"""
-    audit = Path(audit_dir)
-    return audit.parent if audit.name == "audit" else audit
 
 
 def _pending_dir(data_dir: Path) -> Path:
     return data_dir / "interop" / "session" / "pending"
-
-
-def _load_goal_statuses(audit: Path, degraded: list[str]) -> dict[str, str]:
-    """读 goals.jsonl（last-write-wins）→ {goal_id: status}；不可读如实降级。"""
-    path = audit / "goals.jsonl"
-    if not path.is_file():
-        degraded.append("goal_ledger_missing")
-        return {}
-    statuses: dict[str, str] = {}
-    parsed = 0
-    try:
-        with path.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                raw = line.strip()
-                if not raw:
-                    continue
-                try:
-                    row = json.loads(raw)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(row, dict):
-                    continue
-                gid = str(row.get("id") or "").strip()
-                if not gid:
-                    continue
-                statuses[gid] = str(row.get("status") or "")
-                parsed += 1
-    except (OSError, UnicodeDecodeError):
-        degraded.append("goal_ledger_unreadable")
-        return {}
-    if parsed == 0 and path.stat().st_size > 0:
-        degraded.append("goal_ledger_unreadable")
-    return statuses
-
-
-def _lane_fingerprint(row: dict) -> str:
-    return json.dumps(
-        {key: row.get(key) for key in _LANE_FINGERPRINT_FIELDS},
-        sort_keys=True, ensure_ascii=False, default=str,
-    )
-
-
-def _load_lane_statuses(audit: Path, degraded: list[str]) -> dict[str, str]:
-    """读 lanes.jsonl 按最高 version 收敛 → {lane_id: status}；分叉 lane 不给结论。"""
-    path = audit / "lanes.jsonl"
-    if not path.is_file():
-        degraded.append("lane_ledger_missing")
-        return {}
-    latest: dict[str, tuple[int, str, str]] = {}
-    conflicts: set[str] = set()
-    parsed = 0
-    try:
-        with path.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                raw = line.strip()
-                if not raw:
-                    continue
-                try:
-                    row = json.loads(raw)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(row, dict):
-                    continue
-                lid = str(row.get("lane_id") or "").strip()
-                version = row.get("version")
-                if (not lid or not isinstance(version, int) or isinstance(version, bool)
-                        or version < 1):
-                    continue
-                parsed += 1
-                fingerprint = _lane_fingerprint(row)
-                status = str(row.get("status") or "")
-                prev = latest.get(lid)
-                if prev is None or version > prev[0]:
-                    latest[lid] = (version, fingerprint, status)
-                    conflicts.discard(lid)
-                elif version == prev[0] and fingerprint != prev[1]:
-                    conflicts.add(lid)
-    except (OSError, UnicodeDecodeError):
-        degraded.append("lane_ledger_unreadable")
-        return {}
-    if parsed == 0 and path.stat().st_size > 0:
-        degraded.append("lane_ledger_unreadable")
-    return {lid: status for lid, (_version, _fp, status) in latest.items()
-            if lid not in conflicts}
 
 
 def _parse_timestamp(value: Any) -> datetime | None:
@@ -209,17 +122,19 @@ def reconcile_help_inbox(
     pending_dir = _pending_dir(data_dir)
     base: dict[str, Any] = {
         "mode": "dry_run" if dry_run else "apply", "dry_run": bool(dry_run),
+        "pending_dir_exists": pending_dir.is_dir(),
         "scanned": 0, "matched": 0, "settled": 0, "closed": 0, "expired": 0,
         "skipped": 0, "cleaned": 0, "corrupted": 0, "by_reason": {}, "actions": [],
         "actions_truncated": False, "degraded": [],
     }
-    if not pending_dir.is_dir():
+    if not base["pending_dir_exists"]:
         return base
     degraded: list[str] = []
     if goal_statuses is None:
-        goal_statuses = _load_goal_statuses(audit, degraded)
+        goal_statuses, goal_degraded = _project_goal_statuses(audit)
+        degraded.extend(goal_degraded)
     if lane_statuses is None:
-        lane_statuses = _load_lane_statuses(audit, degraded)
+        lane_statuses = _project_lane_statuses(audit, degraded)
     try:
         inbox = HelpInbox(data_dir, create=not dry_run)
         scan = inbox.scan_pending()
@@ -235,11 +150,25 @@ def reconcile_help_inbox(
 
     now_dt = _normalize_now(now)
     actions: list[dict] = []
+    actions_total = 0
     counts = {"closed": 0, "expired": 0}
     by_reason: dict[str, int] = {}
     skipped = 0
     matched = 0
     cleaned = 0
+
+    def _record_action(msg: dict, state: str, reason_code: str, outcome: str) -> None:
+        nonlocal actions_total
+        actions_total += 1
+        if len(actions) < _MAX_ACTIONS:
+            actions.append({
+                "id": str(msg.get("id") or ""), "need": str(msg.get("need") or ""),
+                "state": state, "reason_code": reason_code,
+                "goal_id": str(msg.get("goal_id") or ""),
+                "lane_id": str(msg.get("lane_id") or ""),
+                "outcome": outcome,
+            })
+
     # F1: pending 残留 + 合法 done 终态回执 → 幂等补删（读路径不删；apply 对账自愈）。
     for msg in residues:
         if dry_run:
@@ -253,14 +182,8 @@ def reconcile_help_inbox(
             continue
         matched += 1
         state, reason_code, response = verdict
-        if len(actions) < _MAX_ACTIONS:
-            actions.append({
-                "id": str(msg.get("id") or ""), "need": str(msg.get("need") or ""),
-                "state": state, "reason_code": reason_code,
-                "goal_id": str(msg.get("goal_id") or ""),
-                "lane_id": str(msg.get("lane_id") or ""),
-            })
         if dry_run:
+            _record_action(msg, state, reason_code, "planned")
             counts[state] += 1
             by_reason[reason_code] = by_reason.get(reason_code, 0) + 1
             continue
@@ -282,6 +205,8 @@ def reconcile_help_inbox(
             continue
         counts[state] += 1
         by_reason[reason_code] = by_reason.get(reason_code, 0) + 1
+        # F9-2: apply 模式 actions 只收成功项（带 outcome），skipped 不再混入。
+        _record_action(msg, state, reason_code, "settled")
 
     return {
         **base,
@@ -290,7 +215,7 @@ def reconcile_help_inbox(
         "closed": counts["closed"], "expired": counts["expired"],
         "skipped": skipped, "cleaned": cleaned, "corrupted": corrupted,
         "by_reason": by_reason,
-        "actions": actions, "actions_truncated": matched > len(actions),
+        "actions": actions, "actions_truncated": actions_total > len(actions),
         "degraded": degraded,
     }
 

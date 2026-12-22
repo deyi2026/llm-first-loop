@@ -148,7 +148,25 @@ def test_reconcile_missing_pending_dir_is_zero_side_effect(tmp_path: Path) -> No
     audit.mkdir()
     result = reconcile_help_inbox(audit, now=NOW)
     assert result["scanned"] == 0 and result["settled"] == 0
+    assert result["pending_dir_exists"] is False  # F9-1: 缺目录与「无 pending」可区分
     assert not (tmp_path / "interop").exists()
+
+
+def test_reconcile_actions_outcome_and_pending_dir_flag(tmp_path: Path) -> None:
+    """F9-1/F9-2: pending_dir_exists 标志 + apply actions 只含成功项并带 outcome。"""
+    audit = tmp_path / "audit"
+    audit.mkdir(parents=True)
+    inbox = HelpInbox(tmp_path)
+    _write_goal(audit, "G-DONE", "complete")
+    msg = inbox.post(topic="t", body="b", goal_id="G-DONE")
+
+    dry = reconcile_help_inbox(audit, now=NOW, dry_run=True)
+    assert dry["pending_dir_exists"] is True
+    assert [a["outcome"] for a in dry["actions"]] == ["planned"]
+
+    applied = reconcile_help_inbox(audit, now=NOW)
+    assert [a["outcome"] for a in applied["actions"]] == ["settled"]
+    assert applied["actions"][0]["id"] == msg["id"]
 
 
 def test_reconcile_conflicting_lane_version_is_not_terminal(tmp_path: Path) -> None:
@@ -539,3 +557,60 @@ def test_board_reports_recent_expired_help_counts(tmp_path: Path) -> None:
     channel = build_board(audit, main_head="a" * 40)["channel"]
     assert channel["expired_help"] == 2
     assert channel["expired_block_help"] == 1
+
+
+# ---------------- F7: 共享账本投影 parity（Board 与 reconcile 同结论） ----------------
+
+def test_shared_audit_projection_parity_between_board_and_reconcile(tmp_path: Path) -> None:
+    """F7: 同一账本（含非法 version 行）→ Board 与 reconcile 对终态 lane 的结论一致。"""
+    from llm_loop.introspection.audit_projection import load_lane_statuses
+
+    audit = tmp_path / "audit"
+    audit.mkdir(parents=True)
+    inbox = HelpInbox(tmp_path)
+    _append_lane(audit, "L-OK", 1, "active")
+    _append_lane(audit, "L-OK", 2, "merged")
+    _append_lane(audit, "L-BAD", 1, "merged")
+    with (audit / "lanes.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(
+            {"lane_id": "L-BAD", "version": "x", "status": "merged"}
+        ) + "\n")
+
+    msg_ok = inbox.post(topic="ok", body="b", lane_id="L-OK")
+    msg_bad = inbox.post(topic="bad", body="b", lane_id="L-BAD")
+
+    channel = build_board(audit, main_head="a" * 40)["channel"]
+    assert channel["stale_help"] == 1
+    assert [it["id"] for it in channel["help_items"]] == [msg_bad["id"]]
+
+    result = reconcile_help_inbox(audit, now=NOW, max_age_s=None)
+    assert result["settled"] == 1
+    assert not inbox.pending_path(msg_ok["id"]).exists()
+    assert inbox.pending_path(msg_bad["id"]).exists()
+
+    degraded: list[str] = []
+    statuses = load_lane_statuses(audit, degraded)
+    assert statuses.get("L-OK") == "merged"
+    assert "L-BAD" not in statuses  # 非法 version 行 → fail-closed 不给结论
+    assert "lane_version_invalid:L-BAD" in degraded
+
+
+def test_bad_ledger_rows_are_reported_in_degraded(tmp_path: Path) -> None:
+    """F9-4: 坏 JSON 行不再静默跳过——如实计数进 degraded。"""
+    audit = tmp_path / "audit"
+    audit.mkdir(parents=True)
+    inbox = HelpInbox(tmp_path)
+    (audit / "goals.jsonl").write_text(
+        json.dumps({"id": "G-BAD", "status": "complete"}) + "\nnot-json\n",
+        encoding="utf-8",
+    )
+    _append_lane(audit, "L-1", 1, "merged")
+    with (audit / "lanes.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write("{broken\n")
+    msg = inbox.post(topic="t", body="b", goal_id="G-BAD")
+
+    result = reconcile_help_inbox(audit, now=NOW, max_age_s=None)
+    assert "goal_ledger_bad_rows:1" in result["degraded"]
+    assert "lane_ledger_bad_rows:1" in result["degraded"]
+    assert result["settled"] == 1  # 合法行仍生效
+    assert not inbox.pending_path(msg["id"]).exists()

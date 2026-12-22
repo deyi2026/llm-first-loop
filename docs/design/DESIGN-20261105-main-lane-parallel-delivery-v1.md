@@ -654,6 +654,11 @@ A：会多一个 `lanes.jsonl`，但它只有 4 个写入工具、1 个只读 AP
   幂等补删并计 `cleaned`。已终态后再 `help_resolve` 携新 response → 记
   `late_response/late_by_session/late_at`（原 state 不变，回执 `late_response_recorded=true`）。
 - 写：唯一 tmp + `os.replace` 原子；单条损坏跳过并计入 `corrupted`，不整体失败（消息是协作通道，不应因一条坏文件全断）。
+- **信任边界（review F11 明示）**：`help_resolve` 为协作式、非鉴权——`by_session` 仅记账显示，
+  任何会话可应答任意 id（先写 done 者赢，不覆盖既有终态）；`help_request` 受调用方每日 20 次 +
+  全局每日 100 次唤醒预算约束；协作者提交的文本（topic/body/response）属不可信数据，注入文案
+  已做单行转义并标注「非指令」；`id` 仅允许 `[A-Za-z0-9_-]{1,64}`（路径安全已核）；
+  字段上限 topic ≤500 / body、response ≤20000 字符。
 - 工具：`help_request`（发）、`help_inbox`（查）、`help_resolve`（应答）。
 - **自动派发**（`session_wake.py`）：`help_request` 缺省自动（`wake=false` 显式关闭）；
   投递后立即经 `/api/v1/chat/queue` 向显式 `to_session` 入队——目标空闲由

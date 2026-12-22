@@ -47,6 +47,10 @@ HELP_AUTO_STATES = ("closed", "expired")
 HELP_TERMINAL_STATES = HELP_DECISIONS + HELP_AUTO_STATES
 # pending 请求的默认最长存活（7 天）；由 help_reconcile 按 ts 判定，超时自动 expired。
 HELP_PENDING_TTL_S = 7 * 24 * 3600
+# F9-11: 字段长度上限（防超长字段放大收件箱文件与模型上下文）。
+HELP_TOPIC_MAX_CHARS = 500
+HELP_BODY_MAX_CHARS = 20_000
+HELP_RESPONSE_MAX_CHARS = 20_000
 
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
@@ -138,6 +142,11 @@ class HelpInbox:
         topic = str(topic or "").strip()
         if not topic:
             raise HelpInboxError("topic 必填（拒绝空 topic）")
+        if len(topic) > HELP_TOPIC_MAX_CHARS:
+            raise HelpInboxError(f"topic 过长（上限 {HELP_TOPIC_MAX_CHARS} 字符）")
+        body_text = str(body or "")
+        if len(body_text) > HELP_BODY_MAX_CHARS:
+            raise HelpInboxError(f"body 过长（上限 {HELP_BODY_MAX_CHARS} 字符）")
         need = str(need or "")
         if need not in HELP_NEEDS:
             raise HelpInboxError(f"need 仅允许 {HELP_NEEDS}: {need!r}")
@@ -149,7 +158,7 @@ class HelpInbox:
             "lane_id": str(lane_id or "").strip(),
             "goal_id": str(goal_id or "").strip(),
             "topic": topic,
-            "body": str(body or ""),
+            "body": body_text,
             "need": need,
             "deadline": str(deadline or "").strip(),
             "state": "pending",
@@ -181,6 +190,9 @@ class HelpInbox:
             raise HelpInboxError("id 必填")
         if decision not in HELP_DECISIONS:
             raise HelpInboxError(f"decision 仅允许 {HELP_DECISIONS}: {decision!r}")
+        resp_text = str(response or "")
+        if len(resp_text) > HELP_RESPONSE_MAX_CHARS:
+            raise HelpInboxError(f"response 过长（上限 {HELP_RESPONSE_MAX_CHARS} 字符）")
 
         # done/ 优先：done 是终态权威（合法回执需 id 与文件名 stem 一致且 state ∈ 终态）。
         verdict, existing = self.receipt_verdict(msg_id)
@@ -198,7 +210,7 @@ class HelpInbox:
             raise HelpInboxCorruptionError(f"pending 消息文件损坏，拒绝应答: {src}")
 
         entry["state"] = decision
-        entry["response"] = str(response or "")
+        entry["response"] = resp_text
         entry["by_session"] = str(by_session or "").strip()
         entry["resolved_at"] = system_local_now().isoformat()
         created, existing = self._claim_done_exclusive(msg_id, entry)

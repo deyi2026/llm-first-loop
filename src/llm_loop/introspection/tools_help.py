@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from llm_loop.core.message import ToolResult, ToolResultStatus
+from llm_loop.introspection.audit_projection import data_dir_for_audit
 from llm_loop.introspection.help_inbox import (
     HELP_AUTO_STATES,
     HELP_DECISIONS,
@@ -55,8 +56,8 @@ HELP_REQUEST_TOOL_DEF: dict = {
     "parameters": {
         "type": "object",
         "properties": {
-            "topic": {"type": "string", "description": "主题（必填，一句话可辨识）"},
-            "body": {"type": "string", "description": "详细说明（必填：要什么/为什么/给谁）"},
+            "topic": {"type": "string", "description": "主题（必填，一句话可辨识；上限 500 字符）"},
+            "body": {"type": "string", "description": "详细说明（必填：要什么/为什么/给谁；上限 20000 字符）"},
             "need": {
                 "type": "string",
                 "enum": list(HELP_NEEDS),
@@ -114,13 +115,15 @@ HELP_RESOLVE_TOOL_DEF: dict = {
         "幂等: 对已应答 id 重复调用返回既有终态记录，不覆写历史。"
         "迟到补充: 请求已被自动收口（closed/expired）或已有终态时，新 response 会记入 "
         "late_response/late_by_session/late_at（原 state 不变），回执带 late_response_recorded=true。"
+        "边界: 应答为协作式、非鉴权——by_session 仅记账显示，任何会话可应答任意 id，"
+        "先写 done 者赢（幂等不覆盖）；id 仅允许 [A-Za-z0-9_-]{1,64}（无路径穿越）。"
         "失败对策: not_found 检查 id; bad_param 检查 decision 取值。"
     ),
     "parameters": {
         "type": "object",
         "properties": {
             "id": {"type": "string", "description": "help_request 回执的消息 id"},
-            "response": {"type": "string", "description": "应答内容（必填）"},
+            "response": {"type": "string", "description": "应答内容（必填；上限 20000 字符）"},
             "decision": {
                 "type": "string",
                 "enum": list(HELP_DECISIONS),
@@ -139,7 +142,7 @@ HELP_TOOL_DEFS = [
 
 
 def _data_dir(host: Any) -> str:
-    """宿主 data_dir 推导（与 tools_lane._store 同源取 host.audit_dir）。
+    """宿主 data_dir 推导（与 help_reconcile 共用 audit_projection.data_dir_for_audit）。
 
     settings.audit_dir ≡ <data_dir>/audit（config.py 同一 property 链），
     故 audit_dir.parent 即 data_dir；宿主未装配或末段不是 audit → './data'
@@ -149,7 +152,7 @@ def _data_dir(host: Any) -> str:
     if audit_dir:
         path = Path(str(audit_dir))
         if path.name == "audit":
-            return str(path.parent)
+            return str(data_dir_for_audit(path))
     return "./data"
 
 
@@ -182,6 +185,25 @@ def _fail(message: str, tool: str, reason_code: str) -> ToolResult:
     )
 
 
+def _parse_wake_flag(value: Any) -> bool | None:
+    """wake 严格解析：bool 原样；字符串/0-1 归一；其余 → None（bad_param）。
+
+    防 bool("false") == True 的静默误判（review F9-5）。
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("true", "1", "yes", "on"):
+            return True
+        if text in ("false", "0", "no", "off", ""):
+            return False
+        return None
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    return None
+
+
 def _ok(payload: Any, tool: str, summary: str) -> ToolResult:
     text = json.dumps(payload, ensure_ascii=False, indent=2, default=str)
     return ToolResult(ToolResultStatus.SUCCESS, f"{summary}\n{text}", "", tool)
@@ -200,7 +222,13 @@ def run_help_request(ctx: Any, host: Any, args: dict) -> ToolResult:
     if need not in HELP_NEEDS:
         return _fail(f"need 仅允许 {HELP_NEEDS}: {need!r}", "help_request", "bad_param")
 
-    wake_requested = bool(args.get("wake", True))
+    wake_parsed = _parse_wake_flag(args.get("wake", True))
+    if wake_parsed is None:
+        return _fail(
+            f"wake 必须为 boolean（接受 true/false）: {args.get('wake')!r}",
+            "help_request", "bad_param",
+        )
+    wake_requested = wake_parsed
     to_session = str(args.get("to_session", "") or "")
     try:
         msg = inbox.post(

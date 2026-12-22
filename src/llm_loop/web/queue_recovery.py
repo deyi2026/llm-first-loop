@@ -426,6 +426,12 @@ class QueueServerFallback:
         if task_admission_barrier(data_dir, "web_queue_dispatch") is not None:
             return 0
 
+        # 协助收件箱周期对账：Goal/Lane 收口与 TTL 超时后自动清除陈旧 pending 计数。
+        # 先对账再巡查（F9-6）：避免已终态/将过期的 pending 先被唤醒一次再被收口。
+        # 仅当宿主显式给出 data_dir 才执行：测试替身缺省 "./data" 不得触碰真实收件箱。
+        if getattr(settings, "data_dir", None):
+            self._reconcile_help_inbox_once(data_dir)
+
         # 心跳巡查：补发 pending 的 help_request(wake=true)（初始忙/服务不可达/
         # 错过事件时由同一 bounded tick 按节流重试；护栏仍在 session_wake 内强制）。
         # 有界预算：短超时 + 总耗时上限，单个 tick 不被慢端口拖住。
@@ -435,11 +441,6 @@ class QueueServerFallback:
             patrol_pending_help_wakes(data_dir, timeout_s=2.0, time_budget_s=5.0)
         except Exception:  # noqa: BLE001 — 单次巡查失败不退出主巡检，下一 tick 重试
             logger.exception("help wake patrol held")
-
-        # 协助收件箱周期对账：Goal/Lane 收口与 TTL 超时后自动清除陈旧 pending 计数。
-        # 仅当宿主显式给出 data_dir 才执行：测试替身缺省 "./data" 不得触碰真实收件箱。
-        if getattr(settings, "data_dir", None):
-            self._reconcile_help_inbox_once(data_dir)
 
         self._settle_ci_waits(settings)
         # V12-B6：先观测化过载旧账本条目（唯一可派发权威 = run.yield_handoff 接续项），

@@ -885,3 +885,77 @@ def test_caller_daily_cap_blocks_extra_wakes(tmp_path: Path, monkeypatch) -> Non
         {"id": "m-cap-2", "need": "info", "topic": "t", "body": "b"},
     )
     assert r2["status"] == "wake_enqueued"
+
+
+# ---------------- F9: wake 解析 / ledger 损坏 / days 清理 / 注入日期 ----------------
+
+def test_help_request_wake_string_false_strict_parse(tmp_path: Path, monkeypatch) -> None:
+    """F9-5: wake 字符串 "false" 不再被 bool() 误判为 True。"""
+    _make_session_file(tmp_path, "sidweb", "web")
+    calls: list = []
+
+    def _fake_enqueue(*a, **k):  # noqa: ANN002, ANN003
+        calls.append(a)
+        return {"http_status": 202, "queue_id": "q-str", "position": 0}
+
+    monkeypatch.setattr(session_wake, "_enqueue", _fake_enqueue)
+    host = _Host(tmp_path / "audit")
+    res = run_help_request(
+        None, host,
+        {"topic": "t", "body": "b", "to_session": "sidweb", "wake": "false"},
+    )
+    assert res.status is ToolResultStatus.SUCCESS
+    assert not calls
+    pending = HelpInbox(tmp_path).list_pending()
+    assert pending and pending[0]["wake"] is False
+    bad = run_help_request(
+        None, host,
+        {"topic": "t2", "body": "b", "to_session": "sidweb", "wake": "maybe"},
+    )
+    assert bad.status is ToolResultStatus.FAILURE and "bad_param" in bad.content
+
+
+def test_corrupt_wake_ledger_fails_closed(tmp_path: Path, monkeypatch) -> None:
+    """F9-12: 账本损坏不再静默重置——patrol/attempt_wake fail-closed 且不覆盖损坏文件。"""
+    _make_session_file(tmp_path, "sidweb", "web")
+    HelpInbox(tmp_path).post(
+        topic="t", body="b", from_session="s1", to_session="sidweb", wake=True
+    )
+    ledger_path = session_wake.ledger_path(str(tmp_path))
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    ledger_path.write_text("{broken", encoding="utf-8")
+    calls: list = []
+
+    def _fake_enqueue(*a, **k):  # noqa: ANN002, ANN003
+        calls.append(a)
+        return {"http_status": 202}
+
+    monkeypatch.setattr(session_wake, "_enqueue", _fake_enqueue)
+    out = session_wake.patrol_pending_help_wakes(str(tmp_path))
+    assert out["attempted"] == 0 and out["degraded"] == ["wake_ledger_corrupt"]
+    assert not calls
+    msg = {"id": "m-c", "need": "info", "topic": "t", "body": "b"}
+    r = session_wake.attempt_wake(str(tmp_path), "s1", "sidweb", msg)
+    assert r["status"] == "wake_skipped_ledger_corrupt" and not calls
+    assert ledger_path.read_text(encoding="utf-8") == "{broken"  # 不覆盖损坏账本
+
+
+def test_record_wake_prunes_old_days() -> None:
+    """F9-7: targets.days 只保留最近 2 天。"""
+    ledger: dict = {}
+    for i, day in enumerate(("2026-12-20", "2026-12-21", "2026-12-22")):
+        epoch = time.mktime(
+            (int(day[0:4]), int(day[5:7]), int(day[8:10]), 12, 0, 0, 0, 0, -1)
+        )
+        session_wake._record_wake(
+            ledger, "tgt", "wake_enqueued", {"help_id": f"m{i}"}, now_epoch=epoch
+        )
+    days = ledger["targets"]["tgt"]["days"]
+    assert set(days) == {"2026-12-21", "2026-12-22"}
+
+
+def test_local_today_uses_injected_now() -> None:
+    """F9-14: _local_today 接受注入 now_epoch（跨日边界不再用真实时钟）。"""
+    t0 = time.mktime((2026, 12, 22, 23, 59, 0, 0, 0, -1))
+    assert session_wake._local_today(t0) == "2026-12-22"
+    assert session_wake._local_today(t0 + 120) == "2026-12-23"

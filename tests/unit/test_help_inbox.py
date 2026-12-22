@@ -14,6 +14,9 @@ import pytest
 
 from llm_loop.core.message import ToolResultStatus
 from llm_loop.introspection.help_inbox import (
+    HELP_BODY_MAX_CHARS,
+    HELP_RESPONSE_MAX_CHARS,
+    HELP_TOPIC_MAX_CHARS,
     HelpInbox,
     HelpInboxError,
     HelpInboxNotFoundError,
@@ -465,3 +468,18 @@ def test_help_resolve_tool_reports_late_supplement(host: _Host, tmp_path: Path) 
     payload = json.loads(result.content.split("\n", 1)[1])
     assert payload["state"] == "expired"
     assert payload["late_response_recorded"] is True
+
+
+# ---------------- F9-11: 字段长度上限 ----------------
+
+def test_field_length_caps(inbox: HelpInbox) -> None:
+    with pytest.raises(HelpInboxError, match="topic"):
+        inbox.post(topic="x" * (HELP_TOPIC_MAX_CHARS + 1), body="b")
+    with pytest.raises(HelpInboxError, match="body"):
+        inbox.post(topic="t", body="y" * (HELP_BODY_MAX_CHARS + 1))
+    msg = inbox.post(**_payload())
+    with pytest.raises(HelpInboxError, match="response"):
+        inbox.resolve(msg["id"], "z" * (HELP_RESPONSE_MAX_CHARS + 1))
+    # 边界值允许
+    ok = inbox.post(topic="x" * HELP_TOPIC_MAX_CHARS, body="y" * HELP_BODY_MAX_CHARS)
+    assert ok["id"]

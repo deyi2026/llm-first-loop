@@ -18,6 +18,13 @@ from pathlib import Path
 from typing import Any
 
 from llm_loop.core.read_coalescing import ConcurrentRead
+from llm_loop.introspection.audit_projection import (
+    load_goal_statuses,
+    reduce_lane_rows,
+)
+from llm_loop.introspection.audit_projection import (
+    terminal_goal_ids as _terminal_goal_ids,
+)
 from llm_loop.introspection.help_inbox import HELP_PENDING_TTL_S, HELP_TERMINAL_STATES
 from llm_loop.introspection.lane import TERMINAL_STATUSES, LaneStore
 from llm_loop.timekeeping import system_local_now
@@ -179,99 +186,21 @@ def _desired_strip(doc: dict) -> dict[str, Any]:
     }
 
 
-# 同版本两行的"有意义 payload"：这些字段描述 lane 事实本身，任一不同都说明
-# 账本被两条不同写入分叉（典型：同一 lane 被两个 owner_session 各写一行）。
-# 时间戳/活动时间是易变簿记，不参与比较；完全相同的重复 append 视为幂等重放。
-_TIE_MEANINGFUL_FIELDS = (
-    "goal_id",
-    "branch",
-    "worktree",
-    "status",
-    "base_main_sha",
-    "head_sha",
-    "verify_ref",
-    "paths",
-    "contract_changes",
-    "lane_role",
-    "priority",
-    "owner_session_id",
-)
-
-
-def _payload_fingerprint(row: dict) -> str:
-    return json.dumps(
-        {field: row.get(field) for field in _TIE_MEANINGFUL_FIELDS},
-        sort_keys=True,
-        ensure_ascii=False,
-        default=str,
-    )
-
-
 def _lane_versions(
     rows: list[dict], *, include_terminal: bool, degraded: list[str]
 ) -> tuple[list[dict], dict]:
     """按 lane_id 最高 version 取终态（BUG-14a）；冲突/坏版本 fail-closed.
 
-    账本是 append-only：同一 lane 的历史行会同时存在。按文件顺序取首行会把已
-    closed lane 的早期 active 行当成在途（ghost lane）。version 单调，故「最高
-    version」是确定性终态；同版本且有意义 payload 不同才是真冲突（双写/分叉）
-    → 该 lane 不给结论并降级；完全相同的重复行按幂等重放兼容。
-    version 必须是 >=1 的 int：bool 是 int 子类、0/负数不可能是合法版本号（P2-2）。
-    低版本的历史分叉若已被更高版本决出终态，只留证据、不排除终态（P2-1）。
+    归约逻辑与 help_reconcile 共用 audit_projection.reduce_lane_rows（F7 单一实现）；
+    本函数只负责 Board 的「是否含终态 + 按 last_activity 倒序」选择与展示。
     """
-    latest: dict[str, dict] = {}
-    totals: dict[str, int] = {}
-    seen_fingerprints: dict[str, dict[int, str]] = {}
-    conflicted: dict[str, set[int]] = {}
-    invalid: set[str] = set()
-    for row in rows:
-        lane_id = str(row.get("lane_id") or "").strip()
-        if not lane_id:
-            degraded.append("lane_row_without_id")
-            continue
-        version = row.get("version")
-        if not isinstance(version, int) or isinstance(version, bool) or version < 1:
-            degraded.append(f"lane_version_invalid:{lane_id}")
-            invalid.add(lane_id)
-            continue
-        totals[lane_id] = totals.get(lane_id, 0) + 1
-        fingerprint = _payload_fingerprint(row)
-        per_version = seen_fingerprints.setdefault(lane_id, {})
-        if version in per_version:
-            # P1-B：同版本不等于同事实。只比 status 会让"同一 lane 被两个
-            # owner_session 各写一行"静默取首行；任何有意义字段不同都标记分叉。
-            if per_version[version] != fingerprint:
-                conflicted.setdefault(lane_id, set()).add(version)
-        else:
-            per_version[version] = fingerprint
-        prev = latest.get(lane_id)
-        if prev is None or version > int(prev["version"]):
-            latest[lane_id] = {"version": version, "row": row}
-
-    unresolved = set(invalid)
-    for lane_id, versions in conflicted.items():
-        if int(latest[lane_id]["version"]) in versions:
-            # 最高版本自己分叉：终态不确定，该 lane 不给结论。
-            degraded.append(f"lane_version_conflict:{lane_id}")
-            unresolved.add(lane_id)
-        else:
-            # P2-1：低版本的历史分叉已被更高版本决出终态，保留证据但不排除终态。
-            degraded.append(f"lane_version_conflict_history:{lane_id}:v{max(versions)}")
-
-    selected: list[dict] = []
-    for lane_id, entry in latest.items():
-        row = entry["row"]
-        if lane_id in unresolved:
-            continue
-        if not include_terminal and str(row.get("status") or "") in TERMINAL_STATUSES:
-            continue
-        selected.append(row)
+    resolved, meta = reduce_lane_rows(rows, degraded)
+    selected = [
+        row for row in resolved.values()
+        if include_terminal or str(row.get("status") or "") not in TERMINAL_STATUSES
+    ]
     selected.sort(key=lambda e: str(e.get("last_activity") or ""), reverse=True)
-    return selected, {
-        "lane_rows_total": len(rows),
-        "duplicate_lane_ids": sorted(k for k, v in totals.items() if v > 1),
-        "lane_conflicts": sorted(unresolved),
-    }
+    return selected, meta
 
 
 def _read_latest_deployment(dep_dir: Path) -> tuple[dict, str]:
@@ -370,37 +299,14 @@ def _path_overlaps(lanes: list[dict]) -> list[dict]:
     return out
 
 
-def _load_terminal_goal_ids(audit: Path) -> tuple[frozenset[str], str]:
+def _load_terminal_goal_ids(audit: Path) -> tuple[frozenset[str], list[str]]:
     """读 goals.jsonl 的终态 Goal id（complete/archived），供 channel 丢弃已收口协助项。
 
-    只读投影；账本缺失/不可读返回空集合（不据此隐藏任何请求——无法证明已收口）。
+    只读投影（与 help_reconcile 共用 audit_projection 归约）；账本缺失/不可读/含坏行
+    返回空集合或降级原因（不据此隐藏任何请求——无法证明已收口）。
     """
-    path = audit / "goals.jsonl"
-    if not path.is_file():
-        return frozenset(), ""
-    terminal: set[str] = set()
-    try:
-        with path.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                raw = line.strip()
-                if not raw:
-                    continue
-                try:
-                    row = json.loads(raw)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(row, dict):
-                    continue
-                gid = str(row.get("id") or "").strip()
-                if not gid:
-                    continue
-                if str(row.get("status") or "") in ("complete", "archived"):
-                    terminal.add(gid)
-                else:
-                    terminal.discard(gid)  # 同 id 多行时最后一行生效
-    except (OSError, UnicodeDecodeError):
-        return frozenset(), "goal_ledger_unreadable"
-    return frozenset(terminal), ""
+    statuses, reasons = load_goal_statuses(audit)
+    return _terminal_goal_ids(statuses), reasons
 
 
 def _count_recent_expired_help(done_dir: Path) -> tuple[int, int]:
@@ -541,9 +447,8 @@ def _build_channel(
         if help_session_dir
         else audit.parent / "interop" / "session" / "pending"
     )
-    terminal_goal_ids, goal_reason = _load_terminal_goal_ids(audit)
-    if goal_reason:
-        degraded.append(goal_reason)
+    terminal_goal_ids, goal_reasons = _load_terminal_goal_ids(audit)
+    degraded.extend(goal_reasons)
     help_counts, help_items, help_reason = _read_help_pending(
         help_dir, terminal_goal_ids, terminal_lane_ids,
     )

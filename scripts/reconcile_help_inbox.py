@@ -53,6 +53,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
+    elif not result.get("pending_dir_exists", True):
+        print(
+            "[help reconcile] pending 目录不存在："
+            f"{Path(args.data_dir) / 'interop' / 'session' / 'pending'}"
+            "（检查 --data-dir / --audit-dir；这不是「没有 pending」）"
+        )
     else:
         print(
             f"[help reconcile {result['mode']}] scanned={result['scanned']} "
@@ -71,6 +77,13 @@ def main(argv: list[str] | None = None) -> int:
             print("  ... (actions 已截断，详见 --json)")
         for item in result["degraded"]:
             print(f"  degraded: {item}")
+    if not result.get("pending_dir_exists", True):
+        if args.json:
+            print(
+                "pending 目录不存在：检查 --data-dir / --audit-dir",
+                file=sys.stderr,
+            )
+        return 3  # F9-1: 缺目录 ≠ 没有 pending —— 非零退出码提示
     return 0 if not result["degraded"] else 2
 
 
