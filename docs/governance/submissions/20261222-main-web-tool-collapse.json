@@ -1,0 +1,42 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261222-main-web-tool-collapse",
+  "summary": "会话消息工具调用面板默认折叠修复（commit 6c0eb25d4）：ToolActivityPanel 取消按 streaming/hasRunning/hasIssue 自动展开，初始 open=false；展开/收起开关固定放在工具块底部，展开列表渲染在开关之前；MessageItem 不再向面板传 streaming；stage2.test.tsx 同步断言；conversation.css 列表下边距 2px。纯展示层交互改动，不改状态、数据或权限判据。",
+  "components": [
+    {
+      "component_id": "web-tool-activity-default-collapsed",
+      "paths": [
+        "webui/src/components/conversation/MessageItem.tsx",
+        "webui/src/stage2.test.tsx",
+        "webui/src/tokens/conversation.css"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "webui 会话消息渲染（MessageItem 工具调用面板 / 思考链阅读面）",
+      "disposition": "纯展示层交互调整：ToolActivityPanel 的 open 初始值改为 false，删除 streaming/hasRunning/hasIssue 触发自动展开的 useEffect，去掉 streaming 参数；展开时的 .v2-tool-activity-list 节点移到 .v2-tool-activity-toggle 按钮之前，使开关固定为面板最后一个子元素；MessageItem 调用处不再传 streaming；conversation.css 仅调整 .v2-tool-activity-list 下边距（2px 0 0 8px -> 2px 0 4px 8px）。不新增或修改任何完成、派工、授权或续跑判据。",
+      "evidence": [
+        "commit 6c0eb25d4：MessageItem.tsx 删除 ToolActivityPanel 的 streaming 参数与自动展开 useEffect，useState 初始值 false，展开列表节点移至 toggle 按钮之前；MessageItem 调用点不再传 streaming。",
+        "commit 6c0eb25d4：stage2.test.tsx 更新断言——流式执行中默认折叠、开关为面板最后子元素、点击展开后列表在开关之前、思考链可见、失败摘要默认折叠可展开、不暴露 tool_call_id；conversation.css .v2-tool-activity-list 下边距调整。"
+      ],
+      "verification_level": "本地 vitest stage2.test.tsx 定向验证 + PR required CI 复核",
+      "model_evidence_veto_recovery_exit": "默认折叠只是展示默认值（不再按 running/issue 自动展开）；异常/失败状态仍以摘要文案（工具执行有异常 · N 个工具）可见，不隐藏异常事实；展开后仍展示完整活动与状态；改动不涉及数据与判据。",
+      "rollback_route": "git revert 6c0eb25d4（webui 3 文件整体回退）；无状态迁移、无构建产物入库。"
+    },
+    {
+      "component_id": "submission",
+      "paths": [
+        "docs/governance/submissions/20261222-main-web-tool-collapse.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "架构审查（A.5 提交清单）",
+      "disposition": "本 A.5 覆盖清单自身，声明本 PR 全部 3 条代码/测试路径（加本文件共 4 条）的精确覆盖；不改运行时行为。",
+      "evidence": [
+        "本地执行 python scripts/check_architecture_submission.py --base origin/main --head HEAD 校验覆盖",
+        "PR 的 A.5 架构提交审查 CI job 复核"
+      ],
+      "verification_level": "本地 A.5 机械覆盖检查 + PR required CI",
+      "model_evidence_veto_recovery_exit": "清单仅用于本 PR 的 A.5 路径覆盖；覆盖不一致即 CI 拒绝。",
+      "rollback_route": "git revert 本提交（仅删除清单文件）。"
+    }
+  ],
+  "declarations": []
+}
