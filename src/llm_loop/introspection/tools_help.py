@@ -19,6 +19,7 @@ from typing import Any
 
 from llm_loop.core.message import ToolResult, ToolResultStatus
 from llm_loop.introspection.help_inbox import (
+    HELP_AUTO_STATES,
     HELP_DECISIONS,
     HELP_NEEDS,
     HelpInbox,
@@ -109,6 +110,8 @@ HELP_RESOLVE_TOOL_DEF: dict = {
         "response/by_session/resolved_at。decision=resolved（已解决）或 declined（婉拒）。"
         "何时用: 你提供了对方要的信息/评审，或明确不接受该请求时。"
         "幂等: 对已应答 id 重复调用返回既有终态记录，不覆写历史。"
+        "迟到补充: 请求已被自动收口（closed/expired）或已有终态时，新 response 会记入 "
+        "late_response/late_by_session/late_at（原 state 不变），回执带 late_response_recorded=true。"
         "失败对策: not_found 检查 id; bad_param 检查 decision 取值。"
     ),
     "parameters": {
@@ -315,9 +318,29 @@ def run_help_resolve(ctx: Any, host: Any, args: dict) -> ToolResult:
     except OSError as exc:
         return _fail(f"收件箱写入失败: {exc}", "help_resolve", "io_error")
 
-    return _ok(
-        {"id": entry["id"], "state": entry["state"]},
-        "help_resolve",
-        f"[help 已应答] id={entry['id']} state={entry['state']} "
-        f"by={entry.get('by_session') or '-'}",
-    )
+    payload: dict = {"id": entry["id"], "state": entry["state"]}
+    if entry.get("late_response_recorded"):
+        # F3: 终态已存在（自动收口/既有应答）→ 本次 response 作为迟到补充记录，不改原终态。
+        payload["late_response_recorded"] = True
+        if entry.get("resolved_at"):
+            payload["resolved_at"] = entry["resolved_at"]
+        summary = (
+            f"[help 终态已存在·迟到答复已作补充记录] id={entry['id']} "
+            f"state={entry['state']} resolved_at={entry.get('resolved_at') or '-'} "
+            f"by={entry.get('by_session') or '-'}"
+        )
+    elif entry.get("state") in HELP_AUTO_STATES:
+        payload["late_response_recorded"] = False
+        if entry.get("resolved_at"):
+            payload["resolved_at"] = entry["resolved_at"]
+        summary = (
+            f"[help 已有自动收口终态·未写新答复] id={entry['id']} state={entry['state']} "
+            f"resolved_at={entry.get('resolved_at') or '-'} "
+            f"by={entry.get('by_session') or '-'}"
+        )
+    else:
+        summary = (
+            f"[help 已应答] id={entry['id']} state={entry['state']} "
+            f"by={entry.get('by_session') or '-'}"
+        )
+    return _ok(payload, "help_resolve", summary)

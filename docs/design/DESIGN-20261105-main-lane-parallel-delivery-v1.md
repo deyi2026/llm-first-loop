@@ -640,10 +640,20 @@ A：会多一个 `lanes.jsonl`，但它只有 4 个写入工具、1 个只读 AP
   （`merged|closed|abandoned`）的 pending 自动移入 `done/`（`state=closed`，
   `reason_code=goal_*|lane_*`）；其余超过 TTL（`HELP_PENDING_TTL_S=7d`）未应答的置
   `state=expired`。原字段保留并追加 `auto_settled=true` / `resolved_at` /
-  `by_session=system:help-reconcile`。`GoalStore.update` 终态与 `LaneStore.close` 落账后
-  同步触发定向收口（失败不反向阻断，由 queue_recovery 的 60s 周期对账重试）；
-  历史积压用 `scripts/reconcile_help_inbox.py`（默认 dry-run，`--apply` 才写）。
-- 写：tmp + `os.replace` 原子；单条损坏跳过并计入 `corrupted`，不整体失败（消息是协作通道，不应因一条坏文件全断）。
+  `by_session=system:help-reconcile`。`GoalStore.update` 终态、`GoalStore.finalize_dispatch_plan`
+  （聚合计划 Goal 完成）与 `LaneStore.close` 落账后同步触发定向收口（失败不反向阻断，
+  由 queue_recovery 的 60s 周期对账重试）；历史积压用 `scripts/reconcile_help_inbox.py`
+  （默认 dry-run，`--apply` 才写）。
+- **TTL 口径（2026-12-22 裁决）**：7 天 TTL 对所有 `need` 同样生效——`need=block` 超时未应答
+  同样置 `expired` 并从 pending 计数移除，即等价于「超时自动解除阻塞」。为免静默解锁，
+  Board `channel.expired_help` / `expired_block_help` 给出近 7 天过期（其中 block）计数，
+  侧栏在 >0 时显示「⌛ N 已过期（含阻塞 M）」；`stale_help` 仅 API/诊断可见（UI 不单独展示）。
+- 终态回执权威：`done/` 为终态权威；`resolve`/`auto_settle` 先 `os.link` 独占创建 done 再删 pending。
+  合法 done 回执（内容 id 与文件名 stem 一致、state 终态）存在时 `list_pending/counts` 跳过
+  pending 残留（读路径零写副作用）；清理由 `resolve`/`auto_settle`/`reconcile_help_inbox`（apply）
+  幂等补删并计 `cleaned`。已终态后再 `help_resolve` 携新 response → 记
+  `late_response/late_by_session/late_at`（原 state 不变，回执 `late_response_recorded=true`）。
+- 写：唯一 tmp + `os.replace` 原子；单条损坏跳过并计入 `corrupted`，不整体失败（消息是协作通道，不应因一条坏文件全断）。
 - 工具：`help_request`（发）、`help_inbox`（查）、`help_resolve`（应答）。
 - **自动派发**（`session_wake.py`）：`help_request` 缺省自动（`wake=false` 显式关闭）；
   投递后立即经 `/api/v1/chat/queue` 向显式 `to_session` 入队——目标空闲由
@@ -669,6 +679,7 @@ EVO-20261109-0e5fdde5 起按作用域判定：带 `lane_id`/`to_session` 的 blo
 | `active_lanes` | 在途 lane 数 | `lanes_available=false` |
 | `pending_help` / `blocking_help` | 未决协助 / 其中阻塞型 | `help_available=false` |
 | `stale_help` | 关联 Goal/Lane 已终态但仍滞留 pending 的条目（不计入待协助/等答复） | — |
+| `expired_help` / `expired_block_help` | 近 7 天 TTL 过期数 / 其中 need=block（超时自动解锁的可见信号） | `help_available=false` 时不可信 |
 | `needs_decision` | merging 中 + 基线落后 + block 请求 | — |
 | `sessions[]` | session_id / lane_id / goal_id / branch / role / status / last_activity | 空数组 |
 | `help_items[]` | id / need / topic / from_session / to_session / lane_id / since | 空数组 |

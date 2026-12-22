@@ -13,11 +13,12 @@ import json
 import re
 import subprocess
 from collections.abc import Collection
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from llm_loop.core.read_coalescing import ConcurrentRead
-from llm_loop.introspection.help_inbox import HELP_TERMINAL_STATES
+from llm_loop.introspection.help_inbox import HELP_PENDING_TTL_S, HELP_TERMINAL_STATES
 from llm_loop.introspection.lane import TERMINAL_STATUSES, LaneStore
 from llm_loop.timekeeping import system_local_now
 
@@ -25,6 +26,9 @@ from llm_loop.timekeeping import system_local_now
 # `re.fullmatch(r"[0-9a-f]{40}")`。Board 只能接受同形状的完整 SHA——短 sha
 # 或任意长度十六进制都不是"服务实际记录的 identity"（R4 P2-b）。
 _SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+# 近窗 TTL 过期计数窗口（与 HELP_PENDING_TTL_S 同源）：过期条目从 pending 消失后，
+# Board 仍需给出可见信号（尤其 need=block 超时自动解锁）。
+_EXPIRED_HELP_WINDOW_S = HELP_PENDING_TTL_S
 
 
 def _sha40(value: Any) -> str:
@@ -399,6 +403,38 @@ def _load_terminal_goal_ids(audit: Path) -> tuple[frozenset[str], str]:
     return frozenset(terminal), ""
 
 
+def _count_recent_expired_help(done_dir: Path) -> tuple[int, int]:
+    """近窗 TTL 过期计数: (expired_help, expired_block_help)，只读 done/ 回执。
+
+    TTL 到期会把请求从 pending 计数移除（need=block 亦然 → 等价于超时自动解除阻塞）；
+    这里给出可见信号，避免静默解锁。窗口 = HELP_PENDING_TTL_S（7 天）。
+    """
+    if not done_dir.is_dir():
+        return 0, 0
+    cutoff = system_local_now().timestamp() - _EXPIRED_HELP_WINDOW_S
+    expired = 0
+    expired_block = 0
+    for path in done_dir.glob("*.json"):
+        try:
+            row = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(row, dict) or str(row.get("state") or "") != "expired":
+            continue
+        try:
+            resolved_ts = datetime.fromisoformat(
+                str(row.get("resolved_at") or "")
+            ).timestamp()
+        except ValueError:
+            continue
+        if resolved_ts < cutoff:
+            continue
+        expired += 1
+        if str(row.get("need") or "") == "block":
+            expired_block += 1
+    return expired, expired_block
+
+
 def _read_help_pending(
     help_dir: Path,
     terminal_goal_ids: Collection[str] | None = None,
@@ -475,8 +511,12 @@ def _read_help_pending(
             )
     except OSError:
         return {}, [], "help_inbox_unreadable"
-    return {"pending_help": pending, "blocking_help": blocking, "stale_help": stale}, items, (
-        "help_terminal_unconfirmed" if terminal_unconfirmed else ""
+    expired, expired_block = _count_recent_expired_help(done_dir)
+    return (
+        {"pending_help": pending, "blocking_help": blocking, "stale_help": stale,
+         "expired_help": expired, "expired_block_help": expired_block},
+        items,
+        ("help_terminal_unconfirmed" if terminal_unconfirmed else ""),
     )
 
 
@@ -542,6 +582,10 @@ def _build_channel(
         # 关联 Goal/Lane 已终态、仍物理滞留 pending 的条目（写侧对账会清理；
         # 不计入待协助/等答复，避免收口后计数继续虚高）。
         "stale_help": help_counts.get("stale_help", 0),
+        # 近窗 TTL 过期（含 need=block 超时自动解除阻塞）：过期条目从 pending 消失，
+        # 必须给出可见信号，避免「静默解锁」（review F6）。
+        "expired_help": help_counts.get("expired_help", 0),
+        "expired_block_help": help_counts.get("expired_block_help", 0),
         # 三类性质不同，必须分开给：合并中＝卡在队列等 slot（该看队列），
         # 基线落后＝自己该 rebase（该自己动），等答复＝别人被挡（该回复）。
         # 只给一个合计会让人误判"先处理哪个"。needs_decision 保留为三者之和。

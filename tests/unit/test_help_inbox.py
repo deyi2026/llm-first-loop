@@ -420,3 +420,48 @@ def test_resolve_and_auto_settle_race_single_terminal(inbox: HelpInbox) -> None:
             assert outcome["auto"] is None
             assert outcome["resolve"]["state"] == "resolved"
         assert not inbox.pending_path(msg["id"]).exists()
+
+
+# ---------------- F3: 迟到 help_resolve 记为 late_response（不静默丢弃） ----------------
+
+def test_late_resolve_on_auto_settled_records_late_response(inbox: HelpInbox) -> None:
+    """F3: 自动收口后迟到的 resolve 不再静默丢弃 response，而是记入 late_* 字段。"""
+    msg = inbox.post(**_payload())
+    first = inbox.auto_settle(
+        msg, state="closed", reason_code="goal_complete", response="auto closed"
+    )
+    assert first is not None
+    late = inbox.resolve(msg["id"], "manual conclusion", by_session="s9")
+    assert late["state"] == "closed"  # 原终态不变
+    assert late.get("late_response_recorded") is True
+    assert late["late_response"] == "manual conclusion"
+    assert late["late_by_session"] == "s9"
+    assert late["late_at"]
+    stored = json.loads(inbox.done_path(msg["id"]).read_text(encoding="utf-8"))
+    assert stored["state"] == "closed"
+    assert stored["response"] == "auto closed"  # 原 response 保留
+    assert stored["late_response"] == "manual conclusion"
+    # 同一 late_response 再次提交 → 幂等返回既有记录（不再写盘）
+    same = inbox.resolve(msg["id"], "manual conclusion", by_session="s9")
+    assert not same.get("late_response_recorded")
+
+
+def test_late_resolve_on_manual_resolved_keeps_terminal_state(inbox: HelpInbox) -> None:
+    msg = inbox.post(**_payload())
+    inbox.resolve(msg["id"], "first", by_session="s2")
+    late = inbox.resolve(msg["id"], "second", by_session="s3")
+    assert late["state"] == "resolved"
+    assert late.get("late_response_recorded") is True
+    assert late["late_response"] == "second"
+
+
+def test_help_resolve_tool_reports_late_supplement(host: _Host, tmp_path: Path) -> None:
+    inbox = HelpInbox(tmp_path)
+    msg = inbox.post(topic="t", body="b")
+    inbox.auto_settle(msg, state="expired", reason_code="ttl_expired", response="auto expired")
+    result = run_help_resolve(None, host, {"id": msg["id"], "response": "late info"})
+    assert result.status is ToolResultStatus.SUCCESS
+    assert "迟到" in result.content
+    payload = json.loads(result.content.split("\n", 1)[1])
+    assert payload["state"] == "expired"
+    assert payload["late_response_recorded"] is True

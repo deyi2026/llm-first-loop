@@ -170,6 +170,8 @@ class HelpInbox:
         - decision 仅允许 {"resolved","declined"}；非法 → HelpInboxError。
         - 消息不在 pending/ 且不在 done/ → HelpInboxNotFoundError。
         - 已在 done/（合法终态回执）→ 幂等返回既有记录并补删残留 pending；不覆写历史。
+          若本次 response 与既有不同 → 记为迟到补充 late_response/late_by_session/late_at
+          （state 保持原终态），返回带 late_response_recorded=True 的视图。
         - 损坏 done/ 或损坏 pending → HelpInboxCorruptionError（不删原文、不改 state）。
         - 写序: 独占创建 done/（uuid tmp → fsync → os.link）再删 pending/；
           并发同 id 的应答只有一个生效，其余读回既有终态（不写坏 done）。
@@ -184,7 +186,7 @@ class HelpInbox:
         verdict, existing = self.receipt_verdict(msg_id)
         if verdict == "valid":
             self._discard_pending(self.pending_path(msg_id))  # 幂等补删崩溃残留
-            return existing
+            return self._record_late_response(msg_id, existing, response, by_session)
         if verdict == "invalid":
             raise HelpInboxCorruptionError(f"done 消息文件损坏: {self.done_path(msg_id)}")
         src = self.pending_path(msg_id)
@@ -374,6 +376,28 @@ class HelpInbox:
             # done/ 已是权威记录; pending 残留会被 list_pending/counts 按合法回执跳过。
             logger.warning("pending 残留删除失败（done 已落盘）: %s", src, exc_info=True)
             return False
+
+    def _record_late_response(
+        self, msg_id: str, existing: dict, response: str, by_session: str
+    ) -> dict:
+        """F3: 终态已存在时的迟到/补充答复：不覆写原终态，追加 late_* 字段。
+
+        - 与既有 response 相同（或空 response）→ 纯幂等返回既有记录（不写盘）；
+        - 否则把本次 response 记为 late_response/late_by_session/late_at（原子替换），
+          返回带 late_response_recorded=True 的视图，state 保持原终态。
+        """
+        resp = str(response or "")
+        if not resp or resp in {
+            str(existing.get("response") or ""),
+            str(existing.get("late_response") or ""),
+        }:
+            return existing
+        updated = dict(existing)
+        updated["late_response"] = resp
+        updated["late_by_session"] = str(by_session or "").strip()
+        updated["late_at"] = system_local_now().isoformat()
+        self._atomic_write_json(self.done_path(msg_id), updated)
+        return {**updated, "late_response_recorded": True}
 
     # ---------------- 内部 ----------------
 

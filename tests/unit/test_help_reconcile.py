@@ -468,3 +468,74 @@ def test_reconcile_dry_run_reports_residue_without_deleting(tmp_path: Path) -> N
     assert result["cleaned"] == 1
     assert result["scanned"] == 1
     assert inbox.pending_path(msg["id"]).exists()  # dry-run 零写
+
+
+# ---------------- F4: finalize_dispatch_plan 收口钩子 ----------------
+
+def test_finalize_dispatch_plan_closes_related_help(tmp_path: Path) -> None:
+    """F4: 聚合计划 Goal 经 finalize_dispatch_plan 收口后，关联 pending 立即 closed。"""
+    from llm_loop.introspection.task_store import TaskStore
+
+    audit = tmp_path / "audit"
+    audit.mkdir(parents=True)
+    scope = {"workspace": "ws1"}
+    gid = "GOAL-PLAN-1"
+    row = {
+        "id": gid, "objective": "plan", "session_id": "", "status": "active",
+        "version": 1, "created_at": "2026-12-22T10:00:00+08:00",
+        "updated_at": "2026-12-22T10:00:00+08:00",
+        "generation": "gen-plan-1",
+        "dispatch_binding": {
+            "kind": "plan", "scope": scope, "acceptance_mode": "confirmed_graph",
+        },
+    }
+    (audit / "goals.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+
+    inbox = HelpInbox(tmp_path)
+    msg = inbox.post(topic="waiting", body="b", need="block", goal_id=gid)
+
+    store = GoalStore(audit)
+    closed = store.finalize_dispatch_plan(
+        gid,
+        scope=scope,
+        generation="gen-plan-1",
+        verified=({"children": []}, []),
+        task_store=TaskStore(audit),
+    )
+    assert closed is not None and closed["status"] == "complete"
+    assert not inbox.pending_path(msg["id"]).exists()
+    done = json.loads(inbox.done_path(msg["id"]).read_text(encoding="utf-8"))
+    assert done["state"] == "closed" and done["reason_code"] == "goal_complete"
+
+
+# ---------------- F6: TTL 过期可见性（含 need=block 超时解除阻塞） ----------------
+
+def test_board_reports_recent_expired_help_counts(tmp_path: Path) -> None:
+    from llm_loop.timekeeping import system_local_now
+
+    audit = tmp_path / "audit"
+    audit.mkdir(parents=True)
+    inbox_session = tmp_path / "interop" / "session"
+    pending = inbox_session / "pending"
+    done = inbox_session / "done"
+    pending.mkdir(parents=True)
+    done.mkdir(parents=True)
+    now = system_local_now()
+    recent = now.isoformat()
+    old = (now - timedelta(days=8)).isoformat()
+    rows = {
+        "exp-block": {"id": "exp-block", "state": "expired", "need": "block",
+                      "resolved_at": recent},
+        "exp-info": {"id": "exp-info", "state": "expired", "need": "info",
+                     "resolved_at": recent},
+        "exp-old": {"id": "exp-old", "state": "expired", "need": "block",
+                    "resolved_at": old},
+        "resolved": {"id": "resolved", "state": "resolved", "need": "block",
+                     "resolved_at": recent},
+    }
+    for mid, row in rows.items():
+        (done / f"{mid}.json").write_text(json.dumps(row), encoding="utf-8")
+
+    channel = build_board(audit, main_head="a" * 40)["channel"]
+    assert channel["expired_help"] == 2
+    assert channel["expired_block_help"] == 1
