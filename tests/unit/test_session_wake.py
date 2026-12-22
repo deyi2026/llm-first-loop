@@ -1,8 +1,9 @@
-"""session_wake（help_request wake=true + 心跳巡查实现层）单元测试（2026-12-20）.
+"""session_wake（help_request 自动派发 + 心跳巡查实现层）单元测试.
 
 不触网: HTTP 入队经 monkeypatch 注入回执；活性探测/边界核验/节流记账
 全走 tmp_path 本地文件。护栏断言与 RULE-AI-35 应拦输入一致:
-广播/自唤醒/不存在会话/冷却期/日上限/CLI 边界/不可判边界。
+广播/自唤醒/不存在会话/巡查冷却/日上限/CLI 边界/不可判边界；目标忙仍入队、
+发送即触发不被目标冷却阻断、心跳可复查重触发未收口 pending。
 """
 
 from __future__ import annotations
@@ -182,23 +183,77 @@ def test_attempt_wake_boundary_fail_closed(tmp_path: Path, monkeypatch) -> None:
     assert not seen
 
 
-def test_attempt_wake_enqueued_then_cooldown(tmp_path: Path, monkeypatch) -> None:
+def test_attempt_wake_distinct_help_bypasses_cooldown(tmp_path: Path, monkeypatch) -> None:
+    """发送即触发是新的独立请求：不被目标 15 分钟冷却阻断；巡查重试仍受冷却约束."""
     _make_session_file(tmp_path, "sidweb", "web")
+    calls: list = []
 
     def _fake_enqueue(*a, **k):  # noqa: ANN002, ANN003
-        return {"http_status": 202, "queue_id": "q9", "position": 0}
+        calls.append(a)
+        return {"http_status": 202, "queue_id": f"q{len(calls)}", "position": 0}
 
     monkeypatch.setattr(session_wake, "_enqueue", _fake_enqueue)
-    msg = {"id": "m1", "need": "info", "topic": "t", "body": "b"}
-    r = session_wake.attempt_wake(str(tmp_path), "s1", "sidweb", msg)
-    assert r["status"] == "wake_enqueued" and r["queue_id"] == "q9"
+    r = session_wake.attempt_wake(
+        str(tmp_path), "s1", "sidweb",
+        {"id": "m1", "need": "info", "topic": "t", "body": "b"},
+    )
+    assert r["status"] == "wake_enqueued" and r["queue_id"] == "q1"
     ledger = session_wake.load_ledger(str(tmp_path))
     assert ledger["targets"]["sidweb"]["last_at"]
-    # 冷却期内再次唤醒（不同 help id）→ 拒绝
     r2 = session_wake.attempt_wake(
-        str(tmp_path), "s1", "sidweb", {"id": "m2", "need": "info", "topic": "t", "body": "b"}
+        str(tmp_path), "s1", "sidweb",
+        {"id": "m2", "need": "info", "topic": "t2", "body": "b2"},
     )
-    assert r2["status"].startswith("wake_skipped_cooldown")
+    assert r2["status"] == "wake_enqueued" and len(calls) == 2
+
+    def _seed(mid: str) -> None:
+        def _mutate(lg: dict) -> None:
+            lg.setdefault("help_wakes", {})[mid] = {
+                "target": "sidweb",
+                "status": "wake_failed_http_500",
+                "attempts": 1,
+                "last_attempt_epoch": time.time() - 120,
+                "last_attempt_at": session_wake._utc_now_iso(),
+                "queue_id": "",
+            }
+
+        session_wake._commit_ledger(str(tmp_path), _mutate)
+
+    # 同一 help id 的巡查重试（已有尝试态）仍受目标 15 分钟冷却约束
+    _seed("m3")
+    r3 = session_wake.attempt_wake(
+        str(tmp_path), "s1", "sidweb",
+        {"id": "m3", "need": "info", "topic": "t3", "body": "b3"},
+        trigger="heartbeat_patrol",
+    )
+    assert r3["status"].startswith("wake_skipped_cooldown") and len(calls) == 2
+
+
+def test_attempt_wake_queues_while_target_active(tmp_path: Path, monkeypatch) -> None:
+    """目标正在执行任务（run.lock 活跃）→ 仍入队列队，不跳过唤醒."""
+    _make_session_file(tmp_path, "sidweb", "web")
+    lock_path = tmp_path / "sessions" / "root1" / "sidweb.run.lock"
+    lock_path.write_text("")
+    calls: list = []
+
+    def _fake_enqueue(*a, **k):  # noqa: ANN002, ANN003
+        calls.append(a)
+        return {"http_status": 202, "queue_id": "q-busy", "position": 1}
+
+    monkeypatch.setattr(session_wake, "_enqueue", _fake_enqueue)
+    fd = os.open(lock_path, os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        r = session_wake.attempt_wake(
+            str(tmp_path), "s1", "sidweb",
+            {"id": "m-active", "need": "info", "topic": "t", "body": "b"},
+        )
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+    assert r["status"] == "wake_enqueued" and r["queue_id"] == "q-busy"
+    assert r["target_run_state"] == "active"
+    assert "队列" in r["note"] and len(calls) == 1
 
 
 def test_attempt_wake_target_not_found(tmp_path: Path, monkeypatch) -> None:
@@ -233,13 +288,15 @@ def test_attempt_wake_web_unreachable(tmp_path: Path, monkeypatch) -> None:
 
 # ---------------- 心跳巡查（patrol） ----------------
 
-def test_patrol_only_wake_true_targeted_and_idempotent(tmp_path: Path, monkeypatch) -> None:
+def test_patrol_targeted_auto_except_optout_and_idempotent(tmp_path: Path, monkeypatch) -> None:
     _make_session_file(tmp_path, "sidweb", "web")
     inbox = HelpInbox(tmp_path)
     targeted = inbox.post(
         topic="t1", body="b1", from_session="s1", to_session="sidweb", wake=True
     )
-    inbox.post(topic="t2", body="b2", from_session="s1", to_session="sidweb")  # wake 缺省 false
+    inbox.post(
+        topic="t2", body="b2", from_session="s1", to_session="sidweb", wake=False
+    )  # 显式关闭主动唤醒
     inbox.post(topic="t3", body="b3", from_session="s1", wake=True)  # 广播
     seen: list = []
 
@@ -255,15 +312,58 @@ def test_patrol_only_wake_true_targeted_and_idempotent(tmp_path: Path, monkeypat
     assert "心跳巡查" in seen[0][2] and "禁止链式唤醒" in seen[0][2]
     ledger = session_wake.load_ledger(str(tmp_path))
     assert ledger["help_wakes"][targeted["id"]]["status"] == "wake_enqueued"
-    # 已 enqueued 的同一 help id 不再重复入队
+    # 已 enqueued 的同一 help id 在复查阈值内不再重复入队
     out2 = session_wake.patrol_pending_help_wakes(str(tmp_path))
     assert out2["attempted"] == 0 and len(seen) == 1
 
 
-def test_patrol_retries_after_target_busy(tmp_path: Path, monkeypatch) -> None:
+def test_patrol_legacy_missing_wake_targeted_is_auto(tmp_path: Path, monkeypatch) -> None:
+    """旧 pending 记录缺 wake 字段按自动触发处理（不再等人工/显式开关）."""
+    _make_session_file(tmp_path, "sidweb", "web")
+    inbox = HelpInbox(tmp_path)
+    msg = inbox.post(topic="legacy", body="b", from_session="s1", to_session="sidweb")
+    path = inbox.pending_path(msg["id"])
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data.pop("wake", None)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    calls: list = []
+
+    def _fake_enqueue(*a, **k):  # noqa: ANN002, ANN003
+        calls.append(a)
+        return {"http_status": 202, "queue_id": "q-legacy", "position": 0}
+
+    monkeypatch.setattr(session_wake, "_enqueue", _fake_enqueue)
+    out = session_wake.patrol_pending_help_wakes(str(tmp_path))
+    assert out["attempted"] == 1 and out["enqueued"] == 1 and len(calls) == 1
+    assert msg["id"] in calls[0][2]
+
+
+def test_patrol_first_discovery_enqueues_all_targeted_pending(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """心跳首次发现多个定向 pending（同目标）逐条入队，不被目标冷却吞掉."""
+    _make_session_file(tmp_path, "sidweb", "web")
+    inbox = HelpInbox(tmp_path)
+    m1 = inbox.post(topic="a", body="b", from_session="s1", to_session="sidweb")
+    m2 = inbox.post(topic="b", body="b", from_session="s1", to_session="sidweb")
+    calls: list = []
+
+    def _fake_enqueue(*a, **k):  # noqa: ANN002, ANN003
+        calls.append(a)
+        return {"http_status": 202, "queue_id": f"q-multi-{len(calls)}", "position": 0}
+
+    monkeypatch.setattr(session_wake, "_enqueue", _fake_enqueue)
+    out = session_wake.patrol_pending_help_wakes(str(tmp_path))
+    assert out["attempted"] == 2 and out["enqueued"] == 2 and len(calls) == 2
+    seen_ids = {m1["id"], m2["id"]}
+    assert all(any(mid in call[2] for call in calls) for mid in seen_ids)
+
+
+def test_patrol_queues_while_target_busy(tmp_path: Path, monkeypatch) -> None:
+    """心跳发现定向请求且目标 run.lock 活跃 → 仍入队列队（不再跳过等空闲）."""
     _make_session_file(tmp_path, "sidweb", "web")
     msg = HelpInbox(tmp_path).post(
-        topic="t", body="b", from_session="s1", to_session="sidweb", wake=True
+        topic="t", body="b", from_session="s1", to_session="sidweb"
     )
     lock_dir = tmp_path / "sessions" / "root1"
     lock_path = lock_dir / "sidweb.run.lock"
@@ -273,28 +373,51 @@ def test_patrol_retries_after_target_busy(tmp_path: Path, monkeypatch) -> None:
 
     def _fake_enqueue(*a, **k):  # noqa: ANN002, ANN003
         calls.append(a)
-        return {"http_status": 202, "queue_id": "q-after-busy", "position": 0}
+        return {"http_status": 202, "queue_id": "q-while-busy", "position": 0}
 
     monkeypatch.setattr(session_wake, "_enqueue", _fake_enqueue)
     t0 = time.time()
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         first = session_wake.patrol_pending_help_wakes(str(tmp_path), now=t0)
-        assert first["skipped"] == 1 and first["enqueued"] == 0 and not calls
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
-    # 节流窗口内不重试
+    assert first["enqueued"] == 1 and first["skipped"] == 0 and len(calls) == 1
+    assert msg["id"] in calls[0][2]
+    mid = session_wake.patrol_pending_help_wakes(
+        str(tmp_path), now=t0 + session_wake.WAKE_PATROL_RETRY_S + 1
+    )
+    assert mid["attempted"] == 0 and len(calls) == 1
+
+
+def test_patrol_retries_after_transport_failure(tmp_path: Path, monkeypatch) -> None:
+    """心跳巡查对失败尝试按 WAKE_PATROL_RETRY_S 节流重试（发送失败缺口由心跳补）."""
+    _make_session_file(tmp_path, "sidweb", "web")
+    msg = HelpInbox(tmp_path).post(
+        topic="t", body="b", from_session="s1", to_session="sidweb"
+    )
+    calls: list = []
+
+    def _fake_enqueue(*a, **k):  # noqa: ANN002, ANN003
+        calls.append(a)
+        if len(calls) == 1:
+            return {"transport_error": "URLError: refused"}
+        return {"http_status": 202, "queue_id": "q-retry", "position": 0}
+
+    monkeypatch.setattr(session_wake, "_enqueue", _fake_enqueue)
+    t0 = time.time()
+    first = session_wake.patrol_pending_help_wakes(str(tmp_path), now=t0)
+    assert first["failed"] == 1 and first["enqueued"] == 0 and len(calls) == 1
     mid = session_wake.patrol_pending_help_wakes(
         str(tmp_path), now=t0 + session_wake.WAKE_PATROL_RETRY_S - 1
     )
-    assert mid["attempted"] == 0 and not calls
-    # 节流窗口过后且目标空闲 → 补发成功
+    assert mid["attempted"] == 0 and len(calls) == 1
     later = session_wake.patrol_pending_help_wakes(
         str(tmp_path), now=t0 + session_wake.WAKE_PATROL_RETRY_S + 1
     )
-    assert later["enqueued"] == 1 and len(calls) == 1
-    assert msg["id"] in calls[0][2]
+    assert later["enqueued"] == 1 and len(calls) == 2
+    assert msg["id"] in calls[1][2]
 
 
 def test_patrol_nonexistent_target_and_boundary_do_not_enqueue(
@@ -369,11 +492,89 @@ def test_run_help_request_wake_enqueued(tmp_path: Path, monkeypatch) -> None:
     assert len(pending) == 1 and pending[0].get("wake") is True
 
 
-def test_run_help_request_wake_default_off(tmp_path: Path) -> None:
+def test_run_help_request_default_auto_wakes_targeted(tmp_path: Path, monkeypatch) -> None:
+    """发送协助消息即触发：缺省不再需要 wake=true（定向目标自动入队）."""
+    _make_session_file(tmp_path, "sidweb", "web")
+    calls: list = []
+
+    def _fake_enqueue(*a, **k):  # noqa: ANN002, ANN003
+        calls.append(a)
+        return {"http_status": 202, "queue_id": "q-default", "position": 0}
+
+    monkeypatch.setattr(session_wake, "_enqueue", _fake_enqueue)
+    host = _Host(tmp_path / "audit")
+    result = run_help_request(
+        None, host, {"topic": "t", "body": "b", "to_session": "sidweb"}
+    )
+    assert result.status is ToolResultStatus.SUCCESS
+    payload = json.loads(result.content.split("\n", 1)[1])
+    assert payload["wake"]["status"] == "wake_enqueued"
+    assert payload["wake"]["queue_id"] == "q-default"
+    assert len(calls) == 1
+    pending = HelpInbox(tmp_path).list_pending()
+    assert len(pending) == 1 and pending[0].get("wake") is True
+
+
+def test_run_help_request_wake_false_opts_out(tmp_path: Path, monkeypatch) -> None:
+    _make_session_file(tmp_path, "sidweb", "web")
+    calls: list = []
+
+    def _fake_enqueue(*a, **k):  # noqa: ANN002, ANN003
+        calls.append(a)
+        return {"http_status": 202}
+
+    monkeypatch.setattr(session_wake, "_enqueue", _fake_enqueue)
+    host = _Host(tmp_path / "audit")
+    result = run_help_request(
+        None, host,
+        {"topic": "t", "body": "b", "to_session": "sidweb", "wake": False},
+    )
+    assert result.status is ToolResultStatus.SUCCESS
+    assert '"wake"' not in result.content and not calls
+    pending = HelpInbox(tmp_path).list_pending()
+    assert len(pending) == 1 and pending[0].get("wake") is False
+
+
+def test_run_help_request_broadcast_default_does_not_touch_network(
+    tmp_path: Path, monkeypatch
+) -> None:
+    calls: list = []
+
+    def _fake_enqueue(*a, **k):  # noqa: ANN002, ANN003
+        calls.append(a)
+        return {"http_status": 202}
+
+    monkeypatch.setattr(session_wake, "_enqueue", _fake_enqueue)
     host = _Host(tmp_path / "audit")
     result = run_help_request(None, host, {"topic": "t", "body": "b"})
     assert result.status is ToolResultStatus.SUCCESS
-    assert '"wake"' not in result.content
+    assert '"wake"' not in result.content and not calls
+
+
+def test_patrol_retriggers_stale_enqueued_pending(tmp_path: Path, monkeypatch) -> None:
+    """已入队但超过复查阈值仍未收口（模型未处理）→ 心跳巡查允许重触发."""
+    _make_session_file(tmp_path, "sidweb", "web")
+    msg = HelpInbox(tmp_path).post(
+        topic="t", body="b", from_session="s1", to_session="sidweb"
+    )
+    calls: list = []
+
+    def _fake_enqueue(*a, **k):  # noqa: ANN002, ANN003
+        calls.append(a)
+        return {"http_status": 202, "queue_id": f"q-stale-{len(calls)}", "position": 0}
+
+    monkeypatch.setattr(session_wake, "_enqueue", _fake_enqueue)
+    t0 = time.time()
+    first = session_wake.attempt_wake(str(tmp_path), "s1", "sidweb", msg, now=t0)
+    assert first["status"] == "wake_enqueued" and len(calls) == 1
+    early = session_wake.patrol_pending_help_wakes(
+        str(tmp_path), now=t0 + session_wake.WAKE_ENQUEUED_RETRY_S - 60
+    )
+    assert early["attempted"] == 0 and len(calls) == 1
+    late = session_wake.patrol_pending_help_wakes(
+        str(tmp_path), now=t0 + session_wake.WAKE_ENQUEUED_RETRY_S + 60
+    )
+    assert late["attempted"] == 1 and late["enqueued"] == 1 and len(calls) == 2
 
 
 def test_immediate_enqueue_dedups_patrol_repeat(tmp_path: Path, monkeypatch) -> None:

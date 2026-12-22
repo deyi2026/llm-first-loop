@@ -37,12 +37,16 @@ HELP_REQUEST_TOOL_DEF: dict = {
         "need 口径: info=要信息; block=被阻塞; review=请评审。"
         "block 的作用域（2026-11-09 起）: 填了 lane_id/to_session 只挡该 lane/会话的合并；"
         "两者都不填才是全局停工信号（会让所有 lane 合并被 S1-08 拦）——提醒某人收口用 info，别用 block。"
-        "wake=true: 投递后立即尝试经 web durable 队列唤醒显式的 to_session；目标忙/冷却/"
-        "边界不允许时如实返回 skipped/failed，pending 中的 wake=true 请求会由心跳巡查按节流补试"
-        "（仅定向、广播/自唤醒不唤醒；目标需为 Web/飞书可共享边界；同一目标 15 分钟冷却 + 每日 8 次上限）。"
-        "唤醒 ≠ 授权；被唤醒方仍须自查事实。"
+        "自动触发（缺省）: 投递后立即经 web durable 队列派发显式 to_session——目标空闲即入队并"
+        "触发事件路径立即派发；目标正在执行任务时仍入队列队（当前 run 结束后按 FIFO 派发）；"
+        "服务不可达/冷却/边界不允许时如实返回 skipped/failed，pending 会由心跳巡查每 tick 按节流补扫"
+        "（仅定向、广播/自唤醒不唤醒；目标需为 Web/飞书可共享边界；巡查重试受 15 分钟冷却 + 每日 8 次上限）。"
+        "wake=false 可显式关闭主动唤醒（仅留给收件箱/人工处理）。唤醒 ≠ 授权；被唤醒方仍须自查事实。"
         "何时不用: 只是自查可读状态（用 help_inbox）。"
-        "边界: 收到请求 ≠ 获得写权; 投递即止，不自动派发（被请求方自行认领）。"
+        "边界: 收到请求 ≠ 获得写权; 投递≠授权。"
+        "生命周期: 关联 Goal 达 complete/archived 或关联 Lane 达 merged/closed/abandoned 时"
+        "系统自动收口（done, state=closed）；其余 pending 超过 7 天未应答自动 expired，"
+        "不再占用待协助/阻塞计数。"
         "失败对策: need 非法换合法值重试; inbox_unavailable 表示 data 目录不可写。"
     ),
     "parameters": {
@@ -62,8 +66,9 @@ HELP_REQUEST_TOOL_DEF: dict = {
             "wake": {
                 "type": "boolean",
                 "description": (
-                    "投递后唤醒闲置目标会话（缺省 false）。仅显式 to_session 有效；"
-                    "立即尝试 + pending 心跳巡查补试；回执含 wake.status，入队≠已执行"
+                    "是否主动唤醒目标（缺省 true）。仅显式 to_session 有效；"
+                    "目标空闲立即派发、目标忙则列队；发送即触发 + 心跳巡查补扫；"
+                    "显式 false 关闭主动唤醒；回执含 wake.status，入队≠已执行"
                 ),
             },
         },
@@ -190,14 +195,15 @@ def run_help_request(ctx: Any, host: Any, args: dict) -> ToolResult:
     if need not in HELP_NEEDS:
         return _fail(f"need 仅允许 {HELP_NEEDS}: {need!r}", "help_request", "bad_param")
 
-    wake_requested = bool(args.get("wake", False))
+    wake_requested = bool(args.get("wake", True))
+    to_session = str(args.get("to_session", "") or "")
     try:
         msg = inbox.post(
             topic=topic,
             body=body,
             need=need,
             from_session=_session_id(host),
-            to_session=str(args.get("to_session", "") or ""),
+            to_session=to_session,
             lane_id=str(args.get("lane_id", "") or ""),
             goal_id=str(args.get("goal_id", "") or ""),
             deadline=str(args.get("deadline", "") or ""),
@@ -209,7 +215,10 @@ def run_help_request(ctx: Any, host: Any, args: dict) -> ToolResult:
         return _fail(f"收件箱写入失败: {exc}", "help_request", "io_error")
 
     wake_info: dict | None = None
-    if wake_requested:
+    # 发送即触发：显式 to_session 默认自动唤醒（目标空闲立即派发/忙则列队）；
+    # 广播无目标不触网（若调用方显式传 wake=true 仍如实回 wake_skipped_no_target）；
+    # 显式 wake=false 关闭主动唤醒（仅留收件箱/人工处理）。
+    if wake_requested and (to_session.strip() or "wake" in args):
         try:
             from llm_loop.introspection.session_wake import attempt_wake
 

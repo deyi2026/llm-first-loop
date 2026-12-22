@@ -2,14 +2,15 @@
 
 目录约定（与既有 data/interop/dsh_to_lfl、lfl_to_dsh 同构）:
     <data_dir>/interop/session/pending/<id>.json   未决协助请求
-    <data_dir>/interop/session/done/<id>.json      已应答（resolved / declined）
+    <data_dir>/interop/session/done/<id>.json      终态（resolved / declined / closed / expired）
 
 消息字段:
     {"id","ts","from_session","to_session","lane_id","goal_id",
-     "topic","body","need","deadline","state"}
+     "topic","body","need","deadline","state","wake"}
 
 口径:
-- need ∈ {"info","block","review"}；state 初始 "pending"，应答后置 "resolved"/"declined"。
+- need ∈ {"info","block","review"}；state 初始 "pending"，人工应答置 "resolved"/"declined"，
+  生命周期自动收口置 "closed"（关联 Goal/Lane 已终态）或 "expired"（超 TTL 未应答）。
   （S1 第 8 条机检 lane_gate._check_s1_08 以 need=="block" 且 state=="pending" 判定阻塞，
   本存储是该检查的数据源。）
 - 每条消息一个独立文件: post 用 tmp + os.replace 原子落盘（与 lane.py 同构），
@@ -35,6 +36,11 @@ logger = logging.getLogger(__name__)
 
 HELP_NEEDS = ("info", "block", "review")
 HELP_DECISIONS = ("resolved", "declined")
+# 生命周期自动收口态（非某会话的应答）：closed=关联 Goal/Lane 已终态；expired=超 TTL。
+HELP_AUTO_STATES = ("closed", "expired")
+HELP_TERMINAL_STATES = HELP_DECISIONS + HELP_AUTO_STATES
+# pending 请求的默认最长存活（7 天）；由 help_reconcile 按 ts 判定，超时自动 expired。
+HELP_PENDING_TTL_S = 7 * 24 * 3600
 
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
@@ -70,12 +76,13 @@ class HelpInboxCorruptionError(HelpInboxError):
 class HelpInbox:
     """文件式协助收件箱: pending/ + done/，一消息一文件（跨会话持久化）."""
 
-    def __init__(self, data_dir: str | Path) -> None:
+    def __init__(self, data_dir: str | Path, *, create: bool = True) -> None:
         base = Path(data_dir).joinpath(*_INBOX_REL)
         self._pending_dir = base / "pending"
         self._done_dir = base / "done"
-        self._pending_dir.mkdir(parents=True, exist_ok=True)
-        self._done_dir.mkdir(parents=True, exist_ok=True)
+        if create:
+            self._pending_dir.mkdir(parents=True, exist_ok=True)
+            self._done_dir.mkdir(parents=True, exist_ok=True)
 
     # ---------------- 路径 ----------------
 
@@ -98,13 +105,14 @@ class HelpInbox:
         lane_id: str = "",
         goal_id: str = "",
         deadline: str = "",
-        wake: bool = False,
+        wake: bool = True,
     ) -> dict:
         """投递一条协助请求到 pending/；返回完整消息 dict（state="pending"）。
 
         - topic 为空 / need 非法 → HelpInboxError（不静默落盘）。
         - to_session 为空 = 广播（任何会话可消费）；deadline 为不透明字符串（调用方自证格式）。
-        - wake=True 会持久化在消息上，供 help_request 立即唤醒与心跳巡查补发共享同一事实源。
+        - wake 缺省 True：持久化在消息上，供 help_request 发送即触发与心跳巡查补发
+          共享同一事实源；显式 wake=False 表示不主动唤醒（保留收件箱可见/人工处理）。
         """
         topic = str(topic or "").strip()
         if not topic:
@@ -124,9 +132,8 @@ class HelpInbox:
             "need": need,
             "deadline": str(deadline or "").strip(),
             "state": "pending",
+            "wake": bool(wake),
         }
-        if wake:
-            msg["wake"] = True
         self._atomic_write_json(self.pending_path(msg["id"]), msg)
         return msg
 
@@ -176,6 +183,63 @@ class HelpInbox:
             src.unlink()
         except OSError:
             # done/ 已是权威记录; pending 残留只会让该条多显示一次，不丢数据。
+            logger.warning("pending 残留删除失败（done 已落盘）: %s", src, exc_info=True)
+        return entry
+
+    def auto_settle(
+        self,
+        msg: dict,
+        *,
+        state: str,
+        reason_code: str,
+        response: str,
+        by_session: str = "system:help-reconcile",
+        now: str | None = None,
+    ) -> dict | None:
+        """生命周期收口: pending/<id> → done/<id>，state ∈ {"closed","expired"}。
+
+        这不是某会话的应答，而是收口对账（关联 Goal/Lane 已终态，或 pending 超 TTL）。
+        原字段全部保留，仅追加 state/reason_code/response/by_session/resolved_at/
+        auto_settled。已存在 done 回执或并发抢先落盘时返回 None，不覆盖既有终态。
+        写序与 resolve 同构：先 done（独占创建）再删 pending，done/ 为权威。
+        """
+        if state not in HELP_AUTO_STATES:
+            raise HelpInboxError(f"auto state 仅允许 {HELP_AUTO_STATES}: {state!r}")
+        msg_id = str(msg.get("id") or "").strip()
+        if not msg_id:
+            raise HelpInboxError("消息缺少 id")
+        done = self.done_path(msg_id)
+        if done.exists():
+            return None
+        entry = dict(msg)
+        entry["state"] = state
+        entry["reason_code"] = str(reason_code or "")
+        entry["response"] = str(response or "")
+        entry["by_session"] = str(by_session or "").strip()
+        entry["resolved_at"] = str(now) if now else system_local_now().isoformat()
+        entry["auto_settled"] = True
+        tmp = done.with_name(f"{done.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            with tmp.open("w", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=False))
+                fh.flush()
+                os.fsync(fh.fileno())
+            try:
+                os.link(tmp, done)  # 独占创建: 已有终态/并发落盘者赢，不覆盖历史
+            except FileExistsError:
+                return None
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                logger.debug("help_inbox auto_settle 临时文件清理失败: %s", tmp, exc_info=True)
+        src = self.pending_path(msg_id)
+        try:
+            src.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            # done/ 已是权威记录; pending 残留会被 board 的 done 回执检查跳过。
             logger.warning("pending 残留删除失败（done 已落盘）: %s", src, exc_info=True)
         return entry
 

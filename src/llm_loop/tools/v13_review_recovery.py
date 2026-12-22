@@ -79,7 +79,9 @@ _READONLY_RECOVERY_TOOLS = frozenset(
 )
 # 唯一的协调写入口：L3 协助请求。必须带本 lane 的精确 lane_id（可归因、不可冒充
 # 他人 lane），且只接受 help_request 自身字段。
-_HELP_KEYS = frozenset({"topic", "body", "need", "to_session", "lane_id", "goal_id", "deadline"})
+_HELP_KEYS = frozenset(
+    {"topic", "body", "need", "to_session", "lane_id", "goal_id", "deadline", "wake"}
+)
 
 
 def _deny(reason: str) -> TaskExecutionError:
