@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from llm_loop.core.session import SessionMutationBusyError
+from llm_loop.core.session import SessionMutationBusyError, web_shareable_ingress
 from llm_loop.introspection import plan_goal_gate as _plan_goal_gate
 from llm_loop.introspection.goal import GoalStore
 from llm_loop.introspection.plan_goal_gate import (
@@ -51,9 +51,10 @@ def scope_token(engine: Any) -> str:
 def eligible_session(meta: Any) -> bool:
     if meta is None or getattr(meta, "status", "") != "active":
         return False
-    origin = str(getattr(meta, "origin_channel", "") or "").strip()
-    channel = str(getattr(meta, "channel", "") or "").strip()
-    return origin in {"web", "feishu"} if origin else channel == "web" or channel.startswith("feishu:")
+    return web_shareable_ingress(
+        str(getattr(meta, "origin_channel", "") or "").strip(),
+        str(getattr(meta, "channel", "") or "").strip(),
+    )
 
 
 def enabled(engine: Any) -> bool:

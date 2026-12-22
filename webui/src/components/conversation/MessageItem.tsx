@@ -19,7 +19,7 @@ import {
   renderMarkdown,
 } from "../../core/markdown";
 import { fetchHistory, formatTokens } from "../../core/chat";
-import { forkSession, submitFeedback } from "../../core/api";
+import { channelLabel, forkSession, submitFeedback } from "../../core/api";
 import { useCapabilities } from "../../core/capabilities";
 import { loadHistory, prefillComposer } from "../../core/conversation";
 import { writeClipboardText } from "../../core/clipboard";
@@ -27,6 +27,21 @@ import { sessionStore } from "../../core/stores";
 import { normalizeToolStatus, parseToolReceiptStatus } from "../../core/toolActivity";
 import { previewTabsStore } from "../../core/stores";
 import { zh } from "../../i18n/zh";
+
+/** 程序注入/状态/委派消息：role=user 但不是真人发言，不得按用户气泡展示。 */
+function isProgramInjection(msg: ChatMessage): boolean {
+  return msg.role === "user" && (
+    msg.programOrigin === true ||
+    (!!msg.originLayer && msg.originLayer !== "user_instruction")
+  );
+}
+
+function programLayerLabel(layer?: string): string {
+  if (layer === "status") return "状态通知";
+  if (layer === "program_recovery") return "程序恢复/委派";
+  if (layer === "reference") return "资料引用";
+  return "程序注入";
+}
 
 /** 一键复制按钮（对齐 DSH MessageIconActions 的 copy：点击 → "已复制" 1s 恢复） */
 function CopyButton({ text }: { text: string }) {
@@ -629,7 +644,10 @@ function HistoryPreview({ msg, sessionId }: {
   const pending = useRef<AbortController | null>(null);
   useEffect(() => () => { pending.current?.abort(); pending.current = null; }, []);
   const ref = msg.historyPreview!;
-  const roleLabel = msg.role === "tool" ? "工具回执" : msg.role === "user" ? "用户消息" : "历史消息";
+  const programPreview = isProgramInjection(msg);
+  const roleLabel = msg.role === "tool" ? "工具回执" : msg.role === "user"
+    ? (programPreview ? `${programLayerLabel(msg.originLayer)}（非用户输入）` : "用户消息")
+    : "历史消息";
   const expand = async () => {
     if (!sessionId || pending.current) return;
     const controller = new AbortController();
@@ -654,7 +672,7 @@ function HistoryPreview({ msg, sessionId }: {
     // 展开态 = 预览卡片的完整版：user/assistant 按正常消息渲染（Markdown），不退回
     // 「MD 文件」式代码框；tool/system 回执保持纯文本，避免 JSON/路径被 Markdown 改写。
     // 原文仍经 expected_sha256 精确核验后才显示；结构化原文（工具参数/附件）保留在下方切换。
-    <div className={`v2-msg ${msg.role} v2-history-expanded`} data-testid="history-full">
+    <div className={`v2-msg ${programPreview ? "program" : msg.role} v2-history-expanded`} data-testid="history-full">
       <div className="v2-msg-body">
         <div className="v2-msg-note">完整原文 · {Math.ceil(ref.bytes / 1024)} KB · {roleLabel}</div>
         <button type="button" className="v2-btn ghost" onClick={() => { setFull(null); setRawOpen(false); }}>收起原文</button>
@@ -682,7 +700,7 @@ function HistoryPreview({ msg, sessionId }: {
     </div>
   );
   return (
-    <div className={`v2-msg ${msg.role}`} data-history-row="true" data-testid="history-preview">
+    <div className={`v2-msg ${programPreview ? "program" : msg.role}`} data-history-row="true" data-testid="history-preview">
       <div className="v2-msg-body">
         <div className="v2-msg-note">长消息预览 · {Math.ceil(ref.bytes / 1024)} KB · {roleLabel}</div>
         <div style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{msg.content}</div>
@@ -746,12 +764,42 @@ function MessageItemImpl({
     setEditBusy(false);
   };
 
+  if (isProgramInjection(msg)) {
+    return (
+      <div
+        className="v2-msg program"
+        data-history-row={msg.sourceIndex !== undefined && !msg.streaming ? "true" : undefined}
+        data-testid="msg-program"
+      >
+        <details className="v2-msg-program">
+          <summary>
+            ⚙️ {programLayerLabel(msg.originLayer)}（非用户输入）
+            <MessageTime ts={msg.ts} />
+          </summary>
+          <div className="v2-msg-program-body">
+            {msg.content ? (
+              <Markdown text={msg.content} clickablePaths={producedPaths} live={Boolean(msg.streaming)} />
+            ) : null}
+            <div className="v2-msg-actions">
+              <CopyButton text={msg.content} />
+            </div>
+          </div>
+        </details>
+      </div>
+    );
+  }
+
   if (msg.role === "user") {
     return (
       <div className="v2-msg user" data-history-row={msg.sourceIndex !== undefined && !msg.streaming && !editing ? "true" : undefined} data-testid="msg-user">
         <div className="v2-msg-bubble user">
           {/* EVO-20260818: 用户输入消息与 assistant 同格式渲染（markdown/代码块/表格/
               公式/路径点击）——输入端（Composer）直接输入 markdown 语法即可 */}
+          {msg.ingressChannel ? (
+            <span className="v2-msg-source-tag" title="该消息的输入入口">
+              {channelLabel(msg.ingressChannel)}
+            </span>
+          ) : null}
           <UserAttachments attachments={msg.attachments} />
           {msg.content ? (
             <div className="v2-msg-text">

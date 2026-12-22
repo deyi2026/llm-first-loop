@@ -254,8 +254,9 @@ function EscalationOrigin({ req, onNavigate }: {
   const sid = req.session_id;
   const originMeta = sessions.find((s) => s.session_id === sid);
   const title = originMeta?.title;
-  // 来源会话能否在 Web 交互（发送消息）：web_reusable=false 表示首个人类 ingress
-  // 是 CLI/eval 等其他通道，Web 只能浏览、发送会被 session_ingress_mismatch 拒绝。
+  // 来源会话能否在 Web 交互（发送消息）：web_reusable=false 表示入口不在可共享
+  // 人类通道（或来源不可判定，如测试/评测），Web 只能查看、发送会被
+  // session_ingress_mismatch 拒绝。
   const originReusable = originMeta?.web_reusable !== false;
   // EVO-20261127-dd37be50: failed（人工批准时 Host 签发失败）与 expired 同为终态——只能重新发起。
   const recoverable = /^[A-Za-z0-9-]{6,80}$/.test(req.id) && ["pending", "approved", "expired", "failed"].includes(req.status);
@@ -295,8 +296,8 @@ function EscalationOrigin({ req, onNavigate }: {
         "若审批或签发材料已失效、签发失败，且操作尚未完成、仍有必要，请重新核验并用原申请类型发起人工审批。" +
         "不要复用过期凭证、重复已完成操作或执行未获批准的命令。";
       if (recover && !reusable) {
-        // P0-2：CLI 等不可交互来源不再跳回 Web 只能只读浏览的会话——
-        // 进入新的可交互 Web 会话（首条消息发送时创建），仍携带原申请 id 的核对指令。
+        // P0-2：不可交互来源（来源不可判定，如测试/评测）不再跳回 Web 只能只读
+        // 浏览的会话——进入新的可交互 Web 会话（首条消息发送时创建），仍携带原申请 id 的核对指令。
         mainViewStore.setView("chat");
         sessionStore.setCurrentSession("");
         sessionStore.setNewSessionPending(true);
@@ -334,7 +335,7 @@ function EscalationOrigin({ req, onNavigate }: {
         <div className="v2-esc-hash">
           {originReusable
             ? "继续处理将填入原会话输入框，确认发送后由该会话核对并处理。"
-            : "来源会话不可在 Web 交互（如 CLI）：继续处理将进入新的可交互会话并填入核对指令。"}
+            : "来源会话不可在 Web 交互（来源不可判定）：继续处理将进入新的可交互会话并填入核对指令。"}
         </div>
       )}
       {error && <div className="v2-esc-hash warn" role="alert">{error}</div>}

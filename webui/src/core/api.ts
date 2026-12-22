@@ -122,6 +122,8 @@ export interface SessionMeta {
   last_message_preview: string;
   pinned: boolean;
   channel: string;
+  /** 首个人类入口通道（web/feishu/cli/wecom）；旧会话/内部会话可能为空 */
+  origin_channel?: string;
   web_reusable?: boolean;
   model?: string | null;
 }
@@ -776,18 +778,30 @@ export async function forkSession(
   return status === 200 ? data : null;
 }
 
-/** 通道标签（对齐 M56 来源通道语义：feishu:p2p:xxx / feishu:group:xxx / web） */
-export function channelLabel(channel: string | undefined): string {
-  if (!channel || channel === "web") return "Web";
+/** 通道标签（对齐 M56 来源通道语义：web / feishu:* / wecom:* / cli；优先准确来源） */
+export function channelLabel(channel: string | undefined, originChannel?: string): string {
+  const raw = (channel || "").trim();
+  const origin = (originChannel || "").trim();
   // 复合通道（共享会话双端）：feishu:p2p:{id}+web
-  if (channel.endsWith("+web")) {
-    const base = channel.slice(0, -4);
-    if (base.startsWith("feishu:p2p:")) return "Web · 飞书私聊";
-    if (base.startsWith("feishu:group:")) return "Web · 飞书群聊";
+  const sharedWithWeb = raw.endsWith("+web");
+  const base = sharedWithWeb ? raw.slice(0, -4) : raw;
+  const prefix = sharedWithWeb ? "Web · " : "";
+  if (base.startsWith("feishu:p2p:")) return prefix + "飞书私聊";
+  if (base.startsWith("feishu:group:")) return prefix + "飞书群聊";
+  if (base.startsWith("wecom:p2p:")) return prefix + "企业微信私聊";
+  if (base.startsWith("wecom:group:")) return prefix + "企业微信群聊";
+  if (base === "feishu") return prefix + "飞书";
+  if (base === "wecom") return prefix + "企业微信";
+  if (base === "cli") return "CLI";
+  if (!base || base === "web") {
+    // CLI 会话的历史顶层 channel 默认仍是 "web"，必须用首个真人入口纠偏，
+    // 否则侧栏会把 CLI 会话误显示成 Web。
+    if (origin === "cli") return "CLI";
+    if (origin === "wecom") return "企业微信";
+    if (origin === "feishu") return "飞书";
+    return "Web";
   }
-  if (channel.startsWith("feishu:p2p:")) return "飞书私聊";
-  if (channel.startsWith("feishu:group:")) return "飞书群聊";
-  return channel;
+  return raw;
 }
 
 /** 出产物文件预览（对齐 DSH workspace-files read/documentpreview；只读、工作区根内）。

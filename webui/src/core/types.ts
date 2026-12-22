@@ -129,6 +129,11 @@ export interface ChatMessage {
   tokens_out?: number;
   /** M58: 本轮 run 前缀缓存命中 token（页脚命中率显示） */
   tokens_cache_hit?: number;
+  /** 服务端投影的消息来源：program 注入不当作用户消息展示 */
+  originLayer?: string;
+  programOrigin?: boolean;
+  /** 真人消息入口通道（web/feishu/cli/wecom）；流式本端发送为 web */
+  ingressChannel?: string;
 }
 
 export interface ChatDoneData {
@@ -182,6 +187,9 @@ export interface HistoryMessage {
   reasoning_effective?: boolean | null;
   reasoning_tokens?: number | null;
   ts?: number;
+  origin_layer?: string;
+  program_origin?: boolean;
+  ingress_channel?: string;
   [key: string]: unknown;
 }
 

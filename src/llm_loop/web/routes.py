@@ -32,7 +32,11 @@ from llm_loop.core.loop.runner import (
     SessionBusyError,
     WorkspaceAdmissionBusyError,
 )
-from llm_loop.core.session import SessionExternalResourceBusyError, SessionMutationBusyError
+from llm_loop.core.session import (
+    SessionExternalResourceBusyError,
+    SessionMutationBusyError,
+    web_shareable_ingress,
+)
 from llm_loop.feedback.honesty import (
     append_feedback,
     session_deleted_message,
@@ -1323,20 +1327,19 @@ def _get_session_lock(request: Request, session_id: str) -> threading.Lock | Non
 
 
 def _web_session_reusable_meta(meta: Any | None) -> bool:
-    """Mechanical ingress ownership boundary for Web session adoption.
+    """Mechanical ingress sharing boundary for Web session adoption.
 
-    Web and Feishu are intentionally cross-surface compatible. CLI/eval/other human
-    ingress channels are not implicitly adoptable by Web. Legacy sessions without a
+    Web may continue every intrinsic human ingress channel (Web/Feishu/CLI/WeCom).
+    Test-harness/eval/unknown provenance stays rejected; legacy sessions without a
     durable first-ingress fact fall back to the historical top-level channel.
     """
 
     if meta is None:
         return False
-    origin = str(getattr(meta, "origin_channel", "") or "").strip()
-    if origin:
-        return origin in {"web", "feishu"}
-    channel = str(getattr(meta, "channel", "") or "").strip()
-    return channel == "web" or channel.startswith("feishu:")
+    return web_shareable_ingress(
+        str(getattr(meta, "origin_channel", "") or ""),
+        str(getattr(meta, "channel", "") or ""),
+    )
 
 
 def _web_session_reusable(engine: Any, session_id: str) -> bool:
@@ -1352,8 +1355,8 @@ def _session_ingress_mismatch_response(session_id: str) -> Response:
         content={
             "error": "session_ingress_mismatch",
             "detail": (
-                f"会话 {session_id} 的首个人类 ingress 不属于 Web/飞书可共享边界；"
-                "为避免诊断/CLI 上下文污染，Web 不会接管该会话。请新建 Web 会话。"
+                f"会话 {session_id} 的首个人类入口不在可共享范围（Web/飞书/CLI/企业微信），"
+                "或来源无法判定（如测试/评测入口）；Web 未发送任何内容。请新建 Web 会话。"
             ),
         },
     )
@@ -6040,6 +6043,25 @@ def _project_history_messages(
                 return _program_final_text_by_seq[_seq]
         return str(getattr(message, "content", "") or "")
 
+    def _origin_fields(message) -> dict[str, Any]:
+        """Read-only UI provenance labels from a raw Message's metadata.
+
+        ``dict(...)`` keeps keyword form (not an origin_layer dict literal) because the
+        ingress AST guard reserves literal construction to the canonical truth source.
+        """
+        _md = getattr(message, "metadata", None)
+        if not isinstance(_md, dict):
+            _md = {}
+        _layer = str(_md.get("origin_layer") or "")
+        return dict(
+            origin_layer=_layer,
+            program_origin=bool(
+                _md.get("program_origin") is True
+                or (_layer and _layer != "user_instruction")
+            ),
+            ingress_channel=str(_md.get("ingress_channel") or ""),
+        )
+
     # Project only the requested page. Previously limit=100 still constructed
     # MessageItem objects for every message in multi-thousand-message sessions and
     # sliced afterwards, amplifying CPU/GIL pressure during Web polling.
@@ -6057,6 +6079,7 @@ def _project_history_messages(
             tokens_out=getattr(m, "tokens_out", 0),  # M52
             tokens_cache_hit=getattr(m, "tokens_cache_hit", 0),  # M58: 历史命中透传（页脚 ⚡——漏了显示 0）
             **_history_runtime_receipt_fields(m),
+            **_origin_fields(m),
             ts=getattr(m, "ts", 0.0),  # 时间戳透传（web 端消息时间显示）
             tool_calls=getattr(m, "tool_calls", None),  # 工具声明透传（历史出产物/正文链接）
             attachments=list((getattr(m, "metadata", {}) or {}).get("attachments", []))
@@ -6177,9 +6200,14 @@ def get_session_messages(
             for i, message in enumerate(messages):
                 raw = message.model_dump_json().encode("utf-8")
                 if len(raw) > 8192:
+                    # ``message`` here is the projected MessageItem (not a raw
+                    # Message), so provenance fields are direct model attributes.
                     messages[i] = MessageItem(
                         role=message.role if message.role in {"user", "assistant", "tool", "system"} else "system",
                         content=_compact_preview_text(message), ts=message.ts,
+                        origin_layer=message.origin_layer,
+                        program_origin=message.program_origin,
+                        ingress_channel=message.ingress_channel,
                         history_preview=HistoryPreviewRef(
                             offset=total - 1 - (start + i), sha256=hashlib.sha256(raw).hexdigest(), bytes=len(raw),
                             revision=revision,

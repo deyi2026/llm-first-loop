@@ -126,11 +126,13 @@ def render_code_block(code: str, language: str = "", width: int = 100,
     target = file if file is not None else sys.stdout
     if plain or not code.strip():
         return False
+    if _no_color() or not getattr(target, "isatty", lambda: False)():
+        return False
     lang = language.strip().split()[0].lower() if language.strip() else ""
     if (lang in {"diff", "patch"} and looks_like_diff(code)
             and render_diff(code, width, plain=plain, file=target)):
         return True
-    if (not lang or _no_color() or not getattr(target, "isatty", lambda: False)()):
+    if not lang:
         return False
     try:
         from pygments.lexers import get_lexer_by_name
@@ -189,21 +191,32 @@ def render_markdown(text: str, width: int = 100, plain: bool = False) -> None:
             continue
         _render_markdown_chunk(console, "".join(chunk))
         chunk = []
+        opening = lines[index]
         fence = stripped[:3]
         info = stripped[3:].strip().split()
         lang = info[0] if info else ""
         index += 1
         body: list[str] = []
+        closing = ""
         while index < len(lines):
             candidate = lines[index].strip()
             if candidate.startswith(fence) and candidate.strip(fence[0]) == "":
+                closing = lines[index]
                 index += 1
                 break
             body.append(lines[index])
             index += 1
         code = "".join(body)
-        if not render_code_block(code, lang, width, plain=False, file=sys.stdout):
-            print(code, end="", file=sys.stdout)
+        rendered = bool(closing) and render_code_block(
+            code, lang, width, plain=False, file=sys.stdout,
+        )
+        if not rendered:
+            # Unknown language / NO_COLOR / unclosed fence: keep the original
+            # fenced text literal (opening marker + body + closing marker).
+            sys.stdout.write(opening)
+            sys.stdout.write(code)
+            if closing:
+                sys.stdout.write(closing)
     _render_markdown_chunk(console, "".join(chunk))
 
 
@@ -365,6 +378,11 @@ class IncrementalMarkdown:
 
     def finish(self) -> None:
         if self._fence is not None or self._raw_paragraph:
+            # A truncated stream may end inside an unclosed fence before any idle
+            # flush fires: finish() must emit buffered fence lines before clearing.
+            if self._fence_lines:
+                self._raw("".join(self._fence_lines))
+                self._fence_lines = []
             self._flush_partial()
         else:
             self._lines.append(self._partial)

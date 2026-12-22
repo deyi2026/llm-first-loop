@@ -26,6 +26,10 @@ _MAX_META_BYTES = 8192
 _MESSAGE_START = b"\n    {"
 _ARRAY_START = b'\n  "messages": [\n'
 _ARRAY_END = b"\n  ]\n}"
+# Bump when the display SessionMeta projection semantics change (e.g. normalized
+# title/preview). Older sidecars stay on disk but are ignored and re-derived from
+# canonical JSON on the next display read.
+_META_SCHEMA = 2
 
 
 def source_key(st: os.stat_result) -> tuple[int, int, int, int, int]:
@@ -44,7 +48,11 @@ def publish_display_meta(path: str, meta: dict, key: tuple[int, int, int, int, i
     """Small, private, source-bound display cache; never an authorization source."""
     tmp = None
     try:
-        body = json.dumps({"source": key, "meta": meta}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        body = json.dumps(
+            {"schema": _META_SCHEMA, "source": key, "meta": meta},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
         payload = hashlib.sha256(body).hexdigest().encode("ascii") + b"\n" + body
         if len(payload) > _MAX_META_BYTES or source_key(os.stat(path)) != key:
             return False
@@ -74,7 +82,12 @@ def read_display_meta(path: str, key: tuple[int, int, int, int, int]) -> dict | 
         if digest != hashlib.sha256(body).hexdigest().encode("ascii"):
             return None
         data = json.loads(body)
-        if not isinstance(data, dict) or data.get("source") != list(key) or not isinstance(data.get("meta"), dict):
+        if (
+            not isinstance(data, dict)
+            or data.get("schema") != _META_SCHEMA
+            or data.get("source") != list(key)
+            or not isinstance(data.get("meta"), dict)
+        ):
             return None
         if source_key(os.stat(path)) != key:
             return None

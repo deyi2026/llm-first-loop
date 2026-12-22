@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from llm_loop.runtime.resolver import legacy_env_snapshot
 from llm_loop.terminal.text import safe_text
@@ -38,11 +38,14 @@ class TerminalCapabilities:
     height: int = 24
 
     @property
-    def color_system(self) -> str | None:
+    def color_system(self) -> Literal["standard", "256", "truecolor"] | None:
         """Rich Console color_system value; None disables color."""
         if self.no_color or self.dumb or self.color == "none":
             return None
-        return {"truecolor": "truecolor", "256": "256", "16": "standard"}.get(self.color)
+        palette: dict[str, Literal["standard", "256", "truecolor"]] = {
+            "truecolor": "truecolor", "256": "256", "16": "standard",
+        }
+        return palette.get(self.color)
 
     @property
     def theme_auto(self) -> str:

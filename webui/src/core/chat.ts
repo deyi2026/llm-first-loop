@@ -1407,6 +1407,9 @@ export function toChatMessage(m: HistoryMessage): ChatMessage {
     tokens_out: m.tokens_out ?? 0,
     tokens_cache_hit: m.tokens_cache_hit ?? 0,
     ts: typeof m.ts === "number" ? m.ts : 0,
+    originLayer: typeof m.origin_layer === "string" ? m.origin_layer : "",
+    programOrigin: m.program_origin === true,
+    ingressChannel: typeof m.ingress_channel === "string" ? m.ingress_channel : "",
   };
 }
 

@@ -2,7 +2,7 @@
 
 不触网: HTTP 入队经 monkeypatch 注入回执；活性探测/边界核验/节流记账
 全走 tmp_path 本地文件。护栏断言与 RULE-AI-35 应拦输入一致:
-广播/自唤醒/不存在会话/巡查冷却/日上限/CLI 边界/不可判边界；目标忙仍入队、
+广播/自唤醒/不存在会话/巡查冷却/日上限/非人类入口边界/不可判边界；目标忙仍入队、
 发送即触发不被目标冷却阻断、心跳可复查重触发未收口 pending。
 """
 
@@ -89,10 +89,13 @@ def test_compose_wake_message_escapes_untrusted_fields() -> None:
 def test_web_shareable_matrix() -> None:
     assert session_wake.web_shareable("web")
     assert session_wake.web_shareable("feishu")
+    assert session_wake.web_shareable("cli")
+    assert session_wake.web_shareable("wecom")
     assert session_wake.web_shareable("web:legacy")
-    assert not session_wake.web_shareable("cli")
+    assert session_wake.web_shareable("cli:legacy")
     assert not session_wake.web_shareable("")
     assert not session_wake.web_shareable("diagnostic")
+    assert not session_wake.web_shareable("test_harness")
 
 
 def test_cooldown_and_daily_cap() -> None:
@@ -184,10 +187,10 @@ def test_attempt_wake_boundary_fail_closed(tmp_path: Path, monkeypatch) -> None:
         return {"http_status": 202}
 
     monkeypatch.setattr(session_wake, "_enqueue", _fake_enqueue)
-    # CLI 边界会话 → 拒绝且不触网
-    _make_session_file(tmp_path, "sidcli", "cli")
+    # 非人类入口（诊断/测试来源）→ 拒绝且不触网
+    _make_session_file(tmp_path, "siddiag", "diagnostic")
     r = session_wake.attempt_wake(
-        str(tmp_path), "s1", "sidcli",
+        str(tmp_path), "s1", "siddiag",
         {"id": "m1", "need": "info", "topic": "t", "body": "b"},
     )
     assert r["status"] == "wake_skipped_ingress_boundary"
@@ -453,8 +456,8 @@ def test_patrol_nonexistent_target_and_boundary_do_not_enqueue(
 ) -> None:
     inbox = HelpInbox(tmp_path)
     inbox.post(topic="ghost", body="b", from_session="s1", to_session="ghost", wake=True)
-    _make_session_file(tmp_path, "sidcli", "cli")
-    inbox.post(topic="cli", body="b", from_session="s1", to_session="sidcli", wake=True)
+    _make_session_file(tmp_path, "siddiag", "diagnostic")
+    inbox.post(topic="diag", body="b", from_session="s1", to_session="siddiag", wake=True)
     calls: list = []
 
     def _fake_enqueue(*a, **k):  # noqa: ANN002, ANN003
@@ -751,9 +754,9 @@ def test_stale_holder_writeback_rejected_token_mismatch(tmp_path: Path) -> None:
 
 def test_patrol_terminal_boundary_skip_not_retried(tmp_path: Path, monkeypatch) -> None:
     """F5: wake_skipped_ingress_boundary 写为终态后，巡查不再无限重试。"""
-    _make_session_file(tmp_path, "sidcli", "cli")
+    _make_session_file(tmp_path, "siddiag", "diagnostic")
     HelpInbox(tmp_path).post(
-        topic="cli", body="b", from_session="s1", to_session="sidcli", wake=True
+        topic="diag", body="b", from_session="s1", to_session="siddiag", wake=True
     )
     calls: list = []
 

@@ -81,7 +81,7 @@ def test_reject_tool_calls_and_truncation(monkeypatch):
 
 
 def test_http_scope_role_and_epoch(tmp_path,monkeypatch):
-    metas={"a":SimpleNamespace(session_id="a",status="active",origin_channel="web",title="A"),"b":SimpleNamespace(session_id="b",status="active",origin_channel="cli",title="B")}
+    metas={"a":SimpleNamespace(session_id="a",status="active",origin_channel="web",title="A"),"b":SimpleNamespace(session_id="b",status="active",origin_channel="cli",title="B"),"c":SimpleNamespace(session_id="c",status="active",origin_channel="diagnostic",title="C")}
     store=SimpleNamespace(root=tmp_path,list_sessions=lambda **kw:list(metas.values()),get_meta=metas.get)
     settings=SimpleNamespace(data_dir=tmp_path,coordinator_light_role="orchestrator",coordinator_light_token="configured")
     engine=SimpleNamespace(session=store,workspace_root=str(tmp_path),_workspace_epoch=1,settings=settings,llm_pool=pool("a/b"))
@@ -91,10 +91,11 @@ def test_http_scope_role_and_epoch(tmp_path,monkeypatch):
     client=TestClient(app)
     url="/api/v1/task-center/planner/preview"
     assert client.get("/api/v1/task-center/planner/status").json()["available"]
-    for ids in [["foreign"],["b"],["a","a"]]:
+    for ids in [["foreign"],["c"],["a","a"]]:
         assert client.post(url,json={"objective":"goal","session_ids":ids}).status_code==409
     monkeypatch.setattr(sr,"_call",lambda *a:LLMResponse(content=raw(task()),tool_calls=[]))
     assert client.post(url,json={"objective":"goal","session_ids":["a"]}).json()["state"]=="preview"
+    assert client.post(url,json={"objective":"goal","session_ids":["b"]}).json()["state"]=="preview"
     def switch(*args):
         engine._workspace_epoch+=2
         return LLMResponse(content=raw(task()),tool_calls=[])

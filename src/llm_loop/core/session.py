@@ -312,18 +312,116 @@ def first_human_ingress_channel(messages: list[Any]) -> str:
     return ""
 
 
+# 所有人类输入通道（与 core/trace_leak/channel_whitelist.INTRINSIC_CHANNELS 同源；
+# 核心会话层不反向 import trace_leak，避免层级依赖）。
+# Web 可继续这些人类入口的会话；测试/评测/未知来源仍拒绝（fail-closed）。
+WEB_SHAREABLE_INGRESS_CHANNELS: frozenset[str] = frozenset({"web", "feishu", "cli", "wecom"})
+_LEGACY_SHARED_CHANNEL_PREFIXES = ("web:", "feishu:", "cli:", "wecom:")
+
+
+def web_shareable_ingress(origin_channel: str = "", channel: str = "") -> bool:
+    """Web 能否继续该会话：仅人类入口可共享；测试/评测等来源一律拒绝。"""
+    origin = str(origin_channel or "").strip()
+    if origin:
+        return origin in WEB_SHAREABLE_INGRESS_CHANNELS or origin.startswith(_LEGACY_SHARED_CHANNEL_PREFIXES)
+    legacy = str(channel or "").strip()
+    return legacy == "web" or legacy.startswith(("feishu:", "cli:", "wecom:"))
+
+
+def _message_parts(message: Any) -> tuple[str, str, Any]:
+    """Return (role, content, metadata) for dict or Message objects."""
+    if isinstance(message, dict):
+        metadata = message.get("metadata")
+        return str(message.get("role") or ""), str(message.get("content") or ""), metadata
+    metadata = getattr(message, "metadata", None)
+    return str(getattr(message, "role", "") or ""), str(getattr(message, "content", "") or ""), metadata
+
+
+def message_is_program_origin(message: Any) -> bool:
+    """True for program-injected/status/delegated messages that are not a human instruction."""
+    _, _, metadata = _message_parts(message)
+    if not isinstance(metadata, dict):
+        return False
+    if metadata.get("program_origin") is True:
+        return True
+    layer = str(metadata.get("origin_layer") or "").strip()
+    return bool(layer) and layer != "user_instruction"
+
+
+def first_real_user_content(messages: list[Any]) -> str:
+    """First genuine human user message text (skips program injections and delegated tasks)."""
+    for message in messages:
+        role, content, _ = _message_parts(message)
+        if role == "user" and content.strip() and not message_is_program_origin(message):
+            return content
+    return ""
+
+
+def _subagent_task_excerpt(content: str) -> str:
+    marker = "委派任务：\n"
+    index = content.find(marker)
+    if index < 0:
+        return ""
+    rest = content[index + len(marker):].lstrip()
+    first_line = rest.splitlines()[0].strip() if rest else ""
+    return _make_title(first_line)
+
+
+def _normalized_display_title(stored_title: str, messages: list[Any], session_id: str = "") -> str:
+    """Display title: re-derive when the stored title was auto-taken from a program injection.
+
+    Persisted session JSON stays untouched; only the SessionMeta projection is normalized.
+    """
+    first_user: Any | None = None
+    for message in messages:
+        role, _, _ = _message_parts(message)
+        if role == "user":
+            first_user = message
+            break
+    if first_user is None or not message_is_program_origin(first_user):
+        return stored_title
+    base = _make_title(_message_parts(first_user)[1])
+    if not base or not stored_title.startswith(base):
+        return stored_title
+    real = first_real_user_content(messages)
+    if real:
+        return _make_title(real) or stored_title
+    metadata = _message_parts(first_user)[2]
+    is_subagent = session_id.startswith("subagent_") or (
+        isinstance(metadata, dict) and metadata.get("injection_kind") == "subagent_task"
+    )
+    if is_subagent:
+        return _subagent_task_excerpt(_message_parts(first_user)[1]) or "子代理任务"
+    return "未命名"
+
+
+def _display_preview(messages: list[Any]) -> str:
+    """Latest meaningful human/assistant text, skipping tool receipts and program injections.
+
+    When no such message exists the preview stays empty rather than surfacing a
+    tool receipt or program injection as if it were human/assistant prose.
+    """
+    for message in reversed(messages):
+        role, content, _ = _message_parts(message)
+        if role not in ("user", "assistant") or message_is_program_origin(message):
+            continue
+        if content.strip():
+            return content[:80]
+    return ""
+
+
 def _session_meta_from_disk_json(data: dict, fallback_session_id: str) -> SessionMeta:
     """磁盘会话 JSON → SessionMeta（list_sessions 与 parent_id_of 共用同一解析，保证两个入口写入 _SESSION_META_CACHE 的条目构造一致）."""
     messages = data.get("messages", [])
-    preview = messages[-1].get("content", "")[:80] if messages else ""
+    session_id = data.get("session_id", fallback_session_id)
     return SessionMeta(
-        session_id=data.get("session_id", fallback_session_id),
-        title=data.get("title") or "未命名",
+        session_id=session_id,
+        title=_normalized_display_title(data.get("title") or "未命名", messages, session_id),
         created_at=data.get("created_at", ""),
         updated_at=data.get("updated_at", data.get("created_at", "")),
         message_count=len(messages),
         status=data.get("status", _ACTIVE),
-        last_message_preview=preview,
+        last_message_preview=_display_preview(messages),
         # M56: pinned/channel 透传（缺省向后兼容）
         pinned=bool(data.get("pinned", False)),
         channel=data.get("channel", "web"),
@@ -1649,9 +1747,9 @@ class SessionStore:
                 session.working_state_checkpoint = None
         session.updated_at = _now()
         if not session.title:
-            first_user = next((m for m in session.messages if m.role == "user"), None)
-            if first_user is not None:
-                session.title = _make_title(first_user.content)
+            first_real = first_real_user_content(session.messages)
+            if first_real:
+                session.title = _make_title(first_real)
         # 原子写（tmp+rename）：Web/飞书跨进程共享会话时防半写损坏/交错覆盖
         p = self._path(session.session_id)
         data = session.to_dict()
@@ -2037,7 +2135,7 @@ class SessionStore:
                 message = self._leak_guard_and_invariant(session, message, ingress)
             session.messages.append(message)
             session.updated_at = _now()
-            if not session.title and message.role == "user":
+            if not session.title and message.role == "user" and not message_is_program_origin(message):
                 session.title = _make_title(message.content)
             self._save_locked(session)
 
@@ -2217,15 +2315,16 @@ class SessionStore:
 
     # ── P1 多会话方法（FR-P1-SES 系列）──
     def _to_meta(self, session: Session) -> SessionMeta:
-        preview = session.messages[-1].content[:80] if session.messages else ""
         return SessionMeta(
             session_id=session.session_id,
-            title=session.title or "未命名",
+            title=_normalized_display_title(
+                session.title or "未命名", session.messages, session.session_id
+            ),
             created_at=session.created_at,
             updated_at=session.updated_at,
             message_count=len(session.messages),
             status=session.status,
-            last_message_preview=preview,
+            last_message_preview=_display_preview(session.messages),
             # M56: pinned/channel 透传
             pinned=session.pinned,
             channel=session.channel,
@@ -2299,6 +2398,10 @@ class SessionStore:
                 meta = _session_meta_from_disk_json(data, os.path.splitext(entry.name)[0])
                 if not stable:
                     continue
+                if display_only:
+                    # Heal missing/older-schema display sidecars once, without
+                    # changing canonical session JSON.
+                    session_page_index.publish_display_meta(p, meta.to_dict(), fkey)
                 new_cache[p] = (fkey, meta, True)
             new_cache.move_to_end(p)
             while len(new_cache) > cache_limit:
@@ -2700,16 +2803,16 @@ class SessionStore:
             if data.get("parent_id") != session_id:
                 continue
             messages = data.get("messages", [])
-            preview = messages[-1].get("content", "")[:80] if messages else ""
+            branch_sid = data.get("session_id", p.stem)
             metas.append(
                 SessionMeta(
-                    session_id=data.get("session_id", p.stem),
-                    title=data.get("title") or "未命名",
+                    session_id=branch_sid,
+                    title=_normalized_display_title(data.get("title") or "未命名", messages, branch_sid),
                     created_at=data.get("created_at", ""),
                     updated_at=data.get("updated_at", data.get("created_at", "")),
                     message_count=len(messages),
                     status=data.get("status", _ACTIVE),
-                    last_message_preview=preview,
+                    last_message_preview=_display_preview(messages),
                     pinned=bool(data.get("pinned", False)),
                     channel=data.get("channel", "web"),
                     origin_channel=first_human_ingress_channel(messages),

@@ -49,7 +49,8 @@ def _print_diff_preview(arguments: str) -> None:
     from llm_loop.terminal.markdown import render_diff
 
     try:
-        render_diff(diff, width=min(100, int(sys.stderr.columns) if hasattr(sys.stderr, "columns") else 100),
+        columns = getattr(sys.stderr, "columns", 100)
+        render_diff(diff, width=min(100, int(columns or 100)),
                     plain=False, file=sys.stderr)
     except Exception:  # noqa: BLE001 - a preview must never block the panel
         return

@@ -805,6 +805,7 @@ def test_interject_pressure_empty_session_returns_zero_and_none(tmp_path):
 
 
 def test_queue_rejects_non_web_ingress_session(build_test_engine):
+    """未判定为人类入口的 legacy channel（无 human ingress 凭据）仍拒绝。"""
     engine, _ = build_test_engine([{"content": "unused"}])
     client = _make_client(engine)
     sid = engine.session.create()
@@ -813,6 +814,18 @@ def test_queue_rejects_non_web_ingress_session(build_test_engine):
     assert response.status_code == 409
     assert response.json()["error"] == "session_ingress_mismatch"
     assert client.get("/api/v1/chat/queue", params={"session_id": sid}).json()["items"] == []
+
+
+def test_queue_accepts_cli_origin_human_session(build_test_engine):
+    from llm_loop.core.trace_leak.ingress_token import issue_ingress
+
+    engine, _ = build_test_engine([{"content": "probe-ok"}])
+    sid = engine.session.create()
+    engine.run(sid, "probe", ingress=issue_ingress("cli"))
+    client = _make_client(engine)
+    response = client.post("/api/v1/chat/queue", json={"session_id": sid, "message": "continue in web"})
+    assert response.status_code == 202
+    assert response.json()["queue_id"]
 
 
 def test_web_queue_dispatch_passes_workspace_scope(build_test_engine, tmp_path):

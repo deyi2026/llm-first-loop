@@ -139,6 +139,8 @@ def test_message_item_contract_allows_planned_fields(build_test_engine):
             "fallback_receipt",
             # M1: opt-in compact history rows carry a hash-bound original reference.
             "history_preview",
+            # cross-channel display provenance (read-only UI labels from Message.metadata)
+            "origin_layer", "program_origin", "ingress_channel",
         }
         # The default history API still returns the original, not a preview.
         assert m.get("history_preview") is None
