@@ -1,0 +1,42 @@
+{
+  "rule": "RULE-AI-34",
+  "gate": "merge",
+  "reviewed_at": "2026-12-23",
+  "goal_id": "GOAL-20261223-5d682559",
+  "lane_id": "lane-c7931396",
+  "branch": "fix/wake-stale-owner-yield-20261223",
+  "based_on_main": "dd203f35bb23ce4a3598067c6d68cde15e9992dd",
+  "head_sha": "9200f763e41b113634b081ea707abfb077831f77",
+  "tree": "14389fe5114317f31fce163f01c5ceb2ed9b7824",
+  "main_sha_after": "9200f763e41b113634b081ea707abfb077831f77",
+  "merge_mode": "ff-only（managed_git merge .worktrees/main-checkout-20261211 <- 9200f763e；队列 mq-f0ade257 confirm→done）",
+  "conflicts_resolved": [],
+  "commits": [
+    "9200f763e fix(schedule): 陈旧代际 wake 属主在部署准入被拒时让位 (release_owner)"
+  ],
+  "branch_disposition": "保留分支及 worktree（.worktrees/fix-wake-stale-owner-20261223）；本地 ff-only 合入 main；未 push、未部署。",
+  "reviewer": "subagent_108ec99a04d1 (minimax/DeepSeek-Flash)",
+  "verdict": "PASS",
+  "p0": 0,
+  "p1": 0,
+  "scope": "tree",
+  "verify_receipt_id": "lane-c7931396:dd203f35",
+  "approval": "ESC-20261223-9ea68cc5",
+  "queue_id": "mq-f0ade257",
+  "merged_at": "2026-12-23T06:23:56+08:00",
+  "preflight": {
+    "base_main_current": "pass",
+    "merge_tree_clean": "pass",
+    "paths_disjoint": "pass",
+    "verify_covers_base": "pass"
+  },
+  "review_limits": [
+    "CI evidence unavailable (fetch_failed:RuntimeError:gh_exit_1)；无本 head_sha 的 check-run/status 结果，测试执行未被独立验证，也未假定。",
+    "只读审查无法执行 runner._consume not_started detail 格式的运行时行为；仅静态核对了候选两文件。",
+    "冻结 diff 未改动 CI 配置。"
+  ],
+  "gates": {
+    "targeted_tests": "pytest tests/unit/test_schedule_restart_recovery.py: 31 passed；schedule/wake/scheduler 8 文件: 175 passed；ruff check 改动两文件 All checks passed",
+    "full_test_gate": "未运行完整 R9（ci_gate.sh）：凭 Host 签发有效 verify_ref 走 lane_queue_submit 四项机检全 pass → confirm → ff merge → done"
+  }
+}
