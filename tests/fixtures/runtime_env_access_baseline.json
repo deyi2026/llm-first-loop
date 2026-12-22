@@ -1,13 +1,13 @@
 {
   "access_class_counts": {
-    "bootstrap_os": 3,
+    "bootstrap_os": 5,
     "business_config": 141,
     "debug_test": 12,
     "dynamic_or_bulk": 65,
     "dynamic_secret": 9,
     "secret": 9
   },
-  "access_count": 217,
+  "access_count": 219,
   "baseline_context": {
     "alias_recovered_direct_access_count": 8,
     "corrected_direct_access_count": 134,
@@ -119,14 +119,14 @@
     }
   },
   "class_key_counts": {
-    "bootstrap_os": 2,
+    "bootstrap_os": 3,
     "business_config": 74,
     "debug_test": 10,
     "dynamic_or_bulk": 2,
     "dynamic_secret": 1,
     "secret": 6
   },
-  "direct_access_count": 217,
+  "direct_access_count": 219,
   "dynamic_helper_access_count": 3,
   "dynamic_secret_signatures": [
     "src/llm_loop/llm/providers.py|ProviderRegistry/client_params|read|<dynamic>",
@@ -137,9 +137,9 @@
     "src/llm_loop/web/vision.py|_pick_provider_model|read|<dynamic>",
     "src/llm_loop/wecom/config.py|load_wecom_config|read|<dynamic>"
   ],
-  "effective_access_count": 239,
-  "effective_file_count": 74,
-  "file_count": 74,
+  "effective_access_count": 241,
+  "effective_file_count": 75,
+  "file_count": 75,
   "helper_class_key_counts": {
     "business_config": 17,
     "dynamic_secret": 1
@@ -1257,6 +1257,18 @@
       "reads": 1,
       "writes": 1
     },
+    "PATH": {
+      "class": "bootstrap_os",
+      "classes": [
+        "bootstrap_os"
+      ],
+      "files": [
+        "src/llm_loop/runtime/launch.py"
+      ],
+      "module_import_reads": 0,
+      "reads": 1,
+      "writes": 1
+    },
     "PYTEST_CURRENT_TEST": {
       "class": "business_config",
       "classes": [
@@ -1974,6 +1986,53 @@
       "parent_commit": "",
       "reason": "N5 wake/session_wake 恢复：session_wake.web_base_urls 读取 WEB_PORT（与 web/__init__.py 既有同一业务配置键，用于回环入队到本机 web 服务；非密钥、非 bulk env 继承）",
       "relaxations": true
+    },
+    {
+      "added_helper_signatures": {},
+      "added_keys": [
+        "PATH"
+      ],
+      "added_module_import_signatures": {},
+      "added_signatures": {
+        "src/llm_loop/runtime/launch.py|main|read|PATH": 1,
+        "src/llm_loop/runtime/launch.py|main|write|PATH": 1
+      },
+      "at": "2026-12-22T13:08:38+00:00",
+      "cap_changes": {
+        "access_count": {
+          "delta": 2,
+          "from": 217,
+          "to": 219
+        },
+        "direct_access_count": {
+          "delta": 2,
+          "from": 217,
+          "to": 219
+        },
+        "effective_access_count": {
+          "delta": 2,
+          "from": 239,
+          "to": 241
+        },
+        "effective_file_count": {
+          "delta": 1,
+          "from": 74,
+          "to": 75
+        },
+        "file_count": {
+          "delta": 1,
+          "from": 74,
+          "to": 75
+        },
+        "unique_key_count": {
+          "delta": 1,
+          "from": 94,
+          "to": 95
+        }
+      },
+      "parent_commit": "9e6c7127b",
+      "reason": "git 2.98 anchor 接线（9b5f2037e，4c5e79c37 修 login-shell path_helper）：runtime/launch.py main() 在启动服务前把 root-owned /usr/local/lfl-git-2.98/bin 前置到 PATH，使服务及其子工具不依赖调用方 shell 的 PATH 顺序。新增 2 条直接 env 签名：launch.py|main|read|PATH 与 write|PATH；均为 bootstrap key PATH（非密钥、非业务配置），anchor 不存在或非 root/可写时 with_git_anchor 原样返回原 PATH；无 bulk 继承。显式审查：随 PR A.5 coverage manifest 声明为 git-anchor-runtime 控制组件。",
+      "relaxations": true
     }
   ],
   "schema_version": 2,
@@ -2068,6 +2127,8 @@
     "src/llm_loop/runtime/identity.py|compute_identity|bulk:raw|<all>": 1,
     "src/llm_loop/runtime/knowledge_health.py|_paths_from_process_env|bulk:raw|<all>": 1,
     "src/llm_loop/runtime/knowledge_health.py|_paths_from_process_env|read|DATA_DIR": 1,
+    "src/llm_loop/runtime/launch.py|main|read|PATH": 1,
+    "src/llm_loop/runtime/launch.py|main|write|PATH": 1,
     "src/llm_loop/runtime/manifest.py|_knowledge_runtime_paths|bulk:raw|<all>": 1,
     "src/llm_loop/runtime/manifest.py|_manifest_model_providers_raw|read|MODEL_PROVIDERS": 1,
     "src/llm_loop/runtime/manifest.py|default_data_dir|bulk:raw|<all>": 1,
@@ -2186,5 +2247,5 @@
     "src/llm_loop/workspace/archive_stale.py|_env_number|read|<dynamic>": 1,
     "src/llm_loop/workspace/store.py|_workspace_allowed_roots|read|<dynamic>": 1
   },
-  "unique_key_count": 94
+  "unique_key_count": 95
 }

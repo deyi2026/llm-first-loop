@@ -9,10 +9,12 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from llm_loop.introspection.lane import TERMINAL_STATUSES as TERMINAL_LANE_STATUSES
-
-# 终态 Goal 状态（complete/archived）与终态 Lane 状态（lane.TERMINAL_STATUSES）单一来源。
+# 终态 Goal 状态（complete/archived）与终态 Lane 状态单一来源。
+# 注意：本模块必须是叶子（不得 import lane）：lane → task_claim → task_store →
+# goal → help_reconcile → 本模块 会构成 runtime import 环（R9 arch guard）。
+# 因此 Lane 终态常量在本模块定义，lane.py 反向复用。
 TERMINAL_GOAL_STATUSES = ("complete", "archived")
+TERMINAL_LANE_STATUSES = ("merged", "closed", "abandoned")
 LANE_FINGERPRINT_FIELDS = (
     "goal_id",
     "branch",

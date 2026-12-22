@@ -27,6 +27,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from llm_loop.introspection.audit_projection import TERMINAL_LANE_STATUSES
 from llm_loop.introspection.task_claim import overlapping_paths
 from llm_loop.timekeeping import system_local_now
 
@@ -35,7 +36,7 @@ logger = logging.getLogger(__name__)
 _FALLBACK_LOCK = threading.Lock()
 
 LANE_STATUSES = ("open", "active", "verifying", "merging", "merged", "closed", "abandoned")
-TERMINAL_STATUSES = ("merged", "closed", "abandoned")
+TERMINAL_STATUSES = TERMINAL_LANE_STATUSES  # 单一来源：audit_projection（叶子模块）
 # 收口态：进入时记 closing_since（供 push 门的 30min 收口截止判定），离开或
 # 终态时清除。last_activity 每次更新都会刷新，不能拿它当收口计时。
 _CLOSING_STATUSES = frozenset({"verifying", "merging"})
