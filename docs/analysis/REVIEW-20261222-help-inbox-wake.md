@@ -323,3 +323,14 @@
 ### 9.5 审查结论更新
 
 原 §4 判定「代码层基本闭环、运行层未验证，不建议现在就宣称闭环跑通」**已失效**：F1（P1）与 F10（P2）修复并经单测 + live 验证；F2–F11 全部有代码修复或明确口径/文档处置；deployment generation 560 四服务生效且 live 端到端 5 项冒烟通过。按本审查问题清单，**修复与验证已闭环**；遗留边界见 §9.4。
+
+### 9.6 推送与完整 R9 收尾（2026-12-22 22:15 追加）
+
+- **origin 同步**：直推 main 被 GitHub 保护分支拒绝（GH006：须走 PR + 5 项必需 status checks）→ 分支 `fix/help-inbox-wake-r9-20261222` 开 PR #212，2026-12-22 21:44 (+08) 合入：`origin/main=b4d9fd629`（Merge PR #212），本地 main 已 ff 对齐。PR #212 required checks 全绿（12 pass / 2 skip）。
+- **完整 R9（本地）**：`bash scripts/ci_gate.sh` 在 `ebba4cfa6` PASS（20155 passed, 217 skipped, 3 xfailed；ruff + env-pin + pyright + WebUI + 全量并行/串行）。
+- **R9 / CI 新红修复**（首轮 R9 失败于 2 新红，随后 PR CI 暴露 Linux 专属问题）：
+  - `9e6c7127b` help_inbox `resolve` valid 分支 existing 显式窄化（pyright new 红）；
+  - `babeafbf1` audit_projection 改叶子模块（不 import lane；lane 反向复用 TERMINAL_LANE_STATUSES）断开 `audit_projection→lane→task_claim→task_store→goal→help_reconcile` runtime 环；runtime_env_access_baseline 登记 launch.py main PATH read/write 2 签名（bootstrap key）；
+  - `5c2b87e60` host issuer / witness 三脚本 `_git_bin()`：anchor 不存在或不可信（Linux CI）回退 `/usr/bin/git`；test_git_anchor_switch 断言同步（244 passed, 1 skipped）；
+  - `ebba4cfa6` A.5 coverage manifest：docs/governance/submissions/20261222-main-help-inbox-r9-coverage.json（36 paths / 7 components / 2 controls）。
+- **仍存边界（更新 §9.4）**：远端已同步（原「未 push 远端」「完整 R9 未跑」两条已不成立）；未把部署升到 `b4d9fd629`（仍 generation 560 / `46388bc61`，Board 部署条带 `sync_state=mismatch` 属预期）。§9.2 三条残余与 F9-8/F9-10 已登记 `docs/queues/OPT-QUEUE-20261116.md`（OPT-13..16）。
