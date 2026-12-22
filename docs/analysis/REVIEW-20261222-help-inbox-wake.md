@@ -324,7 +324,7 @@
 
 原 §4 判定「代码层基本闭环、运行层未验证，不建议现在就宣称闭环跑通」**已失效**：F1（P1）与 F10（P2）修复并经单测 + live 验证；F2–F11 全部有代码修复或明确口径/文档处置；deployment generation 560 四服务生效且 live 端到端 5 项冒烟通过。按本审查问题清单，**修复与验证已闭环**；遗留边界见 §9.4。
 
-### 9.6 推送与完整 R9 收尾（2026-12-22 22:15 追加）
+### 9.6 推送与完整 R9 收尾（2026-12-22 追加）
 
 - **origin 同步**：直推 main 被 GitHub 保护分支拒绝（GH006：须走 PR + 5 项必需 status checks）→ 分支 `fix/help-inbox-wake-r9-20261222` 开 PR #212，2026-12-22 21:44 (+08) 合入：`origin/main=b4d9fd629`（Merge PR #212），本地 main 已 ff 对齐。PR #212 required checks 全绿（12 pass / 2 skip）。
 - **完整 R9（本地）**：`bash scripts/ci_gate.sh` 在 `ebba4cfa6` PASS（20155 passed, 217 skipped, 3 xfailed；ruff + env-pin + pyright + WebUI + 全量并行/串行）。
