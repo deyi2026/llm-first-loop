@@ -163,6 +163,7 @@ from llm_loop.tools.builtin.inspect_code import InspectCodeTool
 from llm_loop.tools.builtin.job_kill import JobKillTool
 from llm_loop.tools.builtin.job_output import JobOutputTool
 from llm_loop.tools.builtin.job_registry import JobRegistry
+from llm_loop.tools.builtin.managed_git_tool import ManagedGitTool
 from llm_loop.tools.builtin.present_files import PresentFilesTool
 from llm_loop.tools.builtin.read_attachment import ReadAttachmentTool
 from llm_loop.tools.builtin.read_file import ReadFileTool
@@ -910,6 +911,8 @@ def _register_basic_tools(register_basic: Any, settings: Any = None) -> None:
     - DESIGN-20261030 §5.3 C9/FR-11: write scope 只读观测（有效 scope / 已写路径 /
       越界计数；纯只读零副作用）
     - DESIGN-20261107 §D14: peer 控制端四工具（仅 LFL_PEER_ENABLED=1 时注册）
+    - DESIGN-20261119 FR-16: managed_git — Host 受管 Git 适配器（fetch/merge/commit），
+      linked worktree 的 gitdir 在工作树外被沙箱拒写时使用；不提供 push。
 
     放在模块级 helper 而非 build_engine 内联：build_engine 是 2151 行历史巨函数，
     其函数体行数受 R9 棘轮"只降不升"约束（tests/guards/function_size_baseline.json），
@@ -919,6 +922,8 @@ def _register_basic_tools(register_basic: Any, settings: Any = None) -> None:
     register_basic("present_files", PresentFilesTool())
     register_basic("verify_path_scope", VerifyPathScopeTool())
     register_basic("workspace_recovery_status", WorkspaceRecoveryStatusTool())
+    managed_git_roots = (str(settings.audit_dir),) if settings is not None else ()
+    register_basic("managed_git", ManagedGitTool(protected_roots=managed_git_roots))
     if settings is not None and getattr(settings, "peer_enabled", False):
         from llm_loop.tools.builtin.peer_tools import build_peer_tools
 

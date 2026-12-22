@@ -164,3 +164,25 @@ container 方案后续可扩展：CI runner 上以条件 B/C 为门禁（未启�
 `execute_command(isolation=true)` 是 git worktree **施工面**隔离（防未提交改动互扰），
 **不是系统沙箱**：命令经绝对路径/跨目录操作仍可越界。工具描述与回执附注统一携带
 "（worktree 隔离，非系统沙箱）"从句，防止调用方把 `isolation=true` 误读为安全隔离。
+
+## Linked worktree 的 git 元数据写（DESIGN-20261119 FR-16）
+
+linked worktree 的 `.git` 是指向工作树外 gitdir（`<主仓>/.git/worktrees/<名>`）的指针文件。
+sandbox-exec/bwrap 的可写根以 workdir 为界，因此在该 worktree 内直接执行
+`git fetch/merge/commit/push` 时，git 写 `index.lock`/`FETCH_HEAD`/`refs` 等元数据会被内核拒绝
+（`Operation not permitted`）。按 FR-16，**不**向通用 shell 追加整个 gitdir 的可写根；
+需要这些写操作时使用模型工具 `managed_git`：
+
+- 固定动词：`fetch`（仓库已配置的 remote）、`merge`（默认 `--ff-only`；`ff_only=false` 且给
+  `message` 时生成 `--no-ff` 合并提交）、`commit`（显式 `paths` + 单行 `message`）；
+  不接受任意 git argv/选项、hooks、filter 或 Lease 身份。
+- 在可信 Host 进程执行：复用 `_safe_env`/`_git`（`core.hooksPath=/dev/null`、
+  `core.fsmonitor=false`、`GIT_CONFIG_NOSYSTEM=1`、`GIT_CONFIG_GLOBAL=/dev/null`、
+  `GIT_TERMINAL_PROMPT=0`）；fetch 追加 `protocol.ext.allow=never`、`core.sshCommand=ssh`、
+  `remote.<name>.uploadpack=git-upload-pack`、`--no-recurse-submodules`；merge 检查全部
+  已跟踪路径的 `filter` 属性，commit 仅提交显式列出的常规文件（拒绝 symlink/硬链接/`.git*`）。
+- 每次调用重新探测 canonical worktree / gitdir / common-dir；worktree 必须位于当前工作区根
+  或其下（缺省=当前工作区根）；受限 write scope（子代理）下只允许自己的树、逐路径校验收窄，
+  且不允许 merge；命中受管审计根（`protected_roots`）拒绝。
+- 不在本工具内：`push`、lease 会话提交（走 `task_git_commit`）。既有独立审查 / R9 / CI /
+  人工门禁不因本工具改变。只读 git（status/diff/log）仍直接用 `execute_command`。
