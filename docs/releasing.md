@@ -2,7 +2,7 @@
 
 > 官方公开仓：[`deyi2026/llm-first-loop`](https://github.com/deyi2026/llm-first-loop)。**remote 映射以 `git remote -v` 实测为准**：`origin` = 该正式仓（fetch+push 均指向它）、`gitee` = 镜像、`legacy` = 归档仓且 pushurl 为 `no-push://`（推送禁用），**无 `lfl`**。源码和真实发布状态以 GitHub 远端 `main`、不可变 tag、Actions 与 Release API 为准。本指南公开维护步骤，不是自动获得的 Push/Release 授权。
 
-**v0.6.64 发行核验**　请对照 [版本页](https://github.com/deyi2026/llm-first-loop/releases/tag/v0.6.64)、[发行工作流](https://github.com/deyi2026/llm-first-loop/actions/workflows/release.yml) 和 [最新稳定版](https://github.com/deyi2026/llm-first-loop/releases/latest) 核验。只有版本页已公开、发行清单与实际资产一致且三个必需平台都为 ready，才能将该版本列为正式发行。
+**v0.6.68 发行核验**　请对照 [版本页](https://github.com/deyi2026/llm-first-loop/releases/tag/v0.6.68)、[发行工作流](https://github.com/deyi2026/llm-first-loop/actions/workflows/release.yml) 和 [最新稳定版](https://github.com/deyi2026/llm-first-loop/releases/latest) 核验。只有版本页已公开、发行清单与实际资产一致且三个必需平台都为 ready，才能将该版本列为正式发行。
 
 ## 版本与主线
 
@@ -29,7 +29,7 @@ bash lfl-install.sh
 lfl doctor
 
 # 指定已正式发布的稳定版本
-bash lfl-install.sh --version 0.6.64
+bash lfl-install.sh --version 0.6.68
 # 安全离线回滚（需有旧安装版本）
 bash lfl-install.sh --rollback
 ```
