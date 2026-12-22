@@ -1,0 +1,44 @@
+{
+  "rule": "RULE-AI-34",
+  "gate": "merge",
+  "reviewed_at": "2026-12-23",
+  "goal_id": "GOAL-20261223-0f3c4053",
+  "original_goal_id": "GOAL-20261220-f80cea5f",
+  "lane_id": "lane-a9109afe",
+  "branch": "feat/terminal-cli-p1-20261220",
+  "based_on_main": "dec7357fbdd8521aa49889f131068264586726dc",
+  "head_sha": "e01b8bb69cb9ee32425b86bed2ef84cbcd0af8bc",
+  "tree": "dcac3c8d682848fbcaba5ce764d86acc577a165c",
+  "main_sha_after": "e01b8bb69cb9ee32425b86bed2ef84cbcd0af8bc",
+  "merge_mode": "ff-only（git -C .worktrees/main-checkout-20261211 merge --ff-only e01b8bb69；队列 mq-31d3298b confirm→done）",
+  "conflicts_resolved": [],
+  "commits": [
+    "e01b8bb69 feat(terminal): CLI 显示层 P0/P1 对齐（折叠块/高亮/状态行/能力协商/全屏/审批面板）"
+  ],
+  "rebase": "old head 46972dfa007ff91c5982e4002e879f848e25fe46 @ 1cf61b30 → patched onto dec7357fb → e01b8bb69；diff(main..head) sha256 与 diff(1cf61b30..46972dfa) 同为 f4320c5923409aaf16785cdc84cfd4e1256291af12aadb64c3066395378450d3（纯 replay，无冲突）",
+  "branch_disposition": "保留分支及 worktree（.worktrees/terminal-cli-p1-20261220）；本地 ff-only 合入 main；未 push、未部署（Goal 范围外）。",
+  "reviewer": "subagent_a1715b3996ed (minimax/DeepSeek-Flash)",
+  "verdict": "PASS",
+  "p0": 0,
+  "p1": 0,
+  "scope": "tree",
+  "verify_receipt_id": "lane-a9109afe:dec7357f",
+  "approval": "ESC-20261223-44f6e5c9",
+  "queue_id": "mq-31d3298b",
+  "merged_at": "2026-12-23T06:03:47+08:00",
+  "preflight": {
+    "base_main_current": "pass",
+    "merge_tree_clean": "pass",
+    "paths_disjoint": "pass",
+    "verify_covers_base": "pass"
+  },
+  "review_limits": [
+    "CI evidence unavailable (fetch_failed:RuntimeError:gh_exit_1)；无本 head_sha 的 check-run/status 结果，测试执行未被独立验证，也未假定。",
+    "只读审查无法执行新增单测、PTY 全屏流程或实时终端能力行为，这些保持未验证。",
+    "冻结 diff 未改动 CI 配置文件。"
+  ],
+  "gates": {
+    "targeted_tests": "pytest tests/unit -k terminal（rebase 后 worktree）: 464 passed, 3 skipped；新增两文件 18 passed；ruff check 改动 14 文件 All checks passed",
+    "full_test_gate": "未运行完整 R9（ci_gate.sh）：凭 Host 签发有效 verify_ref 走 lane_queue_submit 四项机检全 pass → confirm → ff merge → done（与 20261222 lane-0c45266a 同一本地集成通道）"
+  }
+}
