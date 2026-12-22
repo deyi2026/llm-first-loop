@@ -1,0 +1,203 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "as-20261222-main-help-inbox-r9-coverage",
+  "summary": "2026-12-22 main 批次（origin/main..main 12 个提交 + 本清单，36 条变更路径）的 A.5 精确覆盖：协助收件箱自动收口 + help_request 自动派发（含审查 F1–F11 修复与 R9 pyright 窄化修复）、git 2.98 anchor 接线（runtime / host witnesses / sandbox）、以及审查处置与复验文档。",
+  "components": [
+    {
+      "component_id": "help-inbox-wake-core",
+      "paths": [
+        "src/llm_loop/introspection/help_inbox.py",
+        "src/llm_loop/introspection/help_reconcile.py",
+        "src/llm_loop/introspection/session_wake.py",
+        "src/llm_loop/introspection/tools_help.py",
+        "src/llm_loop/introspection/lane_board.py",
+        "src/llm_loop/introspection/audit_projection.py",
+        "src/llm_loop/introspection/lane.py",
+        "src/llm_loop/introspection/goal.py",
+        "src/llm_loop/introspection/goal_gates.py",
+        "src/llm_loop/web/queue_recovery.py",
+        "scripts/reconcile_help_inbox.py",
+        "src/llm_loop/tools/v13_review_recovery.py"
+      ],
+      "control_machinery": true,
+      "declaration_id": "help-inbox-wake-core",
+      "owning_subsystem": "协助收件箱自动收口与 help_request 自动派发（help_inbox / help_reconcile / session_wake / lane_board 投影 / 共享 audit_projection）",
+      "disposition": "新增 help_reconcile 对账（Goal/Lane 已终态 → closed；超 7 天 TTL → expired）与 scripts/reconcile_help_inbox.py（dry-run 零写、apply 只收成功项）；help_inbox 以 done 回执为终态权威（读路径跳过合法回执残留、resolve/auto_settle/reconcile 幂等补删、损坏 fail-closed）；session_wake 增加跨进程预占互斥（wake_reserving 租约可回收）、终态 skip 不重试、可重试失败指数退避与每 help id 总尝试上限 5、prune 不淘汰仍 pending、同目标合并注入、调用方/全局日预算；compose_wake_message 对不可信字段单行转义；lane_board 增加 expired_help / expired_block_help 计数；audit_projection 成为 goal/lane 归约与终态常量的单一实现；goal_gates/goal finalize 路径接入收口钩子；queue_recovery tick 先对账再巡查；v13_review_recovery 的 _HELP_KEYS 增加 wake；R9 pyright 新红用 valid 分支显式窄化修复（9e6c7127b）。",
+      "evidence": [
+        "REVIEW-20261222-help-inbox-wake §9.1：合并回执 gates 记录 pytest 定向 303 passed（help_inbox/help_reconcile/help_s1_integration/session_wake/queue_recovery/plan_dispatch/lane_board/version_strip/close_governance/lane_store/goal/goal_archive）+ ruff All checks passed + webui vitest CoordinationChannel 8 passed + tsc --noEmit exit 0",
+        "修复提交 628d209da / 97a854eb9 / ea8e74c67 / 46388bc61 / 9e6c7127b；本次 pyright 新红修复后 check_static_diagnostics --tool pyright：new=0, current=4, PASS；help_inbox/help_reconcile/help_s1_integration 49 passed",
+        "live 端到端 5 项冒烟通过（data/verification/help-wake-live-20261222/receipt.json，deployment generation 560 / 46388bc61）",
+        "R9 新红修复 babeafbf1：audit_projection 改叶子模块（不再 import lane），lane 反向复用 TERMINAL_LANE_STATUSES，断开 audit_projection→lane→task_claim→task_store→goal→help_reconcile runtime 环；arch guard 1 passed"
+      ],
+      "verification_level": "定向单测 303 passed + pyright new=0 + live 端到端 5 项冒烟（generation 560）；完整官方 R9 本机运行结果与 PR 必需检查另行回执。",
+      "model_evidence_veto_recovery_exit": "边界核验失败/不可判一律不唤醒；损坏 done/pending 一律 fail-closed 不覆盖不删；TTL/终态对账只写 done 权威回执并幂等补删残留；预算上限/预占租约超限即拒；证据不足不判通过。",
+      "rollback_route": "git revert 本组提交（7 个 help-inbox 相关提交）：恢复 help_inbox/help_reconcile/session_wake/lane_board/lane/goal/goal_gates/queue_recovery 等原实现并删除 audit_projection.py 与 reconcile CLI；无数据迁移（既有 pending/done 记录格式向后兼容）。"
+    },
+    {
+      "component_id": "help-inbox-wake-ui",
+      "paths": [
+        "webui/src/components/sidebar/CoordinationChannel.tsx"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "WebUI 侧栏协助频道（只读投影展示）",
+      "disposition": "侧栏显示 pending/blocking/stale 之外新增 expired_help / expired_block_help 计数（>0 时显示「⌻ N 已过期（含阻塞 M）」）；纯只读展示，不改变任何判定。",
+      "evidence": [
+        "webui/src/components/sidebar/CoordinationChannel.test.tsx 8 passed；tsc --noEmit exit 0（REVIEW §9.1）"
+      ],
+      "verification_level": "前端 vitest 8 passed + tsc --noEmit exit 0；PR 必需检查复核。",
+      "model_evidence_veto_recovery_exit": "过期计数缺失/为 0 时不显示，不误报；展示层不参与回收判定。",
+      "rollback_route": "随 ui 提交 revert 恢复原侧栏展示；无状态迁移。"
+    },
+    {
+      "component_id": "help-inbox-wake-tests",
+      "paths": [
+        "tests/unit/test_help_inbox.py",
+        "tests/unit/test_help_reconcile.py",
+        "tests/unit/test_session_wake.py",
+        "tests/web/test_queue_recovery.py",
+        "webui/src/components/sidebar/CoordinationChannel.test.tsx"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "测试（help inbox / help reconcile / session wake / queue recovery / CoordinationChannel）",
+      "disposition": "配套回归：F1 残留态、F10 并发同 id 写、F3 迟到应答、F4 finalize 收口、F6 过期计数、F2 预占互斥、F5 退避与上限、F9-15 字段与身份校验、F7 共享投影 parity 等单测/前端测试。",
+      "evidence": [
+        "tests/unit/test_help_inbox.py + test_help_reconcile.py + test_help_s1_integration.py：49 passed（本次修复后）；合并回执 gates 含定向 303 passed；CoordinationChannel vitest 8 passed"
+      ],
+      "verification_level": "本地 pytest 49 passed（help 定向）+ 合并回执 303 passed；PR 必需检查复核。",
+      "model_evidence_veto_recovery_exit": "断言失败即红；不引入 lax 断言或跳过。",
+      "rollback_route": "随本组提交 revert。"
+    },
+    {
+      "component_id": "git-anchor-runtime",
+      "paths": [
+        "src/llm_loop/runtime/git_anchor.py",
+        "src/llm_loop/runtime/launch.py",
+        "src/llm_loop/runtime/service_control.py",
+        "src/llm_loop/tools/builtin/execute_command.py",
+        "src/llm_loop/tools/escalation.py",
+        "src/llm_loop/tools/sandbox.py",
+        "src/llm_loop/tools/task_sandbox.py",
+        "scripts/dev_commit_host_authority.py",
+        "scripts/host_task_lease_issuer.py",
+        "scripts/premerge_host_snapshot_issuer.py",
+        "scripts/restart_mirror.sh"
+      ],
+      "control_machinery": true,
+      "declaration_id": "git-anchor-runtime",
+      "owning_subsystem": "运行时/宿主见证 git 可执行锚定（root-owned git 2.98 anchor）",
+      "disposition": "新增 runtime/git_anchor.py：仅当 /usr/local/lfl-git-2.98/bin/git 存在、属主 root 且非组/其他可写时，把该 bin 目录前置到 PATH（幂等）；runtime/launch、service_control、execute_command、escalation、sandbox、task_sandbox 及 host witness 脚本（dev_commit_host_authority / host_task_lease_issuer / premerge_host_snapshot_issuer / restart_mirror.sh）统一经 anchor 解析 git；登录 shell 下用 with_git_anchor_shell 在 path_helper 之后恢复 anchor 优先级；无 anchor 的宿主（Linux CI）行为不变。 另按 runtime_env_access 棘轮显式登记 launch.py main 的 PATH read/write 新增签名（bootstrap key PATH；anchor 不可信时原样返回原 PATH）。",
+      "evidence": [
+        "tests/unit/test_git_anchor_switch.py 与 tests/test_sandbox_backend.py、tests/test_sandbox_scope_roots.py：本次合并后实跑 26 passed, 3 skipped",
+        "9b5f2037e / 4c5e79c37 两个修复提交；链路：git_anchor -> launch/service_control/execute_command/escalation/sandbox/task_sandbox 与宿主脚本"
+      ],
+      "verification_level": "定向单测 26 passed, 3 skipped + PR 必需检查复核。",
+      "model_evidence_veto_recovery_exit": "anchor 缺失、非 root 属主或 group/other 可写 → 一律拒绝使用并保持原 PATH（fail-closed）；不改变无 anchor 宿主行为。",
+      "rollback_route": "git revert 9b5f2037e 与 4c5e79c37：删除 git_anchor.py，恢复各调用点原 PATH 处理；无状态迁移。"
+    },
+    {
+      "component_id": "git-anchor-tests",
+      "paths": [
+        "tests/unit/test_git_anchor_switch.py",
+        "tests/test_sandbox_backend.py",
+        "tests/test_sandbox_scope_roots.py",
+        "tests/fixtures/runtime_env_access_baseline.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "测试（git anchor / sandbox backend / scope roots）",
+      "disposition": "新增/更新 git anchor 与 sandbox PATH 相关测试，覆盖 anchor 前置幂等、缺失/非信任拒绝、login-shell path_helper 恢复、sandbox e2e 边界；并在 runtime_env_access_baseline 显式登记 launch.py main 的 PATH read/write 新增签名（bootstrap key，非密钥）。",
+      "evidence": [
+        "本地实跑：26 passed, 3 skipped",
+        "test_arch_guards.py + test_runtime_env_access_gate.py + test_help_inbox.py + test_help_reconcile.py = 111 passed（babeafbf1）"
+      ],
+      "verification_level": "本地 pytest 26 passed, 3 skipped。",
+      "model_evidence_veto_recovery_exit": "断言失败即红。",
+      "rollback_route": "随 anchor 提交 revert。"
+    },
+    {
+      "component_id": "docs",
+      "paths": [
+        "docs/design/DESIGN-20261105-main-lane-parallel-delivery-v1.md",
+        "docs/analysis/REVIEW-20261222-help-inbox-wake.md"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "设计文档与审查文档（设计补充 TTL 语义 / 协助收件箱 F1–F11 处置与复验）",
+      "disposition": "设计文档补充协助收件箱 TTL 与过期可见性语义；新增 REVIEW-20261222-help-inbox-wake 审查报告（§0–§8 审查快照 + §9 处置与复验记录）。",
+      "evidence": [
+        "docs/analysis/REVIEW-20261222-help-inbox-wake.md（325 行，commit ff067a1d1）"
+      ],
+      "verification_level": "文档记录；不改运行行为。",
+      "model_evidence_veto_recovery_exit": "文档与实现冲突时以代码与命令回执为准。",
+      "rollback_route": "git revert 相应 docs 提交。"
+    },
+    {
+      "component_id": "submission",
+      "paths": [
+        "docs/governance/submissions/20261222-main-help-inbox-r9-coverage.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "架构审查（A.5 提交清单）",
+      "disposition": "本 A.5 覆盖清单自身，声明本批次全部 35 条变更路径（加本文件共 36 条）的精确覆盖；不改运行时行为。",
+      "evidence": [
+        "本地执行 python scripts/check_architecture_submission.py --base 897e615a0 --head <candidate> 校验覆盖",
+        "PR 的 A.5 架构提交审查（机械 presence/coverage）CI job 复核"
+      ],
+      "verification_level": "本地 A.5 机械覆盖检查 + PR required CI",
+      "model_evidence_veto_recovery_exit": "覆盖不一致即 CI 拒绝；清单仅用于本 PR。",
+      "rollback_route": "git revert 本提交（仅删除清单文件）。"
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "help-inbox-wake-core",
+      "g1": {
+        "necessity": "协助收件箱（help_inbox）由人工 resolve 自动收口缺失：关联 Goal/Lane 已终态或超 TTL 的 pending 请求长期占着 need=block 的 S1-08 阻塞；help_request(wake=true) 需要自动派发与巡查唤醒，且不因崩溃残留/并发/重复唤醒泄漏预算。审查发现 F1(P1) 等 11 项问题后按 REVIEW §9 处置。"
+      },
+      "g2": {
+        "authority_owner": "既有 Lane/Goal 终态账本 + help_inbox pending/done 目录 + session_wake 队列（HumanTurnQueue / web fallback 事件）+ QueueServerFallback 巡查",
+        "relationship": "reuse",
+        "non_duplication": "不新增授权/审批/写权路径：对账只读 Goal/Lane 账本并改写 help_inbox 的 done/pending；唤醒沿用既有队列注入与 run.lock 活性判定；预算上限（每调用方 20/日、全局 100/日、每 help 总尝试 5）为保守护栏；不改变审查/合并/lease 等门禁语义。"
+      },
+      "g3": {
+        "model_evidence": [
+          "reconcile 对账与终态/过期判定：tests/unit/test_help_reconcile.py（F1 残留态、F4 finalize、F6 过期计数、F9-15）通过",
+          "session_wake 预占互斥/退避/上限：tests/unit/test_session_wake.py 通过",
+          "F1/F10/F3/F4/F6/F2/F5/F7/F9 各修复提交 + 回归测试；合并回执定向 303 passed；live 5 项冒烟通过"
+        ],
+        "recovery_or_reason": "损坏 done/pending 一律 fail-closed 不覆盖不删；未知/缺失字段不做破坏性判定；唤醒边界不满足/不可判即 skipped 不触网；证据不足不判闭环。"
+      },
+      "g4": {
+        "rollback": "git revert 本组 help-inbox 提交（97e881a44..9e6c7127b 中相关提交）：恢复原 help_inbox/session_wake/lane_board/lane/goal/goal_gates/queue_recovery 实现并删除 audit_projection.py 与 reconcile CLI；无数据迁移。",
+        "verification": [
+          "独立 reviewer PASS（合并回执 review_limits 如实记录）+ live 端到端 5 项冒烟（data/verification/help-wake-live-20261222/receipt.json）",
+          "R9 pyright 新红修复后 new=0；完整官方 R9 与 PR 必需检查（CI）复核"
+        ]
+      }
+    },
+    {
+      "declaration_id": "git-anchor-runtime",
+      "g1": {
+        "necessity": "macOS 宿主存在用户可写 PATH 上的 git 与 root-owned /usr/local/lfl-git-2.98 并存的场景：runtime、sandbox 与 host witness 需要固定解析到 root-owned git 2.98 anchor，避免 PATH 被用户可写目录劫持或 login-shell path_helper 把 /usr/bin 排在前面；无 anchor 的宿主（Linux CI）保持原行为。"
+      },
+      "g2": {
+        "authority_owner": "Host 运行时 PATH 环境（runtime/launch、service_control、execute_command、escalation、sandbox/task_sandbox 与 host 见证脚本）",
+        "relationship": "reuse",
+        "non_duplication": "不新增权限或放宽边界：仅当 anchor 存在、属主 root 且非 group/other writable 时前置该 bin 目录；anchor 缺失或不可信时不改变 PATH；不放宽 sandbox 写权限、不改审批/lease/审查判据。"
+      },
+      "g3": {
+        "model_evidence": [
+          "tests/unit/test_git_anchor_switch.py：anchor 前置幂等、缺失保持原 PATH、非 root/可写拒绝",
+          "tests/test_sandbox_backend.py 与 tests/test_sandbox_scope_roots.py 覆盖 sandbox 端 PATH 传递",
+          "本地实跑 26 passed, 3 skipped"
+        ],
+        "recovery_or_reason": "anchor 目录不可信（非 root 或 group/other 可写）→ 不使用并回退原 PATH（fail-closed）；anchor 不存在 → 行为不变（不阻断无 anchor 宿主）。"
+      },
+      "g4": {
+        "rollback": "git revert 9b5f2037e 与 4c5e79c37：删除 git_anchor.py 并恢复各调用点原 PATH 处理；无状态迁移。",
+        "verification": [
+          "单测 26 passed, 3 skipped；PR 必需检查（CI）复核",
+          "本地 check_static_diagnostics pyright/ruff new=0"
+        ]
+      }
+    }
+  ]
+}
