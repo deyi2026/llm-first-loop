@@ -15,10 +15,17 @@ import os
 import re
 import stat
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
-from llm_loop.core.run_context import current_session_id, current_write_scope, workspace_base
+from llm_loop.core.run_context import (
+    current_session_id,
+    current_workspace_root,
+    current_write_scope,
+    workspace_base,
+)
 from llm_loop.core.task_capabilities import (
     CapabilityRequest,
     HostAuthorityFacts,
@@ -151,7 +158,9 @@ def _git_metadata(worktree: str) -> tuple[str, str]:
     return gitdir, common
 
 
-def _paths_checked(worktree: str, paths: tuple[str, ...], lane_paths: list[str]) -> tuple[str, ...]:
+def _paths_checked(
+    worktree: str, paths: tuple[str, ...], lane_paths: Sequence[str] | None
+) -> tuple[str, ...]:
     if not paths or len(paths) > 64 or len(set(paths)) != len(paths):
         raise ManagedGitError("git_paths_invalid")
     accepted: list[str] = []
@@ -176,7 +185,7 @@ def _paths_checked(worktree: str, paths: tuple[str, ...], lane_paths: list[str])
             raise ManagedGitError("git_paths_untrusted") from exc
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ManagedGitError("git_paths_untrusted")
-        if not any(
+        if lane_paths is not None and not any(
             path == declared or (declared.endswith("/**") and path.startswith(declared[:-3] + "/"))
             for declared in lane_paths
         ):
@@ -328,7 +337,7 @@ class ManagedGitAdapter:
             _git(worktree, "add", "--", *checked)
             self._preflight(item)
             staged = tuple(
-                path.decode("utf-8")
+                os.fsdecode(path)
                 for path in _git(worktree, "diff", "--cached", "--name-only", "-z").split(b"\x00")
                 if path
             )
@@ -366,3 +375,229 @@ class ManagedGitAdapter:
                 fcntl.flock(fd, fcntl.LOCK_UN)
             finally:
                 os.close(fd)
+
+
+_VALID_REMOTE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+
+
+def _valid_commit_message(message: object) -> bool:
+    return (
+        isinstance(message, str)
+        and 1 <= len(message.strip()) <= 200
+        and "\n" not in message
+        and "\r" not in message
+    )
+
+
+def _check_no_filter_attrs(
+    worktree: str, names: Sequence[str], *, source: str | None = None
+) -> None:
+    for start in range(0, len(names), 500):
+        chunk = names[start:start + 500]
+        args = ["check-attr", "-z", "filter"]
+        if source is not None:
+            args += ["--source", source]
+        args += ["--", *chunk]
+        out = _git(worktree, *args)
+        fields = out.split(b"\x00")
+        if not fields or fields[-1] != b"" or (len(fields) - 1) != 3 * len(chunk):
+            raise ManagedGitError("git_filter_inspection_invalid")
+        for index in range(2, len(fields) - 1, 3):
+            if fields[index] not in (b"unspecified", b"unset"):
+                raise ManagedGitError("git_external_filter_denied")
+
+
+def _assert_no_merge_filters(worktree: str, target: str) -> None:
+    """Deny a merge checkout when current or incoming attributes set a filter.
+
+    A merge updates the working tree and could run a smudge filter command
+    defined in repository config. Both attribute views matter: the current
+    index/working tree, and the incoming target tree whose ``.gitattributes``
+    can add or change filter attributes for paths it introduces (or for paths
+    that already exist). Every path from both trees is checked under both
+    views (``check-attr --source=<target>``); any value other than
+    unspecified/unset fails closed.
+    """
+    index_raw = _git(worktree, "ls-files", "-z")
+    index_names = [os.fsdecode(item) for item in index_raw.split(b"\x00") if item]
+    tree_raw = _git(worktree, "ls-tree", "-r", "-z", "--name-only", target)
+    tree_names = [os.fsdecode(item) for item in tree_raw.split(b"\x00") if item]
+    names = sorted(set(index_names) | set(tree_names))
+    _check_no_filter_attrs(worktree, names)
+    _check_no_filter_attrs(worktree, names, source=target)
+
+
+class LinkedWorktreeGitAdapter:
+    """Host-side bounded Git operations for a linked worktree (FR-16).
+
+    DESIGN-20261119 FR-16: when a linked worktree's gitdir is outside the
+    worktree, exact metadata operations run here in the trusted host process
+    instead of widening the command sandbox to .git. Only fetch/merge/commit
+    exist; callers cannot supply Git options, arbitrary argv, hooks, filters or
+    Lease identities. The worktree must be the current workspace root or inside
+    it (and inside the current write scope), and its Git metadata is re-probed
+    on every call. Push/release remain on their existing review gates.
+    """
+
+    def __init__(self, *, protected_roots: Sequence[str] = ()) -> None:
+        self._protected = tuple(
+            os.path.realpath(path)
+            for path in protected_roots
+            if isinstance(path, str) and path
+        )
+
+    def _bound(self, worktree: str, operation: str) -> tuple[str, str, str]:
+        wt = _canonical_worktree(worktree)
+        root = os.path.realpath(current_workspace_root.get() or workspace_base())
+        if not (wt == root or wt.startswith(root.rstrip("/") + "/")):
+            raise ManagedGitError("git_worktree_outside_workspace")
+        scope = current_write_scope.get()
+        # A declared child scope (sub-agent) only owns its exact tree and
+        # cannot widen working-tree content via merge; commits are still
+        # checked per path below against the same scope.
+        declared = scope is not None and getattr(scope, "declared", False)
+        if declared and (wt != root or operation == "merge"):
+            raise ManagedGitError("git_worktree_scope_denied")
+        gitdir, common = _git_metadata(wt)
+        for path in (wt, gitdir, common):
+            if any(
+                path == protected or path.startswith(protected.rstrip("/") + "/")
+                for protected in self._protected
+            ):
+                raise ManagedGitError("git_protected_path_denied")
+        return wt, gitdir, common
+
+    def fetch(self, worktree: str, remote: str) -> dict[str, Any]:
+        if not isinstance(remote, str) or not _VALID_REMOTE_RE.fullmatch(remote):
+            raise ManagedGitError("git_remote_invalid")
+        wt, gitdir, common = self._bound(worktree, "fetch")
+        remotes = _git(wt, "remote").decode("utf-8", "replace").splitlines()
+        if remote not in remotes:
+            raise ManagedGitError("git_remote_unknown")
+        head = _git_line(wt, "rev-parse", "HEAD")
+        try:
+            _git(
+                wt,
+                "-c", "protocol.ext.allow=never",
+                "-c", "core.sshCommand=ssh",
+                "-c", f"remote.{remote}.uploadpack=git-upload-pack",
+                "fetch", "--no-recurse-submodules", remote,
+                timeout=120,
+            )
+        except ManagedGitError as exc:
+            raise ManagedGitError("git_fetch_failed") from exc
+        return {
+            "operation": "fetch",
+            "worktree": wt,
+            "gitdir": gitdir,
+            "common_dir": common,
+            "remote": remote,
+            "head": head,
+        }
+
+    def merge(
+        self,
+        worktree: str,
+        target: str,
+        *,
+        ff_only: bool = True,
+        message: str | None = None,
+    ) -> dict[str, Any]:
+        if (
+            not isinstance(target, str)
+            or not 1 <= len(target) <= 200
+            or target.startswith("-")
+            or any(ch in target for ch in "\x00\n\r")
+        ):
+            raise ManagedGitError("git_merge_target_invalid")
+        if ff_only:
+            if message not in (None, ""):
+                raise ManagedGitError("git_merge_message_unexpected")
+        elif not _valid_commit_message(message):
+            raise ManagedGitError("git_message_invalid")
+        wt, gitdir, common = self._bound(worktree, "merge")
+        try:
+            commit = _git_line(
+                wt, "rev-parse", "--verify", "--end-of-options", f"{target}^{{commit}}"
+            )
+        except ManagedGitError as exc:
+            raise ManagedGitError("git_merge_target_unknown") from exc
+        if not _SHA_RE.fullmatch(commit):
+            raise ManagedGitError("git_merge_target_unknown")
+        old_head = _git_line(wt, "rev-parse", "HEAD")
+        _assert_no_merge_filters(wt, commit)
+        if ff_only:
+            args = ("merge", "--ff-only", commit)
+        else:
+            args = ("merge", "--no-ff", "--no-edit", "-m", str(message), commit)
+        try:
+            _git(wt, *args, timeout=120)
+        except ManagedGitError as exc:
+            if os.path.isfile(os.path.join(gitdir, "MERGE_HEAD")):
+                raise ManagedGitError("git_merge_conflict") from exc
+            raise ManagedGitError("git_merge_failed") from exc
+        new_head = _git_line(wt, "rev-parse", "HEAD")
+        return {
+            "operation": "merge",
+            "worktree": wt,
+            "gitdir": gitdir,
+            "common_dir": common,
+            "target": commit,
+            "old_head": old_head,
+            "new_head": new_head,
+            "ff_only": bool(ff_only),
+            "already_up_to_date": new_head == old_head,
+        }
+
+    def commit(
+        self, worktree: str, paths: Sequence[str], message: str
+    ) -> dict[str, Any]:
+        if not _valid_commit_message(message):
+            raise ManagedGitError("git_message_invalid")
+        if (
+            not isinstance(paths, (list, tuple))
+            or not 1 <= len(paths) <= 64
+            or len(set(paths)) != len(paths)
+        ):
+            raise ManagedGitError("git_paths_invalid")
+        wt, gitdir, common = self._bound(worktree, "commit")
+        checked = _paths_checked(wt, tuple(paths), None)
+        scope = current_write_scope.get()
+        base = workspace_base()
+        for path in checked:
+            allowed, _reason = scope_allows(scope, os.path.join(wt, path), base)
+            if not allowed:
+                raise ManagedGitError("git_worktree_scope_denied")
+        old_head = _git_line(wt, "rev-parse", "HEAD")
+        if _git(wt, "diff", "--cached", "--name-only", "-z"):
+            raise ManagedGitError("git_index_not_clean")
+        _assert_no_filters(wt, checked)
+        _git(wt, "add", "--", *checked)
+        staged = tuple(
+            os.fsdecode(item)
+            for item in _git(wt, "diff", "--cached", "--name-only", "-z").split(b"\x00")
+            if item
+        )
+        if not staged:
+            raise ManagedGitError("git_no_changes")
+        if not set(staged).issubset(checked):
+            raise ManagedGitError("git_index_changed_unexpectedly")
+        _git(
+            wt,
+            "commit", "--only", "--no-verify", "--no-gpg-sign",
+            "-m", message, "--", *checked,
+            timeout=60,
+        )
+        new_head = _git_line(wt, "rev-parse", "HEAD")
+        parents = _git_line(wt, "rev-list", "--parents", "-n", "1", "HEAD").split()
+        if len(parents) != 2 or parents != [new_head, old_head]:
+            raise ManagedGitError("git_effect_outcome_unknown")
+        return {
+            "operation": "commit",
+            "worktree": wt,
+            "gitdir": gitdir,
+            "common_dir": common,
+            "old_head": old_head,
+            "new_head": new_head,
+            "paths": list(staged),
+        }

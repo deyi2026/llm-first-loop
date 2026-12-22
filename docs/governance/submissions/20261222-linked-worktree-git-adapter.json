@@ -1,0 +1,89 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261222-linked-worktree-git-adapter",
+  "summary": "DESIGN-20261119 FR-16：为 linked worktree 提供 Host 侧受管 Git 适配器（managed_git 工具，固定动词 fetch/merge/commit）。不向通用 shell 放宽 gitdir 写权限，不提供 push，既有独立审查/R9/CI 门禁不变。",
+  "components": [
+    {
+      "component_id": "linked-worktree-git-adapter",
+      "paths": [
+        "src/llm_loop/tools/managed_git.py",
+        "src/llm_loop/tools/builtin/managed_git_tool.py",
+        "src/llm_loop/factory.py"
+      ],
+      "control_machinery": true,
+      "declaration_id": "linked-worktree-git-adapter",
+      "owning_subsystem": "工具层：Host 受管 Git 适配器（managed_git 工具 + LinkedWorktreeGitAdapter）",
+      "disposition": "新增受管 Git 适配器：固定动词 fetch/merge/commit，不接受任意 git argv/选项；在可信 Host 进程执行并复用 _safe_env/_git；每次调用重新探测 canonical worktree/gitdir/common-dir，worktree 必须位于当前工作区根或其下；受限 write scope 下只允许自身树、逐路径校验、不允许 merge；拒绝受管审计根；不提供 push；Task Lease 会话拒绝 commit/merge（仍走 task_git_commit）。不向通用 shell 放宽 gitdir 写权限。merge 对当前索引与目标树全部路径，按工作树与目标树（check-attr --source=<target>）两份属性视图检查 filter 属性；commit 的 staged 名用 os.fsdecode 兼容非 UTF-8 路径。",
+      "evidence": [
+        "tests/unit/test_managed_git_worktree.py：真实 linked worktree + bare remote 覆盖 fetch / merge(--ff-only、--no-ff) / commit 及拒绝（option-like target、未知 remote、symlink、.git/config、目标树引入 filter、越界/scope/受保护根）：本机 macOS 13 passed, 2 skipped（真 sandbox-exec 对照在嵌套沙箱按预期 skip；非 UTF-8 文件名用例在 APFS skip，Linux CI 执行）",
+        "同组回归：test_managed_git.py 13 passed；test_task_sandbox.py 7 passed, 6 skipped；tests/unit/test_arch_guards.py 53 passed",
+        "ruff check 改动文件：All checks passed!"
+      ],
+      "verification_level": "定向单测（本机 macOS：test_managed_git_worktree.py 13 passed, 2 skipped；test_managed_git.py 13 passed；test_task_sandbox.py 7 passed, 6 skipped；arch guards 53 passed）+ ruff All checks passed；完整官方 R9 与独立审查见后续合并证据。",
+      "model_evidence_veto_recovery_exit": "负向判据：白名单外动词/参数、未知 remote、option-like target、symlink/硬链接/.git* 路径、越界 worktree、受限 scope 路径、受保护审计根、Task Lease 会话 commit/merge 一律拒绝；fetch 强制 --no-recurse-submodules 与 protocol.ext.allow=never；merge 按当前索引与目标树全部路径、两套属性视图拒绝 filter；commit 拒绝外部 filter 并用 os.fsdecode 处理 staged 名。拒绝即无副作用。",
+      "rollback_route": "git revert 本提交：删除新增工具文件与 factory 注册行、回退 managed_git.py 与文档；无数据/状态迁移。"
+    },
+    {
+      "component_id": "linked-worktree-git-adapter-tests",
+      "paths": [
+        "tests/unit/test_managed_git_worktree.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "工具层单测（managed_git / linked worktree）",
+      "disposition": "新增真实 linked worktree + bare remote 测试，覆盖 fetch / merge(ff-only、no-ff) / commit 与各类拒绝路径。",
+      "evidence": [
+        "tests/unit/test_managed_git_worktree.py：本机 macOS 13 passed, 2 skipped（Linux 上非 UTF-8 文件名用例可执行）"
+      ],
+      "verification_level": "单元测试（独立临时 git 仓库 fixture）。",
+      "model_evidence_veto_recovery_exit": "拒绝分支断言不产生副作用；失败即测试红。",
+      "rollback_route": "随主提交 revert。"
+    },
+    {
+      "component_id": "linked-worktree-git-adapter-docs",
+      "paths": [
+        "docs/EXECUTION-ISOLATION.md",
+        "docs/governance/submissions/20261222-linked-worktree-git-adapter.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "文档与架构提交清单（A.5）",
+      "disposition": "记录 FR-16 边界（不向通用 shell 放宽 gitdir 写、不提供 push）与 A.5 提交清单。",
+      "evidence": [
+        "docs/EXECUTION-ISOLATION.md 新增「Linked worktree 的 git 元数据写」章节",
+        "本清单经 scripts/check_architecture_submission.py 校验"
+      ],
+      "verification_level": "文档记录与机械 coverage 校验。",
+      "model_evidence_veto_recovery_exit": "文档声明与实现/回执不一致时以命令回执与代码为准。",
+      "rollback_route": "随主提交 revert。"
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "linked-worktree-git-adapter",
+      "g1": {
+        "necessity": "linked worktree 的 .git 指向工作树外 gitdir；sandbox-exec/bwrap 可写根以 workdir 为界，worktree 内直接 git fetch/merge/commit 会因写 gitdir 元数据被内核拒绝（Operation not permitted）。按 DESIGN-20261119 FR-16 不向通用 shell 放宽 gitdir 可写根，因此需要受管 Git 适配器承担 fetch/merge/commit。"
+      },
+      "g2": {
+        "authority_owner": "Host 进程内工具层（managed_git 工具 / LinkedWorktreeGitAdapter），复用 _safe_env/_git、write scope 与受保护根判定",
+        "relationship": "reuse",
+        "non_duplication": "不新增权限旁路：不提供 push；不放宽通用 shell 的 .git/gitdir 写权限；复用既有 _safe_env/_git（core.hooksPath=/dev/null、GIT_CONFIG_NOSYSTEM/GLOBAL 关闭）与 write scope/protected_roots 判定；固定动词白名单，不接受任意 git argv；Task Lease 会话 commit/merge 仍走 task_git_commit。"
+      },
+      "g3": {
+        "model_evidence": [
+          "tests/unit/test_managed_git_worktree.py：本机 macOS 13 passed, 2 skipped（含目标树引入 filter 的拒绝用例）",
+          "test_managed_git.py 13 passed；test_task_sandbox.py 7 passed, 6 skipped",
+          "tests/unit/test_arch_guards.py：53 passed",
+          "ruff check 改动文件：All checks passed!"
+        ],
+        "recovery_or_reason": "任一负向判据（白名单外动词/参数、未知 remote、option-like target、symlink/硬链接/.git*、越界 worktree、受限 scope、受保护根、Task Lease 会话）直接拒绝且无副作用；fetch 强制 --no-recurse-submodules 与 protocol.ext.allow=never，merge 以 check-attr（默认 + --source=<target>）检查当前索引与目标树全部路径的 filter。"
+      },
+      "g4": {
+        "rollback": "git revert 本提交：删除新增文件与 factory 注册行，回退 managed_git.py 与文档；无数据/状态迁移。",
+        "verification": [
+          "新增/相关单测与 arch guards 通过（见 evidence）",
+          "应拦输入实测：option-like target、未知 remote、symlink、.git/config、目标树引入 filter（.gitattributes + smudge marker 未生成）、越界/scope/受保护根均在单测中实测为拒绝",
+          "完整官方 R9 与独立审查见合并证据"
+        ]
+      }
+    }
+  ]
+}
