@@ -2,6 +2,12 @@
 
 > 此处记录源码与发行候选的变更，**不等于 GitHub 已正式发布版本列表**；实际稳定版以 [GitHub releases/latest](https://github.com/deyi2026/llm-first-loop/releases/latest) 为准。
 
+## v0.6.67 — Web 模型面板迁移 .env 配置与 Deepin 受管升级候选（2026-12-22，未正式发行）
+
+- Linux 安装的 Web「模型与服务商」面板不再因应用根 `.env` 中的 `MODEL_PROVIDERS` 被整体锁为只读：应用 `.env` 内的该变量视为本地可写配置，快照标记 `source=dotenv`，首次保存服务商/模型改动时原子迁移到 `data/providers.local.json`，移除 `.env` 中的 `MODEL_PROVIDERS` 行并更新运行 Settings；若有被覆盖的旧本地快照则先保留 `providers.local.json.bak-env-migration-*` 备份。Registry 重载失败时同时回滚本地文件、`.env` 与进程环境。
+- 进程外部环境（如 systemd 显式 `Environment=` 或 shell export）设置的 `MODEL_PROVIDERS` 仍保持最高优先级，Web 只读并说明原因。界面在 `source=dotenv` 时提示当前配置来源与迁移语义。
+- 基于本地 main `dec7357fb` 及上述修复，同步版本身份到 `0.6.67`。Deepin 当前 `0.6.66`（Generation 28）；新工件仍需受管交付和实机验收，本条不表示已正式发行。
+
 ## v0.6.66 — Deepin 受管升级版本身份候选（2026-12-22，未正式发行）
 
 - 基于已合并本地 main `221d152b4`，仅同步版本身份，不新增功能逻辑。基线包含已合入的协助收件箱自动收口与 help_request 自动派发、审查/修复批次、linked-worktree Git 适配器与 git 2.98 anchor 修复等。

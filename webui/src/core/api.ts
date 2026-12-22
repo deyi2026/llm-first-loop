@@ -1397,7 +1397,7 @@ export interface ProviderAdminFact {
 }
 
 export interface ProviderAdminSnapshot {
-  source: "env" | "local" | "base" | "missing" | string;
+  source: "env" | "dotenv" | "local" | "base" | "missing" | string;
   mutable: boolean;
   config_version: string;
   /** v2 default 命名空间（§7.1）；缺省时 UI 回退 v1 扁平字段。 */

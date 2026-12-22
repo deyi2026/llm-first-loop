@@ -296,6 +296,13 @@ web 复用原有 Web 入口、认证与生命周期清理，默认绑定本机�
 
 验证：`lfl doctor --online` 复检，或直接发一条消息，不再返回"模型不存在"即注册生效。
 
+Web 面板（模型与服务商）可直接管理 `data/providers.local.json`。若旧安装把
+`MODEL_PROVIDERS` 写在应用根 `.env` 中，Web 面板会将其视为本地可写配置：首次保存
+时把该 JSON 原子迁入 `data/providers.local.json`（若已有被覆盖的旧本地快照，会先
+保留 `providers.local.json.bak-env-migration-*` 备份），并移除 `.env` 中的
+`MODEL_PROVIDERS` 行。若 `MODEL_PROVIDERS` 来自进程外部环境（如 systemd 显式
+`Environment=`），仍保持环境变量最高优先级，Web 只读并明确提示。
+
 ## 安装后的会话上下文
 
 安装完成后，每次会话的稳定前缀除 SOUL 与通用核心认知外，还会加载一份**有界索引**
