@@ -321,7 +321,7 @@ def issue(*, pr: int, run_id: int, lane_id: str, worktree: Path,
     root = worktree.resolve(strict=True)
     require(root.is_dir() and root.stat().st_uid == web_uid, "worktree_owner_invalid")
     def git(*args: str) -> str:
-        proc = subprocess.run(["/usr/bin/git", "-c", f"safe.directory={root}",
+        proc = subprocess.run(["/usr/local/lfl-git-2.98/bin/git", "-c", f"safe.directory={root}",
                                "-C", str(root), *args],
                               capture_output=True, text=True, timeout=15,
                               check=False, env={"PATH": "/usr/bin:/bin",
@@ -658,7 +658,7 @@ def _witness_git(cwd: Path, *args: str) -> str:
     try:
         root = cwd.resolve(strict=True)
         proc = subprocess.run(
-            ["/usr/bin/git", "-c", f"safe.directory={root}", "-C", str(root), *args],
+            ["/usr/local/lfl-git-2.98/bin/git", "-c", f"safe.directory={root}", "-C", str(root), *args],
             capture_output=True, timeout=15, check=False,
             env={"PATH": "/usr/bin:/bin", "HOME": "/var/empty", "LC_ALL": "C",
                  "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",

@@ -12,11 +12,13 @@ shell 脚本（restart_system.sh/restart_mirror.sh）只负责进程管理（sto
 from __future__ import annotations
 
 import argparse
+import os
 import runpy
 import sys
 from pathlib import Path
 
 from .audit_health import probe_audit_write
+from .git_anchor import with_git_anchor
 from .identity import check_identity
 from .manifest import (
     authorize_manifest_write,
@@ -180,6 +182,9 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr)
     print(f"[runtime-launch] manifest: {mf_path} "
           f"config_hash={manifest['config_hash'][:12]}", file=sys.stderr)
+    # Root-owned git 2.98 anchor: keep this service and every child tool
+    # independent of whatever PATH order the caller shell happened to have.
+    os.environ["PATH"] = with_git_anchor(os.environ.get("PATH"))
     runpy.run_module(_SERVICES[args.service], run_name="__main__")
     return 0
 

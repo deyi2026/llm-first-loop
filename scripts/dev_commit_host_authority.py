@@ -127,7 +127,7 @@ def _git(root: Path, *args: str) -> str:
     require("\n" not in str(root) and "\r" not in str(root),
             "host_git_path_untrusted")
     result = subprocess.run(
-        ["/usr/bin/git", "-c", f"safe.directory={root}", "-C", str(root), *args],
+        ["/usr/local/lfl-git-2.98/bin/git", "-c", f"safe.directory={root}", "-C", str(root), *args],
         capture_output=True, text=True, timeout=15, check=False,
         env={"PATH": "/usr/bin:/bin", "HOME": "/var/empty",
              "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
@@ -378,7 +378,7 @@ def _staged_tree_readonly(root: Path, *, owner_uid: int,
                 "GIT_OPTIONAL_LOCKS": "0",
                 "GIT_NO_LAZY_FETCH": "1",
             }
-            git_cmd = ["/usr/bin/git", "-c", f"safe.directory={root}",
+            git_cmd = ["/usr/local/lfl-git-2.98/bin/git", "-c", f"safe.directory={root}",
                        "-C", str(root)]
             def diff_paths(*diff_args: str) -> list[str]:
                 result = subprocess.run(

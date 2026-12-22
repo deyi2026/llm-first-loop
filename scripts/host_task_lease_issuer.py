@@ -241,7 +241,7 @@ def _lane_git(worktree: Path, *args: str) -> str:
     except OSError:
         trusted = False
     result = subprocess.run(
-        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-c",
+        ["/usr/local/lfl-git-2.98/bin/git", "-c", "core.hooksPath=/dev/null", "-c",
          "core.fsmonitor=false", "-C", str(worktree), *args],
         env={"PATH": "/usr/bin:/bin", "HOME": "/var/empty", "LC_ALL": "C",
              "GIT_CONFIG_SYSTEM": str(allowlist) if trusted else "/dev/null",

@@ -50,6 +50,7 @@ from llm_loop.core.run_context import (
     current_session_id,
     current_workspace_root,
 )
+from llm_loop.runtime.git_anchor import with_git_anchor
 from llm_loop.timekeeping import system_local_now
 
 logger = logging.getLogger(__name__)
@@ -157,6 +158,13 @@ _WITNESS_GIT_ENV = {
     "GIT_CONFIG_GLOBAL": os.devnull, "GIT_OPTIONAL_LOCKS": "0",
     "GIT_NO_REPLACE_OBJECTS": "1",
 }
+
+
+def _witness_git_env() -> dict[str, str]:
+    """Witness git env with the root-owned git 2.98 anchor prepended to PATH."""
+    env = dict(_WITNESS_GIT_ENV)
+    env["PATH"] = with_git_anchor(env["PATH"])
+    return env
 # 见证补扫（EscalationStore.scan_witness_requests；Web 宿主既有恢复 tick 是唯一生产入口）：
 # 单次最多处理的外进程来源卡数、同一来源卡两次评估的最小间隔、待见证请求文件所在目录名。
 # 请求文件是**未签名**的运营者提示（同用户可改写），不参与任何判定；节流表仅存内存。
@@ -388,7 +396,7 @@ def _witness_git_text(worktree: str, *args: str) -> str:
     try:
         done = subprocess.run(
             ["git", "-C", worktree, "-c", "core.hooksPath=/dev/null", *args],
-            env=_WITNESS_GIT_ENV, capture_output=True, timeout=15, check=False,
+            env=_witness_git_env(), capture_output=True, timeout=15, check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise WitnessError("lane_git_state_unavailable") from exc
