@@ -219,7 +219,7 @@ def reconcile_help_inbox(
     if lane_statuses is None:
         lane_statuses = _load_lane_statuses(audit, degraded)
     try:
-        inbox = HelpInbox(data_dir)
+        inbox = HelpInbox(data_dir, create=not dry_run)
         messages = inbox.list_pending()
         corrupted = inbox.corrupted_count()
     except OSError as exc:

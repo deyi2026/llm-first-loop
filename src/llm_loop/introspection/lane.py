@@ -449,28 +449,28 @@ class LaneStore:
                 )
             current_status = str(entry.get("status") or "open")
             if current_status in TERMINAL_STATUSES:
-                if current_status == status and entry.get("close_reason") == reason:
-                    return entry  # 幂等重复提交
-                raise LaneConstraintError(f"lane 终态不可逆: {current_status} → {status}")
-
-            now = system_local_now().isoformat()
-            entry["status"] = status
-            entry["close_reason"] = reason
-            entry.pop("closing_since", None)
-            entry["version"] = current_version + 1
-            entry["last_activity"] = now
-            rows[idx] = entry
-            self._atomic_rewrite([json.dumps(r, ensure_ascii=False) for r in rows])
-            self._append_event(
-                {
-                    "event": "lane.closed",
-                    "lane_id": lane_id,
-                    "ts": now,
-                    "status": status,
-                    "reason": reason,
-                    "version": entry["version"],
-                }
-            )
+                if not (current_status == status and entry.get("close_reason") == reason):
+                    raise LaneConstraintError(f"lane 终态不可逆: {current_status} → {status}")
+                # 幂等重复提交不重复落账；锁外仍补一次协助收口（首次 hook 失败可补偿）。
+            else:
+                now = system_local_now().isoformat()
+                entry["status"] = status
+                entry["close_reason"] = reason
+                entry.pop("closing_since", None)
+                entry["version"] = current_version + 1
+                entry["last_activity"] = now
+                rows[idx] = entry
+                self._atomic_rewrite([json.dumps(r, ensure_ascii=False) for r in rows])
+                self._append_event(
+                    {
+                        "event": "lane.closed",
+                        "lane_id": lane_id,
+                        "ts": now,
+                        "status": status,
+                        "reason": reason,
+                        "version": entry["version"],
+                    }
+                )
         # 收口联动：关联的未决协助请求随 Lane 终态自动关闭（锁外执行；失败留给周期对账重试）
         try:
             from llm_loop.introspection.help_reconcile import reconcile_help_for_lane

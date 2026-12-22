@@ -330,3 +330,75 @@ def test_queue_recovery_periodic_reconcile_is_throttled(tmp_path: Path) -> None:
     fb._help_reconcile_at = 0.0
     fb._reconcile_help_inbox_once(str(data))
     assert not inbox.pending_path(second["id"]).exists()
+
+
+def test_commit_goal_completion_closes_related_help(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from llm_loop.introspection.goal_gates import CompletionProof, commit_goal_completion
+    from llm_loop.introspection.task_store import TaskStore
+
+    audit = tmp_path / "audit"
+    store = GoalStore(audit)
+    inbox = HelpInbox(tmp_path)
+    goal = store.create("done via gate", session_id="s1")
+    msg = inbox.post(topic="blocked", body="b", need="block", goal_id=goal.id)
+    snap = TaskStore(audit).snapshot(goal.id, strict=True)
+    current = store.get(goal.id)
+    assert current is not None
+    proof = CompletionProof(
+        goal_id=goal.id,
+        goal_generation=GoalStore.generation_of(current),
+        goal_version=GoalStore.version_of(current),
+        task_exists=snap.exists,
+        task_stamp=snap.stamp,
+        task_sha256=snap.sha256,
+    )
+    result = commit_goal_completion(
+        SimpleNamespace(audit_dir=str(audit)), goal.id, proof=proof, reason="done"
+    )
+    assert result.outcome == "completed"
+    assert not inbox.pending_path(msg["id"]).exists()
+    done = json.loads(inbox.done_path(msg["id"]).read_text())
+    assert done["state"] == "closed" and done["reason_code"] == "goal_complete"
+
+
+def test_reconcile_dry_run_does_not_create_done_dir(tmp_path: Path) -> None:
+    audit = tmp_path / "audit"
+    audit.mkdir()
+    (audit / "goals.jsonl").write_text(
+        json.dumps({"id": "G-DONE", "status": "complete"}) + "\n", encoding="utf-8"
+    )
+    pending = tmp_path / "interop" / "session" / "pending"
+    pending.mkdir(parents=True)
+    (pending / "m1.json").write_text(
+        json.dumps(
+            {"id": "m1", "state": "pending", "need": "info",
+             "goal_id": "G-DONE", "ts": NOW.isoformat()}
+        ),
+        encoding="utf-8",
+    )
+    result = reconcile_help_inbox(audit, now=NOW, dry_run=True)
+    assert result["closed"] == 1
+    assert not (tmp_path / "interop" / "session" / "done").exists()
+
+
+def test_lane_store_idempotent_close_retries_help_reconcile(tmp_path: Path) -> None:
+    audit = tmp_path / "audit"
+    store = LaneStore(audit)
+    lane = store.create(
+        branch="fix/y", worktree=str(tmp_path / "wt-y"),
+        base_main_sha="a" * 40, goal_id="G-LANE", owner_session_id="s1",
+    )
+    inbox = HelpInbox(tmp_path)
+    closed = store.close(
+        lane.lane_id, expected_version=lane.version, status="closed", reason="done"
+    )
+    late = inbox.post(topic="late", body="b", need="block", lane_id=lane.lane_id)
+    again = store.close(
+        lane.lane_id, expected_version=closed["version"], status="closed", reason="done"
+    )
+    assert again["version"] == closed["version"]
+    assert not inbox.pending_path(late["id"]).exists()
+    done = json.loads(inbox.done_path(late["id"]).read_text())
+    assert done["state"] == "closed" and done["reason_code"] == "lane_closed"

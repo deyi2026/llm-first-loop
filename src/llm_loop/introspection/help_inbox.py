@@ -76,12 +76,13 @@ class HelpInboxCorruptionError(HelpInboxError):
 class HelpInbox:
     """文件式协助收件箱: pending/ + done/，一消息一文件（跨会话持久化）."""
 
-    def __init__(self, data_dir: str | Path) -> None:
+    def __init__(self, data_dir: str | Path, *, create: bool = True) -> None:
         base = Path(data_dir).joinpath(*_INBOX_REL)
         self._pending_dir = base / "pending"
         self._done_dir = base / "done"
-        self._pending_dir.mkdir(parents=True, exist_ok=True)
-        self._done_dir.mkdir(parents=True, exist_ok=True)
+        if create:
+            self._pending_dir.mkdir(parents=True, exist_ok=True)
+            self._done_dir.mkdir(parents=True, exist_ok=True)
 
     # ---------------- 路径 ----------------
 
