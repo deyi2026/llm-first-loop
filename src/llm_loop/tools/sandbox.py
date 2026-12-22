@@ -672,11 +672,15 @@ def sandbox_exec_argv(
     protected_roots: Iterable[str] = (),
 ) -> list[str]:
     """构造 sandbox-exec argv（仅 darwin；调用方 Popen shell=False 执行）."""
+    from llm_loop.runtime.git_anchor import with_git_anchor_shell
+
     profile = sandbox_exec_profile(
         macos_writable_roots(workdir, extra=writable_roots),
         protected_roots=protected_roots,
     )
-    return [_SANDBOX_EXEC, "-p", profile, "/bin/bash", "-lc", command]
+    # Login shells re-run /etc/profile path_helper, which reorders PATH; keep
+    # the trusted git anchor ahead of /usr/bin for the actual command.
+    return [_SANDBOX_EXEC, "-p", profile, "/bin/bash", "-lc", with_git_anchor_shell(command)]
 
 
 def _file_binds_note(file_binds: Sequence[tuple[str, str, str]]) -> str:

@@ -388,10 +388,12 @@ def test_profile_escapes_quotes_and_backslashes():
 
 
 def test_sandbox_exec_argv_shape(tmp_path):
+    from llm_loop.runtime.git_anchor import with_git_anchor_shell
+
     argv = sbx.sandbox_exec_argv("echo hi", str(tmp_path))
     assert argv[0] == "/usr/bin/sandbox-exec"
     assert argv[1] == "-p"
-    assert argv[3:] == ["/bin/bash", "-lc", "echo hi"]
+    assert argv[3:] == ["/bin/bash", "-lc", with_git_anchor_shell("echo hi")]
     assert "(deny file-write*)" in argv[2]
     assert f'(subpath "{os.path.abspath(str(tmp_path))}")' in argv[2]
 

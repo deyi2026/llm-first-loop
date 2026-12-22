@@ -204,6 +204,8 @@ def _enable_sandbox_exec(monkeypatch):
 
 def test_sandbox_argv_default_roots_identical_to_legacy(monkeypatch):
     """默认 writable_roots=() 与改动前字节等价：产物逐元素等于既有构造公式."""
+    from llm_loop.runtime.git_anchor import with_git_anchor_shell
+
     _enable_sandbox_exec(monkeypatch)
     argv, note = sbx.sandbox_argv("echo hi", "/w", mode="sandbox-exec")
     # 改动前实现即 sandbox_exec_argv(command, abspath(workdir))（extra=()）：
@@ -216,7 +218,7 @@ def test_sandbox_argv_default_roots_identical_to_legacy(monkeypatch):
         sbx.sandbox_exec_profile(sbx.macos_writable_roots(os.path.abspath("/w"))),
         "/bin/bash",
         "-lc",
-        "echo hi",
+        with_git_anchor_shell("echo hi"),
     ]
     assert note == sbx._SANDBOX_EXEC_NOTE
     # 显式传空元组 = 不传（字节等价）；默认 profile 不含任何追加根
@@ -229,6 +231,8 @@ def test_sandbox_argv_default_roots_identical_to_legacy(monkeypatch):
 
 def test_sandbox_argv_passthrough_writable_roots(monkeypatch):
     """显式 writable_roots → 原样透传进 sandbox-exec profile 的 allow subpath."""
+    from llm_loop.runtime.git_anchor import with_git_anchor_shell
+
     _enable_sandbox_exec(monkeypatch)
     argv, _ = sbx.sandbox_argv(
         "echo hi", "/w", mode="sandbox-exec", writable_roots=("/extra/root",)
@@ -242,7 +246,7 @@ def test_sandbox_argv_passthrough_writable_roots(monkeypatch):
         expected_profile,
         "/bin/bash",
         "-lc",
-        "echo hi",
+        with_git_anchor_shell("echo hi"),
     ]
     assert '(allow file-write* (subpath "/extra/root"))' in argv[2]
     # Sequence[str] 契约：list 亦可，多根逐一生效

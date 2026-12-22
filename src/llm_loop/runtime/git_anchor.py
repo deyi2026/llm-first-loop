@@ -35,3 +35,18 @@ def with_git_anchor(path_value: str | None) -> str:
     if parts and parts[0] == anchor:
         return os.pathsep.join(parts)
     return os.pathsep.join([anchor, *parts])
+
+
+def with_git_anchor_shell(command: str) -> str:
+    """Restore anchor precedence inside a login-shell command string.
+
+    macOS ``/bin/bash -lc`` sources ``/etc/profile``; its ``path_helper``
+    rebuilds PATH in ``/etc/paths`` order and pushes the anchor behind
+    ``/usr/bin``.  Prefixing this statement to the command re-establishes
+    anchor priority after profile processing.  Hosts without the anchor get
+    the command unchanged.
+    """
+    anchor = git_anchor_bin_dir()
+    if anchor is None:
+        return command
+    return f'export PATH="{anchor}:$PATH"; {command}'

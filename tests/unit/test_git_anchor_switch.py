@@ -84,3 +84,70 @@ def test_host_issuers_pin_root_owned_git_anchor() -> None:
         text = (ROOT / rel).read_text(encoding="utf-8")
         assert f'"{ANCHOR_DIR}/git"' in text, rel
         assert '"/usr/bin/git"' not in text, rel
+
+
+def test_with_git_anchor_shell_restores_anchor_after_login_profile(monkeypatch) -> None:
+    monkeypatch.setattr(git_anchor, "git_anchor_bin_dir", lambda: ANCHOR_DIR)
+    assert git_anchor.with_git_anchor_shell("echo hi") == (
+        f'export PATH="{ANCHOR_DIR}:$PATH"; echo hi'
+    )
+
+
+def test_with_git_anchor_shell_absent_keeps_command(monkeypatch) -> None:
+    monkeypatch.setattr(git_anchor, "git_anchor_bin_dir", lambda: None)
+    assert git_anchor.with_git_anchor_shell("echo hi") == "echo hi"
+
+
+def test_sandbox_exec_argv_anchors_login_shell_command(monkeypatch) -> None:
+    from llm_loop.tools import sandbox as sbx
+
+    monkeypatch.setattr(git_anchor, "git_anchor_bin_dir", lambda: ANCHOR_DIR)
+    argv = sbx.sandbox_exec_argv("git --version", "/w")
+    assert argv[-3:] == [
+        "/bin/bash",
+        "-lc",
+        f'export PATH="{ANCHOR_DIR}:$PATH"; git --version',
+    ]
+
+
+def test_execute_command_argv_mode_accepts_anchored_shell_tail(monkeypatch) -> None:
+    from llm_loop.tools import sandbox as sbx
+    from llm_loop.tools.builtin.execute_command import ExecuteCommandTool
+
+    monkeypatch.setattr(git_anchor, "git_anchor_bin_dir", lambda: ANCHOR_DIR)
+    wrapped = sbx.sandbox_exec_argv("echo hi", "/w")
+    out, ok = ExecuteCommandTool._sandbox_exec_argv(
+        wrapped, "echo hi", ["/bin/echo", "hi"]
+    )
+    assert ok is True
+    assert out[:3] == wrapped[:3]
+    assert out[-2:] == ["/bin/echo", "hi"]
+
+
+def test_task_sandbox_login_shell_uses_anchor_helper() -> None:
+    text = (ROOT / "src" / "llm_loop" / "tools" / "task_sandbox.py").read_text(
+        encoding="utf-8"
+    )
+    assert "with_git_anchor_shell(command)" in text
+
+
+def test_sandbox_exec_login_command_resolves_anchor_git(tmp_path) -> None:
+    import subprocess
+    import sys
+
+    import pytest
+
+    from llm_loop.tools import sandbox as sbx
+
+    if sys.platform != "darwin" or git_anchor.git_anchor_bin_dir() is None:
+        pytest.skip("no macOS root-owned git anchor on this host")
+    if not sbx.sandbox_exec_available():
+        pytest.skip("sandbox-exec unavailable on this host")
+    proc = subprocess.run(
+        sbx.sandbox_exec_argv("which git", str(tmp_path)),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == f"{ANCHOR_DIR}/git"
