@@ -1,0 +1,223 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "as-20261222-main-release-coverage",
+  "summary": "2026-12-22 main 发布批次（origin/main..main，11 个提交 + 本清单，36 条变更路径）的 A.5 精确覆盖：规划连续性 P0/P1（Goal/Task 完成一致性、自动收口对账、续跑读侧与视图投影、跨 Run 进展指纹）、会话成本仪表盘与 reasoning-only 空转护栏、相关后端/前端测试、分析文档与合并回执。",
+  "components": [
+    {
+      "component_id": "goal-completion-consistency",
+      "paths": [
+        "src/llm_loop/introspection/goal_gates.py",
+        "src/llm_loop/introspection/task_store.py",
+        "src/llm_loop/introspection/tools_goal.py",
+        "src/llm_loop/introspection/tools_task.py"
+      ],
+      "control_machinery": true,
+      "declaration_id": "goal-completion-consistency",
+      "owning_subsystem": "Goal 完成门与 Goal/Task 写入一致性（complete_gate_with_proof / commit_goal_completion / TaskStore 严格快照 / tools_goal / tools_task）",
+      "disposition": "规划连续性 P0 REQ-CLOSE-01 窄修复：TaskStore 增加严格一致读取（snapshot(strict=True)/TaskLedgerSnapshot，坏行、目标不符、读前读后文件变化即整体作废；普通浏览仍可降级并标注不完整）；新增完成短写入路径 commit_goal_completion，在既有 Goal-Task 锁序下绑定 Goal id/代次/版本与 Task 账本版本，锁内复核 Goal 仍为 active 后再条件写入；expected_version 冲突不静默刷新；锁不可用 fail-closed；tools_goal/tools_task 的完成与任务写入入口复用同一快照/锁。不新增状态库/总调度器，不改变已完成/归档/取消语义。",
+      "evidence": [
+        "commit e8891c709：TaskLedgerSnapshot / TaskLedgerInconsistentError / TaskStoreLockUnavailableError、complete_gate_with_proof、commit_goal_completion、tools_goal/tools_task 入口改造",
+        "tests/unit/test_planning_continuity_p0.py 17 项：坏尾行阻断完成、strict 快照拒目标不符并标注不完整、晚到 task_create 作废完成、锁内拒绝完成后写入、锁不可用 fail-closed、expected_version 不静默刷新、跨进程 precheck→wait lock 复检",
+        "本地 release 分支实测（2026-12-22）：test_planning_continuity_p0.py 17 + test_planning_continuity_p1.py 12 + test_cost_meter.py 7 + test_reasoning_only_guard.py 3 + tests/web/test_session_stats.py 9 共 48 passed",
+        "docs/analysis/LFL-Planning-Continuity-Review-20261221.md §6.2 记录：受影响后端集合 701 passed；官方 ci_gate.sh --release 在代码相同候选 exit 0（20062 passed / 11 skipped）"
+      ],
+      "verification_level": "定向单测 17 项（p0）+ 分析文档 §6.2 记录的受影响集合与 ci_gate；PR required CI（pytest + ruff + pyright）复核",
+      "model_evidence_veto_recovery_exit": "任一即拒绝完成/写入并保持原状态：坏行或读取不完整、快照与已验证任务图不一致、Goal 版本或 Task 账本变化、Goal 非 active、锁不可用、显式 expected_version 冲突、跨进程晚到任务；无法判定按未通过处理。",
+      "rollback_route": "git revert e8891c709（可连同 9898ce30e 测试）；无账本格式迁移，回退仅恢复旧完成判据。"
+    },
+    {
+      "component_id": "autonomy-close-and-progress",
+      "paths": [
+        "src/llm_loop/core/autonomy_mandate.py",
+        "src/llm_loop/core/loop/engine.py",
+        "src/llm_loop/core/tool_execution_journal.py"
+      ],
+      "control_machinery": true,
+      "declaration_id": "autonomy-close-and-progress",
+      "owning_subsystem": "自动收口对账（loop/engine）与跨 Run 进展摘要（autonomy_mandate.progress_digest / tool_execution_journal 结果指纹）",
+      "disposition": "REQ-CLOSE-02 + REQ-PROGRESS-01：自动收口改用 commit_goal_completion 的实际写入结果，版本冲突/目标切换/撤销等最多一次无副作用复核后落回 goal_unfinished 交接或暴露原因（已落盘但记账失败复用 AutonomyMandateStore.reconcile，不重派任务）；progress_digest 改用任务状态、验收证据摘要、最新检查点内容、外部作业状态迁移与同一调用结果内容指纹（tool_execution_journal.result_status_value/result_content_fingerprint），计数或同内容检查点不再算进展。沿用既有阈值、队列退避与事件账本，不新增硬停或额度。",
+      "evidence": [
+        "commit e8891c709（engine.py 自动收口对账）+ b47bd15b6（progress_digest 新指纹与 tool_execution_journal 结果指纹 helpers）",
+        "tests/unit/test_planning_continuity_p0.py 自动收口用例：版本冲突一次复核完成/新待办落回交接/持续冲突原因+交接一次/撤销不交接/记账失败不重派/事实不可用暴露原因/切换目标阻断",
+        "tests/unit/test_planning_continuity_p1.py 进展指纹用例 4 项：同内容检查点与重复结果不计进展、倒计时不误耗、作业终态迁移计入、新旧判定记录回放对照"
+      ],
+      "verification_level": "定向单测（p0 自动收口 7 项 + p1 进展指纹 4 项，本地 48 passed 中包含）+ 分析文档 §3.2/§6.1 记录的回放对照；PR required CI 复核",
+      "model_evidence_veto_recovery_exit": "写入结果不可信/账本不可读 → 只暴露可核实原因，不伪造可恢复状态或交接凭据；目标切换、撤销、取消、授权失效不新增领取；重复活动不伪装进展、合法等待不误耗；不可判定按未知处理。",
+      "rollback_route": "git revert e8891c709 / b47bd15b6（自动收口与进展指纹两段可分别回退）；进度指纹为可选附加，旧无字段记录按原逻辑回放，无状态迁移。"
+    },
+    {
+      "component_id": "continuation-read-view",
+      "paths": [
+        "src/llm_loop/introspection/goal.py",
+        "src/llm_loop/introspection/task_center_projection.py",
+        "src/llm_loop/web/autonomy_decision.py",
+        "src/llm_loop/web/autonomy_runtime.py",
+        "src/llm_loop/web/routes.py",
+        "src/llm_loop/web/schemas.py",
+        "src/llm_loop/web/task_center_routes.py",
+        "src/llm_loop/web/yield_continuation.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "续跑读侧与接续状态展示投影（get_goal 检查点读侧、continuation_view/autonomy_notices、done 回执与 stats 展示）",
+      "disposition": "REQ-READ-01 + REQ-VIEW-01：checkpoint 可选 evidence_refs 持久化；get_goal 输出最新检查点 next/path 与仅 owner 可见的可回读引用（标注历史记录，不构成新授权）；自主续跑短指令补一句按需读取提醒；continuation_view 与 autonomy_notices 做同会话/同目标/同代次只读投影并接入任务中心、授权状态、done 回执与前端，补证询问用尽按持久 attempt 判断；Decision 类型移到叶子模块 autonomy_decision.py；session stats 增 cost 字段（parent+child）与 by_model tokens_out。纯读侧与展示，不改完成/授权判据。",
+      "evidence": [
+        "commit b47bd15b6（读侧/视图投影/routes+stats/chat）+ 81909567e（Decision 移到 autonomy_decision.py）",
+        "tests/unit/test_planning_continuity_p1.py 前 8 项（checkpoint evidence_refs 与 owner-only、首轮提醒、handoff 未排队投影、冲突后交接、跨代次隔离、任务中心 notice、CI notice/代次、followup attempt 展示）",
+        "tests/web/test_session_stats.py 9 项 + webui/src/session-stats.test.tsx 用例"
+      ],
+      "verification_level": "定向单测（p1 8 项 + web stats 9 项，本地 48 passed 中包含）+ 前端 vitest；PR required CI 复核",
+      "model_evidence_veto_recovery_exit": "投影只读复用既有事件/账本；跨会话、跨目标、跨代次关联不成立时不展示；证据引用沿用原 owner 读授权，不新增授权；无法判定不冒领，不回写历史答复。",
+      "rollback_route": "git revert b47bd15b6 / 81909567e / 991f896f3（可分别回退读侧与展示）；纯读侧/展示回退，无迁移。"
+    },
+    {
+      "component_id": "cost-meter-and-reasoning-guard",
+      "paths": [
+        "src/llm_loop/introspection/cost_meter.py",
+        "src/llm_loop/llm/client.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "会话成本估算（cost_meter）与 LLM 提交视图 reasoning-only 空 assistant 消息清洗（llm/client.py）",
+      "disposition": "会话成本仪表盘：按 <data_dir>/pricing.json（lfl-pricing/v1，带 as_of/source）对 request.usage 的 by_model token 估算费用，缺失/未定价/无分桶返回 None 并带 reason，partial 不冒充总费用。reasoning-only 护栏：drop_empty_assistant_messages 仅在提交视图剔除 content 空、无 tool_calls、无 reasoning_content、无 _provider_replay 的 assistant 消息并计数（fail-open，不改持久化历史）。两者均为只读观察/清洗，不参与路由、预算或完成判定。",
+      "evidence": [
+        "commit ff40bee58",
+        "tests/unit/test_cost_meter.py 7 项、tests/unit/test_reasoning_only_guard.py 3 项（本地 48 passed 中包含）",
+        "tests/web/test_session_stats.py 9 项覆盖 /api/v1/sessions/{id}/stats 的 cost 与 tokens_out 字段"
+      ],
+      "verification_level": "定向单测 19 项（cost 7 + guard 3 + web stats 9）+ vitest session-stats；PR required CI 复核",
+      "model_evidence_veto_recovery_exit": "价目表缺失/模型未定价/无 by_model 分桶 → total 或该模型 cost 为 None 并带 reason，绝不写 0；清洗仅影响提交视图且不改其它行；不可判定按未知处理。",
+      "rollback_route": "git revert ff40bee58；纯观察/清洗回退，无状态迁移。"
+    },
+    {
+      "component_id": "tests",
+      "paths": [
+        "tests/unit/test_cost_meter.py",
+        "tests/unit/test_planning_continuity_p0.py",
+        "tests/unit/test_planning_continuity_p1.py",
+        "tests/unit/test_reasoning_only_guard.py",
+        "tests/unit/test_truncation_joint_e2e.py",
+        "tests/unit/test_yield_continuation_joint_e2e.py",
+        "tests/web/test_session_stats.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "本批次新增加/注册的测试集合（规划连续性 P0/P1、成本仪表、reasoning-only 护栏、联合 e2e 注册）",
+      "disposition": "新增 test_planning_continuity_p0.py（17 项）、test_planning_continuity_p1.py（12 项）、test_cost_meter.py（7 项）、test_reasoning_only_guard.py（3 项）、tests/web/test_session_stats.py（9 项）；两个 joint e2e 文件各 +1 行注册新叶子模块。纯测试，不含生产控制逻辑。",
+      "evidence": [
+        "git diff --name-only origin/main..HEAD（本分支）覆盖上述 7 条路径",
+        "本地 release 分支实测 48 passed（2026-12-22，LFL_WORKSPACE_ROOT/PYTHONPATH 指向该 worktree）"
+      ],
+      "verification_level": "随 PR required CI 的 pytest 门禁运行",
+      "model_evidence_veto_recovery_exit": "测试失败即阻断 PR 合并；测试本身不参与运行时门禁。",
+      "rollback_route": "随对应提交 revert（仅删除/恢复测试文件）。"
+    },
+    {
+      "component_id": "webui",
+      "paths": [
+        "webui/src/autonomy-status.test.tsx",
+        "webui/src/chat-completion-facts.test.ts",
+        "webui/src/components/conversation/AutonomyStatus.tsx",
+        "webui/src/components/conversation/SessionStats.tsx",
+        "webui/src/components/tasks/GoalProgress.tsx",
+        "webui/src/core/chat.ts",
+        "webui/src/core/types.ts",
+        "webui/src/session-stats.test.tsx",
+        "webui/src/v12-d2-04-goal-jump.test.tsx"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "Web 前端展示（SessionStats 成本 chip、AutonomyStatus/GoalProgress 接续状态、done 提示与类型、对应 vitest 用例）",
+      "disposition": "SessionStats 展示估算费用 chip（未定价/未配置价目表如实显示）；AutonomyStatus/GoalProgress 展示接续状态与补证询问用尽；chat.ts 完成提示补接续信息；types.ts 增字段；新增/扩展对应 vitest 用例。纯前端展示，不新增权限或后端判据。",
+      "evidence": [
+        "commit ff40bee58（SessionStats.tsx + session-stats.test.tsx）、b47bd15b6（AutonomyStatus/GoalProgress/chat/types + 前端用例）",
+        "docs/analysis/LFL-Planning-Continuity-Review-20261221.md §6.2 记录：前端 vitest 91 files / 940 tests passed，tsc --noEmit exit 0"
+      ],
+      "verification_level": "前端 vitest（PR CI WebUI job 复核）",
+      "model_evidence_veto_recovery_exit": "未知费用显示为未知而非 0；投影/提示不改变后端事实；无关联数据时不展示。",
+      "rollback_route": "随 ff40bee58 / b47bd15b6 revert（纯前端展示回退）。"
+    },
+    {
+      "component_id": "docs",
+      "paths": [
+        "docs/analysis/LFL-Planning-Continuity-Review-20261221.md",
+        "docs/governance/receipts/merge_GOAL-20261221-5d9f21b8_lane-38fc61b9_20261222.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "治理文档与审计记录（规划连续性核验/实施/验收回写；lane-38fc61b9 合并回执）",
+      "disposition": "分析文档记录规划连续性 P0/P1 的核验、最小实施方案、实施结果与端到端验收回写（含边界与未验证假设）；合并回执记录 lane-38fc61b9 本地 ff 合并的审查/批准/队列信息与 review_limits。仅文档/审计记录，无运行时行为。",
+      "evidence": [
+        "docs/analysis/LFL-Planning-Continuity-Review-20261221.md 正文",
+        "docs/governance/receipts/merge_GOAL-20261221-5d9f21b8_lane-38fc61b9_20261222.json：verdict=PASS、verify_receipt_id=lane-38fc61b9:0c5d169c、queue_id=mq-81b9e022"
+      ],
+      "verification_level": "文档记录，供独立审查与对账；与命令回执不一致时以回执为准",
+      "model_evidence_veto_recovery_exit": "文档声明与回执不一致时以命令回执/账本为准。",
+      "rollback_route": "随本批次 revert（仅文档改动）。"
+    },
+    {
+      "component_id": "submission",
+      "paths": [
+        "docs/governance/submissions/20261222-main-release-coverage.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "架构审查（A.5 提交清单）",
+      "disposition": "本 A.5 覆盖清单自身，声明本发布批次全部 35 条变更路径（加本文件共 36 条）的精确覆盖；不改运行时行为。",
+      "evidence": [
+        "提交后本地执行 scripts/check_architecture_submission.py --base origin/main --head HEAD 校验覆盖",
+        "PR 的 A.5 CI job 复核"
+      ],
+      "verification_level": "本地 A.5 机械覆盖检查 + PR required CI",
+      "model_evidence_veto_recovery_exit": "清单仅用于本次 PR 的 A.5 路径覆盖；覆盖不一致即 CI 拒绝。",
+      "rollback_route": "git revert 本提交（仅删除清单文件）。"
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "goal-completion-consistency",
+      "g1": {
+        "necessity": "2026-12-21 故障注入复现：complete 门校验通过后、写入前由原 owner 新建任务，普通与自动两条路径都会得到 complete 且 open=1；TaskStore._replay 为展示容错会跳过坏行；普通完成检查与最终写入分开、Goal 版本未覆盖独立 Task 文件变化，自动路径 _autonomy_close_goal 失败被忽略。完成状态必须绑定已验证任务快照与同版本账本，否则不可信。"
+      },
+      "g2": {
+        "authority_owner": "Goal/Task 完成门与写入路径（GoalStore/TaskStore/complete_gate/commit_goal_completion/tools_goal/tools_task）",
+        "relationship": "reuse",
+        "non_duplication": "复用既有 GoalStore/TaskStore 账本、plan_goal_gate.task_evidence_ready 校验、既有 Goal-Task 锁序与 expected_version 条件写；不新增状态库、总调度器或权限通道；不改变已完成/归档/取消含义。"
+      },
+      "g3": {
+        "model_evidence": [
+          "tests/unit/test_planning_continuity_p0.py 17 项（应拒/放行：坏行、晚到任务、锁内写入、锁不可用、版本冲突、跨进程）",
+          "docs/analysis/LFL-Planning-Continuity-Review-20261221.md §3.1 故障注入与时序表；§6.1/§6.2 实施与验证记录"
+        ],
+        "recovery_or_reason": "快照不完整/版本变化/Goal 非 active/锁不可用/无法判定 → 拒绝完成或写入并保持原状态，fail-closed；历史异常只读列出，不批量重开。"
+      },
+      "g4": {
+        "rollback": "git revert e8891c709（测试随 9898ce30e）；无账本格式迁移。",
+        "verification": [
+          "应拦输入实测：坏尾行、晚到任务、锁不可用、显式 expected_version 冲突、跨进程抢锁后任务追加",
+          "放行输入实测：一致快照与正常完成路径（p0 17 项全过）",
+          "PR required CI 门禁（pytest + ruff + pyright）"
+        ]
+      }
+    },
+    {
+      "declaration_id": "autonomy-close-and-progress",
+      "g1": {
+        "necessity": "2026-12-21 实验：自动路径 _autonomy_close_goal 因版本冲突返回 False 后仍直接返回，Run completed、Goal active、授权 active 但无交接；进展摘要按累计结算数/检查点条数比较，连续调用或同内容检查点被算作进展（无进展计数恒 0、四条交接）。"
+      },
+      "g2": {
+        "authority_owner": "自主收口对账（loop/engine _autonomy_run_end）与跨 Run 进展摘要（autonomy_mandate.progress_digest、tool_execution_journal 结果指纹）",
+        "relationship": "reuse",
+        "non_duplication": "复用既有 AutonomyMandateStore.reconcile、既有 handoff/队列退避与既有事件/工具 journal；不新派任务、不增加硬停、不改阈值或重置额度；撤销/换目标/取消不新增领取。"
+      },
+      "g3": {
+        "model_evidence": [
+          "tests/unit/test_planning_continuity_p0.py 自动收口对账 7 例、tests/unit/test_planning_continuity_p1.py 进展指纹 4 例（本地 48 passed 中包含）",
+          "docs/analysis/LFL-Planning-Continuity-Review-20261221.md §3.2 记录回放对照与 §6.1 实施记录"
+        ],
+        "recovery_or_reason": "写入结果不可信或账本不可读 → 暴露可核实原因，不伪造可恢复状态；无法写出交接凭据时明示未登记接续；不可判定按未知处理。"
+      },
+      "g4": {
+        "rollback": "git revert e8891c709 / b47bd15b6（两段可分别回退）；进度指纹为可选附加，旧记录按原逻辑回放。",
+        "verification": [
+          "应拦/放行单测：冲突一次复核后完成、新待办落回交接、持续冲突仅一次交接、撤销不交接、记账失败不重派、同内容检查点与重复结果不计进展、倒计时不误耗、作业终态迁移计入",
+          "PR required CI 门禁"
+        ]
+      }
+    }
+  ]
+}
