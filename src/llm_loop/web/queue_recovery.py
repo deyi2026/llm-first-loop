@@ -23,6 +23,7 @@ import logging
 import queue as _queue
 import threading
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from llm_loop.core.loop.runner import WorkspaceAdmissionBusyError
@@ -224,6 +225,8 @@ class QueueServerFallback:
         self._continuation_stale_cursor: int = 0
         self._defer_until: dict[str, float] = {}
         self._service_reconcile_at: float = 0.0
+        # 协助收件箱周期对账上次执行时刻（epoch s；60s 节流）
+        self._help_reconcile_at: float = 0.0
         # M0 workspace/epoch 绑定（SA-RESUME-20261125）：派发身份=引擎工作区根
         # （engine.workspace_root，与 HumanTurnQueue 盖章同源）；缺省/空=测试
         # 注入或未显式指定 → 不启用绑定过滤（遗留行为不变）。
@@ -340,6 +343,13 @@ class QueueServerFallback:
         except Exception:  # noqa: BLE001 - one target probe must not stall others
             logger.exception("queue fallback liveness probe failed: sid=%s", sid[:8])
             return 0
+        try:  # 跨进程整 run 锁活跃：仍留队列队，不触发 start/失败退避
+            from llm_loop.introspection.session_wake import probe_run_lock
+
+            if probe_run_lock(data_dir, sid) == "active":
+                return 0
+        except Exception:  # noqa: BLE001 - 探测不可用不阻断既有 liveness 路径
+            logger.debug("queue fallback run-lock probe failed: sid=%s", sid[:8])
         tick_epoch = getattr(self._engine, "_workspace_epoch", None)
         claimed = self._hq.dispatch_claim(
             sid,
@@ -380,6 +390,26 @@ class QueueServerFallback:
 
     # ------------------------------------------------------------------ 巡检
 
+    _HELP_RECONCILE_INTERVAL_S = 60.0
+
+    def _reconcile_help_inbox_once(self, data_dir: str) -> None:
+        """周期对账协助收件箱（60s 节流）：终态 Goal/Lane 关联与超 TTL 的 pending 自动收口。"""
+        now = time.time()
+        if now < self._help_reconcile_at:
+            return
+        self._help_reconcile_at = now + self._HELP_RECONCILE_INTERVAL_S
+        try:
+            from llm_loop.introspection.help_reconcile import reconcile_help_inbox
+
+            result = reconcile_help_inbox(Path(data_dir) / "audit")
+            if result.get("settled"):
+                logger.info(
+                    "help inbox reconciled: settled=%s closed=%s expired=%s",
+                    result.get("settled"), result.get("closed"), result.get("expired"),
+                )
+        except Exception:  # noqa: BLE001 — 单次对账失败不退出主巡检，下一周期重试
+            logger.exception("help inbox reconciliation held")
+
     def tick_once(self) -> int:
         """单次巡检：回收孤儿插话项、认领并执行到期 queued 项；返回本轮启动的 run 数."""
         settings = getattr(self._engine, "settings", None)
@@ -405,6 +435,11 @@ class QueueServerFallback:
             patrol_pending_help_wakes(data_dir, timeout_s=2.0, time_budget_s=5.0)
         except Exception:  # noqa: BLE001 — 单次巡查失败不退出主巡检，下一 tick 重试
             logger.exception("help wake patrol held")
+
+        # 协助收件箱周期对账：Goal/Lane 收口与 TTL 超时后自动清除陈旧 pending 计数。
+        # 仅当宿主显式给出 data_dir 才执行：测试替身缺省 "./data" 不得触碰真实收件箱。
+        if getattr(settings, "data_dir", None):
+            self._reconcile_help_inbox_once(data_dir)
 
         self._settle_ci_waits(settings)
         # V12-B6：先观测化过载旧账本条目（唯一可派发权威 = run.yield_handoff 接续项），

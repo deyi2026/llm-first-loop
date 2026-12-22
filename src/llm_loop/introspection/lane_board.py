@@ -12,10 +12,12 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
 from llm_loop.core.read_coalescing import ConcurrentRead
+from llm_loop.introspection.help_inbox import HELP_TERMINAL_STATES
 from llm_loop.introspection.lane import TERMINAL_STATUSES, LaneStore
 from llm_loop.timekeeping import system_local_now
 
@@ -364,19 +366,60 @@ def _path_overlaps(lanes: list[dict]) -> list[dict]:
     return out
 
 
-def _read_help_pending(help_dir: Path) -> tuple[dict[str, int], list[dict], str]:
-    """读协助收件箱 pending 统计。返回 (counts, degraded_reason).
+def _load_terminal_goal_ids(audit: Path) -> tuple[frozenset[str], str]:
+    """读 goals.jsonl 的终态 Goal id（complete/archived），供 channel 丢弃已收口协助项。
 
-    刻意不 import introspection.help_inbox：Board 是纯只读投影，直接读目录即可，
-    既不与写入侧耦合，也不会因写入侧未就绪而拖垮 Board。单条损坏跳过，不拖垮统计。
+    只读投影；账本缺失/不可读返回空集合（不据此隐藏任何请求——无法证明已收口）。
+    """
+    path = audit / "goals.jsonl"
+    if not path.is_file():
+        return frozenset(), ""
+    terminal: set[str] = set()
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                raw = line.strip()
+                if not raw:
+                    continue
+                try:
+                    row = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                gid = str(row.get("id") or "").strip()
+                if not gid:
+                    continue
+                if str(row.get("status") or "") in ("complete", "archived"):
+                    terminal.add(gid)
+                else:
+                    terminal.discard(gid)  # 同 id 多行时最后一行生效
+    except (OSError, UnicodeDecodeError):
+        return frozenset(), "goal_ledger_unreadable"
+    return frozenset(terminal), ""
+
+
+def _read_help_pending(
+    help_dir: Path,
+    terminal_goal_ids: Collection[str] | None = None,
+    terminal_lane_ids: Collection[str] | None = None,
+) -> tuple[dict[str, int], list[dict], str]:
+    """读协助收件箱 pending 统计。返回 (counts, items, degraded_reason).
+
+    Board 是纯只读投影，直接读目录；仅复用 help_inbox 的终态/状态常量，不调用写入侧。
+    单条损坏跳过，不拖垮统计。关联 Goal/Lane 已终态的 pending 不算「待协助/等答复」，
+    另计 stale_help（写侧收口对账会把它移入 done/）；done 回执已终态时 pending 残留跳过。
     """
     if not help_dir.is_dir():
         return {}, [], "help_inbox_missing"
     pending = 0
     blocking = 0
+    stale = 0
     items: list[dict] = []
     terminal_unconfirmed = False
     done_dir = help_dir.parent / "done"
+    terminal_goals = terminal_goal_ids or ()
+    terminal_lanes = terminal_lane_ids or ()
     try:
         for path in help_dir.glob("*.json"):
             try:
@@ -390,8 +433,8 @@ def _read_help_pending(help_dir: Path) -> tuple[dict[str, int], list[dict], str]
                 continue
             if str(row.get("state") or "pending") != "pending":
                 continue
-            # HelpInbox.resolve commits done first, then unlinks pending. A
-            # crash or unlink failure must not resurrect a resolved request.
+            # HelpInbox.resolve/auto_settle commits done first, then unlinks pending.
+            # A crash or unlink failure must not resurrect a resolved request.
             # Only the same filename/id and valid terminal state are evidence.
             receipt_unconfirmed = False
             try:
@@ -403,10 +446,14 @@ def _read_help_pending(help_dir: Path) -> tuple[dict[str, int], list[dict], str]
             else:
                 if (isinstance(terminal, dict) and row.get("id")
                         and terminal.get("id") == row.get("id")
-                        and terminal.get("state") in ("resolved", "declined")):
+                        and terminal.get("state") in HELP_TERMINAL_STATES):
                     continue
                 receipt_unconfirmed = True
             terminal_unconfirmed = terminal_unconfirmed or receipt_unconfirmed
+            if (str(row.get("goal_id") or "") in terminal_goals
+                    or str(row.get("lane_id") or "") in terminal_lanes):
+                stale += 1
+                continue
             pending += 1
             need = str(row.get("need") or "")
             if need == "block":
@@ -428,7 +475,7 @@ def _read_help_pending(help_dir: Path) -> tuple[dict[str, int], list[dict], str]
             )
     except OSError:
         return {}, [], "help_inbox_unreadable"
-    return {"pending_help": pending, "blocking_help": blocking}, items, (
+    return {"pending_help": pending, "blocking_help": blocking, "stale_help": stale}, items, (
         "help_terminal_unconfirmed" if terminal_unconfirmed else ""
     )
 
@@ -440,6 +487,7 @@ def _build_channel(
     audit: Path,
     help_session_dir: str | Path | None,
     degraded: list[str],
+    terminal_lane_ids: Collection[str] | None = None,
 ) -> dict[str, Any]:
     """总协调通道（§4.5 L3）：多少会话在跑 / 多少待协助 / 多少需决策.
 
@@ -453,7 +501,12 @@ def _build_channel(
         if help_session_dir
         else audit.parent / "interop" / "session" / "pending"
     )
-    help_counts, help_items, help_reason = _read_help_pending(help_dir)
+    terminal_goal_ids, goal_reason = _load_terminal_goal_ids(audit)
+    if goal_reason:
+        degraded.append(goal_reason)
+    help_counts, help_items, help_reason = _read_help_pending(
+        help_dir, terminal_goal_ids, terminal_lane_ids,
+    )
     if help_reason:
         degraded.append(help_reason)
 
@@ -486,6 +539,9 @@ def _build_channel(
         "active_lanes": len(lanes),
         "pending_help": help_counts.get("pending_help", 0),
         "blocking_help": blocking_help,
+        # 关联 Goal/Lane 已终态、仍物理滞留 pending 的条目（写侧对账会清理；
+        # 不计入待协助/等答复，避免收口后计数继续虚高）。
+        "stale_help": help_counts.get("stale_help", 0),
         # 三类性质不同，必须分开给：合并中＝卡在队列等 slot（该看队列），
         # 基线落后＝自己该 rebase（该自己动），等答复＝别人被挡（该回复）。
         # 只给一个合计会让人误判"先处理哪个"。needs_decision 保留为三者之和。
@@ -551,9 +607,19 @@ def _build_board(
             raw_lanes = store.list(include_terminal=True)
         except Exception as exc:  # noqa: BLE001 — 读不到要如实降级，不能让 Board 整体 500
             degraded.append(f"lanes_unreadable:{type(exc).__name__}")
-    lanes, lane_meta = _lane_versions(
-        raw_lanes, include_terminal=include_terminal, degraded=degraded
+    all_lanes, lane_meta = _lane_versions(
+        raw_lanes, include_terminal=True, degraded=degraded
     )
+    # 终态 lane 集合保留给 channel 做收口过滤（关联 lane 已终态的协助请求不计入待协助）
+    terminal_lane_ids = frozenset(
+        str(row.get("lane_id") or "")
+        for row in all_lanes
+        if str(row.get("status") or "") in TERMINAL_STATUSES
+    )
+    lanes = list(all_lanes) if include_terminal else [
+        row for row in all_lanes
+        if str(row.get("status") or "") not in TERMINAL_STATUSES
+    ]
 
     versions = _probe_versions(workspace_root, str(main_head or "").strip(), degraded)
     head = str(versions["main"]["head"])
@@ -598,7 +664,10 @@ def _build_board(
         status = str(row.get("status") or "unknown")
         by_status[status] = by_status.get(status, 0) + 1
 
-    channel = _build_channel(lanes, by_status, head, audit, help_session_dir, degraded)
+    channel = _build_channel(
+        lanes, by_status, head, audit, help_session_dir, degraded,
+        terminal_lane_ids=terminal_lane_ids,
+    )
 
     # in_sync 必须精确：部署记录可能是短 sha 或残缺 sha，startswith 会把
     # "head 只是以它开头"误判成"已部署的就是当前 head"（假绿）。三态显式化，

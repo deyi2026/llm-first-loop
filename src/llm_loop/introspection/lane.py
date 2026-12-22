@@ -471,7 +471,14 @@ class LaneStore:
                     "version": entry["version"],
                 }
             )
-            return entry
+        # 收口联动：关联的未决协助请求随 Lane 终态自动关闭（锁外执行；失败留给周期对账重试）
+        try:
+            from llm_loop.introspection.help_reconcile import reconcile_help_for_lane
+
+            reconcile_help_for_lane(self._dir, lane_id, status)
+        except Exception:  # noqa: BLE001 — lane 已落终态，协助收口不反向阻断终态
+            logger.exception("help inbox reconciliation deferred for lane %s", lane_id)
+        return entry
 
     def close_if_live(
         self,

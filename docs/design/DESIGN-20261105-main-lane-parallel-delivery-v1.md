@@ -634,10 +634,23 @@ A：会多一个 `lanes.jsonl`，但它只有 4 个写入工具、1 个只读 AP
 ### 15.1 协助收件箱
 
 - 目录：`<data_dir>/interop/session/pending/`、`done/`，每条消息一个 JSON 文件。
-- 字段：`id / ts / from_session / to_session / lane_id / goal_id / topic / body / need / deadline / state`。
-- `need ∈ {info, block, review}`；`state` 初始 `pending`，应答后写 `done/` 并置 `resolved|declined`。
+- 字段：`id / ts / from_session / to_session / lane_id / goal_id / topic / body / need / deadline / state / wake`。
+- `need ∈ {info, block, review}`；`state` 初始 `pending`，人工应答后写 `done/` 并置 `resolved|declined`。
+- **收口对账**（`help_reconcile.py`）：关联终态 Goal（`complete|archived`）或终态 Lane
+  （`merged|closed|abandoned`）的 pending 自动移入 `done/`（`state=closed`，
+  `reason_code=goal_*|lane_*`）；其余超过 TTL（`HELP_PENDING_TTL_S=7d`）未应答的置
+  `state=expired`。原字段保留并追加 `auto_settled=true` / `resolved_at` /
+  `by_session=system:help-reconcile`。`GoalStore.update` 终态与 `LaneStore.close` 落账后
+  同步触发定向收口（失败不反向阻断，由 queue_recovery 的 60s 周期对账重试）；
+  历史积压用 `scripts/reconcile_help_inbox.py`（默认 dry-run，`--apply` 才写）。
 - 写：tmp + `os.replace` 原子；单条损坏跳过并计入 `corrupted`，不整体失败（消息是协作通道，不应因一条坏文件全断）。
 - 工具：`help_request`（发）、`help_inbox`（查）、`help_resolve`（应答）。
+- **自动派发**（`session_wake.py`）：`help_request` 缺省自动（`wake=false` 显式关闭）；
+  投递后立即经 `/api/v1/chat/queue` 向显式 `to_session` 入队——目标空闲由
+  `QueueServerFallback` 事件 poke 即时派发，目标正在执行任务时仍入 FIFO 队列等待
+  当前 run 结束；服务不可达/失败由心跳 tick 巡查按 60s 节流补扫（巡查重试受
+  15m 目标冷却 + 每日 8 次上限；已入队但 30m 仍未收口的 pending 允许复查重触发；
+  广播/自唤醒/非 Web 边界一律不唤醒，注入消息带来源声明并禁止链式唤醒）。
 
 ### 15.2 S1 第 8 条已可判定
 
@@ -655,6 +668,7 @@ EVO-20261109-0e5fdde5 起按作用域判定：带 `lane_id`/`to_session` 的 blo
 |---|---|---|
 | `active_lanes` | 在途 lane 数 | `lanes_available=false` |
 | `pending_help` / `blocking_help` | 未决协助 / 其中阻塞型 | `help_available=false` |
+| `stale_help` | 关联 Goal/Lane 已终态但仍滞留 pending 的条目（不计入待协助/等答复） | — |
 | `needs_decision` | merging 中 + 基线落后 + block 请求 | — |
 | `sessions[]` | session_id / lane_id / goal_id / branch / role / status / last_activity | 空数组 |
 | `help_items[]` | id / need / topic / from_session / to_session / lane_id / since | 空数组 |

@@ -490,6 +490,14 @@ class GoalStore:
                 AutonomyMandateStore(self._dir).reconcile(target, generation=self.generation_of(target))
             except Exception:  # noqa: BLE001 — Goal 已提交，恢复巡检按同一代次重试
                 logger.exception("autonomy reconciliation deferred for %s", goal_id)
+            if str(status) in ("complete", "archived"):
+                # 收口联动：关联的未决协助请求随 Goal 终态自动关闭（失败留给周期对账重试）
+                try:
+                    from llm_loop.introspection.help_reconcile import reconcile_help_for_goal
+
+                    reconcile_help_for_goal(self._dir, goal_id, str(status))
+                except Exception:  # noqa: BLE001 — Goal 已提交，协助收口不反向阻断终态
+                    logger.exception("help inbox reconciliation deferred for %s", goal_id)
         return target
 
     def get(
