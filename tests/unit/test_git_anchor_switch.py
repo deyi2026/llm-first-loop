@@ -83,7 +83,11 @@ def test_host_issuers_pin_root_owned_git_anchor() -> None:
     ):
         text = (ROOT / rel).read_text(encoding="utf-8")
         assert f'"{ANCHOR_DIR}/git"' in text, rel
-        assert '"/usr/bin/git"' not in text, rel
+        # 无 anchor 宿主（如 Linux CI）：仅 _git_bin() 的 2 处 return 可回退 /usr/bin/git；
+        # 参数位置不得裸用（必须经 _git_bin()）。
+        assert "def _git_bin()" in text, rel
+        assert text.count('"/usr/bin/git"') == 2, rel
+        assert '["/usr/bin/git"' not in text, rel
 
 
 def test_with_git_anchor_shell_restores_anchor_after_login_profile(monkeypatch) -> None:

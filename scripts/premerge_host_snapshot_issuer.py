@@ -35,6 +35,19 @@ _MODEL_LABEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{1,127}$")
 _BASE = Path("/Library/Application Support/LFL-HostIssuer")
 _REPO = "deyi2026/llm-first-loop"
 _TRUSTED_SITE = "/Library/Application Support/LFL-DualAgent/runtime/site"
+_GIT_ANCHOR = "/usr/local/lfl-git-2.98/bin/git"
+
+
+def _git_bin() -> str:
+    """root-owned git 2.98 anchor（macOS）优先；无 anchor（如 Linux CI）回退 /usr/bin/git。"""
+    p = Path(_GIT_ANCHOR)
+    try:
+        st = p.stat()
+    except OSError:
+        return "/usr/bin/git"
+    if p.is_file() and st.st_uid == 0 and (st.st_mode & 0o022) == 0:
+        return _GIT_ANCHOR
+    return "/usr/bin/git"
 
 
 class IssuerHoldError(Exception):
@@ -321,7 +334,7 @@ def issue(*, pr: int, run_id: int, lane_id: str, worktree: Path,
     root = worktree.resolve(strict=True)
     require(root.is_dir() and root.stat().st_uid == web_uid, "worktree_owner_invalid")
     def git(*args: str) -> str:
-        proc = subprocess.run(["/usr/local/lfl-git-2.98/bin/git", "-c", f"safe.directory={root}",
+        proc = subprocess.run([_git_bin(), "-c", f"safe.directory={root}",
                                "-C", str(root), *args],
                               capture_output=True, text=True, timeout=15,
                               check=False, env={"PATH": "/usr/bin:/bin",
@@ -658,7 +671,7 @@ def _witness_git(cwd: Path, *args: str) -> str:
     try:
         root = cwd.resolve(strict=True)
         proc = subprocess.run(
-            ["/usr/local/lfl-git-2.98/bin/git", "-c", f"safe.directory={root}", "-C", str(root), *args],
+            [_git_bin(), "-c", f"safe.directory={root}", "-C", str(root), *args],
             capture_output=True, timeout=15, check=False,
             env={"PATH": "/usr/bin:/bin", "HOME": "/var/empty", "LC_ALL": "C",
                  "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
