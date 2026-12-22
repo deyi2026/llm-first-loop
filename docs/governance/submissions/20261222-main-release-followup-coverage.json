@@ -1,0 +1,56 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "as-20261222-main-release-followup-coverage",
+  "summary": "2026-12-22 main 补充发布批次（followup_limit 修复：commit f31a51a4e + 本清单，5 条变更路径）的 A.5 精确覆盖：任务中心目标详情投影下发后端唯一补证询问上限 MAX_FOLLOWUP_ATTEMPTS（followup_limit），前端 GoalProgress 改用该字段生成文案（缺失时退回通用文案，不再硬编码 3），并同步后端/前端测试。",
+  "components": [
+    {
+      "component_id": "followup-limit-projection",
+      "paths": [
+        "src/llm_loop/introspection/task_center_projection.py",
+        "webui/src/components/tasks/GoalProgress.tsx"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "任务中心目标详情只读投影与前端展示（task_center_goal_detail 的 followup_limit 字段 / GoalProgress 补证询问用尽文案）",
+      "disposition": "展示一致性窄修复：task_center_goal_detail 返回基底新增 followup_limit=MAX_FOLLOWUP_ATTEMPTS（与 followup_exhausted 判定同一常量，所有返回分支共享该基底）；GoalProgress 读取 detail.followup_limit 生成“已用完 N 次补证询问”文案，字段缺失时退回不带次数的通用文案，不再硬编码 3。纯只读展示字段，不改完成/派工/续跑/授权判据，不新增状态或通道。",
+      "evidence": [
+        "commit f31a51a4e：task_center_projection.py 返回基底新增 followup_limit 字段（同文件已导入 MAX_FOLLOWUP_ATTEMPTS 并用于 followup_exhausted 判定）；GoalProgress.tsx 增加 followup_limit 类型、followupExhaustedText 及对应渲染"
+      ],
+      "verification_level": "定向单测 tests/unit/test_planning_continuity_p1.py（12 passed，含 followup_limit==MAX_FOLLOWUP_ATTEMPTS、monkeypatch 常量为 4 后投影与 followup_exhausted 跟随）+ 前端 vitest src/v12-d2-04-goal-jump.test.tsx（6 passed，followup_limit:4 文案）+ PR required CI",
+      "model_evidence_veto_recovery_exit": "followup_limit 缺失时前端退回通用文案（不冒报次数）；后端字段只是既有常量的只读投影，无新增判定；投影只读。",
+      "rollback_route": "git revert f31a51a4e（代码与测试随 f31a51a4e 一并回退）；无状态迁移。"
+    },
+    {
+      "component_id": "followup-limit-tests",
+      "paths": [
+        "tests/unit/test_planning_continuity_p1.py",
+        "webui/src/v12-d2-04-goal-jump.test.tsx"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "测试（规划连续性 P1 后端单测 / V12-D2-04 目标跳转前端测试）",
+      "disposition": "配套测试：后端断言目标详情投影 followup_limit 等于 MAX_FOLLOWUP_ATTEMPTS，并 monkeypatch 该常量为 4 验证投影与 followup_exhausted 判定跟随；前端将 fixture 的 followup_limit 设为 4、followup_attempt=4，断言文案为“已用完 4 次补证询问”。",
+      "evidence": [
+        "commit f31a51a4e 的测试改动：tests/unit/test_planning_continuity_p1.py、webui/src/v12-d2-04-goal-jump.test.tsx"
+      ],
+      "verification_level": "本地实跑：pytest tests/unit/test_planning_continuity_p1.py 12 passed；vitest src/v12-d2-04-goal-jump.test.tsx 6 passed；PR required CI 复核",
+      "model_evidence_veto_recovery_exit": "测试只验证既有展示行为；断言失败即阻断 PR。",
+      "rollback_route": "随 f31a51a4e 整体 revert。"
+    },
+    {
+      "component_id": "submission",
+      "paths": [
+        "docs/governance/submissions/20261222-main-release-followup-coverage.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "架构审查（A.5 提交清单）",
+      "disposition": "本 A.5 覆盖清单自身，声明补充批次全部 4 条代码/测试路径（加本文件共 5 条）的精确覆盖；不改运行时行为。",
+      "evidence": [
+        "本地执行 scripts/check_architecture_submission.py --base origin/main --head HEAD 校验覆盖",
+        "PR 的 A.5 CI job 复核"
+      ],
+      "verification_level": "本地 A.5 机械覆盖检查 + PR required CI",
+      "model_evidence_veto_recovery_exit": "清单仅用于本次 PR 的 A.5 路径覆盖；覆盖不一致即 CI 拒绝。",
+      "rollback_route": "git revert 本提交（仅删除清单文件）。"
+    }
+  ],
+  "declarations": []
+}
