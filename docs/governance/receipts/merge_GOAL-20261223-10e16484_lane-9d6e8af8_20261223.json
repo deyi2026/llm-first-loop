@@ -1,0 +1,54 @@
+{
+  "rule": "RULE-AI-34",
+  "gate": "merge",
+  "reviewed_at": "2026-12-23",
+  "goal_id": "GOAL-20261223-10e16484",
+  "lane_id": "lane-9d6e8af8",
+  "branch": "fix/host-lease-fsync-flake-20261223",
+  "pull_request": 228,
+  "pull_request_url": "https://github.com/deyi2026/llm-first-loop/pull/228",
+  "based_on_main": "67bf508790b9ddc45813b4291819040ee39c1352",
+  "base_remote_main": "33042d65679d407ca87d2bee20506139e902a7ac",
+  "head_sha": "045f7907b962c74edf5b3b00ce813484ab0ee36c",
+  "main_sha_after": "045f7907b962c74edf5b3b00ce813484ab0ee36c",
+  "origin_pr_merge_commit": "0ce329d60b7674cee27b1ab9b4ab119bf4e4dbfe",
+  "main_sha_verification": "本地 lane 队列 done（merge_commit=045f7907b… verified_on_main；main fast-forward 67bf50879→045f7907b）；PR #228 MERGED mergeCommit=0ce329d60b7674cee27b1ab9b4ab119bf4e4dbfe；随后本地 main 合并 origin/main（d4ad618af）同步。",
+  "merge_mode": "本地 lane ff（67bf50879→045f7907b）+ origin PR merge commit 0ce329d60",
+  "conflicts_resolved": [],
+  "commits": [
+    "045f7907b test(host-lease): fsync/getuid 补丁改 issuer 模块命名空间代理，隔离同进程线程干扰（修 CI flake）"
+  ],
+  "branch_disposition": "保留分支 fix/host-lease-fsync-flake-20261223 与 origin 分支 fix/host-lease-fsync-origin-20261223（及各自 worktree）；lane 账本自动落终态 merged（close_reason=queue.merged mq-65324616 commit=045f7907b…）。",
+  "reviewer": "subagent_7cce4496d921 (minimax/DeepSeek-Flash; merge review PASS p0=0 p1=0；push gate 另有 subagent_9b45cf76e060 PASS)",
+  "verdict": "PASS",
+  "p0": 0,
+  "p1": 0,
+  "scope": "tree",
+  "verify_receipt_id": "lane-9d6e8af8:67bf5087",
+  "approval": "ESC-20261223-fb6ca7e5",
+  "queue_id": "mq-65324616",
+  "merged_at": "2026-12-23T22:13:03+08:00",
+  "preflight": {
+    "base_main_current": "pass",
+    "merge_tree_clean": "pass",
+    "paths_disjoint": "pass",
+    "verify_covers_base": "pass"
+  },
+  "review_chain": {
+    "push_gate": "review_admission(kind=git_push, scope=tree) on origin branch base 33042d656→head ba09e179f: child=subagent_9b45cf76e060 PASS",
+    "merge_gate": "merge_review_start(lane-9d6e8af8) 首派 subagent_dae5c506e1a0 8 轮截断无 verdict；重派 subagent_7cce4496d921 → PASS p0=0 p1=0",
+    "verify_ref": "verify_receipt_request(lane-9d6e8af8, subagent_7cce4496d921) → ESC-20261223-fb6ca7e5 → verify_ref=lane-9d6e8af8:67bf5087"
+  },
+  "findings_resolved": [
+    "无 P0/P1 findings。修复：新增 _IssuerOsProxy，只替换 scripts.host_task_lease_issuer 模块命名空间里的 os.*（fsync 计数用例、getuid/geteuid 用例），不再 monkeypatch 全局 os 模块；消除同进程残留线程 fsync 污染计数导致的 ['dir','dir'] != ['dir'] flake（main push CI run 51345939797 实测）。"
+  ],
+  "verification": {
+    "unit": "本地 pytest tests/unit/test_host_task_lease_issuer.py -q → 76 passed（2.82s）；并发噪声判别脚本：旧式全局 patch 被污染（pass=False），issuer 模块代理 synced==['dir']（pass=True）；ruff check 通过",
+    "architecture_submission": "A.5 check_architecture_submission PASS（2 paths）",
+    "ci": "PR #228 required checks 全绿（A.5、privacy-scan、安全扫描、D4、Linux 安装×2、CI/serial+parallel-0/1/2、门禁、managed-premerge-evidence）。合并后 main push CI run 51352919268 首轮红在 tests/embodied_m1/test_attestation.py 的既有 Timer 竞态 flake（非本 PR），由 PR #229 修复"
+  },
+  "scope_notes": [
+    "本 PR 仅测试文件 + A.5 清单，无生产代码改动。",
+    "本地 main 含 knowledge_flush 本地提交（不在 origin/main），故本地 lane base=local main 67bf50879；同时以 origin/main 33042d656 为 base 建 fix/host-lease-fsync-origin-20261223 提交 PR #228。"
+  ]
+}
