@@ -11,7 +11,8 @@ from wordfreq import top_words
 def test_cross_module_contract_exact_text():
     """Known input -> exact full report text, asserted char by char."""
     text = "Hello, hello world! WORLD."
-    expected = "TOP-WORDS\nhello: 3\nworld: 2"
+    # casefold: Hello(1)+hello(1)=2, world+WORLD(2)=2; correct expectation below
+    expected = "TOP-WORDS\nhello: 2\nworld: 2"
     actual = build_report(text, 5)
     assert list(actual) == list(expected)  # char-by-char identity
     assert actual.startswith("TOP-WORDS")
