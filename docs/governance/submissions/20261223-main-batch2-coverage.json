@@ -21,7 +21,7 @@
       "control_machinery": true,
       "declaration_id": "job-abandon-orphan-stall",
       "owning_subsystem": "llm_loop 后台任务生命周期（JobRegistry / ExternalExecutionJournal）与 round_progress_guard / yield_continuation 续跑闸",
-      "disposition": "1) 新增 job_abandon 工具（confirm=true 人工处置，仅在 job_output state=orphaned 且本进程无句柄时可用）→ JobRegistry.abandon → ExternalExecutionJournal.abandon 写 terminal(state=abandoned, disposition=human_abandoned_result_unknown, exit_code=None)；2) abandoned 纳入既有终态判定（factory.job_terminal_predicate、wait._terminal、coordinator_light、job_output 提示、side_effects、event_log/model）；3) round_progress_guard 仅在「本轮调用确实在等未验证句柄」时触发 awaiting_unverified；4) yield_continuation 对同一未验证句柄集连续 2 次让出 → RC_UNVERIFIED_HANDLE_STALL 转终态 HOLD，不再自动接续。不改 job_kill / job_output / wait 的既有判定语义。",
+      "disposition": "1) 新增 job_abandon 工具（需宿主侧人工批准：CLI 交互式审批回调实际批准并在本次调用上下文授予；无回调的 web/feishu/单条模式 fail-closed；仅当 job_output state=orphaned 且本进程无句柄时可用）→ JobRegistry.abandon → ExternalExecutionJournal.abandon 写 terminal(state=abandoned, disposition=human_abandoned_result_unknown, exit_code=None)；2) abandoned 纳入既有终态判定（factory.job_terminal_predicate、wait._terminal、coordinator_light、job_output 提示、side_effects、event_log/model）；3) round_progress_guard 仅在「本轮调用确实在等未验证句柄」时触发 awaiting_unverified；4) yield_continuation 对同一未验证句柄集连续 2 次让出（两次之间无人类输入）→ RC_UNVERIFIED_HANDLE_STALL 转终态 HOLD，不再自动接续。不改 job_kill / job_output / wait 的既有判定语义。",
       "evidence": [
         "commit 9b9e4a619：14 文件 +509/-13，新增 tools/builtin/job_abandon.py 与 tests/unit/test_job_abandon_and_orphan_stall.py",
         "ExternalExecutionJournal.abandon 仅写 terminal 事件（state=abandoned, exit_code=None, killed=False），不宣称完成或失败",
@@ -29,7 +29,7 @@
         "yield_continuation._unverified_handle_signature/_is_unverified_handle_stall：同一句柄集连续 2 次 handoff → RC_UNVERIFIED_HANDLE_STALL"
       ],
       "verification_level": "合并回执 merge_GOAL-20261223-b2be33c5_lane-49fc66f3_20261223.json：聚焦测试 106 passed、15 个相关测试文件通过、ci_gate FLAKY-PASS；本 PR required CI（门禁 pytest + ruff + pyright）复核",
-      "model_evidence_veto_recovery_exit": "仅在 job_output state=orphaned 且本进程无句柄时允许 abandon（confirm 必须为 true）；有句柄、已终态、非本会话或 confirm 缺失一律拒绝并保持原阻塞告警。stall 判定要求同一未验证句柄签名连续 2 次，签名缺失或句柄集不同不触发 HOLD。",
+      "model_evidence_veto_recovery_exit": "仅在 job_output state=orphaned 且本进程无句柄时允许 abandon（需宿主侧人工批准：ToolRegistry 经 requires_human_approval 门调用宿主安装的交互式审批回调，实际返回 True 才在本次调用上下文授予 grant；无回调/拒绝/异常 fail-closed）；有句柄、已终态、非本会话或未获宿主授予一律拒绝并保持原阻塞告警。stall 判定要求同一未验证句柄签名连续 2 次且两次让出之间无人类输入，签名缺失、句柄集不同或有 human ingress 介入不触发 HOLD。",
       "rollback_route": "git revert 9b9e4a619（含新文件与测试、本清单）；无数据/账本格式迁移，abandoned 只作为新取值被读侧按 terminal 处理。"
     },
     {
@@ -42,9 +42,9 @@
       "control_machinery": true,
       "declaration_id": "job-abandon-orphan-stall",
       "owning_subsystem": "llm_loop 单元测试（tests/unit）",
-      "disposition": "新增 tests/unit/test_job_abandon_and_orphan_stall.py（5 用例：abandoned 记录为结果未知非完成、orphaned+abandoned 对 guard 为终态、有句柄/坏输入拒绝、job_abandon 需要 confirm、wait 把 abandoned 当终态）；test_yield_continuation.py 补 5 用例、test_longrun_verified_external_wait.py 补 2 用例（同一句柄集连续 2 次让出→HOLD；不同句柄集/单次仍放行）。",
+      "disposition": "新增 tests/unit/test_job_abandon_and_orphan_stall.py（abandoned 记录为结果未知非完成、orphaned+abandoned 对 guard 为终态、有句柄/坏输入拒绝、job_abandon 需宿主侧人工批准且无回调/拒绝/异常 fail-closed、journal 不可写不冒充成功、wait 把 abandoned 当终态）；test_yield_continuation.py 补用例（同一句柄集连续 2 次让出→HOLD；不同句柄集/单次仍放行；两次让出之间有人类输入不算连续）；test_longrun_verified_external_wait.py 补 2 用例。",
       "evidence": [
-        "tests/unit/test_job_abandon_and_orphan_stall.py::test_abandon_records_unknown_result_not_completion / test_abandoned_orphan_is_terminal_for_guard / test_abandon_rejects_local_handle_and_bad_inputs / test_job_abandon_tool_requires_confirm_and_records / test_wait_treats_abandoned_as_terminal_state",
+        "tests/unit/test_job_abandon_and_orphan_stall.py::test_abandon_records_unknown_result_not_completion / test_abandoned_orphan_is_terminal_for_guard / test_abandon_rejects_local_handle_and_bad_inputs / test_job_abandon_tool_direct_call_without_host_grant_is_rejected / test_job_abandon_registry_fails_closed_without_approval_channel / test_job_abandon_registry_records_only_after_host_approval / test_journal_abandon_returns_none_when_it_cannot_write / test_job_registry_abandon_rejects_unchanged_journal_state / test_wait_treats_abandoned_as_terminal_state",
         "tests/unit/test_yield_continuation.py::test_consecutive_same_unverified_handle_yields_final_hold / test_single_unverified_handle_yield_still_admits / test_consecutive_different_unverified_handle_sets_admit",
         "tests/unit/test_longrun_verified_external_wait.py::test_matched_unverified_handle_alone_trips_without_repeat / test_unrelated_unverified_handle_alone_does_not_trip"
       ],
@@ -88,14 +88,14 @@
           "tests/unit/test_yield_continuation.py、tests/unit/test_longrun_verified_external_wait.py：同一未验证句柄集连续 2 次让出 → RC_UNVERIFIED_HANDLE_STALL 转 HOLD，不同句柄集/单次仍放行",
           "合并回执 merge_GOAL-20261223-b2be33c5_lane-49fc66f3_20261223.json：聚焦 106 passed、15 个相关测试文件通过、ci_gate FLAKY-PASS"
         ],
-        "recovery_or_reason": "仅在 job_output state=orphaned 且本进程无句柄时允许 abandon（confirm=true 必填）；无法判定（有句柄/非 orphan/非本会话）一律拒绝并保持原阻塞告警。同一句柄集连续让出判定不足 2 次或无签名时不触发 stall 转 HOLD。"
+        "recovery_or_reason": "仅在 job_output state=orphaned 且本进程无句柄时允许 abandon（需宿主侧人工批准：ToolRegistry 的 requires_human_approval 门调用宿主交互式审批回调；无回调/拒绝/异常 fail-closed）；无法判定（有句柄/非 orphan/非本会话/未获宿主授予）一律拒绝并保持原阻塞告警。同一句柄集连续让出判定不足 2 次、无签名或两次之间有人类输入时不触发 stall 转 HOLD。"
       },
       "g4": {
         "rollback": "git revert 9b9e4a619（含新文件与测试）；无数据或账本格式迁移，abandoned 只作为新取值被读侧按 terminal 处理。",
         "verification": [
-          "应拦输入：仍有本地句柄 / 已终态 / 非当前会话的 job 调 job_abandon 被拒绝",
-          "放行输入：orphaned 且无句柄 + confirm=true → terminal(state=abandoned, exit_code=None, disposition=human_abandoned_result_unknown)",
-          "活锁阻断：同一未验证句柄集连续 2 次让出 → RC_UNVERIFIED_HANDLE_STALL，不再自动接续",
+          "应拦输入：仍有本地句柄 / 已终态 / 非当前会话 / 无宿主审批回调 / 审批被拒 / 回调异常 的 job 调 job_abandon 被拒绝；模型自报 confirm=true 不构成授权",
+          "放行输入：orphaned 且无句柄 + 宿主交互式审批回调实际批准 → terminal(state=abandoned, exit_code=None, disposition=human_abandoned_result_unknown)",
+          "活锁阻断：同一未验证句柄集连续 2 次让出（两次之间无人类输入）→ RC_UNVERIFIED_HANDLE_STALL，不再自动接续",
           "PR required CI（门禁 pytest + ruff + pyright）"
         ]
       }
