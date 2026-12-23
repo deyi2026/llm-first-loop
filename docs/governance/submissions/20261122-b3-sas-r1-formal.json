@@ -1,7 +1,7 @@
 {
   "schema": "lfl.architecture_submission.v0.1",
   "submission_id": "20261122-b3-sas-r1-formal",
-  "summary": "B3 formal first cell (shared_api/serial/repeat1): two genuinely mutually-calling modules (wordfreq.top_words upstream, report.build_report downstream) plus an independent cross-module contract test, developed from scratch by a single real glm-5.3-flash dev Agent under the frozen v1.9 task contract; measured trial for the 3x3x2 B3 matrix.",
+  "summary": "B3 formal cells on this branch: shared_api/serial/repeat1 (first counted cell, all gates closed) and shared_api/serial/repeat2 (independent repeat under the same frozen task contract). Two genuinely mutually-calling modules (wordfreq.top_words upstream, report.build_report downstream) plus independent cross-module contract tests, each developed from scratch by a separate real glm-5.3-flash dev Agent; measured trials for the 3x3x2 B3 matrix.",
   "components": [
     {
       "component_id": "b3-sas-r1-formal",
@@ -23,6 +23,26 @@
       "verification_level": "Developer py_compile only so far; parent-side targeted pytest/Ruff and the full gate chain pending on the frozen SHA.",
       "model_evidence_veto_recovery_exit": "Any gate failure, token/wall overrun beyond declared budget, or unknown side effect => HOLD and keep 0/18; no auto-retry, no fabricated counts.",
       "rollback_route": "Delete branch trial/b3-sas-r1-formal-20261122 and its worktree; no shared state touched."
+    },
+    {
+      "component_id": "b3-sas-r2-formal",
+      "paths": [
+        "b3_trials/shared_api_serial_r2/wordfreq.py",
+        "b3_trials/shared_api_serial_r2/report.py",
+        "b3_trials/shared_api_serial_r2/test_contract.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "B3 benchmark trial artifacts only (isolated b3_trials/ directory, no production code path)",
+      "disposition": "Evidence-only benchmark trial (second repeat of shared_api/serial under the same frozen contract); no new authority, no production config, no design-doc change; push target is the isolated trial branch, never main.",
+      "evidence": [
+        "Same frozen task contract as repeat1; independent fresh implementation — dev Agent was forbidden from reading any other repeat directory and confirmed compliance.",
+        "Dev Agent subagent_4b6654fb76a2 (glm/glm-5.3-flash, single-agent serial, fs-constrained, no network, no git): rounds=4, tools=3, tokens_in=134174, tokens_out=6251; t0=UTC 2026-12-23T08:48:25Z (epoch 1798015705.97, Mac17,7/18-core).",
+        "File sha256 at handoff: wordfreq.py=6457133cfc940a20e0e14c54b63cb5f911719fcde326be483ac523e4aa54d838, report.py=9dd35c75667795b5eea89771d0a8e8841bc396f4bcf79f78527b094ac747766e, test_contract.py=5c758e572721ccd4b80f66fbd51dc4f1199e3eb24d42f8d3ca8f365a8ded3695; py_compile PASS x3 (dev-side).",
+        "Gates pending on this exact candidate SHA: parent-side targeted pytest/Ruff, independent Reviewer full_test PASS P0/P1=0, original full R9 exit0, git_push review, trial-branch remote CI success."
+      ],
+      "verification_level": "Developer py_compile only so far; parent-side targeted pytest/Ruff and the full gate chain pending on the frozen SHA.",
+      "model_evidence_veto_recovery_exit": "Any gate failure, token/wall overrun beyond declared budget, or unknown side effect => HOLD and keep the cell uncounted; no auto-retry, no fabricated counts.",
+      "rollback_route": "Revert the repeat2 commit on branch trial/b3-sas-r1-formal-20261122; no shared state touched."
     },
     {
       "component_id": "b3-sas-r1-calibration",
