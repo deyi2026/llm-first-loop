@@ -1,0 +1,47 @@
+{
+  "rule": "RULE-AI-34",
+  "gate": "merge",
+  "reviewed_at": "2026-12-23",
+  "goal_id": "GOAL-20261223-e988391f",
+  "lane_id": "lane-91f49fd6",
+  "branch": "feat/web-cross-ingress-20261223",
+  "based_on_main": "bd1f6369826ef78b78d87432b3659b5a48de6166",
+  "head_sha": "a55625086c65db8c8c42d7ed7aefcbeee7654d49",
+  "main_sha_after": "a55625086c65db8c8c42d7ed7aefcbeee7654d49",
+  "merge_mode": "ff-only（git -C .worktrees/main-checkout-20261211 merge --ff-only a55625086；队列 mq-4e5f99ad confirm→done）",
+  "conflicts_resolved": [],
+  "commits": [
+    "a55625086 feat(web): continue CLI/Feishu/WeCom sessions and normalize cross-channel display"
+  ],
+  "rebase": "lane 基于 bd1f63698（main 已 merge origin/main 4ed8fa755）；候选 diff 27 文件 +571/-90（后经复核补充 terminal markdown / capabilities / approval 小修后合并为单提交 a55625086）",
+  "branch_disposition": "分支与 worktree 保留（.worktrees/web-cross-ingress-20261223）；main 本地 ff-only 合入；未 push。",
+  "reviewer": "subagent_38a00cbab0d3 (minimax/DeepSeek-Flash)",
+  "verdict": "PASS",
+  "p0": 0,
+  "p1": 0,
+  "scope": "tree",
+  "verify_receipt_id": "lane-91f49fd6:bd1f6369",
+  "approval": "ESC-20261223-6d58d409",
+  "queue_id": "mq-4e5f99ad",
+  "merged_at": "2026-12-23T08:20:49+08:00",
+  "preflight": {
+    "base_main_current": "pass",
+    "merge_tree_clean": "pass",
+    "paths_disjoint": "pass",
+    "verify_covers_base": "pass"
+  },
+  "deployment": {
+    "desired_generation": 564,
+    "deployment_id": "deploy-d12229c0d2874c89a8a69192c5868272",
+    "code_root": "<LOCAL_REPO_ROOT>/.releases/f529bf48f192eabf81168ab78f7a967b8d4f56dc",
+    "webui_artifact_sha256": "083d8f93838d809e244e5b25daa1016fa7c4540058268492d17a24af6b895a3e",
+    "restart_action_id": "svc-42bdf95610ef4583ac7c5a1de08ddc48",
+    "restart_state": "succeeded (verify=confirmed_ok; web/feishu/wecom/learning head=f529bf48f192)",
+    "note": "generation 563（a55625086）的 restart action svc-2722d25434a74494b48b67d55b8c4a4f 因 target still busy after 900s 失败，随后由 generation 564（main f529bf48f）覆盖并收敛。"
+  },
+  "scope_notes": [
+    "跨入口仅放行 web/feishu/cli/wecom 人类入口；test_harness/eval/diagnostic/未知来源仍 fail-closed 拒绝（含正反例测试）。",
+    "消息展示规整：来源标签按首个人类入口纠偏；标题/预览跳过程序注入与工具回执；消息投影 origin_layer/program_origin/ingress_channel。",
+    "审查者 unverified: 对 head 的 CI check-runs 抓取失败（gh_exit_1），独立审查基于只读静态检查；部署后仍须以实际 status/实测为准。"
+  ]
+}
