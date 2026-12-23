@@ -617,8 +617,17 @@ def _unverified_handle_signature(
     return count, refs
 
 
-def _is_unverified_handle_stall(handoffs: list[dict[str, Any]]) -> bool:
-    """同一未验证句柄集连续 2 次触发让出 → 停止自动接续（有界，避免每代 1 轮活锁）。"""
+def _is_unverified_handle_stall(
+    handoffs: list[dict[str, Any]],
+    human_ingress: list[dict[str, Any]] | None = None,
+) -> bool:
+    """同一未验证句柄集连续 2 次触发让出 → 停止自动接续（有界，避免每代 1 轮活锁）。
+
+    "连续"在人类输入处重置：两次让出之间存在 human ingress（user message）时，
+    第一次让出已被用户输入取代（RC_SUPERSEDED_BY_INGRESS 只看最新 handoff
+    之后的输入，覆盖不到夹在两次 handoff 之间的输入），不得把第二次误判成
+    同句柄死循环而拒绝自动接续。
+    """
 
     if len(handoffs) < 2:
         return False
@@ -626,7 +635,18 @@ def _is_unverified_handle_stall(handoffs: list[dict[str, Any]]) -> bool:
     if current is None:
         return False
     previous = _unverified_handle_signature(handoffs[-2].get("payload") or {})
-    return previous == current
+    if previous != current:
+        return False
+    if human_ingress:
+        previous_seq = int(handoffs[-2].get("seq") or 0)
+        current_seq = int(handoffs[-1].get("seq") or 0)
+        if any(
+            previous_seq < int(row.get("seq") or 0) < current_seq
+            for row in human_ingress
+            if isinstance(row, dict)
+        ):
+            return False
+    return True
 
 
 def yield_fact_verdict(
@@ -777,8 +797,8 @@ def yield_fact_verdict(
     if any(int(row["seq"]) > seq for row in scan.get("human_ingress") or []):
         # 让出之后已有新的人类输入：普通新消息不得消费旧 handoff，也不自动接续。
         return _reject(RC_SUPERSEDED_BY_INGRESS, handoff_seq=seq)
-    if _is_unverified_handle_stall(handoffs):
-        # 同一未验证句柄集连续让出：停止无限自动接续，转终态 HOLD（需人工处置）。
+    if _is_unverified_handle_stall(handoffs, scan.get("human_ingress") or []):
+        # 同一未验证句柄集连续让出（两次让出之间无人类输入）：停止无限自动接续，转终态 HOLD（需人工处置）。
         return _reject(RC_UNVERIFIED_HANDLE_STALL, handoff_seq=seq)
     return {
         "admit": True,

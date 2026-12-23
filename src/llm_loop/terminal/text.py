@@ -19,7 +19,9 @@ def _prompt_stdout_proxy(stream: Any) -> bool:
 
     StdoutProxy is installed only while the inline next-turn prompt is live;
     it flushes text in newline-terminated batches so its renderer can redraw
-    the prompt without losing what was printed above it.
+    the prompt without losing what was printed above it. ``patch_stdout()``
+    replaces both ``sys.stdout`` and ``sys.stderr`` with the same proxy, so a
+    fragment written to ``sys.stderr`` is recognized here as well.
     """
     module = sys.modules.get("prompt_toolkit.patch_stdout")
     proxy_cls = getattr(module, "StdoutProxy", None) if module is not None else None
@@ -41,3 +43,18 @@ def write_stream_fragment(text: str, *, file: Any = None) -> None:
     target.write(text)
     if not _prompt_stdout_proxy(target):
         target.flush()
+
+
+def end_stream_fragment(*, file: Any = None) -> None:
+    """Emit the end-of-stream line boundary and flush the target stream.
+
+    ``write_stream_fragment`` intentionally leaves an unterminated line in a
+    StdoutProxy's line buffer; end-of-answer handling must not depend on a
+    later ``print()`` (or stream close) to release it. Writing the newline
+    through the same stream both emits the boundary and moves the buffered
+    tail out of StdoutProxy's line buffer; the explicit flush also covers
+    plain streams.
+    """
+    target = sys.stdout if file is None else file
+    target.write("\n")
+    target.flush()

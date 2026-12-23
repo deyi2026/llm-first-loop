@@ -11,11 +11,13 @@
 from __future__ import annotations
 
 from llm_loop.core.loop.engine_services import round_progress_guard as guard
-from llm_loop.core.run_context import current_session_id
+from llm_loop.core.message import ToolCall, ToolResultStatus
+from llm_loop.core.run_context import current_human_approval_grant, current_session_id
 from llm_loop.event_log.store import EventStore
 from llm_loop.tools.builtin.job_abandon import JobAbandonTool
 from llm_loop.tools.builtin.job_registry import JobRegistry
 from llm_loop.tools.builtin.wait import WaitTool
+from llm_loop.tools.registry import ToolRegistry
 
 SID = "owner-abandon"
 
@@ -121,23 +123,112 @@ def test_abandon_rejects_local_handle_and_bad_inputs(tmp_path):
     assert len([e for e in events.read(SID) if e.type == "external.execution.terminal"]) == 1
 
 
-def test_job_abandon_tool_requires_confirm_and_records(tmp_path, monkeypatch):
+def test_job_abandon_tool_direct_call_without_host_grant_is_rejected(tmp_path, monkeypatch):
     events = EventStore(tmp_path / "events", enabled=True)
     fresh, job_id = _orphan(events)
     monkeypatch.setattr(JobRegistry, "instance", classmethod(lambda cls: fresh))
     token = current_session_id.set(SID)
     try:
-        denied = JobAbandonTool().execute(job_id=job_id, reason="用户授权")
-        assert denied.status.value == "failure"
-        assert "confirm=true" in denied.content
-        missing_reason = JobAbandonTool().execute(job_id=job_id, reason="", confirm=True)
-        assert missing_reason.status.value == "failure"
-        done = JobAbandonTool().execute(job_id=job_id, reason="用户明确授权放弃", confirm=True)
-        assert done.status.value == "success"
-        assert "abandoned" in done.content
-        assert fresh.snapshot(job_id, session_id=SID)["state"] == "abandoned"
+        # 模型自报的 confirm=true 不再构成授权；没有宿主审批授予（contextvar）一律拒绝。
+        denied = JobAbandonTool().execute(job_id=job_id, reason="用户授权", confirm=True)
+        assert denied.status == ToolResultStatus.FAILURE
+        assert "宿主侧人工批准" in denied.content
+        assert fresh.snapshot(job_id, session_id=SID)["state"] == "orphaned"
     finally:
         current_session_id.reset(token)
+
+
+def test_job_abandon_registry_fails_closed_without_approval_channel(tmp_path, monkeypatch):
+    events = EventStore(tmp_path / "events", enabled=True)
+    fresh, job_id = _orphan(events)
+    monkeypatch.setattr(JobRegistry, "instance", classmethod(lambda cls: fresh))
+    registry = ToolRegistry()
+    registry.register(JobAbandonTool())
+    token = current_session_id.set(SID)
+    try:
+        call = ToolCall(
+            id="tc-abandon-1",
+            name="job_abandon",
+            arguments={"job_id": job_id, "reason": "用户明确授权放弃"},
+        )
+        # web/feishu/单条模式没有宿主审批回调 → 拦截即拒（fail-closed）。
+        blocked = registry.execute(call)
+        assert blocked.status == ToolResultStatus.BLOCKED
+        assert "人工审批缺失" in blocked.content
+        assert (blocked.error_detail or "").startswith("requires_human_approval")
+        assert fresh.snapshot(job_id, session_id=SID)["state"] == "orphaned"
+
+        registry.set_approval_callback(lambda name, summary: False)
+        denied = registry.execute(call)
+        assert denied.status == ToolResultStatus.BLOCKED
+        assert "人工审批未通过" in denied.content
+        assert fresh.snapshot(job_id, session_id=SID)["state"] == "orphaned"
+
+        def boom(name, summary):
+            raise RuntimeError("terminal unavailable")
+
+        registry.set_approval_callback(boom)
+        assert registry.execute(call).status == ToolResultStatus.BLOCKED
+        assert fresh.snapshot(job_id, session_id=SID)["state"] == "orphaned"
+    finally:
+        current_session_id.reset(token)
+
+
+def test_job_abandon_registry_records_only_after_host_approval(tmp_path, monkeypatch):
+    events = EventStore(tmp_path / "events", enabled=True)
+    fresh, job_id = _orphan(events)
+    monkeypatch.setattr(JobRegistry, "instance", classmethod(lambda cls: fresh))
+    registry = ToolRegistry()
+    registry.register(JobAbandonTool())
+    seen: list[tuple[str, str]] = []
+
+    def approve(name, summary):
+        seen.append((name, summary))
+        return True
+
+    registry.set_approval_callback(approve)
+    token = current_session_id.set(SID)
+    try:
+        result = registry.execute(ToolCall(
+            id="tc-abandon-2",
+            name="job_abandon",
+            arguments={"job_id": job_id, "reason": "用户明确授权放弃"},
+        ))
+        assert result.status == ToolResultStatus.SUCCESS, result.content
+        assert "abandoned" in result.content
+        assert seen and seen[0][0] == "job_abandon"
+        assert job_id in seen[0][1]
+        assert fresh.snapshot(job_id, session_id=SID)["state"] == "abandoned"
+        # 授予只在本次调用上下文有效：调用结束后不残留。
+        assert current_human_approval_grant.get() is None
+    finally:
+        current_session_id.reset(token)
+
+
+def test_journal_abandon_returns_none_when_it_cannot_write(tmp_path):
+    from llm_loop.core.external_execution import ExternalExecutionJournal
+
+    events = EventStore(tmp_path / "events", enabled=True)
+    _fresh, job_id = _orphan(events)
+    journal = ExternalExecutionJournal(events)
+    first = journal.abandon(session_id=SID, job_id=job_id, reason="第一次处置")
+    assert first is not None and first.state == "abandoned"
+    # 已有终态：不重复写第二条 terminal 事实，也不得把未变更 state 当成功返回。
+    assert journal.abandon(session_id=SID, job_id=job_id, reason="第二次") is None
+    assert len([e for e in events.read(SID) if e.type == "external.execution.terminal"]) == 1
+    # journal 未启用（不可写事件流）→ None，而非未变更的 state。
+    assert ExternalExecutionJournal(None).abandon(session_id=SID, job_id=job_id, reason="x") is None
+
+
+def test_job_registry_abandon_rejects_unchanged_journal_state(tmp_path, monkeypatch):
+    events = EventStore(tmp_path / "events", enabled=True)
+    fresh, job_id = _orphan(events)
+    unchanged = fresh._journal.state(SID, job_id)
+    assert unchanged is not None and unchanged.state == "running"
+    # 模拟旧缺陷：journal 没写新事件却回传未变更 state → JobRegistry 不得报成功。
+    monkeypatch.setattr(fresh._journal, "abandon", lambda **_: unchanged)
+    ok, detail = fresh.abandon(job_id, requester_session_id=SID, reason="用户授权")
+    assert ok is False and "未变更" in detail
 
 
 def test_wait_treats_abandoned_as_terminal_state():

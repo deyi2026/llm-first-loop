@@ -9,7 +9,7 @@ from dataclasses import asdict, is_dataclass
 from typing import Any
 
 from llm_loop.runtime.resolver import legacy_env_snapshot
-from llm_loop.terminal.text import safe_text, write_stream_fragment
+from llm_loop.terminal.text import end_stream_fragment, safe_text, write_stream_fragment
 
 
 def result_status(result: Any) -> tuple[str, int]:
@@ -214,7 +214,7 @@ class Presenter:
             answer = result.final_answer
             if not self.stream or not self.text.endswith(answer) or not self.text:
                 if self.text and self.stream:
-                    print()
+                    end_stream_fragment()
                 if self._markdown is not None:
                     from llm_loop.terminal.markdown import render_markdown
                     render_markdown(answer, width=self._markdown.width)
@@ -227,7 +227,10 @@ class Presenter:
                                     width=self.width)
                 block.expanded = True
                 self.blocks.add(block)
-            print()
+            # 结束边界显式化：无尾换行的 answer 经 write_stream_fragment 写入
+            # StdoutProxy 后只在缓冲里；写换行（释放行缓冲）并 flush，不能依赖
+            # 后续 print/notice 恰好触发换行。
+            end_stream_fragment()
             facts = f"[{record['status']}] session={result.session_id} model={getattr(result, 'model_used', '') or 'unreported'}"
             facts += f" rounds={getattr(result, 'rounds', 0)}"
             facts += f" tokens={getattr(result, 'tokens_in', 0)}/{getattr(result, 'tokens_out', 0)}"

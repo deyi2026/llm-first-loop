@@ -662,6 +662,18 @@ def test_consecutive_different_unverified_handle_sets_admit(store):
     assert yc.yield_fact_verdict(store, SID)["admit"] is True
 
 
+def test_stall_resets_when_human_ingress_between_handoffs(store):
+    """两次同句柄让出之间夹有人类输入 → 不算“连续”活锁（第一次已被用户输入取代）。"""
+
+    _seed(store, payload=_unverified_payload("job-x"))
+    store.append(SID, "message.appended", {"role": "user"})
+    store.append(SID, "run.yield_handoff", _unverified_payload("job-x"))
+    store.append(SID, "run.end", {"reason": "yield_bounded_protection"})
+    verdict = yc.yield_fact_verdict(store, SID)
+    assert verdict["admit"] is True, verdict
+    assert verdict["reason_code"] != yc.RC_UNVERIFIED_HANDLE_STALL
+
+
 def test_consecutive_unverified_yields_then_abandoned_handle_no_longer_stalls(store):
     """abandoned 终态后 guard 不再产生 awaiting_unverified_handle 让出（端到端不变量）。"""
 

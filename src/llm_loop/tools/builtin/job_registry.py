@@ -708,6 +708,9 @@ class JobRegistry:
         )
         if recorded is None:
             return False, "abandoned 处置事实未能写入事件流"
+        if str(recorded.state) != "abandoned":
+            # journal 返回了未变更的既有状态（未写入本次 abandoned 事实）→ 不得报成功。
+            return False, "abandoned 处置事实未落盘，状态未变更"
         return True, "已登记 abandoned（人工处置：结果未知，不宣称完成/失败）"
 
     def cancel_session(self, session_id: str, *, run_generation: str = "") -> int:

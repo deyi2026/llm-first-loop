@@ -217,6 +217,14 @@ current_evidence_enforce_enabled: contextvars.ContextVar[bool] = contextvars.Con
     "llm_loop_current_evidence_enforce_enabled", default=False
 )
 
+# 宿主侧人工审批授予（ToolRegistry 仅在 requires_human_approval 工具经宿主安装的
+# 交互式审批回调实际批准后设置本次调用）：值为 (tool_name, call_id)。模型参数
+# （包括 confirm=true）无法写入该上下文；缺省 None 时工具自身 fail-closed——
+# web/feishu/单条模式没有审批回调，一律不会授予。
+current_human_approval_grant: contextvars.ContextVar[tuple[str, str] | None] = (
+    contextvars.ContextVar("llm_loop_current_human_approval_grant", default=None)
+)
+
 
 def workspace_base() -> str:
     """工具相对路径/命令默认 cwd 的基准目录（工作区根优先，空则进程 cwd）."""
