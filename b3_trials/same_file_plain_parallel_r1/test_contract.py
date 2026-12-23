@@ -55,5 +55,5 @@ def test_non_letters_separate_words():
 
 def test_n_caps_number_of_lines():
     text = "a b a c a b c c c"
-    assert top_words(text, 2) == [("a", 3), ("c", 3)]
-    assert build_report(text, 2) == "TOP-WORDS\na: 3\nc: 3"
+    assert top_words(text, 2) == [("c", 4), ("a", 3)]
+    assert build_report(text, 2) == "TOP-WORDS\nc: 4\na: 3"
