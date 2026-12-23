@@ -1,0 +1,41 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "b3-same-file-pp-r1-20261223",
+  "summary": "B3 formal trial cell 8/18 (same_file, plain_parallel, repeat1): two glm-5.3-flash Agents concurrently wrote the SAME directory SAME file paths with no coordination (same_file semantics); overwrite conflict really occurred - final on-disk content exactly matches Agent B (last writer, sha256 verified vs both declarations), Agent A content fully overwritten. Candidate = surviving Agent B content.",
+  "declarations": [],
+  "components": [
+    {
+      "component_id": "b3-sf-pp-r1-dual-agent",
+      "paths": [
+        "b3_trials/same_file_plain_parallel_r1/wordfreq.py",
+        "b3_trials/same_file_plain_parallel_r1/report.py",
+        "b3_trials/same_file_plain_parallel_r1/test_contract.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "B3 evidence-only same-file conflict trial artifacts (isolated new paths; no production code touched)",
+      "disposition": "Uncoordinated same-path concurrent writes; overwrite conflict observed (conflicts=1, whole-file replacement, no line-level interleave); candidate = surviving Agent B content (sha256 on-disk match).",
+      "evidence": [
+        "t0=1798043964.38 (UTC); hardware Mac17,7 arm64 18-core macOS 26.5.1; base 64e195966de9",
+        "Agent A subagent_a434af70446a: completed first, rounds=5, tokens_in=193418 tokens_out=12360 (content overwritten)",
+        "Agent B subagent_0fa36e9b24c0: completed last, rounds=5, tokens_in=190892 tokens_out=12362 (surviving; on-disk sha256 439d1883/a8c40e04/4f5f67de exactly matches B declaration)",
+        "Conflict event recorded: A declared fc7d07af/18791841/a97afea8 - none survive on disk; overwrite was whole-file, no interleave corruption detected (pytest+Ruff gated below)"
+      ],
+      "verification_level": "Independent Reviewer PASS + original full R9 exit0 + remote CI pending at submission freeze; counted only when all gates real and complete.",
+      "model_evidence_veto_recovery_exit": "No fabricated usage; any missing gate => hold as uncounted.",
+      "rollback_route": "Revert this isolated trial commit."
+    },
+    {
+      "component_id": "a5-manifest",
+      "paths": [
+        "docs/governance/submissions/20261223-b3-same-file-pp-r1.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "A.5 exact-path declaration",
+      "disposition": "Record exact changed paths for this trial lane (4 paths total).",
+      "evidence": ["A.5 exact changed-path coverage: 4 paths."],
+      "verification_level": "Mechanical A.5.",
+      "model_evidence_veto_recovery_exit": "A.5 presence is not a semantic security approval.",
+      "rollback_route": "Delete manifest."
+    }
+  ]
+}
