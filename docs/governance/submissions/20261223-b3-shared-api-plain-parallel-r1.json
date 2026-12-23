@@ -1,0 +1,45 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "b3-shared-api-plain-parallel-r1-20261223",
+  "summary": "B3 formal trial cell 3/18 (shared_api, plain_parallel, repeat1): two independent glm-5.3-flash Agents concurrently implemented the identical frozen contract (upstream wordfreq.top_words + downstream report.build_report + cross-module contract tests) in isolated directories with no coordination; Agent A finished first and is the counted candidate, Agent B archived as concurrency-load evidence.",
+  "declarations": [],
+  "components": [
+    {
+      "component_id": "b3-pp-r1-dual-agent",
+      "paths": [
+        "b3_trials/shared_api_plain_parallel_r1/agent_a/wordfreq.py",
+        "b3_trials/shared_api_plain_parallel_r1/agent_a/report.py",
+        "b3_trials/shared_api_plain_parallel_r1/agent_a/test_contract.py",
+        "b3_trials/shared_api_plain_parallel_r1/agent_b/wordfreq.py",
+        "b3_trials/shared_api_plain_parallel_r1/agent_b/report.py",
+        "b3_trials/shared_api_plain_parallel_r1/agent_b/test_contract.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "B3 evidence-only dual-Agent concurrency trial artifacts (isolated new paths; no production code touched)",
+      "disposition": "Same-endpoint true concurrency (no staggering); candidate = first-terminal Agent A (sha256 frozen in child receipts); Agent B archived uncounted.",
+      "evidence": [
+        "t0=1798018722.81 (UTC 2026-12-23T09:38:42Z) single snapshot before both spawns; hardware Mac17,7 arm64 18-core macOS 26.5.1",
+        "Agent A subagent_57d6b5a852b2: completed, rounds=7, tokens_in=245549 tokens_out=7641, first terminal (candidate)",
+        "Agent B subagent_8210ce13247f: completed, rounds=7, tokens_in=237791 tokens_out=8240",
+        "Both deliveries py_compile OK; per-file sha256 frozen in child final receipts; targeted pytest and full R9 executed by parent session under review-admission gates",
+        "R9 execution note: attempt-1 (job-9c298df6bb0348978e70) was externally SIGTERM-interrupted at pytest ~99% with zero failures up to termination (Ruff/Pyright new=0, env-pin 1464 files, honesty clean, WebUI build OK; full log preserved evidence://v1/1a022fca0e5f56b418f3dc9e0cf811a621ca0e56c74d9600ee77e23adcd29d05); this manifest line records the interruption so the rerun carries a genuinely changed candidate instead of reusing a consumed qualification."
+      ],
+      "verification_level": "Independent Reviewer PASS + original full R9 exit0 + remote CI pending at submission freeze; counted only when all gates real and complete.",
+      "model_evidence_veto_recovery_exit": "No fabricated usage, no mechanical-git substitution for Agent work, no baseline/design edits; any missing gate => hold as uncounted.",
+      "rollback_route": "Revert this isolated trial commit; no migration, no production effect."
+    },
+    {
+      "component_id": "a5-manifest",
+      "paths": [
+        "docs/governance/submissions/20261223-b3-shared-api-plain-parallel-r1.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "A.5 exact-path declaration",
+      "disposition": "Record exact changed paths for this trial lane (7 paths total).",
+      "evidence": ["A.5 exact changed-path coverage: 7 paths."],
+      "verification_level": "Mechanical A.5.",
+      "model_evidence_veto_recovery_exit": "A.5 presence is not a semantic security approval.",
+      "rollback_route": "Delete manifest."
+    }
+  ]
+}
