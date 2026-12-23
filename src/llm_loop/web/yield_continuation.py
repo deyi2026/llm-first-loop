@@ -129,6 +129,10 @@ RC_AUTONOMY_MANDATE_INACTIVE = "yield_continuation_autonomy_mandate_inactive"
 RC_TRUNCATION_FACTS_NOT_AUTHORITATIVE = "yield_continuation_truncation_facts_not_authoritative"
 RC_OVERLOAD_FACTS_NOT_AUTHORITATIVE = "yield_continuation_overload_facts_not_authoritative"
 
+# 2026-12-23（会话 896a6dce 活锁实证）：同一未验证句柄集已连续导致让出（第 2 次）
+# → 不再自动接续（否则每代 run 1 轮即让出、无限重启）；转终态 HOLD 需人工处置该句柄。
+RC_UNVERIFIED_HANDLE_STALL = "yield_continuation_unverified_handle_stall"
+
 # V12-B6：过载旧账本条目的观测化原因（可派发权威唯一 = run.yield_handoff 接续项）。
 RC_OVERLOAD_OBS_BOUND = "overload_observation_bound_to_yield_handoff"
 RC_OVERLOAD_OBS_NO_HANDOFF = "overload_observation_no_authoritative_yield_handoff"
@@ -183,6 +187,7 @@ FINAL_HOLD_REASONS = frozenset(
         RC_OVERLOAD_FACTS_NOT_AUTHORITATIVE,
         RC_AUTONOMY_FACTS_NOT_AUTHORITATIVE,
         RC_AUTONOMY_MANDATE_INACTIVE,
+        RC_UNVERIFIED_HANDLE_STALL,
     }
 )
 
@@ -250,6 +255,10 @@ HOLD_RECOVERY_CONDITIONS: dict[str, str] = {
     RC_AUTONOMY_MANDATE_INACTIVE: (
         "自主授权已撤销/过期/耗尽/无进展熔断；不再自动接续，需人工重新签发。"
     ),
+    RC_UNVERIFIED_HANDLE_STALL: (
+        "同一未验证/过期句柄（orphaned 等）已连续导致让出；不再自动接续。"
+        "需人工处置该句柄（如用户授权后 job_abandon 记 abandoned 终态）或恢复其可信终态。"
+    ),
 }
 
 _REVOKED_BUDGET_PHASES = frozenset(
@@ -286,6 +295,7 @@ __all__ = [
     "RC_TASK_BUDGET_UNKNOWN",
     "RC_TRUNCATION_FACTS_NOT_AUTHORITATIVE",
     "RC_OVERLOAD_FACTS_NOT_AUTHORITATIVE",
+    "RC_UNVERIFIED_HANDLE_STALL",
     "RC_WAITING",
     "RC_CLAIM_ANCHOR_FAILED",
     "RC_CLAIM_CONSUMED",
@@ -577,6 +587,48 @@ def _handoff_facts_problem(payload: dict[str, Any], origin_generation: str) -> s
     return ""
 
 
+_AWAITING_UNVERIFIED_REASON = "awaiting_unverified_handle"
+
+
+def _unverified_handle_signature(
+    payload: dict[str, Any],
+) -> tuple[int, tuple[str, ...]] | None:
+    """提取"本轮让出由哪个未验证句柄集触发"的签名；非该原因/缺身份 → None。"""
+
+    try:
+        reasons = {str(code) for code in (payload.get("reason_codes") or [])}
+    except TypeError:
+        return None
+    if _AWAITING_UNVERIFIED_REASON not in reasons:
+        return None
+    progress = payload.get("progress_evidence")
+    evidence = progress.get("evidence") if isinstance(progress, dict) else None
+    if not isinstance(evidence, dict):
+        return None
+    raw_refs = evidence.get("unverified_external_job_refs")
+    if not isinstance(raw_refs, list):
+        # 旧 handoff（字段上线前）回退到合并 refs；仍可识别同一句柄集。
+        raw_refs = evidence.get("external_job_refs")
+    refs = tuple(sorted({str(x) for x in (raw_refs or []) if str(x)}))
+    if not refs:
+        return None
+    raw_count = evidence.get("unverified_external_handles")
+    count = int(raw_count) if _is_int(raw_count) else len(refs)
+    return count, refs
+
+
+def _is_unverified_handle_stall(handoffs: list[dict[str, Any]]) -> bool:
+    """同一未验证句柄集连续 2 次触发让出 → 停止自动接续（有界，避免每代 1 轮活锁）。"""
+
+    if len(handoffs) < 2:
+        return False
+    current = _unverified_handle_signature(handoffs[-1].get("payload") or {})
+    if current is None:
+        return False
+    previous = _unverified_handle_signature(handoffs[-2].get("payload") or {})
+    return previous == current
+
+
 def yield_fact_verdict(
     event_store: Any,
     session_id: str,
@@ -725,6 +777,9 @@ def yield_fact_verdict(
     if any(int(row["seq"]) > seq for row in scan.get("human_ingress") or []):
         # 让出之后已有新的人类输入：普通新消息不得消费旧 handoff，也不自动接续。
         return _reject(RC_SUPERSEDED_BY_INGRESS, handoff_seq=seq)
+    if _is_unverified_handle_stall(handoffs):
+        # 同一未验证句柄集连续让出：停止无限自动接续，转终态 HOLD（需人工处置）。
+        return _reject(RC_UNVERIFIED_HANDLE_STALL, handoff_seq=seq)
     return {
         "admit": True,
         "reason_code": "",

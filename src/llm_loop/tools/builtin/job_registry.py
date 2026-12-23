@@ -669,6 +669,47 @@ class JobRegistry:
             return False, "任务已结束或本进程无句柄"
         return True, "SIGTERM 已发送"
 
+    def abandon(
+        self,
+        job_id: str,
+        *,
+        requester_session_id: str = "",
+        reason: str = "",
+    ) -> tuple[bool, str]:
+        """受权人工处置：把**仅剩 durable orphan 事实**的任务登记为 abandoned.
+
+        ``abandoned`` 是"结果未知"的处置终态，**不是**进程结果：不写 completed/failed，
+        不重连/kill/重启/重放。本进程仍持有句柄的任务一律拒绝（应走 wait/job_kill）。
+        """
+        job_id = str(job_id or "").strip()
+        if not job_id:
+            return False, "缺少 job_id"
+        if not str(reason or "").strip():
+            return False, "缺少人工处置依据 reason"
+        entry = self.get(job_id)
+        if entry is not None:
+            if requester_session_id and entry.session_id and entry.session_id != requester_session_id:
+                return False, "任务不属于当前会话"
+            with entry._lock:
+                if entry.done or entry.killed:
+                    return False, "任务已结束"
+            return False, "本进程仍持有句柄：请用 wait/job_kill，不走 abandoned 处置"
+        if not requester_session_id:
+            return False, "需要当前会话身份"
+        durable = self._journal.state(requester_session_id, job_id)
+        if durable is None:
+            return False, "任务不存在或不属于当前会话"
+        if durable.state != "running":
+            return False, "任务已结束"
+        recorded = self._journal.abandon(
+            session_id=requester_session_id,
+            job_id=job_id,
+            reason=str(reason).strip(),
+        )
+        if recorded is None:
+            return False, "abandoned 处置事实未能写入事件流"
+        return True, "已登记 abandoned（人工处置：结果未知，不宣称完成/失败）"
+
     def cancel_session(self, session_id: str, *, run_generation: str = "") -> int:
         """Cancel local jobs owned by the exact session/run generation when supplied."""
         entries = self.active_for_session(session_id)

@@ -67,7 +67,8 @@ class WaitTool:
     @staticmethod
     def _terminal(snapshot: dict[str, object]) -> bool:
         state = snapshot.get("state")
-        return state in {"completed", "failed"} or (
+        # abandoned = 人工处置终态（结果未知，不是进程退出）；等待不再空耗。
+        return state in {"completed", "failed", "abandoned"} or (
             state == "killed"
             and (snapshot.get("finished_at") is not None or snapshot.get("exit_code") is not None)
         )

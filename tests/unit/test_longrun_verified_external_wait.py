@@ -11,8 +11,9 @@ state_durable=true）被 ``round_progress_guard`` 当作"无进展"。
 
 - 已验证运行中的外部等待 = 正常等待，**不**计 repeated_failure（正向）；
 - 真实重复失败（无外部句柄）**仍然**触发 repeated_failure（反向，护栏不取消）；
-- 未知/过期句柄（orphaned / cancel_requested / 读失败）**不得**被当作可信等待，
-  以独立 reason 触发有界保护（反向，fail-closed）；
+- 未知/过期句柄（orphaned / cancel_requested / 读失败）**不得**被当作可信等待；
+  **本轮调用确实在等**该句柄时，以独立 reason 触发有界保护（反向，fail-closed）；
+  仅存在无关句柄时不得无条件触发（2026-12-23 活锁回归）；
 - 让出类 run 终态**不得**杀掉本会话已授权的独立长任务；显式取消/异常终态仍然取消。
 """
 
@@ -183,7 +184,7 @@ def test_matched_stale_handle_trips_distinct_reason_not_repeated_failure():
 
 
 def test_unrelated_stale_handle_does_not_mask_real_repeated_failure():
-    """反向：与本轮无关的过期句柄不得掩盖真实重复失败（两者都报）。"""
+    """反向：与本轮无关的过期句柄不得掩盖真实重复失败（只报 repeated_failure）。"""
 
     verdict, _ = guard.advance_ledger(
         None,
@@ -194,14 +195,35 @@ def test_unrelated_stale_handle_does_not_mask_real_repeated_failure():
         ),
     )
     assert verdict.trip is True
-    assert guard.REASON_AWAITING_UNVERIFIED in verdict.reasons
     assert guard.REASON_REPEATED_FAILURE in verdict.reasons
+    # 本轮调用没有在等该句柄 → 不得按 awaiting_unverified 归因。
+    assert guard.REASON_AWAITING_UNVERIFIED not in verdict.reasons
 
 
-def test_unverified_handle_alone_trips_without_repeat():
+def test_unrelated_unverified_handle_alone_does_not_trip():
+    """回归（2026-12-23 会话 896a6dce 活锁）：无关 orphan 句柄不得每轮无条件 trip。
+
+    只有本轮调用确实在等该未验证句柄（matched>0）才触发；否则模型做别的任何
+    工具调用都会被轮边界切断并自动接续，形成每代 run 1 轮的活锁。
+    """
+
     verdict, _ = guard.advance_ledger(None, _facts(unverified_external_handles=1))
+    assert verdict.trip is False, verdict.reasons
+    assert guard.REASON_AWAITING_UNVERIFIED not in verdict.reasons
+
+
+def test_matched_unverified_handle_alone_trips_without_repeat():
+    verdict, _ = guard.advance_ledger(
+        None,
+        _facts(
+            unverified_external_handles=1,
+            matched_unverified_external_handles=1,
+            current_call_job_refs=("job-1",),
+        ),
+    )
     assert verdict.trip is True
     assert guard.REASON_AWAITING_UNVERIFIED in verdict.reasons
+    assert guard.REASON_REPEATED_FAILURE not in verdict.reasons
 
 
 def test_matched_verified_wait_does_not_suppress_persistence_pressure():
