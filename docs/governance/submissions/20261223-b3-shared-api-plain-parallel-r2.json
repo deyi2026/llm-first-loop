@@ -28,14 +28,30 @@
       "rollback_route": "Revert this isolated trial commit; no migration, no production effect."
     },
     {
+      "component_id": "pre-push-hook-merge-base-delta",
+      "paths": [
+        ".githooks/pre-push"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "pre-push gate (RULE-AI-28 mechanical layer) - new-branch first-push scan semantics",
+      "disposition": "Base-stale/diverged first-push now scans merge-base(remote_main, head)..head (branch-exclusive delta) instead of full-history rescan; full-history fallback retained only when no trusted remote main or no merge-base exists (fail-closed). User-approved option b, 2026-12-23.",
+      "evidence": [
+        "RULE-AI-35 both-way live tests on real refspec stdin: allow = pp-r2 delta (7 files) exit0 via --range 740f562a1..712cc0b19; block = delta containing pending-placeholder receipt exit1 with exact rejection line (hard receipt gate intact under delta path)",
+        "Baseline-staleness root cause: remote main advanced past the branch base so the pre-existing ancestor condition failed and fell back to full-history scan; merge-base delta skips files already on remote main (their responsibility remains the original merge gates)"
+      ],
+      "verification_level": "Both-way live hook tests + independent Reviewer + full R9 on this tree; remote CI on the trial branch after push.",
+      "model_evidence_veto_recovery_exit": "Any gate gap => hold uncounted; hook change travels with this trial branch only until main merge via unified release.",
+      "rollback_route": "Revert the hook commit on this trial branch; main unaffected until unified release."
+    },
+    {
       "component_id": "a5-manifest",
       "paths": [
         "docs/governance/submissions/20261223-b3-shared-api-plain-parallel-r2.json"
       ],
       "control_machinery": false,
       "owning_subsystem": "A.5 exact-path declaration",
-      "disposition": "Record exact changed paths for this trial lane (7 paths total).",
-      "evidence": ["A.5 exact changed-path coverage: 7 paths."],
+      "disposition": "Record exact changed paths for this trial lane (8 paths total, including the pre-push hook semantics fix).",
+      "evidence": ["A.5 exact changed-path coverage: 8 paths."],
       "verification_level": "Mechanical A.5.",
       "model_evidence_veto_recovery_exit": "A.5 presence is not a semantic security approval.",
       "rollback_route": "Delete manifest."
