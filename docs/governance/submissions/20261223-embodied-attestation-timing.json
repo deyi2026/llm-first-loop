@@ -1,0 +1,40 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261223-embodied-attestation-timing",
+  "summary": "2026-12-23 main push CI run 51352919268（PR #228 合并后）CI / parallel-1 失败：tests/embodied_m1/test_attestation.py::test_client_retains_issued_nonce_independently_of_receipt - AttestationUnavailableError: daemon did not process the request in time。根因：测试用 threading.Timer(0.05) 一次性调用 daemon.process_pending；若 request_attestation 尚未写出 job 文件时 timer 已触发（xdist 负载下申请线程启动/建目录/fsync 变慢），则 daemon 永远错过该 job，客户端轮询 5s 超时。改为后台线程持续轮询 process_pending（stop 事件 + join 清理），消除一次性定时器与请求写出 job 的竞态。仅测试文件改动，无生产代码变更。",
+  "components": [
+    {
+      "component_id": "embodied-attestation-timing",
+      "paths": [
+        "tests/embodied_m1/test_attestation.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "llm_loop embodied_m1 证明（attestation 文件 IPC 客户端回归）",
+      "disposition": "test_client_retains_issued_nonce_independently_of_receipt：删 threading.Timer(0.05) 一次性 process_pending，改为 daemon 线程循环调用 daemon.process_pending 直到请求返回（stop 事件 + finally join）；新增 import time。断言不变（nonce 32 字节、oracle_execution=observation_only、receipt 不含 nonce）。",
+      "evidence": [
+        "main push CI run 51352919268 / CI / parallel-1：FAILED tests/embodied_m1/test_attestation.py::test_client_retains_issued_nonce_independently_of_receipt - AttestationUnavailableError: daemon did not process the request in time",
+        "机制：request_attestation 写 job（含 fsync）后每 50ms 轮询 receipt 至 timeout_s=5.0；单次 Timer(0.05) 在 job 落盘前触发时 process_pending 返回 0 且不再被调用",
+        "本地聚焦：pytest tests/embodied_m1/test_attestation.py -q → 28 passed（0.42s）；ruff check 通过"
+      ],
+      "verification_level": "本地 pytest（完整文件 28 passed）；ruff check；PR required CI",
+      "model_evidence_veto_recovery_exit": "只替换测试侧 daemon 驱动方式（一次性定时器→持续轮询线程），断言与产品代码不变；若产品无法及时生成 receipt 仍如实超时失败。",
+      "rollback_route": "git revert 本提交（仅测试文件 + 本清单）。"
+    },
+    {
+      "component_id": "embodied-attestation-timing-submission",
+      "paths": [
+        "docs/governance/submissions/20261223-embodied-attestation-timing.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "架构审查（A.5 提交清单）",
+      "disposition": "本 A.5 覆盖清单自身；声明本次 embodied attestation 时序 flake 修复的精确路径覆盖。",
+      "evidence": [
+        "python scripts/check_architecture_submission.py --base origin/main --head HEAD 通过"
+      ],
+      "verification_level": "本地 A.5 机械覆盖检查",
+      "model_evidence_veto_recovery_exit": "清单仅用于 A.5 路径覆盖；覆盖不一致即校验拒绝。",
+      "rollback_route": "git revert 本提交（仅删除清单文件）。"
+    }
+  ],
+  "declarations": []
+}
