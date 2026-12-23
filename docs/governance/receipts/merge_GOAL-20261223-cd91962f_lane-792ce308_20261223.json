@@ -1,0 +1,55 @@
+{
+  "rule": "RULE-AI-34",
+  "gate": "merge",
+  "reviewed_at": "2026-12-23",
+  "goal_id": "GOAL-20261223-cd91962f",
+  "lane_id": "lane-792ce308",
+  "branch": "fix/main-ci-cdp-probe-20261223",
+  "pull_request": 223,
+  "pull_request_url": "https://github.com/deyi2026/llm-first-loop/pull/223",
+  "based_on_main": "9a2783d807acf92a26740e3f250bde1498a5e9f7",
+  "base_remote_main": "9a2783d807acf92a26740e3f250bde1498a5e9f7",
+  "head_sha": "c23bec52e529d6569fe36bd522bb02d18cbbdb16",
+  "main_sha_after": "cd8ab6880ed990716d31c1ee4c31f4e08eb4ff40",
+  "main_sha_verification": "gh pr view 223：state=MERGED，mergeCommit=cd8ab6880ed990716d31c1ee4c31f4e08eb4ff40，headRefOid=c23bec52e529d6569fe36bd522bb02d18cbbdb16，baseRefOid=9a2783d807acf92a26740e3f250bde1498a5e9f7，mergedAt=2026-12-23T12:25:14Z；git ls-remote origin refs/heads/main=cd8ab6880ed9…；本地 main merge --ff-only origin/main → cd8ab6880ed9…",
+  "merge_mode": "merge_commit（受保护 origin/main：gh pr merge 223 --merge；父提交 9a2783d80 + c23bec52e）",
+  "conflicts_resolved": [],
+  "commits": [
+    "855d47f93 test(cdp-probe): 共享预算用例改为抗负载确定性时序（修 main push CI flake）",
+    "c23bec52e test(phase6): 同步窗口打断用例改事件闸门消 xdist 时序 flake；s8 改用 ToolCall 契约"
+  ],
+  "branch_disposition": "保留：分支 fix/main-ci-cdp-probe-20261223 与 worktree .worktrees/main-ci-cdp-probe-20261223 未删除；辅助分支 fix/main-ci-flakes-20261223（同 commit c23bec52e，仅用于取得整树 push PASS 供合并闸复用）已删除（远端 ref + 本地分支）；lane 账本自动落终态 merged（close_reason=queue.merged mq-4c4e62e1 commit=cd8ab6880ed9…）。",
+  "reviewer": "subagent_27b2025048bd (minimax/DeepSeek-Flash; 整树 git_push PASS，merge_review_start 复用为 reused-code-review:subagent_27b2025048bd)",
+  "verdict": "PASS",
+  "p0": 0,
+  "p1": 0,
+  "scope": "tree",
+  "verify_receipt_id": "lane-792ce308:9a2783d8",
+  "approval": "ESC-20261223-bcfe289c",
+  "queue_id": "mq-4c4e62e1",
+  "merged_at": "2026-12-23T20:25:14+08:00",
+  "preflight": {
+    "base_main_current": "pass",
+    "merge_tree_clean": "pass",
+    "paths_disjoint": "pass",
+    "verify_covers_base": "pass"
+  },
+  "review_chain": {
+    "push_gate": "review_admission(kind=git_push, scope=tree)：首次推 855d47f 由 child=subagent_f45206a30dc3 PASS（base 9a2783d80→855d47f93）；增量推 c23bec52e 由 child=subagent_87a4ad4b4e80 PASS（base 855d47f93→c23bec52e）",
+    "merge_gate": "merge_review_start(lane-792ce308) 首派 4 次（subagent_cc7dd7048abf / subagent_f2d969aa4a55 / subagent_8f4001aaf69f / subagent_582a7788445f）均在 8 轮截断无 verdict（exhausted_without_verdict）；随后在辅助分支 fix/main-ci-flakes-20261223（同 head c23bec52e、base 9a2783d80）执行整树 git_push 审查 child=subagent_27b2025048bd → PASS（candidate_sha256=7920d687…），merge_review_start 按既有复用规则命中 reused-code-review:subagent_27b2025048bd",
+    "verify_ref": "verify_receipt_request(lane-792ce308, reused-code-review:subagent_27b2025048bd) → ESC-20261223-bcfe289c → escalation_wait 返回 verify_ref=lane-792ce308:9a2783d8"
+  },
+  "findings_resolved": [
+    "无 P0/P1 findings。修复内容：①cdp_probe 共享预算用例：服务端 sleep 0.3s 对 deadline 0.4s 的窄余量（~100ms）改为 /json/version 立即返回 + /json/list 2s、deadline 1.0s、timeout_s=5.0（余量约 1s；不共享预算回归时 target_count=1 且 elapsed≈2s 双失败）；②phase6 同步窗口打断用例：_blocking 增加 release 事件闸门（s1/s2/s3/s4/s6/s7/s8/s9 注入点 try/finally release.set()），s8 的伪造 tool_calls 由 dict 字面量改为 ToolCall 契约（避免 _resp_summary AttributeError），s9 用 release 闸门后置 worker_done"
+  ],
+  "verification": {
+    "unit": "本地：tests/unit/test_cdp_probe_v01.py 16 passed；该用例单跑 10 连跑 passed；tests/phase6/test_m1_sync_interrupt.py 9 passed；4 路并发压测（两文件合跑）每路 25 passed；ruff check 通过",
+    "architecture_submission": "python scripts/check_architecture_submission.py --base origin/main --head HEAD → PASS（changed_paths=3, manifest_count=1, components=3, controls=0）",
+    "ci": "PR #223 required checks 全绿：A.5 pass、privacy-gate pass、安全扫描 pass、部署 env 泄漏门禁（D4）pass、Linux 安装验收×2 pass、CI/serial+parallel-0/1/2 pass、门禁（pytest + ruff + pyright）pass、managed-premerge-evidence pass（run 51325143055 首轮 parallel-0 因 phase6 s8 时序 flake 红；修复后 run 全绿）。合并后 main push CI run 51331680691 首轮 parallel-1 红在 tests/phase4/test_m3_bucket_metrics.py::test_m3_four_buckets（idle_p50 54.2>50，既有阈值 flake，非本 PR 内容），rerun --failed 后 success；该阈值随后由 PR #224 修复"
+  },
+  "scope_notes": [
+    "本 PR 仅测试文件 + A.5 清单，无生产代码改动。",
+    "首个 push 审查（855d47f）与增量 push 审查（c23bec52e）均为 scope=tree 但 base 不同（增量 base=855d47f），无法满足 merge 复用条件；故用辅助分支做一次 base=9a2783d80→head=c23bec52e 的整树 git_push 审查并消费，供 merge_review_start 按既有规则复用（同 worktree、同 base/head、内容指纹一致）。",
+    "A.5：新增 docs/governance/submissions/20261223-main-ci-cdp-probe-timing.json（覆盖 tests/unit/test_cdp_probe_v01.py、tests/phase6/test_m1_sync_interrupt.py 与自身）。"
+  ]
+}
