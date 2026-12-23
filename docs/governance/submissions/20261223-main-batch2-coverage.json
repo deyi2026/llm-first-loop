@@ -1,0 +1,104 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261223-main-batch2-coverage",
+  "summary": "2026-12-23 main 第二批（origin/main 740f562a1..main d06b85ad4 的 4 个提交 + 本清单）的 A.5 精确覆盖：job abandoned 终态处置与未验证句柄活锁阻断（9b9e4a619）；terminal 流式片段半行 flush 修复的 6 条路径已由同批 docs/governance/submissions/20261223-terminal-partial-flush.json 单独声明，本清单声明其余路径（job-abandon 源 11 条 + 测试 3 条 + 两个合并回执 + 本清单自身）。",
+  "components": [
+    {
+      "component_id": "job-abandon-orphan-stall-runtime",
+      "paths": [
+        "src/llm_loop/core/external_execution.py",
+        "src/llm_loop/core/loop/engine_services/round_progress_guard.py",
+        "src/llm_loop/core/loop/side_effects.py",
+        "src/llm_loop/event_log/model.py",
+        "src/llm_loop/factory.py",
+        "src/llm_loop/tools/builtin/job_abandon.py",
+        "src/llm_loop/tools/builtin/job_output.py",
+        "src/llm_loop/tools/builtin/job_registry.py",
+        "src/llm_loop/tools/builtin/wait.py",
+        "src/llm_loop/web/coordinator_light.py",
+        "src/llm_loop/web/yield_continuation.py"
+      ],
+      "control_machinery": true,
+      "declaration_id": "job-abandon-orphan-stall",
+      "owning_subsystem": "llm_loop 后台任务生命周期（JobRegistry / ExternalExecutionJournal）与 round_progress_guard / yield_continuation 续跑闸",
+      "disposition": "1) 新增 job_abandon 工具（confirm=true 人工处置，仅在 job_output state=orphaned 且本进程无句柄时可用）→ JobRegistry.abandon → ExternalExecutionJournal.abandon 写 terminal(state=abandoned, disposition=human_abandoned_result_unknown, exit_code=None)；2) abandoned 纳入既有终态判定（factory.job_terminal_predicate、wait._terminal、coordinator_light、job_output 提示、side_effects、event_log/model）；3) round_progress_guard 仅在「本轮调用确实在等未验证句柄」时触发 awaiting_unverified；4) yield_continuation 对同一未验证句柄集连续 2 次让出 → RC_UNVERIFIED_HANDLE_STALL 转终态 HOLD，不再自动接续。不改 job_kill / job_output / wait 的既有判定语义。",
+      "evidence": [
+        "commit 9b9e4a619：14 文件 +509/-13，新增 tools/builtin/job_abandon.py 与 tests/unit/test_job_abandon_and_orphan_stall.py",
+        "ExternalExecutionJournal.abandon 仅写 terminal 事件（state=abandoned, exit_code=None, killed=False），不宣称完成或失败",
+        "JobRegistry.abandon 前置条件：job_output state=orphaned 且本进程无句柄；有句柄/已终态/非当前会话如实拒绝",
+        "yield_continuation._unverified_handle_signature/_is_unverified_handle_stall：同一句柄集连续 2 次 handoff → RC_UNVERIFIED_HANDLE_STALL"
+      ],
+      "verification_level": "合并回执 merge_GOAL-20261223-b2be33c5_lane-49fc66f3_20261223.json：聚焦测试 106 passed、15 个相关测试文件通过、ci_gate FLAKY-PASS；本 PR required CI（门禁 pytest + ruff + pyright）复核",
+      "model_evidence_veto_recovery_exit": "仅在 job_output state=orphaned 且本进程无句柄时允许 abandon（confirm 必须为 true）；有句柄、已终态、非本会话或 confirm 缺失一律拒绝并保持原阻塞告警。stall 判定要求同一未验证句柄签名连续 2 次，签名缺失或句柄集不同不触发 HOLD。",
+      "rollback_route": "git revert 9b9e4a619（含新文件与测试、本清单）；无数据/账本格式迁移，abandoned 只作为新取值被读侧按 terminal 处理。"
+    },
+    {
+      "component_id": "job-abandon-orphan-stall-tests",
+      "paths": [
+        "tests/unit/test_job_abandon_and_orphan_stall.py",
+        "tests/unit/test_longrun_verified_external_wait.py",
+        "tests/unit/test_yield_continuation.py"
+      ],
+      "control_machinery": true,
+      "declaration_id": "job-abandon-orphan-stall",
+      "owning_subsystem": "llm_loop 单元测试（tests/unit）",
+      "disposition": "新增 tests/unit/test_job_abandon_and_orphan_stall.py（5 用例：abandoned 记录为结果未知非完成、orphaned+abandoned 对 guard 为终态、有句柄/坏输入拒绝、job_abandon 需要 confirm、wait 把 abandoned 当终态）；test_yield_continuation.py 补 5 用例、test_longrun_verified_external_wait.py 补 2 用例（同一句柄集连续 2 次让出→HOLD；不同句柄集/单次仍放行）。",
+      "evidence": [
+        "tests/unit/test_job_abandon_and_orphan_stall.py::test_abandon_records_unknown_result_not_completion / test_abandoned_orphan_is_terminal_for_guard / test_abandon_rejects_local_handle_and_bad_inputs / test_job_abandon_tool_requires_confirm_and_records / test_wait_treats_abandoned_as_terminal_state",
+        "tests/unit/test_yield_continuation.py::test_consecutive_same_unverified_handle_yields_final_hold / test_single_unverified_handle_yield_still_admits / test_consecutive_different_unverified_handle_sets_admit",
+        "tests/unit/test_longrun_verified_external_wait.py::test_matched_unverified_handle_alone_trips_without_repeat / test_unrelated_unverified_handle_alone_does_not_trip"
+      ],
+      "verification_level": "聚焦：3 个测试文件 106 passed；15 个相关测试文件全部通过（合并回执记录）",
+      "model_evidence_veto_recovery_exit": "测试只覆盖新增分支的应拦/放行输入；不改变运行时语义。",
+      "rollback_route": "git revert 9b9e4a619（与实现同一提交整体回退）。"
+    },
+    {
+      "component_id": "governance-receipts-and-submission",
+      "paths": [
+        "docs/governance/receipts/merge_GOAL-20261223-768f89be_lane-fc594fc7_20261223.json",
+        "docs/governance/receipts/merge_GOAL-20261223-b2be33c5_lane-49fc66f3_20261223.json",
+        "docs/governance/submissions/20261223-main-batch2-coverage.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "治理回执与 A.5 提交清单（docs/governance）",
+      "disposition": "落盘两个本地 ff-only 合并 lane 的合并回执（lane-fc594fc7 → GOAL-20261223-768f89be、lane-49fc66f3 → GOAL-20261223-b2be33c5），并新增本批次 A.5 精确覆盖清单（terminal 部分由 20261223-terminal-partial-flush.json 覆盖，本清单覆盖其余路径）。",
+      "evidence": [
+        "回执内容对应本地 main 提交 4e94c6091 / 9b9e4a619 与队列 mq-a46bcbf9 / mq-04316780",
+        "本清单经 scripts/check_architecture_submission.py --base origin/main --head HEAD 机械校验"
+      ],
+      "verification_level": "A.5 机械覆盖校验 + PR required CI（A.5 架构提交审查）",
+      "model_evidence_veto_recovery_exit": "任何 changed path 未被清单并集精确覆盖、或清单声明了未变更路径时校验 fail-closed（exit 1）。",
+      "rollback_route": "git revert 本 docs 提交；仅文档。"
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "job-abandon-orphan-stall",
+      "g1": {
+        "necessity": "后台任务仅剩 durable orphan 事实（本进程无句柄）时，模型每轮被 round_progress_guard 以 awaiting_unverified 切断并自动接续（会话 896a6dce 活锁实证：每代 1 轮空转），且模型侧没有经人工授权把 orphan 按结果未知登记终态的入口。"
+      },
+      "g2": {
+        "authority_owner": "JobRegistry.abandon → ExternalExecutionJournal.abandon 的 terminal state=abandoned 记录；yield_continuation 的 RC_UNVERIFIED_HANDLE_STALL 终态 HOLD 判定；round_progress_guard 的 awaiting_unverified 触发条件。",
+        "relationship": "new_authority",
+        "non_duplication": "不新增调度器、锁或账本格式：复用既有 ExternalExecutionJournal terminal 事件（新增 state=abandoned 取值）、既有 JobRegistry 单例与 yield handoff 事件；不改变 job_kill / wait / job_output 的既有语义，只把 abandoned 纳入既有 terminal 判定。"
+      },
+      "g3": {
+        "model_evidence": [
+          "tests/unit/test_job_abandon_and_orphan_stall.py：orphan（无本地句柄）才可 abandon，有句柄/已终态/非本会话拒绝；abandoned 后 job_output/wait 视作终态",
+          "tests/unit/test_yield_continuation.py、tests/unit/test_longrun_verified_external_wait.py：同一未验证句柄集连续 2 次让出 → RC_UNVERIFIED_HANDLE_STALL 转 HOLD，不同句柄集/单次仍放行",
+          "合并回执 merge_GOAL-20261223-b2be33c5_lane-49fc66f3_20261223.json：聚焦 106 passed、15 个相关测试文件通过、ci_gate FLAKY-PASS"
+        ],
+        "recovery_or_reason": "仅在 job_output state=orphaned 且本进程无句柄时允许 abandon（confirm=true 必填）；无法判定（有句柄/非 orphan/非本会话）一律拒绝并保持原阻塞告警。同一句柄集连续让出判定不足 2 次或无签名时不触发 stall 转 HOLD。"
+      },
+      "g4": {
+        "rollback": "git revert 9b9e4a619（含新文件与测试）；无数据或账本格式迁移，abandoned 只作为新取值被读侧按 terminal 处理。",
+        "verification": [
+          "应拦输入：仍有本地句柄 / 已终态 / 非当前会话的 job 调 job_abandon 被拒绝",
+          "放行输入：orphaned 且无句柄 + confirm=true → terminal(state=abandoned, exit_code=None, disposition=human_abandoned_result_unknown)",
+          "活锁阻断：同一未验证句柄集连续 2 次让出 → RC_UNVERIFIED_HANDLE_STALL，不再自动接续",
+          "PR required CI（门禁 pytest + ruff + pyright）"
+        ]
+      }
+    }
+  ]
+}
