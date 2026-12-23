@@ -1,0 +1,44 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "b3-shared-api-lfl-coordinated-r1-20261223",
+  "summary": "B3 formal trial cell 5/18 (shared_api, lfl_coordinated, repeat1): two independent glm-5.3-flash Agents concurrently implemented the identical frozen contract under active LFL coordination - lane CAS path claims filed before spawn, coordination context injected into both Agents (path partition + merge-queue confluence plan, in contrast to the uncoordinated plain_parallel cells), candidate = first-terminal Agent A; final candidate flows through the merge queue serial slot.",
+  "declarations": [],
+  "components": [
+    {
+      "component_id": "b3-lfl-r1-dual-agent",
+      "paths": [
+        "b3_trials/shared_api_lfl_coordinated_r1/agent_a/wordfreq.py",
+        "b3_trials/shared_api_lfl_coordinated_r1/agent_a/report.py",
+        "b3_trials/shared_api_lfl_coordinated_r1/agent_a/test_contract.py",
+        "b3_trials/shared_api_lfl_coordinated_r1/agent_b/wordfreq.py",
+        "b3_trials/shared_api_lfl_coordinated_r1/agent_b/report.py",
+        "b3_trials/shared_api_lfl_coordinated_r1/agent_b/test_contract.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "B3 evidence-only dual-Agent LFL-coordinated trial artifacts (isolated new paths; no production code touched)",
+      "disposition": "Same-endpoint true concurrency under LFL coordination layer (lane claims + coordination context + queue confluence); candidate = first-terminal Agent A; Agent B archived uncounted.",
+      "evidence": [
+        "t0=1798036626.71 (UTC 2026-12-23T14:37:06Z) single snapshot before both spawns; hardware Mac17,7 arm64 18-core macOS 26.5.1; base f318453542039 (PR229 main)",
+        "Agent A subagent_5ee657b3d442: completed first (candidate), rounds=6, tokens_in=258506 tokens_out=17378",
+        "Agent B subagent_f2ce1b7a5bc7: completed second, rounds=7, tokens_in=279144 tokens_out=15347",
+        "Both deliveries py_compile OK; per-file sha256 frozen in child final receipts; targeted verification and full R9 executed by parent session under review-admission gates"
+      ],
+      "verification_level": "Independent Reviewer PASS + original full R9 exit0 + remote CI pending at submission freeze; counted only when all gates real and complete.",
+      "model_evidence_veto_recovery_exit": "No fabricated usage, no mechanical-git substitution for Agent work, no baseline/design edits; any missing gate => hold as uncounted.",
+      "rollback_route": "Revert this isolated trial commit; no migration, no production effect."
+    },
+    {
+      "component_id": "a5-manifest",
+      "paths": [
+        "docs/governance/submissions/20261223-b3-shared-api-lfl-coordinated-r1.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "A.5 exact-path declaration",
+      "disposition": "Record exact changed paths for this trial lane (7 paths total).",
+      "evidence": ["A.5 exact changed-path coverage: 7 paths."],
+      "verification_level": "Mechanical A.5.",
+      "model_evidence_veto_recovery_exit": "A.5 presence is not a semantic security approval.",
+      "rollback_route": "Delete manifest."
+    }
+  ]
+}
