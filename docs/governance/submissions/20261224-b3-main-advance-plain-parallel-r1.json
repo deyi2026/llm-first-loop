@@ -35,8 +35,6 @@
     {
       "component_id": "a5-manifest",
       "paths": [
-        "b3_trials/main_advance_plain_parallel_r1/agent_a/__init__.py",
-        "b3_trials/main_advance_plain_parallel_r1/agent_b/__init__.py",
         "docs/governance/submissions/20261224-b3-main-advance-plain-parallel-r1.json"
       ],
       "control_machinery": false,
