@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from wordfreq import top_words
+from .wordfreq import top_words
 
 
 def build_report(text: str, n: int = 5) -> str:

@@ -7,6 +7,8 @@
     {
       "component_id": "b3-ma-pp-r1-dual-agent",
       "paths": [
+        "b3_trials/__init__.py",
+        "b3_trials/main_advance_plain_parallel_r1/__init__.py",
         "b3_trials/main_advance_plain_parallel_r1/agent_a/__init__.py",
         "b3_trials/main_advance_plain_parallel_r1/agent_a/report.py",
         "b3_trials/main_advance_plain_parallel_r1/agent_a/test_contract.py",
@@ -26,7 +28,7 @@
         "Both deliveries py_compile OK; per-file sha256 frozen in child final receipts; verification by parent session under review-admission gates",
         "Reviewer subagent_1c72747dbb7d on 2910962a: REVISE P0=0 P1=1 P2=2 - P1 fixed (wrong expected constant hello:3->hello:2), P2-1 fixed (empty __init__.py in both agent dirs for unique pytest collection), P2-2 fixed (verification wording factual)"
       ],
-      "verification_level": "Independent Reviewer PASS + original full R9 exit0 + remote CI pending at submission freeze; counted only when all gates real and complete.",
+      "verification_level": "Conditional at submission freeze: independent Reviewer on an earlier SHA returned REVISE (fixed in this candidate); an actual PASS + original full R9 exit0 + remote CI are required before this cell counts. Counted only when all gates real and complete.",
       "model_evidence_veto_recovery_exit": "No fabricated usage, no mechanical-git substitution; any missing gate => hold uncounted.",
       "rollback_route": "Revert this isolated trial commit; no production effect."
     },
@@ -39,9 +41,9 @@
       ],
       "control_machinery": false,
       "owning_subsystem": "A.5 exact-path declaration",
-      "disposition": "Record exact changed paths for this trial lane (9 paths total incl. collection-isolation __init__ files).",
+      "disposition": "Record exact changed paths for this trial lane (11 paths total incl. package-chain __init__.py files).",
       "evidence": [
-        "A.5 exact changed-path coverage: 9 paths."
+        "A.5 exact changed-path coverage: 11 paths."
       ],
       "verification_level": "Mechanical A.5.",
       "model_evidence_veto_recovery_exit": "A.5 presence is not a semantic security approval.",
