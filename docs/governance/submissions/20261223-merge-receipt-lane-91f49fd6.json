@@ -1,0 +1,26 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261223-merge-receipt-lane-91f49fd6",
+  "summary": "落盘 lane-91f49fd6（GOAL-20261223-e988391f）合并回执的脱敏版本，并新增本 A.5 清单精确覆盖本 PR 的两个文档路径。",
+  "components": [
+    {
+      "component_id": "merge-receipt-lane-91f49fd6",
+      "paths": [
+        "docs/governance/receipts/merge_GOAL-20261223-e988391f_lane-91f49fd6_20261223.json",
+        "docs/governance/submissions/20261223-merge-receipt-lane-91f49fd6.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "治理回执与 A.5 提交清单（docs/governance）",
+      "disposition": "将已合并 lane-91f49fd6 的 RULE-AI-34 合并回执脱敏落库（code_root 使用 <LOCAL_REPO_ROOT> 占位，无本机绝对路径）；deployment 字段同步为当前已核验 generation 564；新增本清单以满足 A.5 对 changed paths 的精确覆盖。",
+      "evidence": [
+        "回执记录 lane-91f49fd6 合并至 main：main_sha_after a55625086c65db8c8c42d7ed7aefcbeee7654d49，merge_mode ff-only，队列 mq-4e5f99ad",
+        "部署核验：generation 564，deployment_id deploy-d12229c0d2874c89a8a69192c5868272，restart action svc-42bdf95610ef4583ac7c5a1de08ddc48 succeeded（verify=confirmed_ok）",
+        "提交前 git_security_scan 通过（无敏感/错误内容）；文档内无本机绝对路径"
+      ],
+      "verification_level": "A.5 机械覆盖校验（scripts/check_architecture_submission.py）+ PR required CI（A.5 架构提交审查）",
+      "model_evidence_veto_recovery_exit": "若 changed path 未被清单并集精确覆盖、或清单声明了未变更路径，校验 fail-closed（exit 1），PR 不可合并。",
+      "rollback_route": "git revert 本 docs 提交；仅治理文档与回执，无运行时代码改动。"
+    }
+  ],
+  "declarations": []
+}
