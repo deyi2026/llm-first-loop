@@ -23,6 +23,23 @@ from scripts import host_task_lease_issuer as issuer
 NOW = datetime(2026, 11, 19, 2, 0, tzinfo=UTC)
 
 
+class _IssuerOsProxy:
+    """只替换 issuer 模块命名空间里的 os.* 调用，不 monkeypatch 全局 os.
+
+    全局 patch 会被同进程的其他线程（残留后台线程等）命中：例如其他线程调用
+    os.fsync 会被记入 recorded_fsync，导致断言偶发 ['dir','dir'] != ['dir']
+    （main push CI run 51345939797 实测）。代理对象只影响 issuer 自己的调用。
+    """
+
+    def __init__(self, **overrides):
+        self._overrides = overrides
+
+    def __getattr__(self, name):
+        if name in self._overrides:
+            return self._overrides[name]
+        return getattr(os, name)
+
+
 def test_mac_task_host_anchor_is_dedicated_and_matches_runtime():
     from llm_loop.tools.task_runtime import _MAC_AUTHORITY
 
@@ -79,7 +96,7 @@ def test_issuer_create_and_revoke_sync_parent_directory(tmp_path, monkeypatch):
         actual_fsync(fd)
 
     with monkeypatch.context() as m:
-        m.setattr(issuer.os, "fsync", recorded_fsync)
+        m.setattr(issuer, "os", _IssuerOsProxy(fsync=recorded_fsync))
         target = tmp_path / "lease.json"
         issuer._create(target, b"active", 0o600)
         assert synced == ["file", "dir"]
@@ -542,8 +559,9 @@ def test_lane_gitconfig_bootstrap_denies_links_without_modifying_target(tmp_path
 
 
 def test_lane_gitconfig_bootstrap_nonroot_and_extra_args_denied(monkeypatch, capsys):
-    monkeypatch.setattr(issuer.os, "getuid", lambda: 501)
-    monkeypatch.setattr(issuer.os, "geteuid", lambda: 501)
+    monkeypatch.setattr(
+        issuer, "os", _IssuerOsProxy(getuid=lambda: 501, geteuid=lambda: 501)
+    )
     monkeypatch.setattr(issuer, "_crypto", lambda: pytest.fail("bootstrap must not load signing keys"))
     assert issuer.main(["--mode", "init-lane-gitconfig"]) == 1
     assert json.loads(capsys.readouterr().out)["reason"] == "issuer_uid_invalid"
