@@ -1,0 +1,26 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261223-merge-receipt-lane-4c80862f",
+  "summary": "落盘 lane-4c80862f（GOAL-20261223-e5519988）合入 origin/main 后的 RULE-AI-34 合并回执，并新增本 A.5 清单精确覆盖本 PR 的两个文档路径。",
+  "components": [
+    {
+      "component_id": "merge-receipt-lane-4c80862f",
+      "paths": [
+        "docs/governance/receipts/merge_GOAL-20261223-e5519988_lane-4c80862f_20261223.json",
+        "docs/governance/submissions/20261223-merge-receipt-lane-4c80862f.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "治理回执与 A.5 提交清单（docs/governance）",
+      "disposition": "将 PR#221 合入 origin/main 后的 RULE-AI-34 合并回执落库（lane-4c80862f / GOAL-20261223-e5519988；head 507b37a4a；main_sha_after 890b790b1e17）；新增本清单以满足 A.5 对 changed paths 的精确覆盖。",
+      "evidence": [
+        "回执记录 lane-4c80862f 合并：PR #221 merged，head 507b37a4adb889dae034e75e1999aa9a59b13315，main_sha_after 890b790b1e17ef0f2c8d7eeb9a641d6239432982，queue mq-9973cb01，verify_ref lane-4c80862f:d7d3f871（approval ESC-20261223-9aadb69a），reviewer subagent_32bd2695967a PASS P0=0 P1=0",
+        "PR #221 required checks 通过：A.5、privacy-gate、安全扫描、部署 env 泄漏门禁（D4）、Linux 安装验收×2、门禁（pytest + ruff + pyright）、managed-premerge-evidence",
+        "回执内无本机绝对路径；提交前 git_security_scan 通过（无敏感/错误内容）"
+      ],
+      "verification_level": "A.5 机械覆盖校验（scripts/check_architecture_submission.py）+ PR required CI（A.5 架构提交审查）",
+      "model_evidence_veto_recovery_exit": "若 changed path 未被清单并集精确覆盖、或清单声明了未变更路径，校验 fail-closed（exit 1），PR 不可合并。",
+      "rollback_route": "git revert 本 docs 提交；仅治理回执与清单，无运行时代码改动。"
+    }
+  ],
+  "declarations": []
+}
