@@ -1,0 +1,59 @@
+{
+  "rule": "RULE-AI-34",
+  "gate": "merge",
+  "reviewed_at": "2026-12-23",
+  "goal_id": "GOAL-20261223-e5519988",
+  "lane_id": "lane-4c80862f",
+  "branch": "fix/main-batch2-r9fix-20261223",
+  "pull_request": 221,
+  "pull_request_url": "https://github.com/deyi2026/llm-first-loop/pull/221",
+  "based_on_main": "d7d3f871fd051d255d11b35d70eeabee5730d9e5",
+  "base_remote_main": "740f562a106f981880e66ab18042d73cc1d1e348",
+  "head_sha": "507b37a4adb889dae034e75e1999aa9a59b13315",
+  "main_sha_after": "890b790b1e17ef0f2c8d7eeb9a641d6239432982",
+  "main_sha_verification": "gh pr view 221：state=MERGED，mergeCommit=890b790b1e17ef0f2c8d7eeb9a641d6239432982，headRefOid=507b37a4adb889dae034e75e1999aa9a59b13315；git ls-remote origin refs/heads/main=890b790b1e17…；git fetch origin main 后本地 main merge --ff-only origin/main → 890b790b1e17…",
+  "merge_mode": "merge_commit（受保护 origin/main：gh pr merge 221 --merge --match-head-commit 507b37a4a…；父提交 740f562a1 + 507b37a4a）",
+  "conflicts_resolved": [],
+  "commits": [
+    "8add4df50 fix(r9): job_abandon 宿主人工审批门 + journal/stall/terminal 边界修复（P1/P2）",
+    "507b37a4a docs(governance): A.5 覆盖清单（main batch2 P1/P2 修复 + receipts 收口）"
+  ],
+  "branch_disposition": "保留：分支 fix/main-batch2-r9fix-20261223、worktree .worktrees/main-batch2-r9fix-20261223 与远端 release/main-batch2-20261223 均未删除；lane 账本已自动落终态 merged（close_reason=queue.merged mq-9973cb01 commit=890b790b1e17…）。",
+  "reviewer": "subagent_32bd2695967a (minimax/DeepSeek-Flash)",
+  "verdict": "PASS",
+  "p0": 0,
+  "p1": 0,
+  "scope": "tree",
+  "verify_receipt_id": "lane-4c80862f:d7d3f871",
+  "approval": "ESC-20261223-9aadb69a",
+  "queue_id": "mq-9973cb01",
+  "merged_at": "2026-12-23T19:27:09+08:00",
+  "preflight": {
+    "base_main_current": "pass",
+    "merge_tree_clean": "pass",
+    "paths_disjoint": "pass",
+    "verify_covers_base": "pass"
+  },
+  "review_chain": {
+    "push_gate": "review_admission(kind=git_push, scope=tree) child=subagent_f36a50aa4fe5 → PASS（candidate a095afb20772…；previous_child_id=subagent_632330908748 窄复审，原 REVISE P1=1/P2=4 已修复）",
+    "merge_gate": "merge_review_start(lane-4c80862f) → child=subagent_32bd2695967a → PASS p0=0 p1=0；首派 subagent_f6851bc2433b 8 轮截断无 verdict，已重派",
+    "verify_ref": "verify_receipt_request(lane-4c80862f, subagent_32bd2695967a) → ESC-20261223-9aadb69a → escalation_wait 返回 verify_ref=lane-4c80862f:d7d3f871"
+  },
+  "findings_resolved": [
+    "P1: job_abandon 不再依赖模型自填 confirm=true；JobAbandonTool declares requires_human_approval=True；ToolRegistry 仅在宿主安装的交互式审批回调（CLI ApprovalBridge）实际返回 True 后把 (tool, call_id) grant 写入本次调用 contextvar 并 finally 复位；无回调（web/feishu/单条模式）/拒绝/异常 → BLOCKED fail-closed；工具 execute 自身也校验 grant",
+    "P2-1: ExternalExecutionJournal.abandon 在未启用/已有终态时返回 None；JobRegistry.abandon 额外校验 recorded.state == 'abandoned'",
+    "P2-2: yield_continuation._is_unverified_handle_stall 纳入 human_ingress：两次同签名让出之间存在人类输入时不判连续活锁",
+    "P2-3: 新增 terminal.text.end_stream_fragment()（显式换行 + flush）；Presenter.finish 结束边界不再依赖裸 print()，StdoutProxy 下无尾换行 answer 行缓冲立即清空",
+    "P2-4: 实测 prompt_toolkit 3.0.53 patch_stdout() 把 sys.stdout 与 sys.stderr 指向同一 StdoutProxy；_stream_thinking(file=sys.stderr) 仍走延迟 flush，补回归测试并在 text.py 记录该事实"
+  ],
+  "verification": {
+    "unit": "聚焦 pytest：3 个测试文件 62 passed；5 个审批/终端相关测试文件 254 passed；tests/unit/test_arch_guards.py 53 passed；ruff check 通过（新增 P1/P2 应拦/放行用例见 20261223-main-batch2-r9fix-coverage.json）",
+    "architecture_submission": "python scripts/check_architecture_submission.py --base origin/main --head HEAD → PASS（changed_paths=41, manifest_count=3, components=10, controls=3）",
+    "ci": "PR #221 required checks 通过：A.5 pass、privacy-gate pass、安全扫描 pass、部署 env 泄漏门禁（D4）pass、Linux 安装验收×2 pass、门禁（pytest + ruff + pyright）pass、managed-premerge-evidence pass。首轮 CI/parallel-0 的 tests/phase6/test_m1_sync_interrupt::test_s6_cancel_hook_invoked 因时序 flake（assert 409 == 202）NEW-RED 失败，rerun --failed 后 pass；本轮不引作「全量零失败」凭据。"
+  },
+  "scope_notes": [
+    "本批 origin/main 740f562a1..507b37a4a（41 paths）包含：main 批次二已合并 lane 的 4 个提交（4e94c6091 terminal partial flush、9b9e4a619 job abandoned/orphan stall + 两个合并回执）+ d7d3f871f receipts 落盘（15 个 docs/receipts，经 lane-944338fd 合入本地 main）+ 本次 P1/P2 修复 8add4df50 + A.5 清单 507b37a4a。",
+    "A.5：新增 docs/governance/submissions/20261223-main-batch2-r9fix-coverage.json（覆盖 P1/P2 修复、测试、receipts 15 文件与自身）；更新 20261223-main-batch2-coverage.json 陈旧 confirm 文案与测试名。",
+    "合并后本地 main 已与 origin/main（890b790b1e17）同步（merge --ff-only），main worktree 工作树/暂存区已恢复干净。"
+  ]
+}
