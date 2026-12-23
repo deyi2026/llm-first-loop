@@ -1,0 +1,54 @@
+{
+  "rule": "RULE-AI-34",
+  "gate": "merge",
+  "reviewed_at": "2026-12-23",
+  "goal_id": "GOAL-20261223-27049e7a",
+  "lane_id": "lane-e327dfdc",
+  "branch": "fix/embodied-attestation-timing-20261223",
+  "pull_request": 229,
+  "pull_request_url": "https://github.com/deyi2026/llm-first-loop/pull/229",
+  "based_on_main": "d4ad618af8f7e357db0eab02570808fb671c5fca",
+  "base_remote_main": "0ce329d60b7674cee27b1ab9b4ab119bf4e4dbfe",
+  "head_sha": "c5f57e498445b2cd9baa17072ddd29990a897689",
+  "main_sha_after": "c5f57e498445b2cd9baa17072ddd29990a897689",
+  "origin_pr_merge_commit": "f31845354203944d6b861f7725349aca272a712a",
+  "main_sha_verification": "本地 lane 队列 done（merge_commit=c5f57e498… verified_on_main；main fast-forward d4ad618af→c5f57e498）；PR #229 MERGED mergeCommit=f31845354203944d6b861f7725349aca272a712a；随后本地 main 合并 origin/main（e6d890d28）同步。",
+  "merge_mode": "本地 lane ff（d4ad618af→c5f57e498）+ origin PR merge commit f31845354",
+  "conflicts_resolved": [],
+  "commits": [
+    "c5f57e498 test(embodied): attestation 客户端用例改持续轮询 process_pending（消 Timer 0.05s 一次性竞态 flake）"
+  ],
+  "branch_disposition": "保留分支 fix/embodied-attestation-timing-20261223 与 origin 分支 fix/embodied-attestation-origin-20261223（及各自 worktree）；lane 账本自动落终态 merged（close_reason=queue.merged mq-f7eefb58 commit=c5f57e498…）。",
+  "reviewer": "subagent_116d4e319e83 (minimax/DeepSeek-Flash; merge review PASS p0=0 p1=0；push gate 另有 subagent_9ec192e0531f PASS)",
+  "verdict": "PASS",
+  "p0": 0,
+  "p1": 0,
+  "scope": "tree",
+  "verify_receipt_id": "lane-e327dfdc:d4ad618a",
+  "approval": "ESC-20261223-e9d57b1f",
+  "queue_id": "mq-f7eefb58",
+  "merged_at": "2026-12-23T22:33:11+08:00",
+  "preflight": {
+    "base_main_current": "pass",
+    "merge_tree_clean": "pass",
+    "paths_disjoint": "pass",
+    "verify_covers_base": "pass"
+  },
+  "review_chain": {
+    "push_gate": "review_admission(kind=git_push, scope=tree) on origin branch base 0ce329d60→head 1b5985d73: child=subagent_9ec192e0531f PASS",
+    "merge_gate": "merge_review_start(lane-e327dfdc) 前 4 次 8 轮截断无 verdict（subagent_9443302d62b7 / subagent_fb131e949879 / subagent_e9607d20652a / subagent_911f1f46ad08）；第 5 次 subagent_116d4e319e83 → PASS p0=0 p1=0",
+    "verify_ref": "verify_receipt_request(lane-e327dfdc, subagent_116d4e319e83) → ESC-20261223-e9d57b1f → verify_ref=lane-e327dfdc:d4ad618a"
+  },
+  "findings_resolved": [
+    "无 P0/P1 findings。修复：test_client_retains_issued_nonce_independently_of_receipt 删一次性 threading.Timer(0.05, process_pending) ，改为后台 daemon 线程持续轮询 daemon.process_pending 直至请求返回（stop 事件 + finally join(2s)）；消除 job 落盘前 timer 已触发导致永久错过 → 客户端 5s 超时 AttestationUnavailableError 的竞态（main push CI run 51352919268 实测）。"
+  ],
+  "verification": {
+    "unit": "本地 pytest tests/embodied_m1/test_attestation.py -q → 28 passed（0.42s）；ruff check 通过",
+    "architecture_submission": "A.5 check_architecture_submission PASS（2 paths）",
+    "ci": "PR #229 required checks 全绿（A.5、privacy-scan、安全扫描、D4、Linux 安装×2、CI/serial+parallel-0/1/2、门禁、managed-premerge-evidence）。合并后 main push CI run 51357149571：success（status=completed，全部 job 通过：CI/serial、CI/parallel-0/1/2、门禁（pytest + ruff + pyright）、managed-premerge-evidence 等）"
+  },
+  "scope_notes": [
+    "本 PR 仅测试文件 + A.5 清单，无生产代码改动。",
+    "本地 main 含 knowledge_flush 本地提交（不在 origin/main），故本地 lane base=local main d4ad618af；同时以 origin/main 0ce329d60 为 base 建 fix/embodied-attestation-origin-20261223 提交 PR #229。"
+  ]
+}

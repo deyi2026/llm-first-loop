@@ -1,0 +1,41 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261223-merge-receipts-host-embodied",
+  "summary": "把本地 main 已落盘的两份 RULE-AI-34 合并回执同步到 origin/main：lane-9d6e8af8（GOAL-20261223-10e16484，PR #228：host task lease issuer 测试全局 fsync/getuid patch 改模块代理隔离）与 lane-e327dfdc（GOAL-20261223-27049e7a，PR #229：embodied attestation 客户端用例 Timer 改持续轮询 process_pending）。仅新增两份 docs/governance/receipts JSON 与本 A.5 覆盖清单，无代码/测试/配置变更；本地 main 的 knowledge flush 资产不在本 PR。",
+  "components": [
+    {
+      "component_id": "merge-receipts-host-embodied",
+      "paths": [
+        "docs/governance/receipts/merge_GOAL-20261223-10e16484_lane-9d6e8af8_20261223.json",
+        "docs/governance/receipts/merge_GOAL-20261223-27049e7a_lane-e327dfdc_20261223.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "docs/governance/receipts 分支收口合并闸（RULE-AI-34）回执",
+      "disposition": "新增两份 merge gate 回执（内容取自本地 main d08306239 已落盘版本，逐字节一致）：lane-9d6e8af8（PR #228 host lease fsync 代理隔离）与 lane-e327dfdc（PR #229 embodied attestation 轮询修复）的评审链、verify_ref、approval、queue、merge_commit、main CI 验证事实；不改任何既有文件。",
+      "evidence": [
+        "PR #228 MERGED mergeCommit=0ce329d60b7674cee27b1ab9b4ab119bf4e4dbfe（lane-9d6e8af8，verify_ref=lane-9d6e8af8:67bf5087，approval ESC-20261223-fb6ca7e5，queue mq-65324616）",
+        "PR #229 MERGED mergeCommit=f31845354203944d6b861f7725349aca272a712a（lane-e327dfdc，verify_ref=lane-e327dfdc:d4ad618a，approval ESC-20261223-e9d57b1f，queue mq-f7eefb58）",
+        "main push CI run 51357149571（f31845354）success；两份回执与本地 main d08306239 落盘文件逐字节一致"
+      ],
+      "verification_level": "A.5 机械覆盖校验；回执字段对齐既有 merge_GOAL-*.json 结构；PR required CI",
+      "model_evidence_veto_recovery_exit": "回执只记录既成事实与指针；不修改生产/测试行为。",
+      "rollback_route": "git revert 本提交（仅删除两份回执与本清单）。"
+    },
+    {
+      "component_id": "merge-receipts-host-embodied-submission",
+      "paths": [
+        "docs/governance/submissions/20261223-merge-receipts-host-embodied.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "架构审查（A.5 提交清单）",
+      "disposition": "本 A.5 覆盖清单自身；声明本次合并回执同步的精确路径覆盖。",
+      "evidence": [
+        "python scripts/check_architecture_submission.py --base origin/main --head HEAD 通过"
+      ],
+      "verification_level": "本地 A.5 机械覆盖检查",
+      "model_evidence_veto_recovery_exit": "清单仅用于 A.5 路径覆盖；覆盖不一致即校验拒绝。",
+      "rollback_route": "git revert 本提交（仅删除清单文件）。"
+    }
+  ],
+  "declarations": []
+}
