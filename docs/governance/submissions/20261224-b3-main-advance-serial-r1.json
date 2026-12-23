@@ -1,0 +1,39 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "b3-main-advance-serial-r1-20261224",
+  "summary": "B3 formal trial cell 13/18 (main_advance, serial, repeat1): single glm-5.3-flash Agent implemented the frozen contract (wordfreq+report+test_contract) from base 64e195966; main-advance disturbance accounting is factual - rebase events during the gate chain are recorded as they actually occur, not fabricated.",
+  "declarations": [],
+  "components": [
+    {
+      "component_id": "b3-ma-serial-r1",
+      "paths": [
+        "b3_trials/main_advance_serial_r1/wordfreq.py",
+        "b3_trials/main_advance_serial_r1/report.py",
+        "b3_trials/main_advance_serial_r1/test_contract.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "B3 evidence-only single-Agent main-advance trial artifacts (isolated new paths; no production code touched)",
+      "disposition": "Serial single-Agent development; main-advance disturbance recorded factually (rebase_count as actually observed).",
+      "evidence": [
+        "Agent delivery sha256 frozen: wordfreq=de097627b37c, report=2ae71e1c29bb, test_contract=0b5c636056b5; py_compile OK per child receipt",
+        "Base at spawn: 64e195966de9 (PR230 main); main-advance events during chain recorded as they occur"
+      ],
+      "verification_level": "Independent Reviewer PASS + original full R9 exit0 + remote CI pending at submission freeze; counted only when all gates real and complete.",
+      "model_evidence_veto_recovery_exit": "No fabricated usage, no mechanical-git substitution; any missing gate => hold uncounted.",
+      "rollback_route": "Revert this isolated trial commit; no production effect."
+    },
+    {
+      "component_id": "a5-manifest",
+      "paths": [
+        "docs/governance/submissions/20261224-b3-main-advance-serial-r1.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "A.5 exact-path declaration",
+      "disposition": "Record exact changed paths for this trial lane (4 paths total).",
+      "evidence": ["A.5 exact changed-path coverage: 4 paths."],
+      "verification_level": "Mechanical A.5.",
+      "model_evidence_veto_recovery_exit": "A.5 presence is not a semantic security approval.",
+      "rollback_route": "Delete manifest."
+    }
+  ]
+}
