@@ -1,0 +1,58 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261223-main-ci-cdp-probe-timing",
+  "summary": "2026-12-23 CI 红的两类时序 flake 测试面修复（无生产代码改动）：(1) tests/unit/test_cdp_probe_v01.py::test_probe_endpoint_shares_budget_between_two_requests 原用服务端 sleep 0.3s 对 deadline 0.4s（仅 100ms 调度余量），main push CI run 51320762103 负载下首请求越过 deadline 致 reachable=False；改为按路径区分延迟（/json/version 立即、/json/list 2s），仅共享预算才在 deadline 内收口。(2) tests/phase6/test_m1_sync_interrupt.py 的同步窗口打断用例在 PR #223 CI run 51325143055（parallel-0）失败：s8 用 dict 字面量伪造 tool_calls（越权当 LLMResponse.tool_calls 应为 ToolCall，竞态命中时触发 _resp_summary AttributeError），且 s1/s2/s3/s4/s6/s7/s8/s9 依赖 sleep 窗口余量（0.3s 注入 vs 1.2s worker），xdist 负载下注入晚到即 409（更早 schedule run 51203958345 的 s9 同型失败）。改为事件闸门（worker 等主线程完成注入后放行）+ s8 ToolCall 契约，消除时序竞态。",
+  "components": [
+    {
+      "component_id": "cdp-probe-timing-test",
+      "paths": [
+        "tests/unit/test_cdp_probe_v01.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "llm_loop 单元测试（tests/unit，CDP 端点探针回归）",
+      "disposition": "重写 test_probe_endpoint_shares_budget_between_two_requests 的测试服务器时序：按路径区分延迟（/json/version 立即，/json/list 2s），整体 deadline 1.0s、timeout_s=5.0；断言 reachable=True / target_count=None / note 非空 / elapsed<2.0；服务器写回包捕获 OSError 静默收场（客户端按预算放弃后不再刷 traceback）。不改生产代码。",
+      "evidence": [
+        "main push CI run 51320762103：CI / parallel-1 FAILED tests/unit/test_cdp_probe_v01.py::test_probe_endpoint_shares_budget_between_two_requests - assert False is True（NEW-RED）",
+        "失败机制：_SlowHandler 对所有路径 sleep(0.3)，deadline=now+0.4；首请求在负载下 >0.4s 即 timeout_note → reachable=False",
+        "本地聚焦：tests/unit/test_cdp_probe_v01.py 16 passed；该用例单跑 10 次均 1 passed（~1.09s）",
+        "判别力实测：模拟'不共享预算/忽略 deadline'回归（_bounded_timeout 直返 request_timeout + call_with_deadline 不透传 deadline）→ report.target_count=1、elapsed=2.028s，两条断言均失败"
+      ],
+      "verification_level": "本地 pytest（聚焦文件 16 passed + 单用例 10 连跑）；ruff check；PR required CI",
+      "model_evidence_veto_recovery_exit": "仅调整测试时序余量与断言，不改生产语义；若断言失败则如实红，不放宽产物判定。",
+      "rollback_route": "git revert 本提交（仅测试文件 + 本清单）。"
+    },
+    {
+      "component_id": "phase6-sync-interrupt-flake",
+      "paths": [
+        "tests/phase6/test_m1_sync_interrupt.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "llm_loop phase6 同步 chat 窗口打断回归（tests/phase6）",
+      "disposition": "1) _blocking 增加可选 release 事件闸门：worker 等主线程完成插话/Stop 注入后再返回，替代纯 sleep(1.2s) 与 0.3s 注入的窄余量；s1/s2/s3/s4/s6/s7/s8/s9 注入点 try/finally release.set()（s4 复用既有 second_request_accepted 握手并补 release）。2) s8 的伪造响应 tool_calls 由 dict 字面量改为 ToolCall(id='c1', name='phase6_spy_tool', arguments={})，符合 LLMResponse.tool_calls 契约，避免竞态命中时 _resp_summary 取 .name 触发 AttributeError。3) s9 由 sleep(0.3+0.5) 改为 release 闸门后置 worker_done，保持'worker 已完成但插话可见仍优先打断'的构造。断言与产品语义不变。",
+      "evidence": [
+        "PR #223 CI run 51325143055 / parallel-0：FAILED tests/phase6/test_m1_sync_interrupt.py::test_s8_tool_round_interrupt_skips_execution - assert 409 == 202；日志含 AttributeError: 'dict' object has no attribute 'name'（tool_cycle.py:1587 _resp_summary）",
+        "schedule run 51203958345：FAILED tests/phase6/test_m1_sync_interrupt.py::test_s9_interjection_wins_over_completed_worker - assert 409 == 202（同型时序竞态）",
+        "本地聚焦：tests/phase6/test_m1_sync_interrupt.py 9 passed（4.07s）；4 路并发压测（+test_cdp_probe_v01.py）每路 25 passed"
+      ],
+      "verification_level": "本地 pytest（聚焦文件 9 passed + 4 路并发压测）；ruff check；PR required CI",
+      "model_evidence_veto_recovery_exit": "只把 sleep 时序竞态改为事件握手并修正测试伪造对象的契约；产品语义与断言不变，若产品行为变化仍如实红。",
+      "rollback_route": "git revert 本提交（仅测试文件 + 本清单）。"
+    },
+    {
+      "component_id": "cdp-probe-timing-submission",
+      "paths": [
+        "docs/governance/submissions/20261223-main-ci-cdp-probe-timing.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "架构审查（A.5 提交清单）",
+      "disposition": "本 A.5 覆盖清单自身；声明本次 CI 时序 flake 测试修复的精确路径覆盖。",
+      "evidence": [
+        "python scripts/check_architecture_submission.py --base origin/main --head HEAD 通过"
+      ],
+      "verification_level": "本地 A.5 机械覆盖检查",
+      "model_evidence_veto_recovery_exit": "清单仅用于 A.5 路径覆盖；覆盖不一致即校验拒绝。",
+      "rollback_route": "git revert 本提交（仅删除清单文件）。"
+    }
+  ],
+  "declarations": []
+}

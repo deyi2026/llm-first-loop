@@ -36,10 +36,19 @@ INJECT_AT_S = 0.3
 SYNC_FULL = "SYNC-FULL-ANSWER-PLACEHOLDER"
 
 
-def _blocking(window_started: threading.Event, window_s: float = WINDOW_S):
+def _blocking(
+    window_started: threading.Event,
+    window_s: float = WINDOW_S,
+    release: threading.Event | None = None,
+):
     def _item(_calls) -> LLMResponse:
         window_started.set()
-        time.sleep(window_s)
+        if release is not None:
+            # 事件闸门：主线程完成插话/Stop 注入后再放行 worker，避免 xdist
+            # 负载下 worker 先返回、注入晚到造成的 409/时序 flake。
+            assert release.wait(timeout=WINDOW_S + 20), "worker release not signalled"
+        else:
+            time.sleep(window_s)
         return LLMResponse(content=SYNC_FULL, tool_calls=[], provider="fake")
     return _item
 
@@ -69,10 +78,11 @@ def _inject_during_window(client, runner, sid):
 def test_s1_sync_window_interject_interrupted(build_test_engine):
     """窗口内插话 → 即时消费 + 下一轮消费插话 + 打断轮不进投影."""
     window_started = threading.Event()
+    release = threading.Event()
     engine, fake, runner, client, sid = _start_sync_run(
         build_test_engine,
         [
-            _blocking(window_started),
+            _blocking(window_started, release=release),
             {"content": "final-after-interject"},
         ],
     )
@@ -80,7 +90,10 @@ def test_s1_sync_window_interject_interrupted(build_test_engine):
     assert window_started.wait(timeout=10)
     time.sleep(INJECT_AT_S)
     t_inject = time.monotonic()
-    queue_id = _inject_during_window(client, runner, sid)
+    try:
+        queue_id = _inject_during_window(client, runner, sid)
+    finally:
+        release.set()
     final = _wait_run_done(q, timeout=30)
     t_done = time.monotonic()
     assert final.get("type") == "done"
@@ -102,14 +115,16 @@ def test_s1_sync_window_interject_interrupted(build_test_engine):
 def test_s2_sync_window_stop_prompt(build_test_engine):
     """窗口内 Stop → 即时终态（不等 worker 残余）."""
     window_started = threading.Event()
+    release = threading.Event()
     engine, fake, runner, client, sid = _start_sync_run(
-        build_test_engine, [_blocking(window_started)]
+        build_test_engine, [_blocking(window_started, release=release)]
     )
     _h, q = runner.start(sid, "请长篇回答")
     assert window_started.wait(timeout=10)
     time.sleep(INJECT_AT_S)
     t0 = time.monotonic()
     runner.cancel(sid)
+    release.set()
     final = _wait_run_done(q, timeout=30)
     stop_effect = (time.monotonic() - t0) * 1000.0
     assert final.get("type") == "done"
@@ -122,10 +137,11 @@ def test_s2_sync_window_stop_prompt(build_test_engine):
 def test_s3_gate_off_falls_back_to_final_gate(build_test_engine, monkeypatch):
     """sync_chat_interject_checkpoint=False → 回退窗口形态（final_gate）."""
     window_started = threading.Event()
+    release = threading.Event()
     engine, fake, runner, client, sid = _start_sync_run(
         build_test_engine,
         [
-            _blocking(window_started),
+            _blocking(window_started, release=release),
             {"content": "final-after-interject"},
         ],
     )
@@ -137,7 +153,10 @@ def test_s3_gate_off_falls_back_to_final_gate(build_test_engine, monkeypatch):
         _h, q = runner.start(sid, "请长篇回答")
         assert window_started.wait(timeout=10)
         time.sleep(INJECT_AT_S)
-        queue_id = _inject_during_window(client, runner, sid)
+        try:
+            queue_id = _inject_during_window(client, runner, sid)
+        finally:
+            release.set()
         final = _wait_run_done(q, timeout=30)
         assert final.get("type") == "done"
         item = _hq_item(_hq_of(client, engine), sid, queue_id) or {}
@@ -150,6 +169,7 @@ def test_s4_multiple_interjections_all_consumed(build_test_engine):
     """窗口内多插话 → 全量进入下一轮（P1-3 批量口径）."""
     window_started = threading.Event()
     second_request_accepted = threading.Event()
+    release_worker = threading.Event()
 
     def _hold_second(_calls) -> LLMResponse:
         # The first interjection can trigger the next provider call before the
@@ -162,7 +182,7 @@ def test_s4_multiple_interjections_all_consumed(build_test_engine):
     engine, fake, runner, client, sid = _start_sync_run(
         build_test_engine,
         [
-            _blocking(window_started),
+            _blocking(window_started, release=release_worker),
             _hold_second,
             {"content": "final-after-multi"},
         ],
@@ -183,6 +203,7 @@ def test_s4_multiple_interjections_all_consumed(build_test_engine):
             assert r2.status_code == 202
             queue_ids.append(qid)
     finally:
+        release_worker.set()
         second_request_accepted.set()
     final = _wait_run_done(q, timeout=30)
     assert final.get("type") == "done"
@@ -220,10 +241,11 @@ def test_s5_worker_exception_propagates(build_test_engine):
 def test_s6_cancel_hook_invoked(build_test_engine):
     """带 cancel() 钩子的 client：打断时钩子被调用（M2 契约）."""
     window_started = threading.Event()
+    release = threading.Event()
     engine, fake, runner, client, sid = _start_sync_run(
         build_test_engine,
         [
-            _blocking(window_started),
+            _blocking(window_started, release=release),
             {"content": "final-after-hook"},
         ],
     )
@@ -232,7 +254,10 @@ def test_s6_cancel_hook_invoked(build_test_engine):
     _h, q = runner.start(sid, "请长篇回答")
     assert window_started.wait(timeout=10)
     time.sleep(INJECT_AT_S)
-    _inject_during_window(client, runner, sid)
+    try:
+        _inject_during_window(client, runner, sid)
+    finally:
+        release.set()
     _wait_run_done(q, timeout=30)
     assert hooked, "client.cancel() 钩子应在打断时被调用"
 
@@ -268,11 +293,12 @@ class _SpyCallCoordinator:
 def test_s7_interrupt_settles_exactly_once(build_test_engine):
     """R1：打断轮恰好一次 INTERRUPTED 结算；晚到 worker 响应无二次结算路径。"""
     window_started = threading.Event()
+    release = threading.Event()
     spy = _SpyCallCoordinator()
     engine, fake, runner, client, sid = _start_sync_run(
         build_test_engine,
         [
-            _blocking(window_started),
+            _blocking(window_started, release=release),
             {"content": "final-after-single-settle"},
         ],
     )
@@ -280,7 +306,10 @@ def test_s7_interrupt_settles_exactly_once(build_test_engine):
     _h, q = runner.start(sid, "请长篇回答")
     assert window_started.wait(timeout=10)
     time.sleep(INJECT_AT_S)
-    queue_id = _inject_during_window(client, runner, sid)
+    try:
+        queue_id = _inject_during_window(client, runner, sid)
+    finally:
+        release.set()
     final = _wait_run_done(q, timeout=30)
     assert final.get("type") == "done"
     item = _hq_item(_hq_of(client, engine), sid, queue_id) or {}
@@ -298,7 +327,7 @@ def test_s7_interrupt_settles_exactly_once(build_test_engine):
 
 def test_s8_tool_round_interrupt_skips_execution(build_test_engine):
     """R5：工具轮窗口打断——响应含 tool_calls 也不执行，下一轮只消费插话。"""
-    from llm_loop.core.message import ToolResult, ToolResultStatus
+    from llm_loop.core.message import ToolCall, ToolResult, ToolResultStatus
 
     executed: list[float] = []
 
@@ -312,13 +341,14 @@ def test_s8_tool_round_interrupt_skips_execution(build_test_engine):
             return ToolResult(status=ToolResultStatus.SUCCESS, content="spy-done")
 
     window_started = threading.Event()
+    release = threading.Event()
 
     def _tool_item(_calls) -> LLMResponse:
         window_started.set()
-        time.sleep(WINDOW_S)
+        assert release.wait(timeout=WINDOW_S + 20), "worker release not signalled"
         return LLMResponse(
             content="",
-            tool_calls=[{"id": "c1", "name": "phase6_spy_tool", "arguments": {}}],
+            tool_calls=[ToolCall(id="c1", name="phase6_spy_tool", arguments={})],
             provider="fake",
         )
 
@@ -333,7 +363,10 @@ def test_s8_tool_round_interrupt_skips_execution(build_test_engine):
     _h, q = runner.start(sid, "请调用测试工具")
     assert window_started.wait(timeout=10)
     time.sleep(INJECT_AT_S)
-    queue_id = _inject_during_window(client, runner, sid)
+    try:
+        queue_id = _inject_during_window(client, runner, sid)
+    finally:
+        release.set()
     final = _wait_run_done(q, timeout=30)
     assert final.get("type") == "done"
     assert executed == [], "打断轮的 tool_calls 不得执行"
@@ -352,10 +385,11 @@ def test_s9_interjection_wins_over_completed_worker(build_test_engine):
     """
     window_started = threading.Event()
     worker_done = threading.Event()
+    release = threading.Event()
 
     def _item(_calls) -> LLMResponse:
         window_started.set()
-        time.sleep(INJECT_AT_S + 0.5)
+        assert release.wait(timeout=WINDOW_S + 20), "worker release not signalled"
         worker_done.set()
         return LLMResponse(content=SYNC_FULL, tool_calls=[], provider="fake")
 
@@ -373,7 +407,10 @@ def test_s9_interjection_wins_over_completed_worker(build_test_engine):
     _h, q = runner.start(sid, "请长篇回答")
     assert window_started.wait(timeout=10)
     time.sleep(INJECT_AT_S)  # 窗口内注入（此刻轮询尚不可见）
-    queue_id = _inject_during_window(client, runner, sid)
+    try:
+        queue_id = _inject_during_window(client, runner, sid)
+    finally:
+        release.set()
     final = _wait_run_done(q, timeout=30)
     assert final.get("type") == "done"
     item = _hq_item(_hq_of(client, engine), sid, queue_id) or {}
