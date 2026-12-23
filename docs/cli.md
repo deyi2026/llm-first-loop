@@ -78,7 +78,9 @@ lfl chat "hello" --plain --no-stream > answer.txt
 已闭合的围栏代码块按语言语法着色，`diff`/`patch` 围栏按统一 diff 结构显示
 （文件/增删统计、hunk 头、行号栏与红绿行）；未知语言或 `NO_COLOR` 保持原文。
 未闭合或等待超过短暂空闲的代码块按原样逐行显示，未闭合段落在短暂等待后按原文继续输出，
-而不反复重画终端历史。
+而不反复重画终端历史。下一轮草稿输入框活跃（prompt_toolkit `patch_stdout`）时，
+未换行的流式片段先留在 stdout 代理的行缓冲里、到换行边界再整体写出，
+不在半行处强制 flush，避免提示重绘回退到行首时覆盖刚打印的那一行。
 颜色遵守 `NO_COLOR`，控制字符只作为可见文字展示。`TERM=dumb`、纯文本、管道、JSON/JSONL
 保持线性/机器输出契约。终端投影不回写会话原文；可用 `/render` 对已存回答重新完整渲染。
 `--output json` 输出一个最终对象；`jsonl` 按序输出事件，schema 为 `lfl.cli/v1`。

@@ -8,6 +8,8 @@ import time
 import tracemalloc
 from types import SimpleNamespace
 
+import pytest
+
 from llm_loop.terminal.presentation import Presenter
 
 
@@ -287,3 +289,64 @@ def test_notice_flushes_pending_text_before_diagnostic(monkeypatch):
     view.delta(SimpleNamespace(text="partial before", tool_round=None, tool_result=None))
     view.notice("[waiting for model]")
     assert "partial before[waiting for model]" in merged.getvalue()
+
+
+def test_stream_fragment_defers_partial_flush_under_prompt_toolkit_proxy(monkeypatch):
+    pytest.importorskip("prompt_toolkit")
+    from prompt_toolkit.patch_stdout import StdoutProxy
+
+    from llm_loop.terminal.text import write_stream_fragment
+
+    monkeypatch.setattr(sys, "stdout", TTY())
+    proxy = StdoutProxy()
+    try:
+        monkeypatch.setattr(sys, "stdout", proxy)
+        write_stream_fragment("partial")
+        # StdoutProxy owns the newline boundary: a mid-line flush would let
+        # prompt_toolkit's next redraw erase the row from column 0.
+        assert proxy._buffer == ["partial"]
+        write_stream_fragment("\n")
+        assert "".join(proxy._buffer) == ""
+    finally:
+        proxy.close()
+
+
+def test_idle_raw_partial_stays_buffered_when_prompt_proxy_is_stdout(monkeypatch):
+    pytest.importorskip("prompt_toolkit")
+    from prompt_toolkit.patch_stdout import StdoutProxy
+
+    from llm_loop.terminal.markdown import IncrementalMarkdown
+
+    monkeypatch.setattr(sys, "stdout", TTY())
+    proxy = StdoutProxy()
+    try:
+        monkeypatch.setattr(sys, "stdout", proxy)
+        markdown = IncrementalMarkdown(width=100)
+        markdown.feed("unfinished ")
+        markdown._pending_since = 0.0
+        markdown._clock = lambda: 1.0
+        markdown.flush_due()
+        assert proxy._buffer == ["unfinished "]
+        markdown.feed("paragraph\n")
+        assert "".join(proxy._buffer) == ""
+        markdown.finish()
+    finally:
+        proxy.close()
+
+
+def test_stream_fragment_flushes_immediately_without_prompt_proxy():
+    from llm_loop.terminal.text import write_stream_fragment
+
+    class FlushingTTY(TTY):
+        def __init__(self):
+            super().__init__()
+            self.flushes = 0
+
+        def flush(self) -> None:
+            self.flushes += 1
+            super().flush()
+
+    sink = FlushingTTY()
+    write_stream_fragment("partial", file=sink)
+    assert sink.getvalue() == "partial"
+    assert sink.flushes  # plain TTY keeps the immediate idle-partial display
