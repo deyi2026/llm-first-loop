@@ -89,12 +89,12 @@ JSONL 共有字段：`schema`、`type`、`seq`、`session_id`、`run_generation`
 `reasoning_activity` 只表示观察到推理活动，不包含隐式推理正文或虚构 token 数。
 默认工具状态不展示完整参数；详情从用户显式请求的记录入口读取。
 增强 TTY 工具状态以 `⏺ 工具名` / `  ⎿ 工具名 · status · 毫秒 · 字符数` 呈现；
-有输出时在其后显示至多 3 行预览，截断处给出 `… +N lines (Ctrl+O to expand)`。
+有输出时默认折叠，只显示 `     ▸ N lines (Ctrl+O to expand)` 摘要，不内联预览。
 Ctrl+O 或 `/expand [块号|all]` 从已持久化会话记录展开最近折叠块/指定块/全部折叠块；
 展开内容在内存中仅作显示投影，不进入模型消息、导出或事件日志，shell 重启后可用
-`/details`、`/transcript` 读取同一份持久记录。思考段只显示
-`✻ Thinking · N chars (Ctrl+O to expand)` 摘要，正文默认不内联；回答以 `answer` 块记录。
-纯文本/非 TTY 保持 `[tool 名称: 状态]` 线性文本，参数摘要与块预览仍不进入默认显示。
+`/details`、`/transcript` 读取同一份持久记录。思考链在增强 TTY 以 `✻ Thinking` 开头
+内联流式显示到 stderr；回答以 `answer` 块记录。
+纯文本/非 TTY 保持 `[tool 名称: 状态]` 线性文本，不显示思考正文与块摘要。
 
 最终对象保留 `final_answer`、实际 `model_used`、用量、运行不完整/截断/投影失败、
 取消原因、模型降级回执和校验说明。历史压缩本身不判为失败。
@@ -140,7 +140,7 @@ OSC 8 链接只在已知支持的终端环境启用；OSC 52 复制仅在系统�
 | 会话/模型/任务 | Ctrl+X 后按 l / m / t |
 | 新会话 | Ctrl+X 后按 n；`/new` 或 `/clear` |
 | 工具记录/复制 | Ctrl+X 后按 o / y；普通输入为 `/details`，运行期间按 o 进入只读记录浏览；`/copy` |
-| 展开折叠块 | Ctrl+O 或 `/expand [块号|all]`；显示最近截断的工具/思考块详情 |
+| 展开折叠块 | Ctrl+O 或 `/expand [块号|all]`；显示最近折叠的工具块详情 |
 | 暂存/恢复草稿 | Ctrl+X 后按 b；`/draft` |
 | 重绘 | Ctrl+L；`/redraw` |
 | 取消 | 运行时 Ctrl+C 只请求取消本 CLI 拥有的准确代次 |

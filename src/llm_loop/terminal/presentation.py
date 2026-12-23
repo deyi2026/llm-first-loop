@@ -56,8 +56,7 @@ class Presenter:
         # Collapsible transcript blocks are an enhanced-TTY-only projection.
         self.blocks = blocks if mode == "text" and not self.plain else None
         self.detail_source = detail_source
-        self._thinking_buf = ""
-        self._thinking_chars = 0
+        self._thinking_open = False
         self.text = ""
         self.generation = ""
         self.session_id = ""
@@ -110,7 +109,7 @@ class Presenter:
         self._tool_output_block(summary, info, chars)
 
     def _tool_output_block(self, summary: str, info: Any, chars: Any) -> None:
-        """Preview bounded tool output and keep the full record expandable."""
+        """Fold bounded tool output by default; keep the full record expandable."""
         if (self.blocks is None or self.detail_source is None
                 or not isinstance(chars, int) or chars <= 0):
             return
@@ -124,26 +123,27 @@ class Presenter:
         from llm_loop.terminal.blocks import build_block
 
         block = build_block("tool", summary, content, ref=call_id, width=self.width)
+        lines = block.lines or 1
+        block.hint = f"▸ {lines} line{'s' if lines != 1 else ''} (Ctrl+O to expand)"
         self.blocks.add(block)
-        for line in block.preview:
-            print("     " + line, file=sys.stderr, flush=True)
-        if block.hint:
-            print("     " + block.hint, file=sys.stderr, flush=True)
+        print("     " + block.hint, file=sys.stderr, flush=True)
+
+    def _stream_thinking(self, reasoning: str) -> None:
+        """Show the thinking chain inline on an enhanced TTY (stderr projection)."""
+        if self.mode != "text" or self.plain:
+            return
+        if self._markdown is not None:
+            self._markdown.flush_before_status()
+        if not self._thinking_open:
+            self._thinking_open = True
+            print("\n✻ Thinking", file=sys.stderr, flush=True)
+        print(safe_text(reasoning), end="", file=sys.stderr, flush=True)
 
     def _flush_thinking(self) -> None:
-        chars, detail = self._thinking_chars, self._thinking_buf
-        self._thinking_buf, self._thinking_chars = "", 0
-        if not chars or self.blocks is None:
-            return
-        from llm_loop.terminal.blocks import build_block
-
-        block = build_block(
-            "thinking", f"Thinking · {chars} chars", detail,
-            width=self.width, chars=chars,
-        )
-        block.hint = block.hint or "(Ctrl+O to expand)"
-        self.blocks.add(block)
-        print(f"\n✻ Thinking · {chars} chars {block.hint}", file=sys.stderr, flush=True)
+        """Close the inline thinking section before the next text or status line."""
+        if self._thinking_open:
+            self._thinking_open = False
+            print(file=sys.stderr, flush=True)
 
     def delta(self, delta: Any) -> None:
         hook = self.activity_hook
@@ -179,13 +179,8 @@ class Presenter:
             self.event("reasoning_activity")  # presence, never a fabricated token count
             if not delta.text:
                 self._set_phase("Thinking")
-            if self.blocks is not None and isinstance(delta.reasoning, str):
-                from llm_loop.terminal.blocks import MAX_STORED_DETAIL
-
-                if len(self._thinking_buf) < MAX_STORED_DETAIL:
-                    room = MAX_STORED_DETAIL - len(self._thinking_buf)
-                    self._thinking_buf += delta.reasoning[:room]
-                self._thinking_chars += len(delta.reasoning)
+            if isinstance(delta.reasoning, str) and delta.reasoning:
+                self._stream_thinking(delta.reasoning)
 
     def use_raw_stream(self) -> None:
         """Compatibility runner has no idle event pump: never buffer its deltas."""
@@ -197,6 +192,7 @@ class Presenter:
             self._markdown.flush_due()
 
     def notice(self, text: str) -> None:
+        self._flush_thinking()
         if self._markdown is not None:
             self._markdown.flush_before_status()
         print(safe_text(text), file=sys.stderr, flush=True)

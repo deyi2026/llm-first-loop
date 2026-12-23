@@ -34,7 +34,7 @@ COMMANDS = {
     "/browse": "Browse saved messages, paginate/search/diff",
     "/fullscreen": "Optional read-only full-screen transcript viewer",
     "/details": "Tool/result detail by message index", "/diff": "Stored diff text",
-    "/expand": "Expand latest collapsed tool/thinking block",
+    "/expand": "Expand latest collapsed tool block",
     "/export": "Export JSON or Markdown to a new file", "/copy": "Copy last answer",
     "/draft": "Stash/restore draft", "/history": "Input history", "/editor": "External editor for local draft", "/render": "Render last answer as Markdown",
     "/redraw": "Repaint composer", "/palette": "Select a local command",
@@ -48,7 +48,7 @@ Ctrl+P/N history; Ctrl+R search; arrows edit/history; Tab/Shift+Tab completion
 Ctrl+X e external editor; Ctrl+X p commands; Ctrl+X n new; Ctrl+X l sessions
 Ctrl+X m model; Ctrl+X t tasks; Ctrl+X o details; Ctrl+X y copy; Ctrl+X b draft
 Ctrl+X o during a run: browse saved records without submitting the next draft.
-Ctrl+O expand the latest collapsed tool/thinking block; /expand [N|all] full detail.
+Ctrl+O expand the latest collapsed tool block; /expand [N|all] full detail.
 /browse full or /fullscreen: optional read-only alternate-screen viewer (q/Esc exits).
 F1 / Ctrl+X ? help; Ctrl+L redraw; Esc closes completion/search
 Ctrl+X is a two-key leader (wait for the second key; timeout does nothing).

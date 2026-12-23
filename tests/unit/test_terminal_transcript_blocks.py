@@ -60,7 +60,7 @@ def test_block_preview_truncation_hint_and_expand_selection():
     assert long_block.truncated and len(long_block.detail) == MAX_STORED_DETAIL
 
 
-def test_tool_result_preview_hint_and_expansion_source(monkeypatch):
+def test_tool_result_folds_output_and_keeps_expansion_source(monkeypatch):
     out, err = TTY(), io.StringIO()
     monkeypatch.setattr(sys, "stdout", out)
     monkeypatch.setattr(sys, "stderr", err)
@@ -76,11 +76,13 @@ def test_tool_result_preview_hint_and_expansion_source(monkeypatch):
     text = err.getvalue()
     assert "⏺ read_file" in text
     assert "⎿  read_file · success · 12ms · 31 chars" in text
-    assert "     alpha\n     beta\n     gamma\n" in text
-    assert "     … +2 lines (Ctrl+O to expand)" in text
+    # Tool output is folded by default: one expand line, no preview body.
+    assert "alpha" not in text
+    assert "     ▸ 5 lines (Ctrl+O to expand)" in text
     assert "SECRET_ARG" not in text + out.getvalue()
     assert len(log.blocks) == 1 and log.blocks[0].ref == "c1"
     assert log.blocks[0].detail == content
+    assert log.blocks[0].hint == "▸ 5 lines (Ctrl+O to expand)"
 
 
 def test_plain_mode_never_adds_block_preview(monkeypatch):
@@ -99,7 +101,7 @@ def test_plain_mode_never_adds_block_preview(monkeypatch):
     assert view.blocks is None
 
 
-def test_reasoning_stays_collapsed_summary_and_expandable(monkeypatch):
+def test_reasoning_streams_inline_and_answer_stays_stdout_only(monkeypatch):
     out, err = TTY(), io.StringIO()
     monkeypatch.setattr(sys, "stdout", out)
     monkeypatch.setattr(sys, "stderr", err)
@@ -107,14 +109,37 @@ def test_reasoning_stays_collapsed_summary_and_expandable(monkeypatch):
     log = TranscriptLog()
     view = Presenter(plain=False, blocks=log, width=100)
     view.started("sid", "g")
-    view.delta(StreamDelta(reasoning="secret chain"))
+    view.delta(StreamDelta(reasoning="secret "))
+    view.delta(StreamDelta(reasoning="chain"))
     assert view.finish(SimpleNamespace(
         final_answer="done", session_id="sid", rounds=0, model_used="fake",
         tokens_in=0, tokens_out=0, fallback_receipt="")) == 0
+    # The thinking chain is shown inline on stderr; stdout remains answer-only
+    # and no collapsed thinking summary is emitted.
+    assert "✻ Thinking" in err.getvalue()
+    assert "secret chain" in err.getvalue()
+    assert "secret chain" not in out.getvalue()
+    assert "Ctrl+O to expand" not in err.getvalue()
+    assert [block.kind for block in log.blocks] == ["answer"]
+
+
+def test_plain_text_and_jsonl_never_show_reasoning_body(monkeypatch):
+    out, err = TTY(), io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stderr", err)
+    _enhanced(monkeypatch)
+    plain_view = Presenter(plain=True)
+    plain_view.started("sid", "g")
+    plain_view.delta(StreamDelta(reasoning="secret chain"))
     assert "secret chain" not in err.getvalue() + out.getvalue()
-    assert "✻ Thinking · 12 chars (Ctrl+O to expand)" in err.getvalue()
-    assert [block.kind for block in log.blocks] == ["thinking", "answer"]
-    assert log.blocks[0].detail == "secret chain"
+
+    out.truncate(0), out.seek(0)
+    jsonl_view = Presenter("jsonl")
+    jsonl_view.started("sid", "g")
+    jsonl_view.delta(StreamDelta(reasoning="secret chain"))
+    payload = out.getvalue()
+    assert "reasoning_activity" in payload
+    assert "secret chain" not in payload
 
 
 def test_closed_fence_uses_syntax_color_and_keeps_visible_text(monkeypatch):
@@ -245,6 +270,6 @@ def test_turn_presenter_wires_persisted_session_detail(monkeypatch, tmp_path):
     assert view.blocks is composer.blocks_for("sid")
     view.delta(StreamDelta(tool_result=ToolResultInfo(
         "read_file", "c1", "success", 5.0, len(detail))))
-    assert "saved line 1" in err.getvalue()
-    assert "… +1 lines (Ctrl+O to expand)" in err.getvalue()
+    assert "saved line 1" not in err.getvalue()
+    assert "▸ 4 lines (Ctrl+O to expand)" in err.getvalue()
     assert composer.blocks_for("sid").blocks[0].detail == detail
