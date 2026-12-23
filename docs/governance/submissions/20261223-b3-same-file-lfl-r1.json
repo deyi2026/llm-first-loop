@@ -1,0 +1,41 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "b3-same-file-lfl-r1-20261223",
+  "summary": "B3 formal trial cell 10/18 (same_file, lfl_coordinated, repeat1): same-file write conflict was PREVENTED by the LFL coordination layer - serialized path claiming (lane CAS: lane1 claimed, delivered, closed; then lane2 claimed the same paths with zero conflict, in direct contrast to the plain_parallel cells where overwrite conflicts really occurred). Two sequential Agents: Agent1 initial implementation (5r, 177994/9039), Agent2 handover enhancement (8r, 405383/26174, 13/13 smoke, backward-compatible). Candidate = Agent2 enhanced final.",
+  "declarations": [],
+  "components": [
+    {
+      "component_id": "b3-sf-lfl-r1-relay-agents",
+      "paths": [
+        "b3_trials/same_file_lfl_coordinated_r1/wordfreq.py",
+        "b3_trials/same_file_lfl_coordinated_r1/report.py",
+        "b3_trials/same_file_lfl_coordinated_r1/test_contract.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "B3 evidence-only same-file coordinated-relay trial artifacts (isolated new paths; no production code touched)",
+      "disposition": "Serialized claiming prevented the same_file overwrite conflict (lane CAS: lane1 open->deliver->close, then lane2 open on the same paths); candidate = Agent2 enhanced final (sha256 on-disk frozen).",
+      "evidence": [
+        "t0=1798047612.33 (UTC); hardware Mac17,7 arm64 18-core macOS 26.5.1; base 64e195966de9",
+        "Relay: lane-4e06ecc9 claimed -> Agent1 374bff4636b1 delivered (5r, 177994/9039) -> lane closed (path released) -> lane-452eb914 claimed same paths -> Agent2 8f5f8d6ef36f enhanced (8r, 405383/26174; final sha256 32c790d2/9593f257/b0016d40)",
+        "Contrast: plain_parallel cells (8/9) recorded real whole-file overwrite conflicts; the coordinated cell recorded zero conflict - CAS serialized claiming blocked concurrent writers by mechanism",
+        "Both Agents py_compile OK; Agent2 13/13 smoke assertions backward-compatible with the first pass (existing 7 tests unchanged)"
+      ],
+      "verification_level": "Independent Reviewer PASS + original full R9 exit0 + remote CI pending at submission freeze; counted only when all gates real and complete.",
+      "model_evidence_veto_recovery_exit": "No fabricated usage; any missing gate => hold as uncounted.",
+      "rollback_route": "Revert this isolated trial commit."
+    },
+    {
+      "component_id": "a5-manifest",
+      "paths": [
+        "docs/governance/submissions/20261223-b3-same-file-lfl-r1.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "A.5 exact-path declaration",
+      "disposition": "Record exact changed paths for this trial lane (4 paths total).",
+      "evidence": ["A.5 exact changed-path coverage: 4 paths."],
+      "verification_level": "Mechanical A.5.",
+      "model_evidence_veto_recovery_exit": "A.5 presence is not a semantic security approval.",
+      "rollback_route": "Delete manifest."
+    }
+  ]
+}
