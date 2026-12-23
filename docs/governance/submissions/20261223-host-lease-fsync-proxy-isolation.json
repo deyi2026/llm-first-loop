@@ -1,0 +1,40 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261223-host-lease-fsync-proxy-isolation",
+  "summary": "2026-12-23 main push CI run 51345939797 首轮失败：tests/unit/test_host_task_lease_issuer.py::test_issuer_create_and_revoke_sync_parent_directory - assert ['dir', 'dir'] != ['dir']。根因：测试用 monkeypatch.setattr(issuer.os, 'fsync', recorded_fsync) 实际 patch 的是全局 os 模块（issuer.os is os）；同进程其他残留线程的 os.fsync 调用被记入 synced，造成计数断言偶发失败。修复：新增 _IssuerOsProxy（只替换 issuer 模块命名空间的 os.*，不触碰全局 os），fsync 计数用例与 getuid/geteuid 用例改用代理隔离。仅测试文件改动，无生产代码变更。",
+  "components": [
+    {
+      "component_id": "host-lease-fsync-proxy-isolation",
+      "paths": [
+        "tests/unit/test_host_task_lease_issuer.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "llm_loop 单元测试（tests/unit，host task lease issuer 离线测试）",
+      "disposition": "新增 _IssuerOsProxy（__getattr__ 委托 os，按 overrides 替换指定属性）；test_issuer_create_and_revoke_sync_parent_directory 用 monkeypatch.setattr(issuer, 'os', _IssuerOsProxy(fsync=recorded_fsync)) 替代全局 os.fsync patch；test_lane_gitconfig_bootstrap_nonroot_and_extra_args_denied 同法隔离 getuid/geteuid。断言不变。",
+      "evidence": [
+        "main push CI run 51345939797：FAILED tests/unit/test_host_task_lease_issuer.py::test_issuer_create_and_revoke_sync_parent_directory；日志 assert ['dir','dir'] != ['dir']（全局 os.fsync 被同进程其他线程命中）",
+        "判别力实测（/tmp 脚本）：并发噪声线程下，旧式全局 os.fsync patch 的 synced 被污染为 ['file', ...]（pass=False）；issuer 模块代理方式 synced 恰为 ['dir']（pass=True）",
+        "本地聚焦：pytest tests/unit/test_host_task_lease_issuer.py -q → 76 passed（2.82s）；ruff check 通过"
+      ],
+      "verification_level": "本地 pytest（完整文件 76 passed）+ 并发噪声判别脚本；ruff check；PR required CI",
+      "model_evidence_veto_recovery_exit": "仅替换测试隔离方式，不改断言/产品行为；若并发场景下仍出现额外 fsync 记录则如实红。",
+      "rollback_route": "git revert 本提交（仅测试文件 + 本清单）。"
+    },
+    {
+      "component_id": "host-lease-fsync-proxy-submission",
+      "paths": [
+        "docs/governance/submissions/20261223-host-lease-fsync-proxy-isolation.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "架构审查（A.5 提交清单）",
+      "disposition": "本 A.5 覆盖清单自身；声明本次测试隔离修复的精确路径覆盖。",
+      "evidence": [
+        "python scripts/check_architecture_submission.py --base origin/main --head HEAD 通过"
+      ],
+      "verification_level": "本地 A.5 机械覆盖检查",
+      "model_evidence_veto_recovery_exit": "清单仅用于 A.5 路径覆盖；覆盖不一致即校验拒绝。",
+      "rollback_route": "git revert 本提交（仅删除清单文件）。"
+    }
+  ],
+  "declarations": []
+}
