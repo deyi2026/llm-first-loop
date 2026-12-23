@@ -23,6 +23,24 @@
       "verification_level": "Developer py_compile only so far; parent-side targeted pytest/Ruff and the full gate chain pending on the frozen SHA.",
       "model_evidence_veto_recovery_exit": "Any gate failure, token/wall overrun beyond declared budget, or unknown side effect => HOLD and keep 0/18; no auto-retry, no fabricated counts.",
       "rollback_route": "Delete branch trial/b3-sas-r1-formal-20261122 and its worktree; no shared state touched."
+    },
+    {
+      "component_id": "b3-sas-r1-calibration",
+      "paths": [
+        "b3_trials/shared_api_serial_r1/wordfreq.py",
+        "b3_trials/shared_api_serial_r1/report.py",
+        "b3_trials/shared_api_serial_r1/test_contract.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "B3 calibration trial artifacts riding on the same trial branch (NOT counted in the formal 18-cell matrix)",
+      "disposition": "Calibration-only predecessor of the formal cell; retained as branch history after the rebase chain c7d51c24be; excluded from benchmark counting.",
+      "evidence": [
+        "Declared solely to satisfy A.5 coverage of every changed path of this branch relative to main 740f562a (remote PR diff contains both calibration and formal artifacts).",
+        "Formal counting evidence lives in component b3-sas-r1-formal only."
+      ],
+      "verification_level": "Calibration-only; no formal gate claim.",
+      "model_evidence_veto_recovery_exit": "Not applicable (not a counted cell).",
+      "rollback_route": "Covered by the branch-level rollback of component b3-sas-r1-formal."
     }
   ],
   "declarations": []
