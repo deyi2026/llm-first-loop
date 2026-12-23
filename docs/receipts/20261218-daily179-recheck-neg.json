@@ -1,0 +1,942 @@
+{
+ "_note": "否定陈述复核；放宽词干检索，逐类人工判读命中层级",
+ "n1_evidence_sufficiency": {
+  "n": 478,
+  "hits": [
+   [
+    "src/llm_loop/assurance/p18_bounded_reviewer.py",
+    86,
+    "raise BrokerDeniedError(\"unsupported or duplicate review assertion\")"
+   ],
+   [
+    "src/llm_loop/browser/action.py",
+    43,
+    "# precondition is the page grounding, exactly like navigate."
+   ],
+   [
+    "src/llm_loop/browser/action.py",
+    184,
+    "dispatcher is reached (no snapshot, no grounding, no CDP request)."
+   ],
+   [
+    "src/llm_loop/browser/action.py",
+    366,
+    "exclusively from re-verified resolved paths at dispatch-grounding time"
+   ],
+   [
+    "src/llm_loop/browser/action.py",
+    560,
+    "def persist_dispatch_grounding("
+   ],
+   [
+    "src/llm_loop/browser/action.py",
+    574,
+    "ref = f\"grounding://browser-action/v0.1/{_action_hash(action_id)}/dispatch\""
+   ],
+   [
+    "src/llm_loop/browser/action.py",
+    576,
+    "\"schema\": \"smc.browser_action_dispatch_grounding.v0.1\","
+   ],
+   [
+    "src/llm_loop/browser/action.py",
+    590,
+    "raise FileExistsError(\"dispatch grounding already exists\")"
+   ],
+   [
+    "src/llm_loop/browser/action.py",
+    603,
+    "def hydrate_dispatch_grounding("
+   ],
+   [
+    "src/llm_loop/browser/action.py",
+    921,
+    "\"grounding_refs\": {\"before\": None, \"after\": None, \"dispatch\": None},"
+   ],
+   [
+    "src/llm_loop/browser/action.py",
+    1032,
+    "no object_grounding - an empty dict is a safe floor. Review P1-2"
+   ],
+   [
+    "src/llm_loop/browser/action.py",
+    1057,
+    "receipt[\"grounding_refs\"][\"before\"] = before_ref"
+   ],
+   [
+    "src/llm_loop/browser/action.py",
+    1387,
+    "object_grounding = (before_bundle.get(\"object_grounding\") or {}).get(target_id)"
+   ],
+   [
+    "src/llm_loop/browser/action.py",
+    1388,
+    "semantic_object = (object_grounding or {}).get(\"semantic_object\") if isinstance(object_grounding, dict) else None"
+   ],
+   [
+    "src/llm_loop/browser/action.py",
+    1407,
+    "# (page grounding, no object target)."
+   ],
+   [
+    "src/llm_loop/browser/action.py",
+    1462,
+    "dispatch_ref = self.receipt_store.persist_dispatch_grounding("
+   ],
+   [
+    "src/llm_loop/browser/action.py",
+    1474,
+    "running[\"grounding_refs\"][\"before\"] = before_ref"
+   ],
+   [
+    "src/llm_loop/browser/action.py",
+    1475,
+    "running[\"grounding_refs\"][\"dispatch\"] = dispatch_ref"
+   ],
+   [
+    "src/llm_loop/browser/action.py",
+    1609,
+    "terminal[\"grounding_refs\"] = {"
+   ],
+   [
+    "src/llm_loop/browser/action.py",
+    1612,
+    "\"dispatch\": running_receipt[\"grounding_refs\"][\"dispatch\"],"
+   ],
+   [
+    "src/llm_loop/browser/cdp_action_host.py",
+    1285,
+    "\"(select()/setSelectionRange unsupported: contenteditable \""
+   ],
+   [
+    "src/llm_loop/browser/cdp_action_host.py",
+    1435,
+    "raise ValueError(f\"unsupported Browser mutation verb: {verb}\")"
+   ],
+   [
+    "src/llm_loop/browser/cdp_host.py",
+    86,
+    "# evidence-layer observation only; the PNG never feeds grounding/version."
+   ],
+   [
+    "src/llm_loop/browser/cdp_host.py",
+    594,
+    "reference it; it never feeds objects/grounding/version paths."
+   ],
+   [
+    "src/llm_loop/browser/method_card.py",
+    13,
+    "\"use browser_semantic_execute with an exact observed GroundingRef; \""
+   ],
+   [
+    "src/llm_loop/browser/method_card.py",
+    14,
+    "\"object actions use SemanticObject.grounding_ref, navigate uses the snapshot result resource_ref; \""
+   ],
+   [
+    "src/llm_loop/browser/method_card.py",
+    24,
+    "\"(inline summary or hydrate of changed grounding refs) before re-snapshotting; \""
+   ],
+   [
+    "src/llm_loop/browser/perception.py",
+    12,
+    "3. ``BrowserPerceptionStore`` persists immutable, session-scoped grounding."
+   ],
+   [
+    "src/llm_loop/browser/perception.py",
+    139,
+    "# opt-in (snapshot vision=evidence); grounding/version stay DOM+AX only."
+   ],
+   [
+    "src/llm_loop/browser/perception.py",
+    284,
+    "_GROUNDING_PREFIX = \"grounding://browser/v0.1/\""
+   ],
+   [
+    "src/llm_loop/browser/perception.py",
+    329,
+    "# exclusion list as grounding_ref/observed_version (M2-B B15)."
+   ],
+   [
+    "src/llm_loop/browser/perception.py",
+    330,
+    "if key not in {\"grounding_ref\", \"observed_version\", \"fallback_stable_within\"}"
+   ],
+   [
+    "src/llm_loop/browser/perception.py",
+    339,
+    "object_grounding: dict[str, dict[str, Any]],"
+   ],
+   [
+    "src/llm_loop/browser/perception.py",
+    353,
+    "for semantic_id, grounding in object_grounding.items()"
+   ],
+   [
+    "src/llm_loop/browser/perception.py",
+    354,
+    "if grounding.get(\"identity_basis\") == \"snapshot_local_ax_identity\""
+   ],
+   [
+    "src/llm_loop/browser/perception.py",
+    503,
+    "object_grounding: dict[str, dict[str, Any]],"
+   ],
+   [
+    "src/llm_loop/browser/perception.py",
+    517,
+    "grounding = object_grounding.get(semantic_id) or {}"
+   ],
+   [
+    "src/llm_loop/browser/perception.py",
+    519,
+    "1 if grounding.get(\"identity_basis\") == \"snapshot_local_ax_identity\" else 0"
+   ],
+   [
+    "src/llm_loop/browser/perception.py",
+    613,
+    "\"\"\"Immutable Browser grounding store with declared retention and session fencing.\"\"\""
+   ],
+   [
+    "src/llm_loop/browser/perception.py",
+    869,
+    "\"\"\"Persist one canonical diff immutably and return its exact GroundingRef.\"\"\""
+   ],
+   [
+    "src/llm_loop/browser/perception.py",
+    872,
+    "ref = f\"{_GROUNDING_PREFIX}{to_version}/diff/{from_version}\""
+   ],
+   [
+    "src/llm_loop/browser/perception.py",
+    876,
+    "raise ValueError(f\"existing diff grounding invalid: {load_error}\")"
+   ],
+   [
+    "src/llm_loop/browser/perception.py",
+    878,
+    "raise PermissionError(\"diff grounding session scope mismatch\")"
+   ],
+   [
+    "src/llm_loop/browser/perception.py",
+    880,
+    "raise ValueError(\"existing diff grounding conflicts with canonical diff\")"
+   ],
+   [
+    "src/llm_loop/browser/perception.py",
+    884,
+    "\"schema\": \"smc.browser_diff_grounding.v0.1\","
+   ],
+   [
+    "src/llm_loop/browser/perception.py",
+    910,
+    "if not ref.startswith(_GROUNDING_PREFIX):"
+   ],
+   [
+    "src/llm_loop/browser/perception.py",
+    912,
+    "tail = ref[len(_GROUNDING_PREFIX) :]"
+   ],
+   [
+    "src/llm_loop/browser/perception.py",
+    918,
+    "def hydrate(self, session_id: str, grounding_ref: str) -> dict[str, Any]:"
+   ],
+   [
+    "src/llm_loop/browser/perception.py",
+    919,
+    "ref = str(grounding_ref or \"\").strip()"
+   ],
+   [
+    "src/llm_loop/browser/perception.py",
+    922,
+    "return {\"grounding_ref\": ref, \"availability\": \"unavailable\", \"reason\": \"invalid_ref\"}"
+   ],
+   [
+    "src/llm_loop/browser/perception.py",
+    927,
+    "\"grounding_ref\": ref,"
+   ],
+   [
+    "src/llm_loop/browser/perception.py",
+    935,
+    "return {\"grounding_ref\": ref, \"availability\": \"unauthorized\", \"reason\": \"session_scope\"}"
+   ],
+   [
+    "src/llm_loop/browser/perception.py",
+    940,
+    "\"grounding_ref\": ref,"
+   ],
+   [
+    "src/llm_loop/browser/perception.py",
+    959,
+    "\"grounding_ref\": ref,"
+   ],
+   [
+    "src/llm_loop/browser/perception.py",
+    965,
+    "\"grounding_ref\": ref,"
+   ],
+   [
+    "src/llm_loop/browser/perception.py",
+    973,
+    "\"grounding_ref\": ref,"
+   ],
+   [
+    "src/llm_loop/browser/perception.py",
+    980,
+    "content = (bundle.get(\"sensor_grounding\") or {}).get(parts[1])"
+   ],
+   [
+    "src/llm_loop/browser/perception.py",
+    982,
+    "content = (bundle.get(\"object_grounding\") or {}).get(parts[1])"
+   ],
+   [
+    "src/llm_loop/browser/perception.py",
+    984,
+    "content = bundle.get(\"resource_grounding\")"
+   ],
+   [
+    "src/llm_loop/browser/perception.py",
+    991,
+    "content = ((bundle.get(\"source_grounding\") or {}).get(parts[1]) or {}).get(parts[2])"
+   ]
+  ]
+ },
+ "n2_verbatim_support": {
+  "n": 1,
+  "hits": [
+   [
+    "src/llm_loop/tools/review_report.py",
+    276,
+    "\"## reviewer answer (verbatim)\","
+   ]
+  ]
+ },
+ "n3_abstain": {
+  "n": 0,
+  "hits": []
+ },
+ "n4_result_content_audit": {
+  "n": 1,
+  "hits": [
+   [
+    "src/llm_loop/task_quality/fix_loop.py",
+    164,
+    "loc = self._error_locator.locate(check_result.content, check_command)"
+   ]
+  ]
+ },
+ "q6_budget_key": {
+  "n": 110,
+  "hits": [
+   [
+    "src/llm_loop/assurance/p1_review_supervisor.py",
+    338,
+    "extract_enabled=False, max_iterations=4,"
+   ],
+   [
+    "src/llm_loop/assurance/p1_review_worker.py",
+    219,
+    "extract_enabled=False, max_iterations=4,"
+   ],
+   [
+    "src/llm_loop/config.py",
+    444,
+    "# 主 run 默认直接使用既有资源硬上限 500；不再用 40 轮语义预算提前终止复杂任务。"
+   ],
+   [
+    "src/llm_loop/config.py",
+    451,
+    "max_iterations: int = 500"
+   ],
+   [
+    "src/llm_loop/config.py",
+    619,
+    "5  # auto-adaptive: env 未显式设置时按上下文占用率自适应（>70%→8/<30%→3，硬上限 20）"
+   ],
+   [
+    "src/llm_loop/config.py",
+    680,
+    "20  # auto-adaptive: env 未显式设置时按检索分数自适应（<0.3→10/>0.7→30，硬上限 50）"
+   ],
+   [
+    "src/llm_loop/config.py",
+    1217,
+    "max_iterations=_max_iterations_value,"
+   ],
+   [
+    "src/llm_loop/core/history.py",
+    1325,
+    "# 截断上限取压缩目标水位（而非硬上限）并预留头部/包装余量："
+   ],
+   [
+    "src/llm_loop/core/loop/build.py",
+    264,
+    "if len(valid) > 256:  # P1-3: 256 有效条目硬上限"
+   ],
+   [
+    "src/llm_loop/core/loop/engine_services/publish_closeout_notice.py",
+    40,
+    "_TURN_NOTICE_MAX_ITEMS = 3  # 防噪音硬上限（对齐 62221fd4）"
+   ],
+   [
+    "src/llm_loop/core/loop/engine_services/service_action_notice.py",
+    79,
+    "_TURN_NOTICE_MAX_ITEMS = 3  # EVO-20260924-62221fd4 防噪音硬上限"
+   ],
+   [
+    "src/llm_loop/core/runtime_params.py",
+    27,
+    "HARD_CAP_MAX_ITERATIONS = 500"
+   ],
+   [
+    "src/llm_loop/core/runtime_params.py",
+    30,
+    "BOUNDED_FALLBACK_MAX_ITERATIONS = 500"
+   ],
+   [
+    "src/llm_loop/core/runtime_params.py",
+    132,
+    "\"\"\"本 run 生效的轮次上限；``None`` = 不设固定总轮次硬停（L01.1）."
+   ],
+   [
+    "src/llm_loop/core/runtime_params.py",
+    173,
+    "按上下文占用率自适应（>70%→8 / <30%→3，硬上限 20）；指标不可用走默认值（零回归）。"
+   ],
+   [
+    "src/llm_loop/core/schedule_task_grant.py",
+    33,
+    "# 常驻授权的硬上限（工具层与存储层共用同一组常量，避免只在一处生效）。"
+   ],
+   [
+    "src/llm_loop/desktop/waiting.py",
+    9,
+    "- **轮询次数硬上限**：backend 极快（fake 或缓存命中）时循环会空转烧 CPU。"
+   ],
+   [
+    "src/llm_loop/factory.py",
+    3034,
+    "max_iterations=settings.max_iterations,"
+   ],
+   [
+    "src/llm_loop/introspection/goal_coordination.py",
+    39,
+    "#: 单流尾部读取硬上限：实测 2MB 解析 ≈ 9ms（action_trace 5080 行），"
+   ],
+   [
+    "src/llm_loop/introspection/host_verify_issuer.py",
+    2181,
+    "required_tools=_READ_ONLY_TOOLS, max_rounds=rounds, model=model,"
+   ],
+   [
+    "src/llm_loop/introspection/host_verify_issuer.py",
+    2779,
+    "required_tools=_READ_ONLY_TOOLS, max_rounds=8,"
+   ],
+   [
+    "src/llm_loop/introspection/host_verify_issuer.py",
+    2981,
+    "max_rounds: int = _REVIEW_UNIT_ROUNDS_MAX,"
+   ],
+   [
+    "src/llm_loop/introspection/host_verify_issuer.py",
+    2992,
+    "required_tools=_READ_ONLY_TOOLS, max_rounds=max_rounds, model=model,"
+   ],
+   [
+    "src/llm_loop/introspection/host_verify_issuer.py",
+    3162,
+    "generation=generation + 1, max_rounds=brief.unit_rounds,"
+   ],
+   [
+    "src/llm_loop/introspection/host_verify_issuer.py",
+    3266,
+    "max_rounds=rounds,"
+   ],
+   [
+    "src/llm_loop/introspection/registry_correction.py",
+    17,
+    "\"description\": \"调整后续循环策略参数（白名单: max_iterations/timeout_s/history_budget/memory_top_k/extract_interval_msgs/retrieve_semantic_top_k/precheck_enabled/fix_loop_enabled/reasoning_effort）。reasoni"
+   ],
+   [
+    "src/llm_loop/introspection/registry_correction.py",
+    147,
+    "按 key 输出机械可判定的压制层与档位（绿=申请值生效 / 红=被白名单硬上限"
+   ],
+   [
+    "src/llm_loop/introspection/registry_correction.py",
+    160,
+    "tier, note = \"红\", f\"被白名单硬上限压制（上限 {max_cap}，已打满）\""
+   ],
+   [
+    "src/llm_loop/realtime/keyframe_pipeline.py",
+    93,
+    "\"\"\"服务端防线（客户端采样建议 0.5–1fps 由契约约束，此处为硬上限）。\"\"\""
+   ],
+   [
+    "src/llm_loop/runtime/briefing.py",
+    46,
+    "# 硬上限 _MAX_EXCLUDED_RULES：超过即说明该改规则本身，而不是继续加排除项。"
+   ],
+   [
+    "src/llm_loop/subagent/runner.py",
+    91,
+    "MAX_ITERATIONS = HARD_CAP_MAX_ITERATIONS"
+   ],
+   [
+    "src/llm_loop/subagent/runner.py",
+    398,
+    "f\"subagent_handle_capacity: 后台子代理资源已达硬上限（{self.count}/{self.limit}，\""
+   ],
+   [
+    "src/llm_loop/subagent/runner.py",
+    433,
+    "两个返回值必须一起给：``is_canary`` 后面还要用于收紧 max_rounds，"
+   ],
+   [
+    "src/llm_loop/subagent/runner.py",
+    480,
+    "max_iterations: int = MAX_ITERATIONS,"
+   ],
+   [
+    "src/llm_loop/subagent/runner.py",
+    513,
+    "self.max_iterations = max_iterations"
+   ],
+   [
+    "src/llm_loop/subagent/runner.py",
+    1456,
+    "max_rounds: int | None,"
+   ],
+   [
+    "src/llm_loop/subagent/runner.py",
+    1572,
+    "max_rounds=max_rounds,"
+   ],
+   [
+    "src/llm_loop/subagent/runner.py",
+    1888,
+    "max_rounds: int | None) -> tuple[LLMClient, str, tuple[tuple[str, LLMClient], ...], int | None] | dict:"
+   ],
+   [
+    "src/llm_loop/subagent/runner.py",
+    1907,
+    "max_rounds = min(len(role_clients), max_rounds or len(role_clients))"
+   ],
+   [
+    "src/llm_loop/subagent/runner.py",
+    1920,
+    "return child_llm, child_model_label, role_clients, max_rounds"
+   ],
+   [
+    "src/llm_loop/subagent/runner.py",
+    1927,
+    "max_rounds: int | None = None,"
+   ],
+   [
+    "src/llm_loop/subagent/runner.py",
+    1975,
+    "resolved = self._resolve_start_models(model, model_role, depth, max_rounds)"
+   ],
+   [
+    "src/llm_loop/subagent/runner.py",
+    1978,
+    "child_llm, child_model_label, role_clients, max_rounds = resolved"
+   ],
+   [
+    "src/llm_loop/subagent/runner.py",
+    2001,
+    "max_rounds = min("
+   ],
+   [
+    "src/llm_loop/subagent/runner.py",
+    2002,
+    "self.max_iterations if max_rounds is None else max(1, int(max_rounds)),"
+   ],
+   [
+    "src/llm_loop/subagent/runner.py",
+    2157,
+    "max_rounds=max_rounds,"
+   ],
+   [
+    "src/llm_loop/subagent/runner.py",
+    2595,
+    "FOLLOWUP_MAX_ROUNDS = 6"
+   ],
+   [
+    "src/llm_loop/subagent/runner.py",
+    2762,
+    "f\"{self.FOLLOWUP_MAX_ROUNDS} 轮）。新指令: {instruction}\""
+   ],
+   [
+    "src/llm_loop/subagent/runner.py",
+    2781,
+    "max_rounds=self.FOLLOWUP_MAX_ROUNDS,"
+   ],
+   [
+    "src/llm_loop/subagent/runner.py",
+    2848,
+    "max_rounds: int | None = None,"
+   ],
+   [
+    "src/llm_loop/subagent/runner.py",
+    2860,
+    "max_rounds: 节点级轮次预算（P3-4 DAG 节点预算）；None = 构造器 max_iterations。"
+   ],
+   [
+    "src/llm_loop/subagent/runner.py",
+    2994,
+    "max_rounds=max_rounds,"
+   ],
+   [
+    "src/llm_loop/subagent/runner.py",
+    3484,
+    "max_rounds: int | None = None,"
+   ],
+   [
+    "src/llm_loop/subagent/runner.py",
+    3493,
+    "max(1, int(max_rounds)) if max_rounds is not None else self.max_iterations"
+   ],
+   [
+    "src/llm_loop/task_quality/fix_loop.py",
+    8,
+    "- 循环上限 max_rounds（缺省 5）；熔断 fuse_count（缺省 3，连续同指纹）"
+   ],
+   [
+    "src/llm_loop/task_quality/fix_loop.py",
+    46,
+    "\"max_rounds\": {\"type\": \"integer\", \"description\": \"循环上限（默认 5）\"},"
+   ],
+   [
+    "src/llm_loop/task_quality/fix_loop.py",
+    59,
+    "default_max_rounds: int = 5,"
+   ],
+   [
+    "src/llm_loop/task_quality/fix_loop.py",
+    69,
+    "self._default_max_rounds = default_max_rounds"
+   ],
+   [
+    "src/llm_loop/task_quality/fix_loop.py",
+    103,
+    "max_rounds = int(kwargs.get(\"max_rounds\", self._default_max_rounds) or self._default_max_rounds)"
+   ],
+   [
+    "src/llm_loop/task_quality/fix_loop.py",
+    106,
+    "_max_rounds_cap, _max_fuse_cap = 20, 10"
+   ]
+  ]
+ },
+ "q7_reasoning_key": {
+  "n": 82,
+  "hits": [
+   [
+    "src/llm_loop/config.py",
+    743,
+    "reasoning_effort: str = \"high\"  # LLM_REASONING_EFFORT（low/high/max，默认 high）"
+   ],
+   [
+    "src/llm_loop/config.py",
+    1216,
+    "reasoning_effort=env_one(_env_effort, \"LLM_REASONING_EFFORT\"),"
+   ],
+   [
+    "src/llm_loop/core/loop/engine.py",
+    362,
+    "reasoning_control: str = \"unknown\""
+   ],
+   [
+    "src/llm_loop/core/loop/engine.py",
+    2487,
+    "reasoning_control = \"unknown\""
+   ],
+   [
+    "src/llm_loop/core/loop/engine.py",
+    3168,
+    "_round_reasoning_control = \"legacy\" if _round_reasoning_supported else \"unknown\""
+   ],
+   [
+    "src/llm_loop/core/loop/engine.py",
+    3178,
+    "_round_reasoning_control = ("
+   ],
+   [
+    "src/llm_loop/core/loop/engine.py",
+    3186,
+    "reasoning_control = _round_reasoning_control"
+   ],
+   [
+    "src/llm_loop/core/loop/engine.py",
+    4522,
+    "reasoning_control=reasoning_control,"
+   ],
+   [
+    "src/llm_loop/core/loop/engine_services/output_budget_recovery.py",
+    62,
+    "_EFFORT_WIRE_CONTROL = \"always_on_effort\""
+   ],
+   [
+    "src/llm_loop/core/loop/lifecycle.py",
+    175,
+    "reasoning_effort: str | None = None,"
+   ],
+   [
+    "src/llm_loop/core/loop/lifecycle.py",
+    507,
+    "reasoning_effort: str | None = None,"
+   ],
+   [
+    "src/llm_loop/core/loop/lifecycle.py",
+    519,
+    "session_id, user_text, model, reasoning_effort=reasoning_effort,"
+   ],
+   [
+    "src/llm_loop/core/loop/lifecycle.py",
+    537,
+    "reasoning_effort: str | None = None,"
+   ],
+   [
+    "src/llm_loop/core/loop/lifecycle.py",
+    548,
+    "session_id, user_text, model=model, reasoning_effort=reasoning_effort,"
+   ],
+   [
+    "src/llm_loop/core/loop/lifecycle.py",
+    576,
+    "reasoning_effort: str | None = None,"
+   ],
+   [
+    "src/llm_loop/core/loop/lifecycle.py",
+    587,
+    "session_id, user_text, model=model, reasoning_effort=reasoning_effort,"
+   ],
+   [
+    "src/llm_loop/core/loop/runner.py",
+    823,
+    "reasoning_effort: str | None = None,"
+   ],
+   [
+    "src/llm_loop/core/loop/runner.py",
+    948,
+    "reasoning_effort: str | None,"
+   ],
+   [
+    "src/llm_loop/core/run_context.py",
+    120,
+    "current_reasoning_effort: contextvars.ContextVar[str] = contextvars.ContextVar("
+   ],
+   [
+    "src/llm_loop/core/runtime_params.py",
+    233,
+    "# EVO-20260923-5342bf75: 字符串枚举档位（reasoning_effort: low/medium/high/max）"
+   ],
+   [
+    "src/llm_loop/factory.py",
+    1015,
+    "reasoning_control = \"legacy\""
+   ],
+   [
+    "src/llm_loop/factory.py",
+    1059,
+    "reasoning_capable, reasoning_control = registry.reasoning_contract("
+   ],
+   [
+    "src/llm_loop/factory.py",
+    1111,
+    "reasoning_effort=settings.reasoning_effort,"
+   ],
+   [
+    "src/llm_loop/factory.py",
+    1117,
+    "reasoning_control=reasoning_control,"
+   ],
+   [
+    "src/llm_loop/introspection/tools_model.py",
+    145,
+    "reasoning_capable, reasoning_control = registry.reasoning_contract(pid, mid)"
+   ],
+   [
+    "src/llm_loop/introspection/tools_model.py",
+    181,
+    "f\"reasoning_control={reasoning_control}, \""
+   ],
+   [
+    "src/llm_loop/introspection/tools_model.py",
+    194,
+    "\"reasoning_control=已知显式控制协议；long_context=长上下文；multimodal=多模态。\""
+   ],
+   [
+    "src/llm_loop/introspection/tools_model.py",
+    376,
+    "reasoning_capable, reasoning_control = registry.reasoning_contract("
+   ],
+   [
+    "src/llm_loop/introspection/tools_model.py",
+    380,
+    "\"thinking_type\", \"chat_template\", \"always_on_effort\""
+   ],
+   [
+    "src/llm_loop/introspection/tools_model.py",
+    382,
+    "reasoning_control == \"legacy\""
+   ],
+   [
+    "src/llm_loop/introspection/tools_model.py",
+    420,
+    "f\"reasoning: capable={'是' if reasoning_capable else '未证实'}, control={reasoning_control}（请求级 auto/off/on；always_on_effort 的 off 映射最低 effort，不代表关闭 reasoning）\""
+   ],
+   [
+    "src/llm_loop/llm/client.py",
+    1322,
+    "reasoning_effort: str = \"high\""
+   ],
+   [
+    "src/llm_loop/llm/client.py",
+    1335,
+    "reasoning_control: str = \"legacy\""
+   ],
+   [
+    "src/llm_loop/llm/client.py",
+    1548,
+    "reasoning_effort）。语义边界：always_on_effort 契约（GLM）下该值"
+   ],
+   [
+    "src/llm_loop/llm/client.py",
+    1843,
+    "supported = control in {\"thinking_type\", \"chat_template\", \"always_on_effort\"}"
+   ],
+   [
+    "src/llm_loop/llm/client.py",
+    2595,
+    "#   thinking_mode 默认语义。对于 reasoning_control=always_on_effort 的模型，"
+   ],
+   [
+    "src/llm_loop/llm/client.py",
+    2608,
+    "if _reasoning_control == \"chat_template\":"
+   ],
+   [
+    "src/llm_loop/llm/client.py",
+    2612,
+    "elif _reasoning_control == \"thinking_type\" and _reasoning_supported and _reasoning_requested is not None:"
+   ],
+   [
+    "src/llm_loop/llm/client.py",
+    2620,
+    "elif _reasoning_control == \"always_on_effort\" and _reasoning_supported:"
+   ],
+   [
+    "src/llm_loop/llm/pool.py",
+    257,
+    "reasoning_control = str(contract_state[1])"
+   ],
+   [
+    "src/llm_loop/llm/pool.py",
+    260,
+    "reasoning_control = \"legacy\""
+   ],
+   [
+    "src/llm_loop/llm/pool.py",
+    266,
+    "reasoning_control = \"legacy\""
+   ],
+   [
+    "src/llm_loop/llm/pool.py",
+    313,
+    "reasoning_effort=str(getattr(self.default_client, \"reasoning_effort\", \"\") or \"\"),"
+   ],
+   [
+    "src/llm_loop/llm/pool.py",
+    319,
+    "reasoning_control=reasoning_control,"
+   ],
+   [
+    "src/llm_loop/llm/providers.py",
+    105,
+    "- reasoning_control: 显式控制协议；legacy 保持旧行为，unknown/none 不发送控制字段"
+   ],
+   [
+    "src/llm_loop/llm/providers.py",
+    118,
+    "reasoning_control: str = \"legacy\""
+   ],
+   [
+    "src/llm_loop/llm/providers.py",
+    358,
+    "f\"reasoning_control={control}, cost={mspec.cost_tier}{alias_note}\""
+   ],
+   [
+    "src/llm_loop/llm/providers.py",
+    617,
+    "\"always_on_effort\","
+   ],
+   [
+    "src/llm_loop/llm/providers.py",
+    622,
+    "\"模型 %s/%s 的 reasoning_control=%r 非法（支持 %s），回退 unknown\","
+   ],
+   [
+    "src/llm_loop/llm/providers.py",
+    890,
+    "reasoning_control=_parse_reasoning_control(pid, mid, mval),"
+   ],
+   [
+    "src/llm_loop/tools/builtin/dsh_task.py",
+    169,
+    "reasoning_effort = str(kwargs.get(\"reasoning_effort\") or \"\").strip().lower()"
+   ],
+   [
+    "src/llm_loop/tools/builtin/dsh_task.py",
+    174,
+    "if reasoning_effort:"
+   ],
+   [
+    "src/llm_loop/web/human_turn_queue.py",
+    592,
+    "reasoning_effort: str | None = None,"
+   ],
+   [
+    "src/llm_loop/web/human_turn_queue.py",
+    617,
+    "reasoning_effort: str | None,"
+   ],
+   [
+    "src/llm_loop/web/human_turn_queue.py",
+    1778,
+    "reasoning_effort: Any = None,"
+   ],
+   [
+    "src/llm_loop/web/human_turn_queue.py",
+    2584,
+    "reasoning_effort: Any = None,"
+   ],
+   [
+    "src/llm_loop/web/overload_handoff.py",
+    1125,
+    "reasoning_effort: Any = None,"
+   ],
+   [
+    "src/llm_loop/web/overload_handoff.py",
+    1151,
+    "reasoning_effort=reasoning_effort,"
+   ],
+   [
+    "src/llm_loop/web/provider_admin.py",
+    844,
+    "reasoning_effort=\"low\","
+   ],
+   [
+    "src/llm_loop/web/provider_admin.py",
+    857,
+    "reasoning_control=control,"
+   ]
+  ]
+ }
+}
