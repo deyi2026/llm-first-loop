@@ -41,7 +41,8 @@ REASON_RESOURCE_PRESSURE = "resource_pressure"
 REASON_AWAITING_UNVERIFIED = "awaiting_unverified_handle"
 
 # JobRegistry 终态；其余非终态（running / orphaned / 任何未知值）一律需逐条判定。
-_TERMINAL_JOB_STATES = frozenset({"completed", "failed", "killed"})
+# abandoned = 人工处置终态（结果未知，不宣称完成/失败），不再是未验证在飞句柄。
+_TERMINAL_JOB_STATES = frozenset({"completed", "failed", "killed", "abandoned"})
 
 # 让出类 run 终态：run 在**安全轮边界**主动结束并写 durable 交接事实，
 # 本会话已授权的独立长任务必须存活到接续方读取既有句柄/终态（不重放、不接管）。
@@ -108,6 +109,8 @@ class RoundProgressFacts:
     verified_external_waiting: int = 0
     # 存在但无法验证为"仍在运行"的句柄（orphaned / 已请求取消 / 非 durable / 未知非终态）。
     unverified_external_handles: int = 0
+    # 未验证句柄的精确身份集合（程序事实；用于接续侧"同一句柄集连续让出"有界判据）。
+    unverified_external_job_refs: tuple[str, ...] = ()
     # 本轮被派发调用的精确指纹所引用的 job_id（"当前等待对象"，程序事实）。
     current_call_job_refs: tuple[str, ...] = ()
     # 当前等待对象与已验证/未验证句柄的交集：只有它能抑制对应判据。
@@ -270,8 +273,11 @@ def advance_ledger(
         and not effective_new_evidence
     ):
         reasons.append(REASON_RESOURCE_PRESSURE)
-    if unverified_handles > 0:
-        # 未知/过期句柄：既不得当作可信等待继续轮询，也不得被当作"没有句柄"而漏报。
+    if stale_wait:
+        # 只有**本轮调用确实在等**这个无法验证的句柄才触发（matched_unverified > 0）。
+        # 仅存在无关的 orphan/过期句柄时不得每轮无条件 trip：否则模型做别的任何工具
+        # 调用都会被轮边界切断并自动接续（2026-12-23 会话 896a6dce 活锁实证）。
+        # 未知/过期句柄仍既不得当作可信等待，也不得被当作"没有句柄"而漏报。
         reasons.append(REASON_AWAITING_UNVERIFIED)
     if not waiting and not stale_wait:
         if int(facts.repeated_exact_call_count or 0) >= thresholds.repeated_call and (
@@ -305,6 +311,9 @@ def advance_ledger(
         "awaiting_external": bool(facts.awaiting_external),
         "verified_external_waiting": verified_waiting,
         "unverified_external_handles": unverified_handles,
+        "unverified_external_job_refs": [
+            str(ref) for ref in (facts.unverified_external_job_refs or ())
+        ],
         "matched_verified_external_waiting": matched_verified,
         "matched_unverified_external_handles": matched_unverified,
         "current_call_job_refs": [str(ref) for ref in (facts.current_call_job_refs or ())],
@@ -487,6 +496,7 @@ def external_wait_evidence(session_id: str, engine: Any = None) -> dict[str, Any
     return {
         "verified_external_waiting": len(verified_ids),
         "unverified_external_handles": len(unverified_ids),
+        "unverified_external_job_refs": sorted(unverified_ids),
         "external_wait_source": source,
         "external_job_refs": sorted(verified_ids | unverified_ids),
         "matched_verified_external_waiting": len(verified_ids & call_refs),
@@ -529,6 +539,7 @@ def collect_round_facts(
         awaiting_external=bool(awaiting_external),
         verified_external_waiting=len(verified_ids),
         unverified_external_handles=len(unverified_ids),
+        unverified_external_job_refs=tuple(sorted(unverified_ids)),
         current_call_job_refs=tuple(sorted(call_refs)),
         matched_verified_external_waiting=len(verified_ids & call_refs),
         matched_unverified_external_handles=len(unverified_ids & call_refs),

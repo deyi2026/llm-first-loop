@@ -68,6 +68,11 @@ class JobOutputTool:
                 "\n[空输出提示] 终态但本进程 0 行输出（管道 tail/swallow 形态之一）；"
                 "产出判定请以落盘文件或重定向交叉验证，勿仅凭本回执。"
             )
+        if state == "abandoned":
+            content += (
+                "\n[人工处置] 该任务仅剩 durable orphan 事实，已按结果未知（abandoned）"
+                "登记终态；不宣称完成或失败，不重放。"
+            )
         return ToolResult(
             status=ToolResultStatus.SUCCESS,
             content=content,

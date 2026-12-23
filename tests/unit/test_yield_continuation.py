@@ -595,3 +595,93 @@ def test_reserved_claim_key_is_stripped_from_http_metadata():
     assert cleaned == {"attachments": []}
     assert routes._sanitized_user_metadata({"yield_continuation_claim": {}}) is None
     assert routes._sanitized_user_metadata(None) is None
+
+
+# ── 2026-12-23：同一未验证句柄集连续让出 → 停止自动接续（活锁有界） ─────────
+
+
+def _unverified_payload(job_id="job-x", **over):
+    return _payload(
+        reason_codes=["awaiting_unverified_handle", "bounded_protection"],
+        progress_evidence={
+            "evidence": {
+                "unverified_external_handles": 1,
+                "unverified_external_job_refs": [job_id],
+                "external_job_refs": [job_id],
+            }
+        },
+        **over,
+    )
+
+
+def test_single_unverified_handle_yield_still_admits(store):
+    _seed(store, payload=_unverified_payload("job-x"))
+    verdict = yc.yield_fact_verdict(store, SID)
+    assert verdict["admit"] is True, verdict
+
+
+def test_consecutive_same_unverified_handle_yields_final_hold(store, hq):
+    _seed(store, payload=_unverified_payload("job-x"))
+    store.append(SID, "run.yield_handoff", _unverified_payload("job-x"))
+    store.append(SID, "run.end", {"reason": "yield_bounded_protection"})
+    verdict = yc.yield_fact_verdict(store, SID)
+    assert verdict["admit"] is False
+    assert verdict["reason_code"] == yc.RC_UNVERIFIED_HANDLE_STALL
+    assert yc.RC_UNVERIFIED_HANDLE_STALL in yc.FINAL_HOLD_REASONS
+    assert yc.RC_UNVERIFIED_HANDLE_STALL in yc.HOLD_RECOVERY_CONDITIONS
+
+    receipt = yc.record_yield_continuation(hq, session_id=SID, event_store=store, now=time.time())
+    assert receipt["recorded"] is False
+    assert receipt["reason_code"] == yc.RC_UNVERIFIED_HANDLE_STALL
+    assert hq.continuation_items() == []
+    assert yc.promote_due_continuations(hq, event_store=store, now=time.time()) == []
+
+
+def test_stall_detected_for_legacy_handoff_without_new_field(store):
+    """旧 handoff（无 unverified_external_job_refs）回退 external_job_refs 仍能识别。"""
+
+    legacy = _payload(
+        reason_codes=["awaiting_unverified_handle", "bounded_protection"],
+        progress_evidence={
+            "evidence": {
+                "unverified_external_handles": 1,
+                "external_job_refs": ["job-old"],
+            }
+        },
+    )
+    _seed(store, payload=legacy)
+    store.append(SID, "run.yield_handoff", dict(legacy))
+    store.append(SID, "run.end", {"reason": "yield_bounded_protection"})
+    assert yc.yield_fact_verdict(store, SID)["reason_code"] == yc.RC_UNVERIFIED_HANDLE_STALL
+
+
+def test_consecutive_different_unverified_handle_sets_admit(store):
+    _seed(store, payload=_unverified_payload("job-x"))
+    store.append(SID, "run.yield_handoff", _unverified_payload("job-y"))
+    store.append(SID, "run.end", {"reason": "yield_bounded_protection"})
+    assert yc.yield_fact_verdict(store, SID)["admit"] is True
+
+
+def test_stall_resets_when_human_ingress_between_handoffs(store):
+    """两次同句柄让出之间夹有人类输入 → 不算“连续”活锁（第一次已被用户输入取代）。"""
+
+    _seed(store, payload=_unverified_payload("job-x"))
+    store.append(SID, "message.appended", {"role": "user"})
+    store.append(SID, "run.yield_handoff", _unverified_payload("job-x"))
+    store.append(SID, "run.end", {"reason": "yield_bounded_protection"})
+    verdict = yc.yield_fact_verdict(store, SID)
+    assert verdict["admit"] is True, verdict
+    assert verdict["reason_code"] != yc.RC_UNVERIFIED_HANDLE_STALL
+
+
+def test_consecutive_unverified_yields_then_abandoned_handle_no_longer_stalls(store):
+    """abandoned 终态后 guard 不再产生 awaiting_unverified_handle 让出（端到端不变量）。"""
+
+    # 这里验证的是判据侧：最新 handoff 不再带 awaiting 原因（因句柄已终态），
+    # 即使历史上有同名句柄的 awaiting handoff，也不判 stall。
+    _seed(store, payload=_unverified_payload("job-x"))
+    store.append(SID, "run.end", {"reason": "yield_bounded_protection"})
+    store.append(SID, "run.yield_handoff", _payload())
+    store.append(SID, "run.end", {"reason": "yield_bounded_protection"})
+    verdict = yc.yield_fact_verdict(store, SID)
+    assert verdict["admit"] is True, verdict

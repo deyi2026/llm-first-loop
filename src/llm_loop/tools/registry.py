@@ -34,6 +34,7 @@ from llm_loop.core.run_context import (
     current_evidence_enforce_enabled,
     current_evidence_shadow_enabled,
     current_frozen_review,
+    current_human_approval_grant,
     current_run_generation,
     current_session_id,
     current_task_execution,
@@ -1462,6 +1463,54 @@ class ToolRegistry:
                         ),
                     )
 
+        # 2.6 宿主侧人工审批门：工具可声明 requires_human_approval=True。
+        # 模型参数里的 confirm=true 等只是自报，不构成人工批准；只有宿主安装的
+        # 交互式审批回调（CLI ApprovalBridge）实际返回 True 才放行。无回调
+        # （web/feishu/单条模式）或回调拒绝/异常 → fail-closed BLOCKED。
+        # 批准只覆盖本次调用：grant 写入 contextvar，工具自身还要校验它。
+        human_approval_grant: tuple[str, str] | None = None
+        if getattr(tool, "requires_human_approval", False):
+            summary = json.dumps(call.arguments, ensure_ascii=False)
+            if self._approval_callback is None:
+                self._approval_log("no_callback", call.name, summary)
+                return self._preblock(
+                    call,
+                    ToolResult(
+                        status=ToolResultStatus.BLOCKED,
+                        content=(
+                            f"[人工审批缺失][E2_CAPABILITY] 工具 '{call.name}' 需要宿主侧人工批准；"
+                            "当前会话未接入交互式审批通道（fail-closed，未执行）。"
+                        ),
+                        tool_call_id=call.id,
+                        tool_name=call.name,
+                        error_type="E2_CAPABILITY",
+                        error_detail="requires_human_approval: 无审批回调（web/feishu/单条模式）",
+                        duration_ms=0.0,
+                    ),
+                )
+            try:
+                approved = bool(self._approval_callback(call.name, summary))
+            except Exception:  # noqa: BLE001 — 回调异常 fail-closed 拒绝
+                approved = False
+            self._approval_log("approved" if approved else "rejected", call.name, summary)
+            if not approved:
+                return self._preblock(
+                    call,
+                    ToolResult(
+                        status=ToolResultStatus.BLOCKED,
+                        content=(
+                            f"[人工审批未通过][E2_CAPABILITY] 工具 '{call.name}' 需要宿主侧人工批准；"
+                            "人工审批拒绝该操作（未执行）。"
+                        ),
+                        tool_call_id=call.id,
+                        tool_name=call.name,
+                        error_type="E2_CAPABILITY",
+                        error_detail="requires_human_approval: 人工审批拒绝",
+                        duration_ms=0.0,
+                    ),
+                )
+            human_approval_grant = (call.name, call.id)
+
         # EVO-20260813-9ced1f4c: 单调守卫（瀑布，默认关闭零回归）
         # 守卫拒绝 → BLOCKED（与灾难性安全同语义）；守卫只收紧不放松（fail-closed）
         if (
@@ -1500,7 +1549,18 @@ class ToolRegistry:
 
             with checked_tool_dispatch(call.name, arguments=call.arguments) as budget_outcome:
                 dispatch_tool = FrozenReadTool(review, call.name) if isinstance(review, FrozenReviewRead) else tool
-                result = self._run_with_timeout(dispatch_tool, call)
+                # 人工审批授予只覆盖本次调用（_run_with_timeout 在入口 copy_context，
+                # 内层 worker 看到同一 grant）；调用结束立即复位，不得泄漏给后续调用。
+                approval_token = (
+                    current_human_approval_grant.set(human_approval_grant)
+                    if human_approval_grant is not None
+                    else None
+                )
+                try:
+                    result = self._run_with_timeout(dispatch_tool, call)
+                finally:
+                    if approval_token is not None:
+                        current_human_approval_grant.reset(approval_token)
                 budget_outcome["complete"] = result.status != ToolResultStatus.TIMEOUT
                 # M2 P1-3: arm the T1 edit gate ONLY from a real, successful
                 # read_file result — the execution object extracts the read's

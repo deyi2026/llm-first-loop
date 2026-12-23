@@ -7,7 +7,7 @@ from typing import Any
 
 from llm_loop.runtime.resolver import legacy_env_snapshot
 from llm_loop.terminal.capabilities import detect_capabilities
-from llm_loop.terminal.text import safe_text
+from llm_loop.terminal.text import safe_text, write_stream_fragment
 
 _HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
@@ -249,7 +249,7 @@ class IncrementalMarkdown:
     @staticmethod
     def _raw(text: str) -> None:
         if text:
-            print(safe_text(text), end="", flush=True)
+            write_stream_fragment(safe_text(text))
 
     def _rich(self, text: str) -> None:
         if text:

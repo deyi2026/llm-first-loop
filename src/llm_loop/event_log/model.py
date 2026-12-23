@@ -541,10 +541,12 @@ REGISTRY.register(
         version=1,
         fields={
             "job_id": "对应后台执行 id",
-            "state": "completed/failed/killed 机械终态",
+            "state": "completed/failed/killed 机械终态；abandoned=人工处置（结果未知）",
             "exit_code": "进程退出码；不可得时 None",
             "killed": "是否由本进程机械终止路径标记",
             "auto_reclaim": "恒 false",
+            "disposition": "仅 abandoned：人工处置类型（human_abandoned_result_unknown）",
+            "reason": "仅 abandoned：人工处置依据",
         },
     )
 )

@@ -517,7 +517,7 @@ def derive_job_receipt_from_registry(
         "origin_operation_id": str(snap.get("origin_operation_id") or ""),
         "durable": bool(snap.get("durable")),
     }
-    if state not in {"completed", "failed", "killed", "orphaned"}:
+    if state not in {"completed", "failed", "killed", "orphaned", "abandoned"}:
         receipt["not_terminal"] = True
     return {"found": True, "job_record": receipt}
 

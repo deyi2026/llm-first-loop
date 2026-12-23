@@ -1,0 +1,43 @@
+{
+  "rule": "RULE-AI-34",
+  "gate": "merge",
+  "reviewed_at": "2026-12-23",
+  "goal_id": "GOAL-20261223-b2be33c5",
+  "lane_id": "lane-49fc66f3",
+  "branch": "fix/job-abandon-orphan-20261223",
+  "based_on_main": "554070fd0ef3c0fbbcee69532a15f14dac884f27",
+  "head_sha": "9b9e4a6193acf346feb6c31d9e90a53ee420aef1",
+  "main_sha_after": "9b9e4a6193acf346feb6c31d9e90a53ee420aef1",
+  "merge_mode": "ff-only（main worktree 快进 554070fd0→9b9e4a619；队列 mq-04316780 confirm→done）",
+  "conflicts_resolved": [],
+  "commits": [
+    "9b9e4a619 fix(job): 人工 abandoned 终态处置 orphan 任务并阻断未验证句柄活锁"
+  ],
+  "branch_disposition": "分支与 worktree 保留（.worktrees/job-abandon-20261223）；main 本地 ff-only 合入；未推送远端。",
+  "reviewer": "subagent_aef77c726e6b (minimax/DeepSeek-Flash)",
+  "verdict": "PASS",
+  "p0": 0,
+  "p1": 0,
+  "scope": "tree",
+  "verify_receipt_id": "lane-49fc66f3:554070fd",
+  "approval": "ESC-20261223-f2ce3132",
+  "queue_id": "mq-04316780",
+  "merged_at": "2026-12-23T16:56:53+08:00",
+  "preflight": {
+    "base_main_current": "pass",
+    "merge_tree_clean": "pass",
+    "paths_disjoint": "pass",
+    "verify_covers_base": "pass"
+  },
+  "verification": {
+    "ci_gate": "ci_gate 全链路 exit 0 → FLAKY-PASS：parallel 首轮 1 failed（tests/unit/test_browser_m2b_wait_absent_frame_pages_fallback_v01.py::test_b7_absence_settles_after_stable_window，负载相关）→ serial 复核绿 → 并行同构复跑绿，20202 passed, 217 skipped, 3 xfailed；ruff/env-pin/pyright PASS。脚本注明本轮不是 CLEAN 零失败，不得引用为「全量零失败」凭据。",
+    "unit": "聚焦：3 个新增/改测试文件 106 passed；15 个相关测试文件全部通过（rebase 后 9b9e4a619 上执行）。",
+    "architecture_submission": "未附：该分支无 docs/governance/submissions 清单，check_architecture_submission --base 554070fd0 --head 9b9e4a619 FAIL（found 0）。A.5 为 PR 级门禁（docs/releasing.md），本次为本地 ff-only 合并、未走 PR。"
+  },
+  "scope_notes": [
+    "根因：后台任务仅剩 durable orphan 事实（本进程无句柄）时，模型每轮被 round_progress_guard 以 awaiting_unverified 切断并自动接续（会话 896a6dce 活锁实证），且无受权终态处置入口。",
+    "修复：新增 job_abandon 工具（confirm=true 人工处置，仅在 job_output state=orphaned 且本进程无句柄时可用）→ JobRegistry.abandon → ExternalExecutionJournal.abandon 写 terminal(state=abandoned, disposition=human_abandoned_result_unknown, exit_code=None)；abandoned 纳入终态判定（factory.job_terminal_predicate、wait._terminal、coordinator_light、job_output 提示）。",
+    "阻断活锁：round_progress_guard 仅在「本轮调用确实在等未验证句柄」时触发 awaiting_unverified；yield_continuation 对同一未验证句柄集连续 2 次让出 → RC_UNVERIFIED_HANDLE_STALL 转终态 HOLD，不再自动接续。",
+    "测试：新增 tests/unit/test_job_abandon_and_orphan_stall.py；test_yield_continuation.py 与 test_longrun_verified_external_wait.py 补用例。"
+  ]
+}

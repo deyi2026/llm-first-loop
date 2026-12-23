@@ -160,6 +160,7 @@ from llm_loop.tools.builtin.escalation import EscalationRequestTool, EscalationW
 from llm_loop.tools.builtin.execute_command import ExecuteCommandTool
 from llm_loop.tools.builtin.host_access import HostAccessRequestTool
 from llm_loop.tools.builtin.inspect_code import InspectCodeTool
+from llm_loop.tools.builtin.job_abandon import JobAbandonTool
 from llm_loop.tools.builtin.job_kill import JobKillTool
 from llm_loop.tools.builtin.job_output import JobOutputTool
 from llm_loop.tools.builtin.job_registry import JobRegistry
@@ -239,7 +240,13 @@ def job_terminal_predicate(job_id: str) -> bool:
     from llm_loop.tools.builtin.job_registry import JobRegistry
 
     snap = JobRegistry.instance().snapshot(str(job_id)) or {}
-    return str(snap.get("state", "")).lower() in {"completed", "failed", "killed", "orphaned"}
+    return str(snap.get("state", "")).lower() in {
+        "completed",
+        "failed",
+        "killed",
+        "orphaned",
+        "abandoned",
+    }
 
 
 def review_terminal_predicate(child_id: str, *, _authority: Any = None) -> bool:
@@ -1972,6 +1979,7 @@ def build_engine(
     # EVO-20260814: 后台任务查询/终止（配合 execute_command run_in_background=true）
     _register_basic("job_output", JobOutputTool())
     _register_basic("job_kill", JobKillTool())
+    _register_basic("job_abandon", JobAbandonTool())
     # DSH-PLUGINS-20260816 ③: 文件搜索（glob + 内容 grep，工具优先免碎调用）
     _register_basic("search_files", SearchFilesTool())
     # Convergence signals are telemetry only.  Do not register a meta-router:

@@ -8,6 +8,8 @@ import time
 import tracemalloc
 from types import SimpleNamespace
 
+import pytest
+
 from llm_loop.terminal.presentation import Presenter
 
 
@@ -287,3 +289,149 @@ def test_notice_flushes_pending_text_before_diagnostic(monkeypatch):
     view.delta(SimpleNamespace(text="partial before", tool_round=None, tool_result=None))
     view.notice("[waiting for model]")
     assert "partial before[waiting for model]" in merged.getvalue()
+
+
+def test_stream_fragment_defers_partial_flush_under_prompt_toolkit_proxy(monkeypatch):
+    pytest.importorskip("prompt_toolkit")
+    from prompt_toolkit.patch_stdout import StdoutProxy
+
+    from llm_loop.terminal.text import write_stream_fragment
+
+    monkeypatch.setattr(sys, "stdout", TTY())
+    proxy = StdoutProxy()
+    try:
+        monkeypatch.setattr(sys, "stdout", proxy)
+        write_stream_fragment("partial")
+        # StdoutProxy owns the newline boundary: a mid-line flush would let
+        # prompt_toolkit's next redraw erase the row from column 0.
+        assert proxy._buffer == ["partial"]
+        write_stream_fragment("\n")
+        assert "".join(proxy._buffer) == ""
+    finally:
+        proxy.close()
+
+
+def test_idle_raw_partial_stays_buffered_when_prompt_proxy_is_stdout(monkeypatch):
+    pytest.importorskip("prompt_toolkit")
+    from prompt_toolkit.patch_stdout import StdoutProxy
+
+    from llm_loop.terminal.markdown import IncrementalMarkdown
+
+    monkeypatch.setattr(sys, "stdout", TTY())
+    proxy = StdoutProxy()
+    try:
+        monkeypatch.setattr(sys, "stdout", proxy)
+        markdown = IncrementalMarkdown(width=100)
+        markdown.feed("unfinished ")
+        markdown._pending_since = 0.0
+        markdown._clock = lambda: 1.0
+        markdown.flush_due()
+        assert proxy._buffer == ["unfinished "]
+        markdown.feed("paragraph\n")
+        assert "".join(proxy._buffer) == ""
+        markdown.finish()
+    finally:
+        proxy.close()
+
+
+def test_stream_fragment_flushes_immediately_without_prompt_proxy():
+    from llm_loop.terminal.text import write_stream_fragment
+
+    class FlushingTTY(TTY):
+        def __init__(self):
+            super().__init__()
+            self.flushes = 0
+
+        def flush(self) -> None:
+            self.flushes += 1
+            super().flush()
+
+    sink = FlushingTTY()
+    write_stream_fragment("partial", file=sink)
+    assert sink.getvalue() == "partial"
+    assert sink.flushes  # plain TTY keeps the immediate idle-partial display
+
+
+def test_end_stream_fragment_releases_proxy_line_boundary(monkeypatch):
+    pytest.importorskip("prompt_toolkit")
+    from prompt_toolkit.patch_stdout import StdoutProxy
+
+    from llm_loop.terminal.text import end_stream_fragment, write_stream_fragment
+
+    real = TTY()
+    monkeypatch.setattr(sys, "stdout", real)
+    proxy = StdoutProxy()
+    queued: list[str] = []
+    original_put = proxy._flush_queue.put
+
+    def record(item):
+        if isinstance(item, str):
+            queued.append(item)
+        return original_put(item)
+
+    proxy._flush_queue.put = record
+    try:
+        monkeypatch.setattr(sys, "stdout", proxy)
+        write_stream_fragment("tail-no-newline")
+        assert proxy._buffer == ["tail-no-newline"]
+        end_stream_fragment()
+        # 结束边界显式写换行并 flush：行缓冲立即清空，带换行的整行进入写出队列。
+        assert proxy._buffer == []
+        assert any("tail-no-newline\n" in chunk for chunk in queued)
+    finally:
+        proxy.close()
+
+
+def test_final_answer_without_newline_drains_prompt_proxy(monkeypatch):
+    pytest.importorskip("prompt_toolkit")
+    from prompt_toolkit.patch_stdout import StdoutProxy
+
+    real = TTY()
+    monkeypatch.setattr(sys, "stdout", real)
+    monkeypatch.setattr(sys, "stderr", real)
+    proxy = StdoutProxy()
+    queued: list[str] = []
+    original_put = proxy._flush_queue.put
+
+    def record(item):
+        if isinstance(item, str):
+            queued.append(item)
+        return original_put(item)
+
+    proxy._flush_queue.put = record
+    try:
+        monkeypatch.setattr(sys, "stdout", proxy)
+        monkeypatch.setattr(sys, "stderr", proxy)
+        view = Presenter(mode="text", plain=True)  # 非 Markdown 最终 answer 路径
+        view.started("sid", "g")
+        view.delta(SimpleNamespace(text="answer tail", tool_round=None, tool_result=None))
+        assert proxy._buffer == ["answer tail"]
+        view.finish(SimpleNamespace(
+            final_answer="answer tail", session_id="sid", rounds=1, model_used="fake",
+            tokens_in=1, tokens_out=1, fallback_receipt="",
+        ))
+        # 无尾换行 answer 在 finish 处显式收边界：行缓冲清空且整行已入写出队列。
+        assert proxy._buffer == []
+        assert any("answer tail\n" in chunk for chunk in queued)
+    finally:
+        proxy.close()
+
+
+def test_stream_thinking_defers_under_patch_stdout_shared_proxy(monkeypatch):
+    """patch_stdout 把 sys.stdout 与 sys.stderr 指到同一个 StdoutProxy（3.0.x）；
+    思考链片段写 stderr 时同样应留在代理行缓冲，不立即 flush。"""
+
+    pytest.importorskip("prompt_toolkit")
+    from prompt_toolkit.patch_stdout import patch_stdout
+
+    real = TTY()
+    monkeypatch.setattr(sys, "stdout", real)
+    monkeypatch.setattr(sys, "stderr", real)
+    with patch_stdout():
+        proxy = sys.stdout
+        assert sys.stderr is proxy and isinstance(sys.stderr, type(proxy))
+        view = Presenter(mode="text", plain=False)
+        view.started("sid", "g")
+        view.delta(SimpleNamespace(text="", tool_round=None, tool_result=None,
+                                   reasoning="thinking tail"))
+        assert proxy._buffer == ["thinking tail"]

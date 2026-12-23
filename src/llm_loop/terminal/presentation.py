@@ -9,7 +9,7 @@ from dataclasses import asdict, is_dataclass
 from typing import Any
 
 from llm_loop.runtime.resolver import legacy_env_snapshot
-from llm_loop.terminal.text import safe_text
+from llm_loop.terminal.text import end_stream_fragment, safe_text, write_stream_fragment
 
 
 def result_status(result: Any) -> tuple[str, int]:
@@ -137,7 +137,7 @@ class Presenter:
         if not self._thinking_open:
             self._thinking_open = True
             print("\n✻ Thinking", file=sys.stderr, flush=True)
-        print(safe_text(reasoning), end="", file=sys.stderr, flush=True)
+        write_stream_fragment(safe_text(reasoning), file=sys.stderr)
 
     def _flush_thinking(self) -> None:
         """Close the inline thinking section before the next text or status line."""
@@ -159,7 +159,7 @@ class Presenter:
                 if self._markdown is not None:
                     self._markdown.feed(delta.text)
                 else:
-                    print(safe_text(delta.text), end="", flush=True)
+                    write_stream_fragment(safe_text(delta.text))
         for attr, kind in (("tool_round", "tool_started"), ("tool_result", "tool_finished")):
             info = getattr(delta, attr, None)
             if info is not None:
@@ -214,12 +214,12 @@ class Presenter:
             answer = result.final_answer
             if not self.stream or not self.text.endswith(answer) or not self.text:
                 if self.text and self.stream:
-                    print()
+                    end_stream_fragment()
                 if self._markdown is not None:
                     from llm_loop.terminal.markdown import render_markdown
                     render_markdown(answer, width=self._markdown.width)
                 else:
-                    print(safe_text(answer), end="", flush=True)
+                    write_stream_fragment(safe_text(answer))
             if self.blocks is not None and isinstance(answer, str) and answer:
                 from llm_loop.terminal.blocks import build_block
 
@@ -227,7 +227,10 @@ class Presenter:
                                     width=self.width)
                 block.expanded = True
                 self.blocks.add(block)
-            print()
+            # 结束边界显式化：无尾换行的 answer 经 write_stream_fragment 写入
+            # StdoutProxy 后只在缓冲里；写换行（释放行缓冲）并 flush，不能依赖
+            # 后续 print/notice 恰好触发换行。
+            end_stream_fragment()
             facts = f"[{record['status']}] session={result.session_id} model={getattr(result, 'model_used', '') or 'unreported'}"
             facts += f" rounds={getattr(result, 'rounds', 0)}"
             facts += f" tokens={getattr(result, 'tokens_in', 0)}/{getattr(result, 'tokens_out', 0)}"

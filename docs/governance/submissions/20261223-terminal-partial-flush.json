@@ -1,0 +1,45 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261223-terminal-partial-flush",
+  "summary": "终端流式显示修复：prompt_toolkit patch_stdout 的 StdoutProxy 活跃时，未换行的流式片段（Markdown 原文行、思考链内联、非 Markdown 文本路径）不再强制 flush，交给 StdoutProxy 的行缓冲到换行边界再整体写出。根因：patch_stdout 的提示重绘从当前光标位置重新渲染 prompt，半行 flush 后下一次 run_in_terminal 的 erase 会回到 prompt 顶行行首并向下擦除，抹掉刚打印的那一行（用户看到『终端显示不全』：行首被截断）。纯展示层投影改动，不改模型输入、持久记录、JSONL 协议或任何完成/授权判据。",
+  "components": [
+    {
+      "component_id": "terminal-stream-fragment-write",
+      "paths": [
+        "src/llm_loop/terminal/text.py",
+        "src/llm_loop/terminal/markdown.py",
+        "src/llm_loop/terminal/presentation.py",
+        "docs/cli.md",
+        "tests/unit/test_terminal_markdown_stream.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "llm_loop.terminal 终端展示层（流式片段输出 / prompt_toolkit patch_stdout 交互）",
+      "disposition": "1) llm_loop/terminal/text.py 新增 write_stream_fragment(text, file=...)：写入片段后，仅当目标流不是 prompt_toolkit.patch_stdout.StdoutProxy 实例时才 flush；2) markdown.IncrementalMarkdown._raw 改用 write_stream_fragment（替代 print(..., end=\"\", flush=True)）；3) presentation.py 的 _stream_thinking、非 Markdown delta.text、finish 非 Markdown answer 三处 partial write 同改；4) docs/cli.md 补一条行为说明；5) 新增 3 个单测（StdoutProxy 下不 flush、idle 部分行留在代理缓冲、普通 TTY 仍立即 flush）。不改模型消息、持久化会话、JSONL 事件协议或权限/完成判据。",
+      "evidence": [
+        "text.py::write_stream_fragment：StdoutProxy 下只 write 不 flush；非代理保持 write+flush。",
+        "markdown.py::_raw 与 presentation.py 三处 partial-write 全部改走 write_stream_fragment。",
+        "tests/unit/test_terminal_markdown_stream.py 新增 3 用例；本地 pytest tests/unit/test_terminal*.py 255 passed, 1 skipped；ruff check 通过。",
+        "PTY 复现（prompt_toolkit PromptSession + patch_stdout + IncrementalMarkdown，142 列）：修复前屏幕丢失多行行首，修复后全文完整。"
+      ],
+      "verification_level": "本地 .venv pytest tests/unit/test_terminal*.py（255 passed, 1 skipped）+ ruff check + PTY 屏幕复现对照",
+      "model_evidence_veto_recovery_exit": "只改终端展示投影：会话原文/JSON/JSONL 输出不变；纯文本 --plain 与非 TTY 路径不受影响（仍立即 flush）；可用 /render 从持久会话重渲染同一回答。",
+      "rollback_route": "git revert 本提交（6 个文件整体回退，含本清单）；无状态迁移、无数据或产物变更。"
+    },
+    {
+      "component_id": "submission",
+      "paths": [
+        "docs/governance/submissions/20261223-terminal-partial-flush.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "架构审查（A.5 提交清单）",
+      "disposition": "本 A.5 覆盖清单自身，声明本候选全部 5 条代码/文档/测试路径（加本文件共 6 条）的精确覆盖；不改运行时行为。",
+      "evidence": [
+        "本地执行 python scripts/check_architecture_submission.py 校验覆盖"
+      ],
+      "verification_level": "本地 A.5 机械覆盖检查",
+      "model_evidence_veto_recovery_exit": "清单仅用于本候选的 A.5 路径覆盖；覆盖不一致即校验拒绝。",
+      "rollback_route": "git revert 本提交（仅删除清单文件）。"
+    }
+  ],
+  "declarations": []
+}

@@ -196,6 +196,61 @@ class ExternalExecutionJournal:
             }
         )
 
+    def abandon(
+        self,
+        *,
+        session_id: str,
+        job_id: str,
+        reason: str,
+        disposition: str = "human_abandoned_result_unknown",
+    ) -> ExternalExecutionState | None:
+        """Record an authorized human disposition for an orphaned execution.
+
+        ``abandoned`` is a terminal *disposition* fact, not a process outcome: it
+        never claims completed/failed (exit_code=None, killed=False).  Only
+        orphaned (launched-without-terminal, no local handle) jobs are eligible;
+        ``JobRegistry.abandon`` enforces the no-local-handle precondition.
+
+        Returns the recorded ``abandoned`` state only when this call appended a
+        new terminal event; returns ``None`` otherwise (journal disabled,
+        unknown job, already terminal, or append failed).  Never hand back an
+        unchanged state, so callers cannot mistake "nothing written" for success.
+        """
+        state = self.state(session_id, job_id)
+        if state is None:
+            return None
+        if not self.enabled:
+            # 不能写事件流时不得把未变更的 state 当成"已写入 abandoned"返回。
+            return None
+        if state.terminal_seq:
+            # 已有终态（含先前 abandon/terminal）：不重复写第二条 terminal 事实，
+            # 也不返回未变更的 state 让调用方误以为本次 abandon 生效。
+            return None
+        event = self._append(
+            session_id,
+            EVENT_EXTERNAL_EXECUTION_TERMINAL,
+            {
+                "job_id": job_id,
+                "state": "abandoned",
+                "exit_code": None,
+                "killed": False,
+                "auto_reclaim": False,
+                "disposition": str(disposition or "human_abandoned_result_unknown"),
+                "reason": str(reason or ""),
+            },
+        )
+        if event is None:
+            return None
+        return ExternalExecutionState(
+            **{
+                **state.__dict__,
+                "state": "abandoned",
+                "exit_code": None,
+                "killed": False,
+                "terminal_seq": int(getattr(event, "seq", 0) or 0),
+            }
+        )
+
     def _events(self, session_id: str, *, for_display: bool) -> list[Any]:
         store = self.event_store
         if store is None:

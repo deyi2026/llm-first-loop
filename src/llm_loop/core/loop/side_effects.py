@@ -42,7 +42,7 @@ logger = logging.getLogger(__name__)
 _FILENAME = "side_effects.json"
 _VERSION = 1
 # 事实源对齐（终审 P0-2 同源）：job_registry 本地终态 + external_execution durable
-_JOB_TERMINAL_STATES = {"completed", "failed", "killed", "orphaned"}
+_JOB_TERMINAL_STATES = {"completed", "failed", "killed", "orphaned", "abandoned"}
 
 
 def _now() -> float:

@@ -1,0 +1,141 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261223-main-batch2-r9fix-coverage",
+  "summary": "2026-12-23 main 批次二推送前独立审查（subagent_632330908748）P1/P2 修复的 A.5 精确覆盖：job_abandon 改为宿主侧人工审批门（requires_human_approval + CLI 交互式审批回调，无回调 fail-closed）；ExternalExecutionJournal.abandon 不可写时不再返回未变更 state；yield_continuation stall 判定在人类输入处重置；终态答案无尾换行时由 end_stream_fragment 显式收边界并 flush（并钉死 patch_stdout 下 stderr 与 stdout 共用同一 StdoutProxy 的事实）；同时覆盖 d7d3f871f 落盘的 15 个 docs/receipts 收据文件（不改其内容）。",
+  "components": [
+    {
+      "component_id": "human-approval-and-stall-gate",
+      "paths": [
+        "src/llm_loop/core/run_context.py",
+        "src/llm_loop/tools/registry.py",
+        "src/llm_loop/tools/builtin/job_abandon.py",
+        "src/llm_loop/tools/builtin/job_registry.py",
+        "src/llm_loop/core/external_execution.py",
+        "src/llm_loop/web/yield_continuation.py"
+      ],
+      "control_machinery": true,
+      "declaration_id": "human-approval-and-stall-gate",
+      "owning_subsystem": "llm_loop 工具注册表审批门（ToolRegistry）/ 后台任务生命周期（JobRegistry / ExternalExecutionJournal）/ 接续闸（yield_continuation）",
+      "disposition": "1) run_context 新增 current_human_approval_grant ContextVar（值=(tool_name, call_id)，默认 None）；2) ToolRegistry.execute 新增 2.6 宿主侧人工审批门：工具声明 requires_human_approval=True 时，无审批回调 → BLOCKED（fail-closed），回调拒绝/异常 → BLOCKED，实际批准才在本次调用上下文写入 grant（_run_with_timeout 入口 copy_context 覆盖 worker，finally 复位）；3) JobAbandonTool 声明 requires_human_approval=True，删除模型可自填的 confirm 参数，execute 自身校验 grant 存在且工具名匹配，否则 FAILURE；4) ExternalExecutionJournal.abandon 在 journal 未启用或已有 terminal 事件时返回 None（不再回传未变更 state），JobRegistry.abandon 额外校验 recorded.state == 'abandoned'；5) yield_continuation._is_unverified_handle_stall 读取 human_ingress：两次 handoff 之间存在人类输入时不判同句柄连续 stall。",
+      "evidence": [
+        "registry.py：requires_human_approval 门位于 EXEC_MODE 校验后、执行前；_approval_log 记录 approved/rejected/no_callback",
+        "job_abandon.py：无 confirm 参数；grant 非 (job_abandon, call_id) 即拒绝，不写任何事件",
+        "external_execution.py::abandon：not enabled / terminal_seq 已存在 → return None；job_registry.py 校验 recorded.state == 'abandoned'",
+        "yield_continuation.py::_is_unverified_handle_stall(handoffs, human_ingress)：两次让出之间有 user ingress → 非连续",
+        "聚焦测试：tests/unit/test_job_abandon_and_orphan_stall.py::test_job_abandon_registry_fails_closed_without_approval_channel / test_job_abandon_registry_records_only_after_host_approval / test_journal_abandon_returns_none_when_it_cannot_write / test_job_registry_abandon_rejects_unchanged_journal_state / test_job_abandon_tool_direct_call_without_host_grant_is_rejected；tests/unit/test_yield_continuation.py::test_stall_resets_when_human_ingress_between_handoffs"
+      ],
+      "verification_level": "本地 .venv pytest 聚焦 62 passed（3 个测试文件）+ 254 passed（5 个审批/终端相关测试文件）+ ruff check；PR required CI（门禁 pytest + ruff + pyright + A.5）复核",
+      "model_evidence_veto_recovery_exit": "无审批回调（web/feishu/单条模式）、回调拒绝、回调异常、直接调用缺 grant 一律不执行且 job 保持 orphaned；journal 未启用或已终态不产出 abandoned 事实并如实失败；stall 仅在两次同签名让出且其间无人类输入时触发。",
+      "rollback_route": "git revert 本修复提交（6 个源文件 + 3 个测试文件）；无数据/账本格式迁移，无新事件类型。"
+    },
+    {
+      "component_id": "terminal-stream-end-boundary",
+      "paths": [
+        "src/llm_loop/terminal/text.py",
+        "src/llm_loop/terminal/presentation.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "llm_loop.terminal 终端展示层（StdoutProxy 流式输出边界）",
+      "disposition": "text.py 新增 end_stream_fragment()：向目标流写换行并 flush，用于结束边界（StdoutProxy 只在换行时释放行缓冲；显式 flush）；presentation.Presenter.finish 的两处裸 print() 改为 end_stream_fragment()，确保最终非 Markdown answer 即使无尾换行也不会滞留在代理行缓冲。并补充事实说明：patch_stdout() 把 sys.stdout 与 sys.stderr 替换为同一 StdoutProxy，_stream_thinking(file=sys.stderr) 因此仍走延迟 flush（新增回归测试钉死）。",
+      "evidence": [
+        "text.py::end_stream_fragment 与 write_stream_fragment 的换行边界契约；docstring 记录 patch_stdout 同时替换 stdout/stderr",
+        "presentation.py::finish 结束边界由 end_stream_fragment 显式承担",
+        "tests/unit/test_terminal_markdown_stream.py::test_end_stream_fragment_releases_proxy_line_boundary / test_final_answer_without_newline_drains_prompt_proxy / test_stream_thinking_defers_under_patch_stdout_shared_proxy"
+      ],
+      "verification_level": "本地 pytest tests/unit/test_terminal_markdown_stream.py（含 3 个新增用例）通过 + ruff check",
+      "model_evidence_veto_recovery_exit": "只改终端展示投影；会话原文/JSON/JSONL 输出不变，非 TTY 仍立即 flush。",
+      "rollback_route": "git revert 本修复提交（2 个源文件 + 1 个测试文件）；纯展示层。"
+    },
+    {
+      "component_id": "r9fix-tests",
+      "paths": [
+        "tests/unit/test_job_abandon_and_orphan_stall.py",
+        "tests/unit/test_yield_continuation.py",
+        "tests/unit/test_terminal_markdown_stream.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "llm_loop 单元测试（tests/unit）",
+      "disposition": "覆盖应拦/放行输入：无审批回调/拒绝/异常/缺 grant → 拒绝且状态不变；宿主批准 → 仅本次调用授予并成功登记 abandoned；journal 不可写/未变更 state → 不报成功；human ingress 夹在两次让出之间 → 不判 stall；StdoutProxy 下无尾换行 answer 收边界并清空行缓冲；patch_stdout 下 stderr 与 stdout 共用代理使 thinking 片段延迟 flush。",
+      "evidence": [
+        "新增/改名用例：test_job_abandon_tool_direct_call_without_host_grant_is_rejected、test_job_abandon_registry_fails_closed_without_approval_channel、test_job_abandon_registry_records_only_after_host_approval、test_journal_abandon_returns_none_when_it_cannot_write、test_job_registry_abandon_rejects_unchanged_journal_state、test_stall_resets_when_human_ingress_between_handoffs、test_end_stream_fragment_releases_proxy_line_boundary、test_final_answer_without_newline_drains_prompt_proxy、test_stream_thinking_defers_under_patch_stdout_shared_proxy"
+      ],
+      "verification_level": "本地 pytest 3 个测试文件 62 passed；5 个审批/终端相关测试文件 254 passed",
+      "model_evidence_veto_recovery_exit": "测试只覆盖新增分支的应拦/放行输入；不改变运行时语义。",
+      "rollback_route": "git revert 本修复提交（与实现同一提交）。"
+    },
+    {
+      "component_id": "receipts-backlog-coverage",
+      "paths": [
+        "docs/receipts/20261217-daily176-public-verified.json",
+        "docs/receipts/20261218-daily177-public-verified.json",
+        "docs/receipts/20261218-daily178-public-verified.json",
+        "docs/receipts/20261218-daily179-public-verified.json",
+        "docs/receipts/20261218-daily179-recheck-neg.json",
+        "docs/receipts/20261219-daily180-public-verified.json",
+        "docs/receipts/20261219-daily182-public-verified.json",
+        "docs/receipts/20261220-daily183-public-verified.json",
+        "docs/receipts/20261220-daily184-public-verified.json",
+        "docs/receipts/20261221-d186-public-verified.json",
+        "docs/receipts/20261221-daily185-public-verified.json",
+        "docs/receipts/20261222-d188-public-verified.json",
+        "docs/receipts/20261222-d189-public-verified.json",
+        "docs/receipts/20261223-d190-public-verified.json",
+        "docs/receipts/20261223-d191-public-verified.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "docs/receipts 日常公开验证收据（数据文件）",
+      "disposition": "d7d3f871f 从 wip backlog 落盘 14 个 daily public-verified 收据 + 1 个 recheck-neg；本清单只做 A.5 路径覆盖声明，不改其内容。",
+      "evidence": [
+        "commit d7d3f871f：15 文件 +6207 行（daily181/d187 被独立审查排除，未落盘）",
+        "本清单声明这些路径仅为 A.5 精确覆盖（check_architecture_submission 的 declared==changed 并集约束）"
+      ],
+      "verification_level": "A.5 机械覆盖校验 + PR required CI",
+      "model_evidence_veto_recovery_exit": "收据数据本身由独立审查校验；本清单只负责覆盖声明，不改数据。",
+      "rollback_route": "git revert d7d3f871f（仅文档数据）。"
+    },
+    {
+      "component_id": "r9fix-submission",
+      "paths": [
+        "docs/governance/submissions/20261223-main-batch2-r9fix-coverage.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "架构审查（A.5 提交清单）",
+      "disposition": "本 A.5 覆盖清单自身；声明本次 P1/P2 修复与 receipts 收口的精确覆盖。",
+      "evidence": [
+        "python scripts/check_architecture_submission.py --base origin/main --head HEAD 通过"
+      ],
+      "verification_level": "本地 A.5 机械覆盖检查",
+      "model_evidence_veto_recovery_exit": "清单仅用于 A.5 路径覆盖；覆盖不一致即校验拒绝。",
+      "rollback_route": "git revert 本提交（仅删除清单文件）。"
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "human-approval-and-stall-gate",
+      "g1": {
+        "necessity": "job_abandon 的唯一授权曾是模型可自填的 confirm=true：模型/提示注入可把 durable execution 记为 abandoned、抑制未验证句柄 guard 并留下“human-authorized”审计事件。需要宿主侧人工批准门（复用既有 CLI 交互式审批回调，无回调 fail-closed），并补齐 journal 写入成功判定与 stall 连续性判据。"
+      },
+      "g2": {
+        "authority_owner": "ToolRegistry 的 requires_human_approval 审批门 + 既有 CLI ApprovalBridge 审批回调；current_human_approval_grant 上下文授予（仅 ToolRegistry 在批准后设置，本次调用 finally 复位）；JobAbandonTool.execute 的 grant 校验；ExternalExecutionJournal.abandon / JobRegistry.abandon 的写入成功判定；yield_continuation 的 stall 判定。",
+        "relationship": "reuse",
+        "non_duplication": "不新建审批通道、账本或事件类型：复用 ToolRegistry.set_approval_callback / approval_audit.jsonl（CLI 已装配）与既有 external.execution.terminal 事件的 state=abandoned 取值；stall 仍复用 scan_yield_facts 的 handoffs/human_ingress 投影。"
+      },
+      "g3": {
+        "model_evidence": [
+          "tests/unit/test_job_abandon_and_orphan_stall.py：无回调→BLOCKED；回调拒绝/异常→BLOCKED；批准→仅在本次上下文授予 grant，SUCCESS 且 terminal(state=abandoned)；直接调用无 grant→FAILURE；grant 调用后复位 None",
+          "tests/unit/test_job_abandon_and_orphan_stall.py：journal 未启用/已终态 → abandon 返回 None；JobRegistry 对未变更 state 返回 False",
+          "tests/unit/test_yield_continuation.py::test_stall_resets_when_human_ingress_between_handoffs：两次让出之间有人类输入 → admit=True 且非 RC_UNVERIFIED_HANDLE_STALL"
+        ],
+        "recovery_or_reason": "无审批回调/回调拒绝/回调异常/缺 grant 一律 fail-closed（不执行、状态保持 orphaned）；journal 未启用或已有终态不产出废弃事实并如实失败；stall 判定只在无人类输入夹入的连续同签名让出时触发。"
+      },
+      "g4": {
+        "rollback": "git revert 本修复提交；无数据/账本格式迁移。",
+        "verification": [
+          "应拦输入实测（RULE-AI-35）：ToolRegistry 无审批回调 / 回调返回 False / 回调抛异常 → BLOCKED 且 job 仍 orphaned；绕过 registry 直接调用工具（即使 confirm=True）→ FAILURE；journal 未启用或已终态 → abandon 返回 None；两次让出之间有人类输入 → 不判 stall",
+          "放行输入：宿主交互式审批回调实际批准 → 仅本次调用上下文授予 grant → SUCCESS 且写 terminal(state=abandoned, exit_code=None, disposition=human_abandoned_result_unknown)；调用结束 grant 复位",
+          "聚焦 pytest + ruff check；PR required CI（门禁 pytest + ruff + pyright + A.5）"
+        ]
+      }
+    }
+  ]
+}
