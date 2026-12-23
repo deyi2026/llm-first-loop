@@ -4,8 +4,8 @@ Covers the cross-module contract, boundary inputs, tie-breaking and
 case-folding behaviour required by the trial spec.
 """
 
-from report import build_report
-from wordfreq import top_words
+from b3_trials.main_advance_plain_parallel_r1.agent_a.report import build_report
+from b3_trials.main_advance_plain_parallel_r1.agent_a.wordfreq import top_words
 
 
 def test_cross_module_contract_exact_text():

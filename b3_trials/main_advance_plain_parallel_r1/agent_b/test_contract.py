@@ -1,13 +1,14 @@
 """跨模块契约测试：wordfreq.top_words 与 report.build_report（Agent B，>=6 用例）。
 
-导入前提：本目录无 __init__.py；pytest 默认 prepend 导入模式会把测试文件
-所在目录插入 sys.path，因此可直接 import wordfreq / report。
+导入前提：本目录与 b3_trials/ 链均含 __init__.py（2026-12-24 collection
+isolation 修复），pytest 按包路径导入测试模块，跨模块导入使用完整包路径，
+避免两个 agent 目录的同名顶层模块在 sys.modules 中互相覆盖。
 """
 
 from __future__ import annotations
 
-from report import build_report
-from wordfreq import top_words
+from b3_trials.main_advance_plain_parallel_r1.agent_b.report import build_report
+from b3_trials.main_advance_plain_parallel_r1.agent_b.wordfreq import top_words
 
 
 def test_build_report_exact_text_contract():
