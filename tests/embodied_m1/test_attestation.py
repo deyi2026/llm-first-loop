@@ -6,6 +6,7 @@ import json
 import os
 import stat
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -163,16 +164,28 @@ def test_client_retains_issued_nonce_independently_of_receipt(daemon, tmp_path):
     jobs, receipts = tmp_path / "jobs", tmp_path / "receipts"
     jobs.mkdir()
     receipts.mkdir()
-    timer = threading.Timer(0.05, lambda: daemon.process_pending(str(jobs), str(receipts)))
-    timer.start()
-    nonce, receipt = attestation.request_attestation(
-        {"skill": "observe"},
-        run_id="run-A",
-        action_seq=0,
-        jobs_dir=str(jobs),
-        receipts_dir=str(receipts),
-    )
-    timer.join()
+    stop = threading.Event()
+
+    def _serve() -> None:
+        # 持续轮询处理：单次 Timer(0.05) 若在请求写出 job 之前触发就会永远错过，
+        # xdist 负载下偶发 "daemon did not process the request in time"。
+        while not stop.is_set():
+            daemon.process_pending(str(jobs), str(receipts))
+            time.sleep(0.01)
+
+    server = threading.Thread(target=_serve, daemon=True)
+    server.start()
+    try:
+        nonce, receipt = attestation.request_attestation(
+            {"skill": "observe"},
+            run_id="run-A",
+            action_seq=0,
+            jobs_dir=str(jobs),
+            receipts_dir=str(receipts),
+        )
+    finally:
+        stop.set()
+        server.join(timeout=2)
     assert len(nonce) == 32
     assert receipt["oracle_execution"] == "observation_only"
     assert "nonce" not in receipt  # cannot derive expected nonce from response
