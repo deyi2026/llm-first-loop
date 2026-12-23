@@ -1,0 +1,39 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "b3-same-file-serial-r2-20261223",
+  "summary": "B3 formal trial cell 7/18 (same_file, serial, repeat2): single glm-5.3-flash Agent implemented the frozen contract serially (repeat2, independent implementation).",
+  "declarations": [],
+  "components": [
+    {
+      "component_id": "b3-sf-serial-r2-agent",
+      "paths": [
+        "b3_trials/same_file_serial_r2/wordfreq.py",
+        "b3_trials/same_file_serial_r2/report.py",
+        "b3_trials/same_file_serial_r2/test_contract.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "B3 evidence-only single-Agent serial trial artifacts repeat2 (isolated new paths)",
+      "disposition": "Single-Agent serial repeat2; candidate = the sole Agent (sha256 frozen in child receipt).",
+      "evidence": [
+        "t0=1798042340.50 (UTC 2026-12-24T00:12:20Z); hardware Mac17,7 arm64 18-core macOS 26.5.1; base 64e195966de9 (PR230 main)",
+        "Agent subagent_5c944db74bb5: completed, rounds=7, tokens_in=260566 tokens_out=10620"
+      ],
+      "verification_level": "Independent Reviewer PASS + original full R9 exit0 + remote CI pending at submission freeze; counted only when all gates real and complete.",
+      "model_evidence_veto_recovery_exit": "No fabricated usage; any missing gate => hold as uncounted.",
+      "rollback_route": "Revert this isolated trial commit."
+    },
+    {
+      "component_id": "a5-manifest",
+      "paths": [
+        "docs/governance/submissions/20261223-b3-same-file-serial-r2.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "A.5 exact-path declaration",
+      "disposition": "Record exact changed paths for this trial lane (4 paths total).",
+      "evidence": ["A.5 exact changed-path coverage: 4 paths."],
+      "verification_level": "Mechanical A.5.",
+      "model_evidence_veto_recovery_exit": "A.5 presence is not a semantic security approval.",
+      "rollback_route": "Delete manifest."
+    }
+  ]
+}
