@@ -39,6 +39,12 @@
     "restart_state": "succeeded (verify=confirmed_ok; web/feishu/wecom/learning head=f529bf48f192)",
     "note": "generation 563（a55625086）的 restart action svc-2722d25434a74494b48b67d55b8c4a4f 因 target still busy after 900s 失败，随后由 generation 564（main f529bf48f）覆盖并收敛。"
   },
+  "publication": {
+    "pr": 218,
+    "branch": "docs/merge-receipt-lane-91f49fd6-20261223",
+    "sanitization": "code_root 已脱敏为 <LOCAL_REPO_ROOT>，文件内无本机绝对路径",
+    "note": "回执经 docs-only PR #218 提交远程 main；合并事实字段未改，deployment 已同步为已核验 generation 564。"
+  },
   "scope_notes": [
     "跨入口仅放行 web/feishu/cli/wecom 人类入口；test_harness/eval/diagnostic/未知来源仍 fail-closed 拒绝（含正反例测试）。",
     "消息展示规整：来源标签按首个人类入口纠偏；标题/预览跳过程序注入与工具回执；消息投影 origin_layer/program_origin/ingress_channel。",
