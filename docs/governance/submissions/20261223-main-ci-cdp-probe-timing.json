@@ -1,0 +1,41 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261223-main-ci-cdp-probe-timing",
+  "summary": "2026-12-23 main push CI（run 51320762103）失败根因修复：tests/unit/test_cdp_probe_v01.py::test_probe_endpoint_shares_budget_between_two_requests 原用服务端 sleep 0.3s 对 deadline 0.4s（仅 100ms 调度余量），CI 负载下首请求偶发越过 deadline 导致 reachable=False。改为 /json/version 立即返回（余量约 1s）、/json/list 故意慢于整体预算（2s）；若两次请求不共享预算则第二次按 timeout_s 等满并取到目标数（target_count 与 elapsed 断言双失败）。仅测试文件改动，无生产代码变更。",
+  "components": [
+    {
+      "component_id": "cdp-probe-timing-test",
+      "paths": [
+        "tests/unit/test_cdp_probe_v01.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "llm_loop 单元测试（tests/unit，CDP 端点探针回归）",
+      "disposition": "重写 test_probe_endpoint_shares_budget_between_two_requests 的测试服务器时序：按路径区分延迟（/json/version 立即，/json/list 2s），整体 deadline 1.0s、timeout_s=5.0；断言 reachable=True / target_count=None / note 非空 / elapsed<2.0；服务器写回包捕获 OSError 静默收场（客户端按预算放弃后不再刷 traceback）。不改生产代码、不改其它测试。",
+      "evidence": [
+        "main push CI run 51320762103：CI / parallel-1 FAILED tests/unit/test_cdp_probe_v01.py::test_probe_endpoint_shares_budget_between_two_requests - assert False is True（NEW-RED）",
+        "失败机制：_SlowHandler 对所有路径 sleep(0.3)，deadline=now+0.4；首请求在负载下 >0.4s 即 timeout_note → reachable=False",
+        "本地聚焦：tests/unit/test_cdp_probe_v01.py 16 passed；该用例单跑 10 次均 1 passed（~1.09s）",
+        "判别力实测：模拟'不共享预算/忽略 deadline'回归（_bounded_timeout 直返 request_timeout + call_with_deadline 不透传 deadline）→ report.target_count=1、elapsed=2.028s，两条断言均失败"
+      ],
+      "verification_level": "本地 pytest（聚焦文件 16 passed + 单用例 10 连跑）；ruff check；PR required CI",
+      "model_evidence_veto_recovery_exit": "仅调整测试时序余量与断言，不改生产语义；若断言失败则如实红，不放宽产物判定。",
+      "rollback_route": "git revert 本提交（仅测试文件 + 本清单）。"
+    },
+    {
+      "component_id": "cdp-probe-timing-submission",
+      "paths": [
+        "docs/governance/submissions/20261223-main-ci-cdp-probe-timing.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "架构审查（A.5 提交清单）",
+      "disposition": "本 A.5 覆盖清单自身；声明本次测试时序修复的精确路径覆盖。",
+      "evidence": [
+        "python scripts/check_architecture_submission.py --base origin/main --head HEAD 通过"
+      ],
+      "verification_level": "本地 A.5 机械覆盖检查",
+      "model_evidence_veto_recovery_exit": "清单仅用于 A.5 路径覆盖；覆盖不一致即校验拒绝。",
+      "rollback_route": "git revert 本提交（仅删除清单文件）。"
+    }
+  ],
+  "declarations": []
+}

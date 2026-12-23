@@ -186,34 +186,44 @@ def test_probe_endpoint_does_not_probe_after_deadline() -> None:
 
 
 def test_probe_endpoint_shares_budget_between_two_requests() -> None:
-    """端点内两次请求共享整体预算：预算耗尽后不再发第二次请求."""
+    """端点内两次请求共享整体预算：第二次请求被剩余预算截断，不按完整单次超时等待.
+
+    不依赖窄时间余量：/json/version 立即返回（首请求余量约 1s），/json/list 故意慢于
+    整体预算（2s）。若两次请求不共享预算，第二次会按 timeout_s 等满并取到目标数，
+    target_count 与 elapsed 两条断言都会失败。
+    """
     import time
 
-    class _SlowHandler(BaseHTTPRequestHandler):
+    class _SlowListHandler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 约定
-            time.sleep(0.3)
             if self.path == "/json/list":
+                # 目标列表故意慢于整体预算：不共享预算就会按 timeout_s 等满
+                time.sleep(2.0)
                 payload = [{"title": "标题", "url": "http://127.0.0.1/"}]
             else:
                 payload = {"Browser": "Chrome/138.0.0.0", "Protocol-Version": "1.3"}
             body = json.dumps(payload).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except OSError:
+                # 客户端已按整体预算放弃本次请求：测试服务器静默收场
+                return
 
         def log_message(self, *args) -> None:  # pragma: no cover - 静默测试服务器
             return
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _SlowHandler)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _SlowListHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
         url = f"http://127.0.0.1:{server.server_address[1]}"
         started = time.monotonic()
         report = cdp_probe.probe_cdp_endpoint(
-            url, timeout_s=1.0, deadline=time.monotonic() + 0.4
+            url, timeout_s=5.0, deadline=time.monotonic() + 1.0
         )
         elapsed = time.monotonic() - started
     finally:
@@ -223,7 +233,7 @@ def test_probe_endpoint_shares_budget_between_two_requests() -> None:
     assert report["reachable"] is True
     assert report["target_count"] is None
     assert report.get("note")
-    assert elapsed < 1.0
+    assert elapsed < 2.0
 
 
 def test_bounded_timeout_never_exceeds_remaining_budget() -> None:
