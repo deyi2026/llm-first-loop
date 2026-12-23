@@ -2,7 +2,34 @@
   "schema": "lfl.architecture_submission.v0.1",
   "submission_id": "b3-shared-api-plain-parallel-r2-20261223",
   "summary": "B3 formal trial cell 4/18 (shared_api, plain_parallel, repeat2): two independent glm-5.3-flash Agents concurrently implemented the identical frozen contract in isolated directories with no coordination; per balancing order the LAST-terminal Agent B is the counted candidate (r1 counted the first-terminal one), Agent A archived as concurrency-load evidence.",
-  "declarations": [],
+  "declarations": [
+    {
+      "declaration_id": "pre-push-hook-merge-base-delta",
+      "g1": {
+        "necessity": "新分支首推在分支基线落后/分叉远端 main 时回退完整历史扫描，会把远端 main 历史中的存量基线命中（如 2026-08 测试样例绝对路径）当作新违规重复拒绝，阻断合法 trial 分支的 CI 门禁证据链；需要按 merge-base delta 只扫描被推分支独有增量，已在远端 main 历史中的文件维持当年合入门禁责任。"
+      },
+      "g2": {
+        "authority_owner": ".githooks/pre-push 新分支首推扫描分支（merge-base delta RANGE_ARGS 与回执枚举）",
+        "relationship": "reuse",
+        "non_duplication": "复用既有 scan_security（--range 增量扫描）与回执占位硬闸；仅把「祖先校验失败即全历史扫描」改为「merge-base 不可求才全历史扫描」，不新增权限通道或豁免清单。"
+      },
+      "g3": {
+        "model_evidence": [
+          "RULE-AI-35 双向实测（真实 refspec stdin 直调 hook）：放行=pp-r2 delta（7 文件）exit0 走 --range 740f562a1..712cc0b19；应拦=delta 内含「待回填」占位回执 exit1 且给出精确拒绝行（硬闸在 delta 路径完好）",
+          "tests/test_privacy_gate.py 六个契约测试更新为新语义（symbolic/detached/diverged 断言 delta 放行；without_remote_main/url_mismatch/missing_object 保留全扫描回退断言），full R9 20210 passed 实证"
+        ],
+        "recovery_or_reason": "远端 main 不可信（ls-remote 失败/格式非法/本地对象缺失）或 merge-base 不存在时维持完整历史扫描 fail-closed；回执枚举失败按拒绝处理。"
+      },
+      "g4": {
+        "rollback": "git revert 本 trial 分支上的 hook 修复 commit；main 在统一发布合并前不受影响。",
+        "verification": [
+          "应拦输入：delta 内含待回填占位回执 → exit1（test_hook negative probe 实测）",
+          "放行输入：干净分支独有 delta → exit0（pp-r2 真实 push 实测，--range 9edf6bf9..fb07d34d 12 文件）",
+          "基线落后/分叉走 merge-base delta；无远端 main/无 merge-base 仍回退全扫描（六契约测试覆盖）"
+        ]
+      }
+    }
+  ],
   "components": [
     {
       "component_id": "b3-pp-r2-dual-agent",
@@ -29,6 +56,7 @@
     },
     {
       "component_id": "pre-push-hook-merge-base-delta",
+      "declaration_id": "pre-push-hook-merge-base-delta",
       "paths": [
         ".githooks/pre-push"
       ],
