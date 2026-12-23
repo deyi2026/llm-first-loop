@@ -1,0 +1,42 @@
+{
+  "rule": "RULE-AI-34",
+  "gate": "merge",
+  "reviewed_at": "2026-12-23",
+  "goal_id": "GOAL-20261223-768f89be",
+  "lane_id": "lane-fc594fc7",
+  "branch": "fix/terminal-partial-flush-20261223",
+  "based_on_main": "740f562a106f981880e66ab18042d73cc1d1e348",
+  "head_sha": "4e94c6091a4a756999d800c960707350a29c0d6a",
+  "main_sha_after": "4e94c6091a4a756999d800c960707350a29c0d6a",
+  "merge_mode": "ff-only（main worktree 快进到 4e94c6091；队列 mq-a46bcbf9 confirm→done）",
+  "conflicts_resolved": [],
+  "commits": [
+    "4e94c6091 fix(terminal): patch_stdout 下流式片段不再半行 flush；新增 write_stream_fragment 并改 _raw/presentation 三处，补3个单测与 docs/cli.md、A.5 清单"
+  ],
+  "branch_disposition": "分支与 worktree 保留（.worktrees/terminal-partial-flush-20261223）；main 本地 ff-only 合入；未推送远端。",
+  "reviewer": "subagent_68d161f838b5 (minimax/DeepSeek-Flash)",
+  "verdict": "PASS",
+  "p0": 0,
+  "p1": 0,
+  "scope": "tree",
+  "verify_receipt_id": "lane-fc594fc7:740f562a",
+  "approval": "ESC-20261223-0ddac933",
+  "queue_id": "mq-a46bcbf9",
+  "merged_at": "2026-12-23T15:56:00+08:00",
+  "preflight": {
+    "base_main_current": "pass",
+    "merge_tree_clean": "pass",
+    "paths_disjoint": "pass",
+    "verify_covers_base": "pass"
+  },
+  "verification": {
+    "ci_gate": "ci_gate 全链路 exit 0 → FLAKY-PASS：parallel 首轮 1 failed（tests/unit/test_browser_m2b_wait_absent_frame_pages_fallback_v01.py::test_b7_absence_settles_after_stable_window，负载相关）→ serial 复核绿 → 并行同构复跑绿 20191 passed；ruff/pyright/test-honesty PASS。脚本注明本轮不是 CLEAN 零失败，不得引用为「全量零失败」凭据。",
+    "unit": "pytest tests/unit/test_terminal*.py：255 passed, 1 skipped",
+    "architecture_submission": "check_architecture_submission.py --base main --head HEAD PASS（changed_paths=6, components=2, controls=0）"
+  },
+  "scope_notes": [
+    "根因：prompt_toolkit patch_stdout 的 StdoutProxy 活跃时，未换行的流式片段用 print(..., flush=True) 强制 flush，光标停在半行；下一次 run_in_terminal 的 prompt 重绘 renderer.erase() 回退 prompt 顶行行首并 erase_down，抹掉刚打印的那一行（终端显示不全 / 行首被截断）。",
+    "修复：terminal/text.py 新增 write_stream_fragment(text, file=None)：目标是 StdoutProxy 时只 write 不 flush（由代理按换行边界缓冲），其他流保持 write+flush；markdown.IncrementalMarkdown._raw 与 presentation 的 _stream_thinking / 非 Markdown delta / finish answer 三处 partial write 改走它。",
+    "docs/cli.md 补行为说明；test_terminal_markdown_stream.py 新增 3 个单测（StdoutProxy 下不 flush、idle 部分行留缓冲、普通 TTY 仍立即 flush）。"
+  ]
+}
