@@ -1,0 +1,40 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "b3-same-file-lfl-r2-20261223",
+  "summary": "B3 formal trial cell 11/18 (same_file, lfl_coordinated, repeat2): same-file conflict PREVENTED by LFL serialized claiming (lane1 claimed->delivered->closed, lane2 claimed same paths zero-conflict) - direct contrast to plain_parallel cells where overwrite really occurred. Relay: Agent1 initial (5r, 205662/16201, 9 cases; its self-check was sentinel-blocked so parent session completed py_compile+sha256 verification), Agent2 enhancement (6r, 260101/17315, 21 cases backward-compatible). Candidate = Agent2 enhanced final.",
+  "declarations": [],
+  "components": [
+    {
+      "component_id": "b3-sf-lfl-r2-relay-agents",
+      "paths": [
+        "b3_trials/same_file_lfl_coordinated_r2/wordfreq.py",
+        "b3_trials/same_file_lfl_coordinated_r2/report.py",
+        "b3_trials/same_file_lfl_coordinated_r2/test_contract.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "B3 evidence-only same-file coordinated-relay trial artifacts repeat2 (isolated new paths; no production code touched)",
+      "disposition": "Serialized claiming prevented conflict (zero conflicts); candidate = Agent2 enhanced final (parent-verified sha256 dfbe5371/7a2e81e1/888b42d7).",
+      "evidence": [
+        "t0=1798049877.67 (UTC); hardware Mac17,7 arm64 18-core macOS 26.5.1; base 64e195966de9",
+        "Relay: lane-3b914a79 claimed -> Agent1 6dd7234ff1bf delivered (5r, 205662/16201, 9 cases; py_compile/sha256 self-check sentinel-blocked -> parent session completed verification: PY_COMPILE_OK + sha256 5c94531f/90db907e/bf5de6df) -> lane closed -> lane-2f69fbb9 claimed same paths -> Agent2 f1c508566ee4 enhanced (6r, 260101/17315; 21 cases = 9 preserved verbatim + 12 new; parent re-verified PY_COMPILE_OK + sha256 dfbe5371/7a2e81e1/888b42d7 exactly matching Agent2 receipt)",
+        "Direct-run evidence: python test_contract.py -> 21 tests passed (existing 9 verbatim + 12 new); Counter/_freq_sorted/_render refactors behavior-equivalent"
+      ],
+      "verification_level": "Independent Reviewer PASS + original full R9 exit0 + remote CI pending at submission freeze; counted only when all gates real and complete.",
+      "model_evidence_veto_recovery_exit": "No fabricated usage; any missing gate => hold as uncounted.",
+      "rollback_route": "Revert this isolated trial commit."
+    },
+    {
+      "component_id": "a5-manifest",
+      "paths": [
+        "docs/governance/submissions/20261223-b3-same-file-lfl-r2.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "A.5 exact-path declaration",
+      "disposition": "Record exact changed paths for this trial lane (4 paths total).",
+      "evidence": ["A.5 exact changed-path coverage: 4 paths."],
+      "verification_level": "Mechanical A.5.",
+      "model_evidence_veto_recovery_exit": "A.5 presence is not a semantic security approval.",
+      "rollback_route": "Delete manifest."
+    }
+  ]
+}
