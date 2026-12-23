@@ -1,0 +1,41 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261223-merge-receipts-ci-timing",
+  "summary": "落盘 2026-12-23 两条 CI 时序 flake 测试修复 lane 的 RULE-AI-34 合并回执：lane-792ce308（PR #223 → main cd8ab6880）与 lane-166e90c5（PR #224 → main 9edf6bf9b）。仅新增两份 docs/governance/receipts JSON 与本 A.5 覆盖清单，无代码/配置/测试变更。",
+  "components": [
+    {
+      "component_id": "merge-receipts-ci-timing",
+      "paths": [
+        "docs/governance/receipts/merge_GOAL-20261223-cd91962f_lane-792ce308_20261223.json",
+        "docs/governance/receipts/merge_GOAL-20261223-cd91962f_lane-166e90c5_20261223.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "docs/governance/receipts 分支收口合并闸（RULE-AI-34）回执",
+      "disposition": "新增两份 merge gate 回执：分别记录 lane-792ce308（PR #223：cdp_probe 共享预算与 phase6 同步打断时序修复）与 lane-166e90c5（PR #224：phase4 idle 桶机制时延 CI 门限 50→300ms）的评审链、verify_ref、approval、queue、merge_commit 与主 CI 验证事实；不改任何既有文件。",
+      "evidence": [
+        "PR #223 MERGED mergeCommit=cd8ab6880ed990716d31c1ee4c31f4e08eb4ff40（lane-792ce308，verify_ref=lane-792ce308:9a2783d8，approval ESC-20261223-bcfe289c，queue mq-4c4e62e1）",
+        "PR #224 MERGED mergeCommit=9edf6bf9bc3bc107ee9a08813010d0ec7316b90d（lane-166e90c5，verify_ref=lane-166e90c5:cd8ab688，approval ESC-20261223-3a80164e，queue mq-584801d8）",
+        "main push CI：run 51320762103（cdp_probe 红）→ PR #223 合并后 run 51331680691（phase4 idle 阈值红，rerun 绿）→ PR #224 合并后 run 51336237427 见回执 verification.ci"
+      ],
+      "verification_level": "A.5 机械覆盖校验；两份回执字段对齐既有 merge_GOAL-*.json 结构；PR required CI",
+      "model_evidence_veto_recovery_exit": "回执只记录既成事实与指针；不修改生产/测试行为。",
+      "rollback_route": "git revert 本提交（仅删除两份回执与本清单）。"
+    },
+    {
+      "component_id": "merge-receipts-ci-timing-submission",
+      "paths": [
+        "docs/governance/submissions/20261223-merge-receipts-ci-timing.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "架构审查（A.5 提交清单）",
+      "disposition": "本 A.5 覆盖清单自身；声明本次合并回执落盘的精确路径覆盖。",
+      "evidence": [
+        "python scripts/check_architecture_submission.py --base origin/main --head HEAD 通过"
+      ],
+      "verification_level": "本地 A.5 机械覆盖检查",
+      "model_evidence_veto_recovery_exit": "清单仅用于 A.5 路径覆盖；覆盖不一致即校验拒绝。",
+      "rollback_route": "git revert 本提交（仅删除清单文件）。"
+    }
+  ],
+  "declarations": []
+}
