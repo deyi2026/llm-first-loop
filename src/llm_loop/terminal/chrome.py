@@ -13,6 +13,7 @@ from importlib.metadata import version as distribution_version
 from typing import Any
 
 from llm_loop.runtime.resolver import legacy_env_snapshot
+from llm_loop.terminal.capabilities import detect_capabilities
 
 
 def cli_version() -> str:
@@ -50,15 +51,20 @@ def _welcome_columns(session_id: str, model: str, workspace: Any,
 
 def print_welcome(ui: Any, *, session_id: str, model: str, workspace: Any) -> None:
     """Print the opening summary once; enhanced TTY only, never mutates state."""
-    plain = bool(getattr(ui, "plain", False)) or not sys.stdout.isatty()
-    if plain or str(legacy_env_snapshot().get("TERM", "")) == "dumb":
+    caps = detect_capabilities(
+        legacy_env_snapshot(), isatty=sys.stdout.isatty(),
+        size=shutil.get_terminal_size((100, 24)),
+    )
+    plain = bool(getattr(ui, "plain", False)) or not sys.stdout.isatty() or caps.dumb
+    if plain:
         print(welcome_plain(session_id))
         return
     try:
         width = min(int(getattr(ui, "width", 100)), shutil.get_terminal_size((100, 24)).columns)
-        left, right = _welcome_columns(
-            session_id, model, workspace, str(getattr(ui, "theme", "auto"))
-        )
+        theme = str(getattr(ui, "theme", "auto"))
+        if theme == "auto":
+            theme = caps.theme_auto
+        left, right = _welcome_columns(session_id, model, workspace, theme)
         from rich.console import Console
         from rich.panel import Panel
         from rich.table import Table
@@ -66,8 +72,12 @@ def print_welcome(ui: Any, *, session_id: str, model: str, workspace: Any) -> No
     except Exception:  # noqa: BLE001 - display fallback must never block the shell
         print(welcome_plain(session_id))
         return
-    no_color = bool(legacy_env_snapshot().get("NO_COLOR"))
-    console = Console(width=max(44, width), markup=False, no_color=no_color, highlight=False)
+    no_color = caps.no_color
+    console = Console(
+        width=max(44, width), markup=False, no_color=no_color,
+        color_system=(None if no_color or caps.dumb else caps.color_system),
+        highlight=False,
+    )
     version = cli_version()
     title = "LFL CLI" + (f" v{version}" if version else "")
     if width >= 84:

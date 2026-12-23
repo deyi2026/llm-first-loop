@@ -1,0 +1,42 @@
+{
+  "rule": "RULE-AI-34",
+  "gate": "merge",
+  "reviewed_at": "2026-12-23",
+  "goal_id": "GOAL-20261223-1c35e104",
+  "lane_id": "lane-f9967cb8",
+  "branch": "fix/terminal-tool-collapse-thinking-20261223",
+  "based_on_main": "a55625086c65db8c8c42d7ed7aefcbeee7654d49",
+  "head_sha": "d996c41d02f0dbe2b267a7f78f9ec81e6e6e5f9b",
+  "main_sha_after": "d996c41d02f0dbe2b267a7f78f9ec81e6e6e5f9b",
+  "merge_mode": "ff-only（git -C .worktrees/main-checkout-20261211 merge --ff-only d996c41d0；队列 mq-f8fbefde confirm→done）",
+  "conflicts_resolved": [],
+  "commits": [
+    "d996c41d0 feat(terminal): 工具输出默认折叠、思考链内联显示"
+  ],
+  "branch_disposition": "分支与 worktree 保留（.worktrees/terminal-tool-collapse-20261223）；main 本地 ff-only 合入；未 push。",
+  "reviewer": "subagent_f7697795cdc4 (minimax/DeepSeek-Flash)",
+  "verdict": "PASS",
+  "p0": 0,
+  "p1": 0,
+  "scope": "tree",
+  "verify_receipt_id": "lane-f9967cb8:a5562508",
+  "approval": "ESC-20261223-09ac85bd",
+  "queue_id": "mq-f8fbefde",
+  "merged_at": "2026-12-23T10:12:34+08:00",
+  "preflight": {
+    "base_main_current": "pass",
+    "merge_tree_clean": "pass",
+    "paths_disjoint": "pass",
+    "verify_covers_base": "pass"
+  },
+  "verification": {
+    "ci_gate": "bash scripts/ci_gate.sh PASS：20188 passed, 217 skipped, 3 xfailed；ruff/pyright/pre-commit 门禁通过",
+    "unit": "pytest tests/unit/test_terminal*.py：252 passed, 1 skipped",
+    "architecture_submission": "check_architecture_submission.py --base main --head HEAD PASS（changed_paths=5, components=2, controls=0）"
+  },
+  "scope_notes": [
+    "工具块默认折叠为一行摘要（▸ N lines (Ctrl+O to expand)），不再内联 3 行预览；Ctrl+O 或 /expand 仍从持久化会话记录展开完整 detail。",
+    "思考链改为增强 TTY 内联流式输出（✻ Thinking 起头），遇正文/工具状态/notice/finish/error 自动收尾；plain/非 TTY/JSON 不显示思考正文，JSONL 仍只有 reasoning_activity。",
+    "同步 docs/cli.md 与 editor.py /expand 文案；补 A.5 提交清单；测试新增 plain/JSONL 不暴露 reasoning 正文用例。"
+  ]
+}

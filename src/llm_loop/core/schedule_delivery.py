@@ -30,6 +30,17 @@ def _optional_facts(projection: Callable[..., str] | None, argument: Any) -> str
         return ""
 
 
+def _deployment_admission_refused(detail: str | None) -> bool:
+    """Runner 的 not_started detail 以异常类型开头（见 runner._consume）。
+
+    启动工件属于上一个部署代际的进程，会在任何 run 建立之前被
+    cli_state_admission 拒绝（CliDeploymentAdmissionError: ... deployment_generation_changed）。
+    这是「本进程已过期」，不是会话忙；调用方应释放 wake 属主让当前代进程接管。
+    """
+    text = str(detail or "")
+    return text.startswith("CliDeploymentAdmissionError") or "deployment_generation_changed" in text
+
+
 class ScheduleWakeDelivery:
     def __init__(
         self, store: ScheduleStore, runner: Any, *, data_dir: str,
@@ -429,8 +440,19 @@ class ScheduleWakeDelivery:
                 + (f";mode={task_grant.MODE_RECURRING};fire={entry.wake_fires_used + 1}" if standing else ""),
             )
 
-        def terminal(status: str, _detail: str | None) -> None:
+        def terminal(status: str, detail: str | None) -> None:
             if admitted.is_set():
+                return
+            if status == "not_started" and _deployment_admission_refused(detail):
+                # 本进程的启动代际已被新发布取代：run 在准入前被
+                # cli_state_admission 拒绝（CliDeploymentAdmissionError）。
+                # 这不是「会话忙」，更不能让过期的属主继续占着 wake_owner_pid——
+                # 释放属主，让能兑现当前代的进程（新 web）在下一 tick 接管。
+                outcome = self._defer(
+                    entry, "deployment_admission_refused", release_owner=True
+                )
+                if outcome is True:
+                    self.store.mark_triggered(entry.sid)
                 return
             reason = "session_busy" if status == "not_started" else "runner_admission_failed"
             outcome = self._defer(entry, reason)

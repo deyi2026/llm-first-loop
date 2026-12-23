@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from llm_loop.runtime.resolver import legacy_env_snapshot
+from llm_loop.terminal.capabilities import detect_capabilities
 from llm_loop.terminal.presentation import safe_text
 from llm_loop.terminal.settings import ACTIONS, UISettings
 from llm_loop.terminal.state import saved_terminal
@@ -33,6 +34,7 @@ COMMANDS = {
     "/browse": "Browse saved messages, paginate/search/diff",
     "/fullscreen": "Optional read-only full-screen transcript viewer",
     "/details": "Tool/result detail by message index", "/diff": "Stored diff text",
+    "/expand": "Expand latest collapsed tool block",
     "/export": "Export JSON or Markdown to a new file", "/copy": "Copy last answer",
     "/draft": "Stash/restore draft", "/history": "Input history", "/editor": "External editor for local draft", "/render": "Render last answer as Markdown",
     "/redraw": "Repaint composer", "/palette": "Select a local command",
@@ -46,6 +48,7 @@ Ctrl+P/N history; Ctrl+R search; arrows edit/history; Tab/Shift+Tab completion
 Ctrl+X e external editor; Ctrl+X p commands; Ctrl+X n new; Ctrl+X l sessions
 Ctrl+X m model; Ctrl+X t tasks; Ctrl+X o details; Ctrl+X y copy; Ctrl+X b draft
 Ctrl+X o during a run: browse saved records without submitting the next draft.
+Ctrl+O expand the latest collapsed tool block; /expand [N|all] full detail.
 /browse full or /fullscreen: optional read-only alternate-screen viewer (q/Esc exits).
 F1 / Ctrl+X ? help; Ctrl+L redraw; Esc closes completion/search
 Ctrl+X is a two-key leader (wait for the second key; timeout does nothing).
@@ -55,8 +58,42 @@ Use /input multiline where the terminal cannot distinguish modified Enter.
 IME composition depends on the terminal: explicit multiline mode prevents Enter from submitting."""
 
 
+COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("Help", ("/help", "/keys", "/keymap", "/status")),
+    ("Session", ("/new", "/sessions", "/resume", "/export", "/copy")),
+    ("Model", ("/model",)),
+    ("Tasks", ("/tasks",)),
+    ("Records", ("/transcript", "/raw", "/browse", "/fullscreen", "/details", "/diff", "/expand")),
+    ("Input", ("/input", "/draft", "/history", "/editor")),
+    ("Display", ("/theme", "/settings", "/render", "/redraw", "/palette", "/commands")),
+    ("Exit", ("/exit",)),
+)
+
+
 def palette_text() -> str:
-    return "\n".join(f"{name:14} {description}" for name, description in COMMANDS.items())
+    """Grouped command list; every COMMANDS entry appears exactly once."""
+    grouped = {name for _, names in COMMAND_GROUPS for name in names}
+    if grouped != set(COMMANDS):
+        raise ValueError("CLI command groups do not match COMMANDS")
+    lines: list[str] = []
+    for group, names in COMMAND_GROUPS:
+        lines.append(f"[{group}]")
+        lines.extend(f"  {name:14} {COMMANDS[name]}" for name in names)
+    return "\n".join(lines)
+
+
+SPINNER_VERBS = {
+    "Thinking": ("Thinking", "Pondering", "Reasoning", "Considering"),
+    "Writing": ("Writing", "Composing", "Drafting"),
+}
+
+
+def spinner_phase_label(phase: str, now: float) -> str:
+    """Display-only rotating verb for thinking/writing; tool phases stay exact."""
+    verbs = SPINNER_VERBS.get(phase)
+    if verbs:
+        return verbs[int(now * 0.8) % len(verbs)]
+    return phase
 
 
 def editor_style(theme: str) -> dict[str, str]:
@@ -81,7 +118,9 @@ class Composer:
         self.sessions = {}
         self.history = {}
         self.record_views = {}
+        self.transcript_logs: dict[str, Any] = {}
         self.record_source: Callable[[str], dict] | None = None
+        self.status_source: Callable[[], dict[str, str]] | None = None
         self._stream_updates: dict[str, int] = {}
         self._viewer_app: Any = None
         self._last_viewer_redraw = 0.0
@@ -315,6 +354,7 @@ class Composer:
                 include_default_pygments_style=False, enable_suspend=True,
             )
         session = self.sessions[sid]
+        theme_name = self._resolved_theme()
         width, height = shutil.get_terminal_size((80, 24))
         toolbar = None if height < 16 else lambda: self._toolbar(sid, model, width)
         menu_rows = max(0, min(8, height - 12))
@@ -334,13 +374,13 @@ class Composer:
                     with patch_stdout():
                         return session.prompt(
                             self._prompt_message(), default=current, bottom_toolbar=toolbar,
-                            style=Style.from_dict(editor_style(self.ui.theme)),
+                            style=Style.from_dict(editor_style(theme_name)),
                             reserve_space_for_menu=menu_rows,
                             color_depth=None,
                         )
                 return session.prompt(
                     self._prompt_message(), default=current, bottom_toolbar=toolbar,
-                    style=Style.from_dict(editor_style(self.ui.theme)),
+                    style=Style.from_dict(editor_style(theme_name)),
                     reserve_space_for_menu=menu_rows,
                     color_depth=None,
                 )
@@ -369,6 +409,36 @@ class Composer:
         minutes, rest = divmod(int(seconds), 60)
         return f"{minutes}m{rest:02d}s"
 
+    def _resolved_theme(self) -> str:
+        if self.ui.theme != "auto":
+            return self.ui.theme
+        isatty = bool(getattr(sys.stdout, "isatty", lambda: False)())
+        caps = detect_capabilities(legacy_env_snapshot(), isatty=isatty)
+        return caps.theme_auto
+
+    def _status_parts(self) -> list[str]:
+        source = self.status_source
+        if source is None:
+            return []
+        try:
+            facts = source()
+        except Exception:  # noqa: BLE001 - display facts must never break input
+            return []
+        if not isinstance(facts, dict):
+            return []
+        parts: list[str] = []
+        cwd = str(facts.get("cwd") or "")
+        branch = str(facts.get("branch") or "")
+        if cwd:
+            parts.append(cwd)
+        if branch:
+            parts.append(f"git {branch}")
+        for key in ("context", "perm"):
+            value = str(facts.get(key) or "")
+            if value:
+                parts.append(value)
+        return parts
+
     def _toolbar(self, sid: str, model: str, width: int) -> str:
         with self._preinput_lock:
             preinput_active = self._preinput_active
@@ -379,10 +449,12 @@ class Composer:
             elapsed = self._run_elapsed
         if preinput_active:
             if run_active and started:
-                elapsed = max(elapsed, time.monotonic() - started)
+                now = time.monotonic()
+                elapsed = max(elapsed, now - started)
                 frames = ("·", "✢", "✳", "✶", "✻", "✽")
-                frame = frames[int(time.monotonic() * 6) % len(frames)]
-                activity = (f"{frame} {safe_text(phase)}… {self._format_elapsed(elapsed)}"
+                frame = frames[int(now * 6) % len(frames)]
+                label = spinner_phase_label(phase, now)
+                activity = (f"{frame} {safe_text(label)}… {self._format_elapsed(elapsed)}"
                             " · Ctrl+C interrupt")
             else:
                 activity = f"✔ run settled · {self._format_elapsed(elapsed)}"
@@ -409,7 +481,13 @@ class Composer:
             mode += (f" · records +{cursor.new_messages} saved"
                      f" / +{self._stream_updates.get(sid, 0)} streaming updates")
         left = f" {safe_text(sid[:8])} · {mode}"
-        right = f"{safe_text(model or 'model: unreported')} · {self.ui.theme} · F1 keys "
+        right_parts = [
+            *self._status_parts(),
+            safe_text(model or "model: unreported"),
+            self._resolved_theme(),
+            "F1 keys",
+        ]
+        right = " · ".join(part for part in right_parts if part) + " "
         gap = width - len(left) - len(right)
         if gap >= 1:
             return left + " " * gap + right
@@ -444,14 +522,25 @@ class Composer:
         from prompt_toolkit.completion import Completer, Completion
 
         workspace = self.workspace.resolve()
+        order = [name for _, names in COMMAND_GROUPS for name in names]
+        group_of = {
+            name: group for group, names in COMMAND_GROUPS for name in names
+        }
+
+        def fuzzy(needle: str, candidate: str) -> bool:
+            if not needle:
+                return True
+            remaining = iter(candidate.casefold())
+            return all(ch in remaining for ch in needle.casefold())
 
         class LocalCompleter(Completer):
             def get_completions(self, document, complete_event):
                 text = document.text_before_cursor
                 if text.startswith("/") and " " not in text:
-                    for name, description in COMMANDS.items():
+                    for name in order:
                         if name.startswith(text):
-                            yield Completion(name, start_position=-len(text), display_meta=description)
+                            meta = f"{group_of[name]} · {COMMANDS[name]}"
+                            yield Completion(name, start_position=-len(text), display_meta=meta)
                 token = text.rsplit(maxsplit=1)[-1] if text.strip() else ""
                 if not token.startswith("@"):
                     return
@@ -471,14 +560,22 @@ class Composer:
                         candidate = str(folder / entry.name)
                         if candidate.startswith("./"):
                             candidate = candidate[2:]
-                        if candidate.startswith(prefix):
-                            value = "@" + candidate + ("/" if entry.is_dir() else "")
-                            kind = "directory" if entry.is_dir() else "file"
-                            size = "" if entry.is_dir() else f", {entry.stat().st_size} bytes"
-                            matches.append((value, f"{kind}{size}; not attached"))
-                            if len(matches) >= 50:
-                                break
-                    for value, label in sorted(matches):
+                        if not (candidate.startswith(prefix) or fuzzy(prefix, candidate)):
+                            continue
+                        is_dir = entry.is_dir()
+                        value = "@" + candidate + ("/" if is_dir else "")
+                        if is_dir:
+                            label = "directory; not attached · preview: dir"
+                        else:
+                            stat = entry.stat()
+                            stamp = time.strftime("%m-%d %H:%M", time.localtime(stat.st_mtime))
+                            label = (f"file, {stat.st_size} bytes; not attached"
+                                     f" · preview: {stamp}")
+                        rank = 0 if candidate.startswith(prefix) else 1
+                        matches.append((rank, value, label))
+                        if len(matches) >= 50:
+                            break
+                    for _rank, value, label in sorted(matches):
                         yield Completion(value, start_position=-len(token), display_meta=label)
                 except (OSError, ValueError):
                     return
@@ -543,6 +640,11 @@ class Composer:
         def help_key(event):
             self.draft = event.current_buffer.text
             event.app.exit(result="/keys")
+
+        @kb.add("c-o")
+        def expand_last(event):
+            self.draft = event.current_buffer.text
+            event.app.exit(result="/expand")
 
         commands = {
             "view.palette": "/palette", "view.sessions": "/sessions", "session.new": "/new",
@@ -631,6 +733,68 @@ class Composer:
         if preinput_app is not None:
             self._invalidate_preinput(preinput_app)
 
+    def blocks_for(self, sid: str) -> Any:
+        """Return this session's in-memory, display-only transcript block log."""
+        from llm_loop.terminal.blocks import TranscriptLog
+
+        log = self.transcript_logs.get(sid)
+        if log is None:
+            log = self.transcript_logs[sid] = TranscriptLog()
+        return log
+
+    def _reload_block_detail(self, sid: str, block: Any) -> str | None:
+        source = self.record_source
+        if source is None or not block.ref:
+            return None
+        try:
+            raw = source(sid)
+        except Exception:  # noqa: BLE001 - display projection only
+            return None
+        messages = raw.get("messages", []) if isinstance(raw, dict) else []
+        for message in messages:
+            if (isinstance(message, dict) and message.get("tool_call_id") == block.ref
+                    and isinstance(message.get("content"), str)):
+                return message["content"]
+        return None
+
+    def _print_expanded(self, index: int, total: int, block: Any, detail: str,
+                        complete: bool) -> None:
+        from llm_loop.terminal.markdown import looks_like_diff, render_diff
+
+        print(safe_text(f"── expand {index}/{total} · {block.kind} · {block.summary} ──"))
+        rendered = False
+        if looks_like_diff(detail):
+            rendered = render_diff(detail, self.ui.width, self.ui.plain)
+        if not rendered:
+            print(safe_text(detail.rstrip("\n")))
+        if not complete:
+            print("[display copy truncated; exact content remains in the session record]")
+
+    def expand_blocks(self, sid: str, args: list[str]) -> bool:
+        """Print collapsed block detail; display only, never submits a message."""
+        log = self.transcript_logs.get(sid)
+        if log is None:
+            print("No transcript blocks recorded in this shell yet.")
+            return True
+        try:
+            chosen = log.select(args)
+        except ValueError as exc:
+            print(safe_text(str(exc)))
+            return True
+        if not chosen:
+            print("No collapsed transcript blocks to expand.")
+            return True
+        total = len(log.blocks)
+        for index, block in chosen:
+            detail, complete = block.detail, not block.truncated
+            if not complete:
+                refreshed = self._reload_block_detail(sid, block)
+                if refreshed is not None:
+                    detail, complete = refreshed, True
+            self._print_expanded(index, total, block, detail, complete)
+            block.expanded = True
+        return True
+
     def show_records(self, sid: str, args: list[str]) -> str:
         """Read only the active session; model messages and draft stay unchanged."""
         from llm_loop.terminal.records import RecordBrowser
@@ -641,11 +805,13 @@ class Composer:
         cursor = self.record_views.setdefault(sid, RecordBrowser())
         if args in (["full"], ["fullscreen"]):
             from llm_loop.terminal.fullscreen import open_viewer
+            from llm_loop.terminal.records import copy_text
 
             if self.enhanced and open_viewer(
                 lambda: source(sid), cursor,
                 live_updates=lambda: self._stream_updates.get(sid, 0),
                 on_app=lambda app: setattr(self, "_viewer_app", app),
+                copy_text=copy_text,
             ):
                 return "[full-screen viewer closed; draft retained]"
             return "[full-screen unavailable: use /browse in this terminal]"
@@ -653,14 +819,20 @@ class Composer:
 
     def _consume_record_command(self, sid: str, text: str) -> bool:
         """Handle local viewer commands while a different run is still active."""
-        if not text.startswith(("/browse", "/fullscreen")):
+        if not text.startswith(("/browse", "/fullscreen", "/expand")):
             return False
         try:
             tokens = shlex.split(text.strip())
         except ValueError:
             return False
-        if not tokens or tokens[0] not in {"/browse", "/fullscreen"}:
+        if not tokens or tokens[0] not in {"/browse", "/fullscreen", "/expand"}:
             return False
+        if tokens[0] == "/expand":
+            try:
+                self.expand_blocks(sid, tokens[1:])
+            except (ValueError, OSError, TypeError, IndexError) as exc:
+                print(safe_text(f"[expand failed: {type(exc).__name__}]"), flush=True)
+            return True
         args = tokens[1:] if tokens[0] == "/browse" else ["full"]
         try:
             print(safe_text(self.show_records(sid, args)), flush=True)
@@ -677,7 +849,10 @@ class Composer:
             from prompt_toolkit.shortcuts import radiolist_dialog
         except ImportError:
             return None
-        values = [(name, f"{name:<16} {description}") for name, description in COMMANDS.items()]
+        values = [
+            (name, f"[{group:<7}] {name:<16} {COMMANDS[name]}")
+            for group, names in COMMAND_GROUPS for name in names
+        ]
         dialog = radiolist_dialog(
             title="LFL commands",
             text="Arrow keys/Tab choose; Enter selects; Esc cancels. No command is run.",

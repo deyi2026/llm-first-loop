@@ -187,6 +187,36 @@
   gap: var(--dsw-space-2);
 }
 
+/* 程序注入/状态/委派：非用户输入，折叠成可展开的说明块，避免看起来像用户发言 */
+.v2-msg.program .v2-msg-program {
+  width: 100%;
+  padding: 6px 10px;
+  border: 1px dashed var(--dsw-alias-border-secondary);
+  border-radius: var(--dsw-radius-lg);
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-tertiary);
+}
+.v2-msg.program .v2-msg-program > summary {
+  cursor: pointer;
+  user-select: none;
+}
+.v2-msg-program-body {
+  margin-top: 6px;
+  font-size: 13px;
+  line-height: 20px;
+}
+.v2-msg-source-tag {
+  display: inline-block;
+  margin-bottom: 4px;
+  padding: 0 6px;
+  border-radius: 6px;
+  font-size: 11px;
+  line-height: 16px;
+  background: var(--dsw-specific-bubble-highlight);
+  color: var(--dsw-alias-label-tertiary);
+}
+
 .v2-msg-note {
   font-size: 12px;
   line-height: 18px;

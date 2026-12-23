@@ -1,0 +1,217 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "as-20261223-main-release-coverage",
+  "summary": "2026-12-23 main 发布批次（origin/main 4ed8fa755..main 4c287131f，8 个提交 + 本清单）的 A.5 精确覆盖：CLI 显示层 P0/P1（折叠块/高亮/状态行/能力协商/全屏/审批面板渲染）、陈旧代际 wake 属主让位（schedule_delivery）、Web 继续 CLI/飞书/企业微信会话与跨渠道显示规整（含 webui）、相关单测/文档/合并回执。工具折叠与思考链内联显示（d996c41d0）的 4 条源路径已由同批 docs/governance/submissions/20261223-terminal-tool-collapse-thinking.json 单独声明，本清单声明其余路径。",
+  "components": [
+    {
+      "component_id": "terminal-cli-display-p1",
+      "paths": [
+        "src/llm_loop/terminal/approval.py",
+        "src/llm_loop/terminal/blocks.py",
+        "src/llm_loop/terminal/capabilities.py",
+        "src/llm_loop/terminal/chrome.py",
+        "src/llm_loop/terminal/editor.py",
+        "src/llm_loop/terminal/fullscreen.py",
+        "src/llm_loop/terminal/markdown.py",
+        "src/llm_loop/terminal/presentation.py",
+        "src/llm_loop/terminal/records.py",
+        "src/llm_loop/terminal/shell.py",
+        "src/llm_loop/terminal/status.py",
+        "docs/cli.md"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "llm_loop.terminal 终端显示层（transcript 块 / markdown 高亮与 diff / 状态行 / 能力协商 / 全屏浏览 / 审批面板渲染）",
+      "disposition": "CLI 显示层 P0/P1 对齐（commit e01b8bb69）：新增可展开 transcript 块（blocks.py）与 /expand；markdown 语法高亮与结构化 diff（render_diff/looks_like_diff）；状态行补齐 cwd/git/ctx/perm（status.py）；spinner 轮换动词、命令分组与 @ 模糊补全、全屏搜索/折叠/复制/跟随刷新（editor.py / shell.py / fullscreen.py / chrome.py）；终端能力被动协商（capabilities.py：颜色/NO_COLOR/dumb 判定）；审批面板内嵌 diff 预览与编号选项文案（approval.py，仅渲染层，批准/拒绝仍为默认拒绝的二元语义与原回调）；records.py / presentation.py 配套投影；docs/cli.md 同步。不改模型输入、持久化 JSONL 协议或权限判据。",
+      "evidence": [
+        "commit e01b8bb69 改 14 文件 +1644/-82：blocks.py / capabilities.py / status.py 为新增文件；approval.py 仅新增 _approval_diff/_print_diff_preview 渲染与编号选项文案，判定分支未改",
+        "同批 terminal 测试已含 test_terminal_p1_panels.py 与 test_terminal_transcript_blocks.py 断言（见 terminal-cli-display-p1-tests）",
+        "d996c41d0（同批）在 presentation.py/editor.py 上进一步落地工具块默认折叠与思考链内联，已由 20261223-terminal-tool-collapse-thinking.json 单独声明"
+      ],
+      "verification_level": "合入回执记录：pytest -k terminal 464 passed / 3 skipped，新增两文件 18 passed，ruff 改动 14 文件通过（merge_GOAL-20261223-0f3c4053_lane-a9109afe_20261223.json）；本轮以 PR required CI（门禁 pytest + ruff + pyright）复核",
+      "model_evidence_veto_recovery_exit": "显示投影异常时回退原始文本/plain 输出，不吞内容；diff 预览渲染异常被 _print_diff_preview 捕获返回，不阻断审批面板；非 TTY/plain/JSON 模式不输出 diff 预览或思考正文；审批仍默认拒绝且保持 y/yes 允许、Enter/N/Esc 拒绝的既有语义。",
+      "rollback_route": "git revert e01b8bb69（可连同 d996c41d0 一并回退）；纯展示层，无状态或数据格式迁移。"
+    },
+    {
+      "component_id": "terminal-cli-display-p1-tests",
+      "paths": [
+        "tests/unit/test_terminal_p1_panels.py",
+        "tests/unit/test_terminal_transcript_blocks.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "llm_loop.terminal 显示层单测",
+      "disposition": "新增/更新 CLI 显示层单测：可展开 transcript 块与 /expand、状态行字段、能力协商、全屏浏览搜索/折叠/复制/跟随刷新、审批面板 diff 预览与编号选项文案；transcript 块断言更新为默认折叠摘要与内联 thinking 流（plain / JSONL 不暴露 reasoning 正文）。",
+      "evidence": [
+        "commit e01b8bb69：test_terminal_p1_panels.py 新增 223 行；test_terminal_transcript_blocks.py +250 行",
+        "合入回执记录：新增两文件 18 passed（merge_GOAL-20261223-0f3c4053_lane-a9109afe_20261223.json）"
+      ],
+      "verification_level": "合入回执记录的定向单测 + PR required CI（门禁 pytest）",
+      "model_evidence_veto_recovery_exit": "断言失败即 CI 红/阻断 PR 合并；测试本身不改变运行行为。",
+      "rollback_route": "随 e01b8bb69 / d996c41d0 一并 revert 或单独回退测试文件。"
+    },
+    {
+      "component_id": "schedule-wake-stale-owner",
+      "paths": [
+        "src/llm_loop/core/schedule_delivery.py",
+        "tests/unit/test_schedule_restart_recovery.py"
+      ],
+      "control_machinery": true,
+      "declaration_id": "schedule-wake-stale-owner",
+      "owning_subsystem": "ScheduleWakeDelivery 的 wake 属主释放路径与 ScheduleStore（_defer / release_owner / mark_triggered）",
+      "disposition": "新增 _deployment_admission_refused(detail)：Runner not_started detail 以 CliDeploymentAdmissionError 开头或含 deployment_generation_changed 时判为「本进程部署代际已过期」；terminal 回调改为收到该 detail 时以 reason=deployment_admission_refused 调用 _defer(..., release_owner=True) 并 mark_triggered，让当前代际进程可立即接管 wake 属主；其他 not_started 仍按原 session_busy / runner_admission_failed 路径 defer。附 test_schedule_restart_recovery.py 新用例验证让位与接管。",
+      "evidence": [
+        "commit 9200f763e：schedule_delivery.py 新增 _deployment_admission_refused 与 not_started+部署准入拒绝分支（release_owner=True）",
+        "tests/unit/test_schedule_restart_recovery.py::test_deployment_admission_refusal_yields_owner_for_current_generation：陈旧代际 not_started → wake_owner_pid=0 / wake_delivery_state=retrying / authority_state=pending，并可被当前代际进程接管投递"
+      ],
+      "verification_level": "合入回执记录：pytest tests/unit/test_schedule_restart_recovery.py 31 passed；schedule/wake/scheduler 8 文件 175 passed；ruff 通过（merge_GOAL-20261223-5d682559_lane-c7931396_20261223.json）；PR required CI 复核",
+      "model_evidence_veto_recovery_exit": "detail 不匹配 CliDeploymentAdmissionError 前缀与 deployment_generation_changed 子串时，不判为部署准入拒绝，仍走原 defer 路径且不释放属主（无法判定不释放）；释放只发生在收到 not_started 终态回执时。",
+      "rollback_route": "git revert 9200f763e（含单测）；无账本字段或状态格式迁移。"
+    },
+    {
+      "component_id": "web-cross-ingress-session-display",
+      "paths": [
+        "src/llm_loop/core/session.py",
+        "src/llm_loop/core/session_page_index.py",
+        "src/llm_loop/introspection/session_wake.py",
+        "src/llm_loop/introspection/tools_help.py",
+        "src/llm_loop/web/plan_dispatch.py",
+        "src/llm_loop/web/routes.py",
+        "src/llm_loop/web/schemas.py"
+      ],
+      "control_machinery": true,
+      "declaration_id": "web-cross-ingress-shareable",
+      "owning_subsystem": "core.session 会话入口共享判据（web_shareable_ingress）与 Web 会话继续/显示投影（routes / schemas / session_wake / plan_dispatch / session_page_index）",
+      "disposition": "核心会话层新增 web_shareable_ingress()/WEB_SHAREABLE_INGRESS_CHANNELS：Web 可继续人类入口（web/feishu/cli/wecom，含 legacy 前缀）的会话；test_harness/eval/diagnostic/未知来源仍 fail-closed 拒绝（routes.py 会话继续边界与 session_wake 目标判定复用同一判据）。显示投影新增 message_is_program_origin / first_real_user_content / _display_preview 与标题归一：标题/预览跳过程序注入与工具回执，SessionMeta 展示元数据 sidecar 加 _META_SCHEMA=2 并在版本不符时从 canonical JSON 重算；schemas / plan_dispatch / tools_help / session_page_index 同步。",
+      "evidence": [
+        "commit a55625086：session.py 新增 WEB_SHAREABLE_INGRESS_CHANNELS/web_shareable_ingress/message_is_program_origin/first_real_user_content/_display_preview 及标题归一；routes.py 会话继续边界改用 web_shareable_ingress；session_wake 与 plan_dispatch 复用同一判据",
+        "session_page_index.py 增加 _META_SCHEMA=2 并忽略/重算旧 sidecar；terminal/approval.py、capabilities.py、markdown.py 的同批小修见 terminal-cli-display-p1 组件"
+      ],
+      "verification_level": "PR required CI（门禁 pytest + ruff + pyright）；合入回执 merge_GOAL-20261223-e988391f_lane-91f49fd6_20261223.json 未记录本地定向测试（审查者标注 CI evidence unavailable），本轮不以该回执充当测试结论",
+      "model_evidence_veto_recovery_exit": "origin_channel 不在人类入口集合或无法判定时 web_shareable_ingress 返回 False（拒绝共享/不唤醒）；显示投影取不到真实人类正文时标题回退为既有 stored_title 或「未命名」，预览返回空串，不回退到工具回执/程序注入。",
+      "rollback_route": "git revert a55625086；无持久化结构迁移（展示元数据 sidecar 带 schema 版本，旧 sidecar 被忽略并在下次读取时重算）。"
+    },
+    {
+      "component_id": "web-cross-ingress-tests",
+      "paths": [
+        "tests/unit/test_session_display_meta.py",
+        "tests/unit/test_session_wake.py",
+        "tests/unit/test_short_router.py",
+        "tests/unit/test_terminal_incremental_markdown.py",
+        "tests/web/test_api.py",
+        "tests/web/test_chat_queue.py",
+        "tests/web/test_history_lazy_load.py",
+        "tests/web/test_session_handoff.py",
+        "tests/web/test_stream_endpoint.py",
+        "tests/web/test_tool_call_bind.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "跨入口会话继续与显示规整的后端单测",
+      "disposition": "新增/更新后端测试：人类入口（web/feishu/cli/wecom 及 legacy 前缀）会话可被 Web 继续与唤醒，test_harness/eval/diagnostic/未知来源拒绝；标题/预览跳过程序注入与工具回执；增量 markdown/审批面板相关用例同步。",
+      "evidence": [
+        "commit a55625086 测试文件 10 个：新增 tests/unit/test_session_display_meta.py、tests/unit/test_terminal_incremental_markdown.py，其余为用例更新（tests/web/test_api.py +63 等）"
+      ],
+      "verification_level": "PR required CI（门禁 pytest）",
+      "model_evidence_veto_recovery_exit": "断言失败即 CI 红/阻断 PR 合并；测试本身不改变运行行为。",
+      "rollback_route": "随 a55625086 一并 revert。"
+    },
+    {
+      "component_id": "webui-cross-channel-display",
+      "paths": [
+        "webui/src/components/conversation/Conversation.tsx",
+        "webui/src/components/conversation/MessageItem.tsx",
+        "webui/src/components/sidebar/CoordinationAction.tsx",
+        "webui/src/components/sidebar/EscalationCenter.tsx",
+        "webui/src/components/sidebar/Sidebar.tsx",
+        "webui/src/core/api.ts",
+        "webui/src/core/chat.ts",
+        "webui/src/core/conversation.ts",
+        "webui/src/core/types.ts",
+        "webui/src/cross-channel-display.test.tsx",
+        "webui/src/tokens/conversation.css"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "webui 会话列表/消息流跨渠道展示层",
+      "disposition": "Web UI 跨渠道显示规整（commit a55625086 前端部分）：来源标签按首个真实人类入口纠偏，消息项跳过程序注入与工具回执展示；conversation/chat/api/types 同步 origin_layer / program_origin / ingress_channel 与标签映射；新增 cross-channel-display.test.tsx 与 conversation.css 样式。",
+      "evidence": [
+        "commit a55625086：webui 11 文件（含新增 webui/src/cross-channel-display.test.tsx）",
+        "展示层只读取后端已投影字段，不新增权限判定"
+      ],
+      "verification_level": "PR required CI（门禁含 frontend 检查）；本轮未在本地复跑 vitest",
+      "model_evidence_veto_recovery_exit": "字段缺失时按既有默认标签/空值渲染，不把工具回执当人类正文显示；不改后端判据。",
+      "rollback_route": "git revert a55625086 的 webui 部分（或整提交）；纯前端展示层。"
+    },
+    {
+      "component_id": "governance-receipts-and-submission",
+      "paths": [
+        "docs/governance/receipts/merge_GOAL-20261223-0f3c4053_lane-a9109afe_20261223.json",
+        "docs/governance/receipts/merge_GOAL-20261223-1c35e104_lane-f9967cb8_20261223.json",
+        "docs/governance/receipts/merge_GOAL-20261223-5d682559_lane-c7931396_20261223.json",
+        "docs/governance/submissions/20261223-main-release-coverage.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "治理回执与 A.5 提交清单（docs/governance）",
+      "disposition": "补 2026-12-23 本地 main 三个已合并 lane 的合并回执（lane-a9109afe / lane-f9967cb8 / lane-c7931396，随 main 提交入库）；新增本批次 A.5 精确覆盖清单。lane-91f49fd6 的合并回执仍留在 main 工作区未跟踪（含本机绝对路径，pre-commit 安全扫描拒绝入库），本批次不收录。",
+      "evidence": [
+        "回执内容对应已完成的 lane 合并（queue mq-31d3298b / mq-f0ade257 / mq-f8fbefde / mq-4e5f99ad）与 main 提交 e01b8bb69 / 9200f763e / a55625086 / d996c41d0",
+        "本清单经 scripts/check_architecture_submission.py --base origin/main --head HEAD 机械校验"
+      ],
+      "verification_level": "A.5 机械覆盖校验 + PR required CI（A.5 架构提交审查）",
+      "model_evidence_veto_recovery_exit": "任何 changed path 未被清单并集精确覆盖、或清单声明了未变更路径时校验 fail-closed（exit 1）。",
+      "rollback_route": "git revert 本 docs 提交；仅文档。"
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "schedule-wake-stale-owner",
+      "g1": {
+        "necessity": "部署代际切换后，上一代际进程仍持有 wake 属主（wake_owner_pid）时，Runner 在任何 run 建立前以 not_started + CliDeploymentAdmissionError（deployment_generation_changed）拒绝；旧实现把它归为 session_busy/runner_admission_failed 并持续 defer，当前代际进程只能等重试窗口/冷却结束后接手，唤醒被陈旧进程空占。"
+      },
+      "g2": {
+        "authority_owner": "ScheduleWakeDelivery 的 wake 属主释放与 ScheduleStore（_defer(release_owner=True) / mark_triggered）",
+        "relationship": "reuse",
+        "non_duplication": "复用既有 _defer(release_owner=...) 释放路径、既有重试与审计记录，不新增调度器、锁或状态字段；仅把「部署准入被拒」这一 not_started detail 归类为 deployment_admission_refused 并释放属主。"
+      },
+      "g3": {
+        "model_evidence": [
+          "tests/unit/test_schedule_restart_recovery.py::test_deployment_admission_refusal_yields_owner_for_current_generation（陈旧代际让位：wake_owner_pid=0 / wake_wait_reason=deployment_admission_refused / authority_state=pending；当前代际进程接管并在到期投递）",
+          "commit 9200f763e：_deployment_admission_refused 仅匹配 CliDeploymentAdmissionError 前缀或 deployment_generation_changed 子串"
+        ],
+        "recovery_or_reason": "detail 不匹配上述两种形态时仍走原 session_busy / runner_admission_failed 路径 defer（不释放属主）；无法判定按未释放处理。"
+      },
+      "g4": {
+        "rollback": "git revert 9200f763e（含单测）；无状态字段或账本格式迁移。",
+        "verification": [
+          "应拦输入：普通 session_busy not_started 不释放属主（原 defer 路径保持）",
+          "放行输入：CliDeploymentAdmissionError / deployment_generation_changed not_started → release_owner=True、wake_owner_pid=0、当前代际进程可接管",
+          "PR required CI（门禁 pytest + ruff + pyright）"
+        ]
+      }
+    },
+    {
+      "declaration_id": "web-cross-ingress-shareable",
+      "g1": {
+        "necessity": "Web 侧要继续 CLI/飞书/企业微信入口的会话时，旧实现仅允许 origin_channel ∈ {web, feishu}（含 legacy 前缀），CLI/企微会话在 Web 打开被判为不可共享；同时会话标题/预览取最后一条消息，会把程序注入或工具回执当成人类正文显示。"
+      },
+      "g2": {
+        "authority_owner": "core.session.web_shareable_ingress（可共享入口判据）与 web.routes 会话继续/显示入口；session_wake 可唤醒目标判定复用同一判据",
+        "relationship": "reuse",
+        "non_duplication": "复用既有 first_human_ingress_channel 与既有会话继续/唤醒边界，不新增权限通道；把 {web, feishu} 改为人类入口集合 {web, feishu, cli, wecom}（保留 legacy 前缀），测试/评测/诊断/未知来源仍 fail-closed 拒绝。"
+      },
+      "g3": {
+        "model_evidence": [
+          "tests/unit/test_session_display_meta.py / test_session_wake.py / tests/web/test_api.py 等：人类入口可共享，test_harness/eval/diagnostic/未知来源拒绝；标题/预览跳过程序注入与工具回执",
+          "commit a55625086：web_shareable_ingress 为唯一判据，routes.py 与 session_wake 均改用同一函数"
+        ],
+        "recovery_or_reason": "origin_channel 不在人类入口集合或无法判定时 web_shareable_ingress 返回 False（拒绝共享、不唤醒）；显示投影取不到真实人类正文时标题回退 stored_title / 「未命名」，预览返回空串，不回退到工具回执。"
+      },
+      "g4": {
+        "rollback": "git revert a55625086；无持久化结构迁移（展示元数据 sidecar 带 schema 版本，旧 sidecar 被忽略并在下次读取时重算）。",
+        "verification": [
+          "应拦输入：test_harness/eval/diagnostic/未知来源会话不可共享（fail-closed）",
+          "放行输入：web/feishu/cli/wecom（含 legacy 前缀）会话可继续/可唤醒",
+          "PR required CI（门禁 pytest + ruff + pyright）",
+          "Web UI 展示：新增 webui/src/cross-channel-display.test.tsx"
+        ]
+      }
+    }
+  ]
+}

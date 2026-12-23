@@ -134,8 +134,8 @@ def test_handoff_event_log_replay_keeps_identity_and_snapshot(tmp_path):
     assert events[0].payload["branch_summary"] == result["continuation_prompt"]
 
 
-def test_web_handoff_does_not_adopt_cli_or_eval_session(build_test_engine):
-    """Handoff must not bypass the existing Web/Feishu ingress ownership fence."""
+def test_web_handoff_rejects_session_without_verified_human_ingress(build_test_engine):
+    """来源无法判定（无 human ingress 凭据，legacy channel=cli）仍拒绝。"""
     engine, _ = build_test_engine([])
     sid = engine.session.create()
     source = engine.session.load(sid)
@@ -144,3 +144,15 @@ def test_web_handoff_does_not_adopt_cli_or_eval_session(build_test_engine):
     resp = _client(engine).post(f"/api/v1/sessions/{sid}/handoff")
     assert resp.status_code == 409
     assert resp.json()["error"] == "session_ingress_mismatch"
+
+
+def test_web_handoff_accepts_cli_origin_session(build_test_engine):
+    from llm_loop.core.trace_leak.ingress_token import issue_ingress
+
+    engine, _ = build_test_engine([{"content": "probe-ok"}])
+    sid = engine.session.create()
+    engine.run(sid, "probe", ingress=issue_ingress("cli"))
+    resp = _client(engine).post(f"/api/v1/sessions/{sid}/handoff")
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "ok"
+    assert resp.json()["source_session_id"] == sid

@@ -96,7 +96,7 @@ export function CoordinationAction({ target, onClose }: { target: CoordinationTa
       <strong>{target.label}</strong>
       <div style={{ fontSize: 11, overflowWrap: "anywhere" }}>{target.sessionId}</div>
       <div role="status" style={{ margin: "4px 0" }}>
-        {!allowed ? "此会话不属于 Web/飞书可执行边界，仅可查看。"
+        {!allowed ? "此会话来源不可判定（非 Web/飞书/CLI/企业微信人类入口），仅可查看。"
           : status === null ? "运行状态未确认，可普通排队"
           : status.running ? "当前 Run 运行中" : "当前无可见 Web Run，排队后后台自动派发"}
       </div>

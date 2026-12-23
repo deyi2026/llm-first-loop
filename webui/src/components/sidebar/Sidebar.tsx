@@ -479,7 +479,9 @@ export function Sidebar({ collapsed, onNavigate }: { collapsed: boolean; onNavig
                       {s.updated_at ? ` · ${formatRelative(s.updated_at)}` : ""}
                     </span>
                     <span className="v2-session-meta-row">
-                      <span className="v2-channel-tag">{channelLabel(s.channel)}</span>
+                      <span className="v2-channel-tag" title="会话来源；可跨端继续同一上下文">
+                        {channelLabel(s.channel, s.origin_channel)}
+                      </span>
                       {s.session_id.startsWith("subagent_") && (
                         <span className="v2-channel-tag subagent">{zh.subagentTag}</span>
                       )}

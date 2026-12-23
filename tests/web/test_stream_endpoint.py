@@ -729,12 +729,32 @@ def test_chat_stream_workspace_admission_busy_is_not_session_busy(
     assert "正在生成中" not in events[-1]["data"]["detail"]
 
 
-def test_chat_stream_rejects_cli_origin_session_before_run(build_test_engine):
+def test_chat_stream_continues_cli_origin_session(build_test_engine):
     from llm_loop.core.trace_leak.ingress_token import issue_ingress
+
+    engine, _ = build_test_engine([{"content": "probe-ok"}])
+    sid = engine.session.create()
+    engine.run(sid, "probe", ingress=issue_ingress("cli"))
+    engine.llm_pool.default_client = StreamingFakeLLM("web-ok")
+
+    response = _make_client(engine).post(
+        "/api/v1/chat/stream",
+        json={"message": "web turn", "session_id": sid},
+    )
+
+    assert response.status_code == 200
+    events = _parse_sse(response.text)
+    assert events[-1]["type"] == "done"
+    assert events[-1]["data"]["final_answer"] == "web-ok"
+    assert [m.content for m in engine.session.load(sid).messages if m.role == "user"] == ["probe", "web turn"]
+
+
+def test_chat_stream_still_rejects_test_harness_origin_session_before_run(build_test_engine):
+    from llm_loop.core.trace_leak.ingress_token import issue_test_ingress
 
     engine, fake = build_test_engine([{"content": "probe-ok"}, {"content": "must-not-run"}])
     sid = engine.session.create()
-    engine.run(sid, "probe", ingress=issue_ingress("cli"))
+    engine.run(sid, "probe", ingress=issue_test_ingress())
     calls_before = len(fake.calls)
 
     response = _make_client(engine).post(

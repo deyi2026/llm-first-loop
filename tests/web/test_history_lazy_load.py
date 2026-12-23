@@ -161,6 +161,8 @@ class TestHistoryPagination:
                 "ts", "attachments", "status", "tool_name", "duration_ms",
                 "fallback_receipt", "reasoning_mode", "reasoning_capable", "reasoning_control",
                 "reasoning_supported", "reasoning_effective", "reasoning_tokens", "history_preview",
+                # cross-channel display provenance (read-only UI labels from Message.metadata)
+                "origin_layer", "program_origin", "ingress_channel",
             }
 
     def test_runtime_receipt_history_projection_is_whitelisted(self, build_test_engine):

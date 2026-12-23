@@ -24,8 +24,8 @@
   入队必须走 HTTP，不得本地构造第二个 HumanTurnQueue 实例。
 - 与 /api/v1/chat 边界的关系（review F8 对齐）: 端点对 origin_channel 为空时会回退
   顶层 channel 判定；本模块**更严格**——要求可核验的人类 ingress 凭据，空 origin
-  一律不唤醒（fail-closed）；origin_channel ∈ {web, feishu}（含 legacy
-  web:*/feishu:* 前缀）的会话才视为可共享边界。
+  一律不唤醒（fail-closed）；origin_channel ∈ {web, feishu, cli, wecom}（含 legacy
+  web:*/feishu:*/cli:*/wecom:* 前缀）的会话才视为可共享边界；测试/评测/未知来源拒绝。
 
 护栏（全部在本层强制，缺证据即不唤醒）:
 1. 仅显式 to_session（广播永不唤醒）; from==target 自唤醒不唤醒;
@@ -62,9 +62,10 @@ import uuid
 from pathlib import Path
 
 try:  # 与 web/routes.py._web_session_reusable_meta 同一解析口径
-    from llm_loop.core.session import first_human_ingress_channel
+    from llm_loop.core.session import first_human_ingress_channel, web_shareable_ingress
 except Exception:  # noqa: BLE001 — 导入失败时边界核验不可用，按 fail-closed 处理
     first_human_ingress_channel = None
+    web_shareable_ingress = None
 
 WAKE_MIN_INTERVAL_S = 900  # 巡查重试同一目标两次唤醒的最小间隔
 WAKE_DAILY_CAP = 8  # 同一目标每日本地唤醒次数上限
@@ -87,7 +88,6 @@ WAKE_TERMINAL_SKIP_STATUSES = frozenset({
 _HELP_WAKE_STATE_CAP = 200  # help_wakes 账本条目上限（只留最近，防无界增长）
 _SESSION_JSON_MAX_BYTES = 64 * 1024 * 1024  # 边界核验读取上限，超限按不可判处理
 _UNTRUSTED_TEXT_CAP = 120  # 注入消息中 topic 等不可信单行字段长度上限
-_SHARED_INBOUND_PREFIXES = ("web:", "feishu:")
 _SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 
 
@@ -598,10 +598,12 @@ def web_shareable(origin_channel: str) -> bool:
     与 web/routes.py._web_session_reusable_meta 的差异: 端点对 origin 为空会回退顶层
     channel；本函数只判传入的 origin_channel（空 → False）。read_origin_channel 对
     「找到会话文件但无 human ingress 凭据」返回 "" → 一律不唤醒（比 endpoint 更严格，
-    fail-closed；不会误唤醒 subagent 等内部会话）。
+    fail-closed；不会误唤醒 subagent 等内部会话）。人类入口 web/feishu/cli/wecom 可共享；
+    测试/评测/未知来源拒绝。
     """
-    channel = (origin_channel or "").strip()
-    return channel in ("web", "feishu") or channel.startswith(_SHARED_INBOUND_PREFIXES)
+    if web_shareable_ingress is None:
+        return False
+    return bool(web_shareable_ingress(origin_channel or ""))
 
 
 def compose_wake_message(

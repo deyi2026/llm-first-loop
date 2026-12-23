@@ -11,7 +11,7 @@ import { ScheduleCatalog } from "./ScheduleCatalog";
 import { JobsCatalog } from "./JobsCatalog";
 import { SubagentLineage } from "./SubagentLineage";
 import { useCurrentSessionId, useSessions } from "../../core/stores";
-import { fetchAllMessages } from "../../core/api";
+import { channelLabel, fetchAllMessages } from "../../core/api";
 import { conversationStore, loadHistory, useConversation } from "../../core/conversation";
 import { errorRecoveryHint } from "../../core/errorRecovery";
 import { zh } from "../../i18n/zh";
@@ -96,6 +96,13 @@ export function Conversation() {
         <>
           <div className="v2-conversation-header">
             <span className="v2-conversation-title">{current.title || current.session_id}</span>
+            <span
+              className="v2-channel-tag"
+              data-testid="session-origin-tag"
+              title="会话来源；在 Web 发送消息会续写同一个会话"
+            >
+              {channelLabel(current.channel, current.origin_channel)}
+            </span>
             <div className="v2-conversation-header-actions">
               {currentId && <SessionStats sessionId={currentId} />}
               <SubagentLineage />

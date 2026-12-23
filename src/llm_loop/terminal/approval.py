@@ -1,6 +1,7 @@
 """Marshal the existing native approval callback to the CLI input owner."""
 from __future__ import annotations
 
+import json
 import queue
 import signal
 import sys
@@ -8,29 +9,84 @@ import threading
 from dataclasses import dataclass, field
 
 from llm_loop.runtime.resolver import legacy_env_snapshot
+from llm_loop.terminal.capabilities import detect_capabilities
 from llm_loop.terminal.presentation import safe_text
 from llm_loop.terminal.state import saved_terminal
+
+
+def _approval_diff(arguments: str) -> str | None:
+    """Return the exact diff text embedded in the arguments, if present."""
+    from llm_loop.terminal.markdown import looks_like_diff
+
+    if looks_like_diff(arguments):
+        return arguments
+    try:
+        parsed = json.loads(arguments)
+    except (ValueError, TypeError):
+        return None
+    found: list[str] = []
+
+    def walk(value: object) -> None:
+        if isinstance(value, str):
+            if looks_like_diff(value):
+                found.append(value)
+            return
+        if isinstance(value, dict):
+            for child in value.values():
+                walk(child)
+        elif isinstance(value, list):
+            for child in value:
+                walk(child)
+
+    walk(parsed)
+    return found[0] if found else None
+
+
+def _print_diff_preview(arguments: str) -> None:
+    diff = _approval_diff(arguments)
+    if not diff or not getattr(sys.stderr, "isatty", lambda: False)():
+        return
+    from llm_loop.terminal.markdown import render_diff
+
+    try:
+        columns = getattr(sys.stderr, "columns", 100)
+        render_diff(diff, width=min(100, int(columns or 100)),
+                    plain=False, file=sys.stderr)
+    except Exception:  # noqa: BLE001 - a preview must never block the panel
+        return
 
 
 def _print_approval(item: Approval) -> None:
     """Render the complete tool and arguments before a default-deny decision."""
     tool = safe_text(item.tool)
     arguments = safe_text(item.arguments)
+    _print_diff_preview(arguments)
     try:
         from rich.console import Console
         from rich.panel import Panel
         from rich.text import Text
     except ImportError:
         print(f"\n[approval — deny by default]\ntool: {tool}\n"
-              f"arguments (complete):\n{arguments}", file=sys.stderr, flush=True)
+              f"arguments (complete):\n{arguments}\n"
+              "1) allow once (y)  2) deny (Enter/N/Esc, default)",
+              file=sys.stderr, flush=True)
         return
     body = Text()
     body.append("tool: ", style="bold")
     body.append(tool + "\n")
     body.append("arguments (complete):\n", style="bold")
-    body.append(arguments)
-    no_color = bool(legacy_env_snapshot().get("NO_COLOR"))
-    console = Console(file=sys.stderr, markup=False, no_color=no_color, highlight=False)
+    body.append(arguments + "\n\n")
+    body.append("1) allow once (y/yes)  2) deny (Enter/N/Esc, default)", style="bold")
+    caps = detect_capabilities(
+        legacy_env_snapshot(), isatty=sys.stderr.isatty(),
+        size=(getattr(sys.stderr, "columns", 100) or 100, 24),
+    )
+    no_color = bool(caps.no_color)
+    console = Console(
+        file=sys.stderr, markup=False, no_color=no_color,
+        color_system=(None if no_color or caps.dumb else caps.color_system),
+        highlight=False,
+    )
     console.print(Panel(
         body, title="⚠ approval required — deny by default", title_align="left",
         border_style="none" if no_color else "yellow", padding=(0, 1),

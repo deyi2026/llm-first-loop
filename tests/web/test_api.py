@@ -791,11 +791,11 @@ def test_delete_session_cleanup_failure_returns_500(build_test_engine, fake_sett
     assert engine.session.exists(sid)
 
 
-def test_web_rejects_reuse_of_cli_origin_session(build_test_engine, fake_settings):
-    """Production regression: a CLI/eval probe session must not be adopted by Web."""
+def test_web_continues_cli_origin_session(build_test_engine, fake_settings):
+    """CLI 起源会话在 Web 可继续：同一会话追加 web 入口消息，不新建、不丢上下文。"""
     from llm_loop.core.trace_leak.ingress_token import issue_ingress
 
-    engine, _ = build_test_engine([{"content": "probe-ok"}, {"content": "web-should-not-run"}])
+    engine, _ = build_test_engine([{"content": "probe-ok"}, {"content": "web-ok"}])
     sid = engine.session.create()
     cli_result = engine.run(sid, "Reply with exactly: ok", ingress=issue_ingress("cli"))
     assert cli_result.final_answer == "probe-ok"
@@ -806,13 +806,36 @@ def test_web_rejects_reuse_of_cli_origin_session(build_test_engine, fake_setting
         json={"message": "real web turn", "session_id": sid},
     )
 
+    assert response.status_code == 200
+    assert response.json()["session_id"] == sid
+    stored = engine.session.load(sid)
+    users = [m for m in stored.messages if m.role == "user"]
+    assert [m.content for m in users] == ["Reply with exactly: ok", "real web turn"]
+    assert users[0].metadata.get("ingress_channel") == "cli"
+    assert users[1].metadata.get("ingress_channel") == "web"
+
+
+def test_web_still_rejects_test_harness_origin_session(build_test_engine, fake_settings):
+    """RULE-AI-35：放宽人类入口后，测试/评测来源仍必须被拒绝且不写入任何消息。"""
+    from llm_loop.core.trace_leak.ingress_token import issue_test_ingress
+
+    engine, _ = build_test_engine([{"content": "probe-ok"}, {"content": "must-not-run"}])
+    sid = engine.session.create()
+    engine.run(sid, "probe", ingress=issue_test_ingress())
+
+    client = _make_client(engine)
+    response = client.post(
+        "/api/v1/chat",
+        json={"message": "must not run", "session_id": sid},
+    )
+
     assert response.status_code == 409
     assert response.json()["error"] == "session_ingress_mismatch"
     stored = engine.session.load(sid)
-    assert [m.content for m in stored.messages if m.role == "user"] == ["Reply with exactly: ok"]
+    assert [m.content for m in stored.messages if m.role == "user"] == ["probe"]
 
 
-def test_session_list_marks_cli_origin_as_not_web_reusable(build_test_engine, fake_settings):
+def test_session_list_marks_cli_origin_as_web_reusable(build_test_engine, fake_settings):
     from llm_loop.core.trace_leak.ingress_token import issue_ingress
 
     engine, _ = build_test_engine([{"content": "probe-ok"}])
@@ -824,7 +847,7 @@ def test_session_list_marks_cli_origin_as_not_web_reusable(build_test_engine, fa
         if row["session_id"] == sid
     )
     assert item["origin_channel"] == "cli"
-    assert item["web_reusable"] is False
+    assert item["web_reusable"] is True
 
 
 def test_chat_new_session_allowed_while_other_session_running(build_test_engine):
@@ -861,3 +884,31 @@ def test_chat_new_session_allowed_while_other_session_running(build_test_engine)
         assert next(stream).text == "A2"
     finally:
         stream.close()
+
+
+def test_session_messages_project_provenance_for_program_and_human_channels(build_test_engine):
+    from llm_loop.core.message import Message, MessageSource
+    from llm_loop.core.trace_leak.ingress_token import issue_ingress
+
+    engine, _ = build_test_engine([{"content": "cli-answer"}, {"content": "web-answer"}])
+    sid = engine.session.create()
+    engine.run(sid, "cli question", ingress=issue_ingress("cli"))
+    engine.run(sid, "web question", ingress=issue_ingress("web"))
+    # 程序注入消息（role=user 但非真人）应由投影明确标注，避免被当成用户发言
+    sess = engine.session.load(sid)
+    sess.messages.insert(0, Message(role="user", content="[通知·状态] 背景",
+                                    source=MessageSource.USER,
+                                    metadata={"origin_layer": "status", "program_origin": True}))
+    engine.session.save(sess)
+
+    rows = _make_client(engine).get(f"/api/v1/sessions/{sid}/messages").json()["messages"]
+    program = rows[0]
+    assert program["role"] == "user"
+    assert program["program_origin"] is True
+    assert program["origin_layer"] == "status"
+    cli_row = next(r for r in rows if r["content"] == "cli question")
+    assert cli_row["program_origin"] is False
+    assert cli_row["origin_layer"] == "user_instruction"
+    assert cli_row["ingress_channel"] == "cli"
+    web_row = next(r for r in rows if r["content"] == "web question")
+    assert web_row["ingress_channel"] == "web"

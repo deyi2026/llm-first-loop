@@ -84,6 +84,43 @@ def test_handle_alone_is_not_admission(tmp_path):
     assert not any(record[1] == "started" for record in records)
 
 
+def test_deployment_admission_refusal_yields_owner_for_current_generation(tmp_path):
+    """Stale-generation owner (pre-upgrade CLI) yields so a current process can deliver."""
+    store, sid, entry, runner, records, delivery = fixture_delivery(tmp_path, "queued")
+    assert delivery(entry) is WAKE_DEFERRED
+    runner.kwargs["terminal_callback"](
+        "not_started",
+        "CliDeploymentAdmissionError: CLI deployment admission refused: "
+        "deployment_generation_changed; no new Run was admitted",
+    )
+    row = store.list()[0]
+    assert row["wake_started_at"] == 0
+    assert row["wake_delivery_state"] == "retrying"
+    assert row["wake_wait_reason"] == "deployment_admission_refused"
+    assert row["wake_owner_pid"] == 0
+    assert store.authority_state(sid) == "pending"
+    assert not any(record[1] == "started" for record in records)
+    assert any("reason=deployment_admission_refused" in record[2] for record in records)
+
+    # A current-generation process (no in-memory grant yet) adopts the orphaned
+    # grant before the retry time, then delivers once it is due.
+    store.clear_wake_grant(sid)
+    capable = ScheduleStore(tmp_path / "schedule.json")
+    assert capable.claim_due("current-generation", now=row["trigger_at"] - 1) == []
+    adopted = capable.list()[0]
+    assert adopted["wake_owner_pid"] == os.getpid()
+    assert adopted["wake_delivery_state"] == "retrying"
+    assert capable.wake_grant(sid).delegated is True
+    claimed = capable.claim_due("current-generation", now=row["trigger_at"] + 1)[0]
+    capable_runner = ControlledRunner("admit")
+    delivered = ScheduleWakeDelivery(
+        capable, capable_runner, data_dir=str(tmp_path), record_action=lambda *args: None
+    )
+    assert delivered(claimed) is WAKE_DEFERRED
+    assert capable_runner.calls == 1
+    assert capable.list() == []
+
+
 def test_admission_consumes_once_and_only_then_records_started(tmp_path):
     store, sid, entry, runner, records, delivery = fixture_delivery(tmp_path, "admit")
     assert delivery(entry) is WAKE_DEFERRED

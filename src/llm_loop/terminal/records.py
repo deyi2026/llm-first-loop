@@ -306,23 +306,45 @@ def export_record(raw: dict, path: Path, fmt: str) -> None:
         output.write(content)
 
 
-def copy_answer(raw: dict) -> bool:
-    answer = next((str(item.get("content") or "") for item in reversed(raw.get("messages", []))
-                   if item.get("role") == "assistant"), "")
-    if not answer:
-        print("No stored assistant answer.", file=sys.stderr)
-        return False
+def copy_text(text: str) -> tuple[bool, str]:
+    """Copy text via a native clipboard command, else OSC 52 when negotiated."""
+    if not text:
+        return False, "No text to copy."
     commands = (["pbcopy"],) if sys.platform == "darwin" else (
         ["wl-copy"], ["xclip", "-selection", "clipboard"],
     )
     for command in commands:
         if shutil.which(command[0]):
             try:
-                subprocess.run(command, input=answer, text=True, check=True, timeout=5)
-                print("Copied the latest stored assistant answer.", file=sys.stderr)
-                return True
+                subprocess.run(command, input=text, text=True, check=True, timeout=5)
+                return True, f"Copied {len(text)} chars to clipboard."
             except (OSError, subprocess.SubprocessError):
                 continue
-    print("[clipboard unavailable] Select the following raw text; export preserves exact bytes.", file=sys.stderr)
+    from llm_loop.terminal.capabilities import detect_capabilities, osc52_sequence
+
+    caps = detect_capabilities(isatty=sys.stdout.isatty())
+    if caps.osc52:
+        try:
+            sys.stdout.write(osc52_sequence(text))
+            sys.stdout.flush()
+            return True, (f"OSC 52 copy sequence sent for {len(text)} chars; "
+                          "terminal support is not verifiable.")
+        except OSError:
+            pass
+    return False, "clipboard unavailable"
+
+
+def copy_answer(raw: dict) -> bool:
+    answer = next((str(item.get("content") or "") for item in reversed(raw.get("messages", []))
+                   if item.get("role") == "assistant"), "")
+    if not answer:
+        print("No stored assistant answer.", file=sys.stderr)
+        return False
+    copied, message = copy_text(answer)
+    if copied:
+        print(message, file=sys.stderr)
+        return True
+    print(f"[{message}] Select the following raw text; export preserves exact bytes.",
+          file=sys.stderr)
     print(safe_text(answer))
     return False

@@ -756,7 +756,13 @@ export async function sendMessage(text: string, attachments: SendAttachment[], o
   }));
 
   const localSendTs = Date.now() / 1000;
-  const userMsg: ChatMessage = { role: "user", content: text, attachments: userAttachmentFacts, ts: localSendTs };
+  const userMsg: ChatMessage = {
+    role: "user",
+    content: text,
+    attachments: userAttachmentFacts,
+    ts: localSendTs,
+    ingressChannel: "web",
+  };
   const placeholder: ChatMessage = {
     role: "assistant",
     content: "",
@@ -1033,9 +1039,10 @@ export async function sendMessage(text: string, attachments: SendAttachment[], o
   } else {
     const detail = outcome.error?.detail ?? "服务内部错误。";
     const errorCode = outcome.error?.error ?? "";
-    // Cross-ingress refusal is an intentional safety boundary, not a program exception.
-    // Preserve the visible explanation on the old session; only the *next* human send
-    // carries new_session=true, so no user message is silently replayed or auto-routed.
+    // Refusal is an intentional safety boundary for non-shareable session sources
+    // (test/eval/unknown), not a program exception. Preserve the visible explanation
+    // on the old session; only the *next* human send carries new_session=true, so no
+    // user message is silently replayed or auto-routed.
     const ingressMismatch = errorCode === "session_ingress_mismatch";
     const connectionLost = outcome.errorType === "network" && (!controller.signal.aborted || recoveryRequested);
     const note = connectionLost
