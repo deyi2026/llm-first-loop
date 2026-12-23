@@ -1,0 +1,41 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261223-main-ci-phase6-baseline-timing",
+  "summary": "2026-12-23 PR #225（合并回执 docs PR）CI / parallel-1 失败：tests/phase6/test_m0_baseline.py::test_m0_sync_channel_baseline - AssertionError: 409（r2 插话受理被拒）。根因与已修的 test_m1_sync_interrupt 同型：测试 provider 用 sleep(1.2s) 窗口 + 主线程 0.3s 后注入（仅 0.9s 余量），xdist 负载下注入晚到即窗口先结束 → 409。同文件族 tests/phase6/test_m3_metrics.py 的 T1/T2 也是同型 sleep 窗口。改为事件闸门（provider 等主线程完成注入/Stop 后再放行）；baseline 门关回退用例在释放前显式 sleep 残余窗口（WINDOW_S-INJECT_AT_S）以保留窗口形态基线（>700ms）的度量语义。仅测试文件改动，无生产代码变更。",
+  "components": [
+    {
+      "component_id": "phase6-baseline-timing",
+      "paths": [
+        "tests/phase6/test_m0_baseline.py",
+        "tests/phase6/test_m3_metrics.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "llm_loop phase6 同步通道基线/度量回归（tests/phase6）",
+      "disposition": "1) test_m0_baseline.py::_blocking_response 增加 release 事件闸门；B1/B2 两循环的 inject/cancel 段落 try/finally release.set()，并在 release 前显式 time.sleep(WINDOW_S - INJECT_AT_S) 保持门关回退路径的残余窗口形态（t_effect/stop_effect >700ms 断言语义不变）。2) test_m3_metrics.py::_blocking 增加 release 闸门；_run_t1/_run_t2 各样本 inject/cancel 后用 try/finally release.set()。断言与产品语义不变。",
+      "evidence": [
+        "PR #225 CI run 51337872299 / CI / parallel-1：FAILED tests/phase6/test_m0_baseline.py::test_m0_sync_channel_baseline - AssertionError: 409（test_m0_baseline.py:88 assert r2.status_code == 202）",
+        "失败机制：_blocking_response sleep(1.2s) 窗口 + 主线程 sleep(0.3s) 后 POST queue/interject；xdist 负载下注入耗时晚于窗口结束 → interject_run_changed 409",
+        "本地聚焦：pytest tests/phase6/test_m0_baseline.py -q → 1 passed（12.92s）；pytest tests/phase6/test_m3_metrics.py -q → 1 passed（7.37s）"
+      ],
+      "verification_level": "本地 pytest（两个聚焦文件）；ruff check；PR required CI",
+      "model_evidence_veto_recovery_exit": "只把 sleep 时序竞态改为事件握手；baseline 门关回退的窗口形态时长语义通过显式残余窗口 sleep 保留，若产品行为变化仍如实红。",
+      "rollback_route": "git revert 本提交（仅测试文件 + 本清单）。"
+    },
+    {
+      "component_id": "phase6-baseline-timing-submission",
+      "paths": [
+        "docs/governance/submissions/20261223-main-ci-phase6-baseline-timing.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "架构审查（A.5 提交清单）",
+      "disposition": "本 A.5 覆盖清单自身；声明本次 phase6 时序 flake 修复的精确路径覆盖。",
+      "evidence": [
+        "python scripts/check_architecture_submission.py --base origin/main --head HEAD 通过"
+      ],
+      "verification_level": "本地 A.5 机械覆盖检查",
+      "model_evidence_veto_recovery_exit": "清单仅用于 A.5 路径覆盖；覆盖不一致即校验拒绝。",
+      "rollback_route": "git revert 本提交（仅删除清单文件）。"
+    }
+  ],
+  "declarations": []
+}

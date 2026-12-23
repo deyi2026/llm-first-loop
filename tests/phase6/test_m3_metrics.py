@@ -45,10 +45,19 @@ def _pct(samples: list[float], q: float) -> float:
     return round(xs[k], 1)
 
 
-def _blocking(window_started: threading.Event, window_s: float = WINDOW_S):
+def _blocking(
+    window_started: threading.Event,
+    window_s: float = WINDOW_S,
+    release: threading.Event | None = None,
+):
     def _item(_calls) -> LLMResponse:
         window_started.set()
-        time.sleep(window_s)
+        if release is not None:
+            # 事件闸门：主线程完成插话/Stop 注入后再放行 worker，避免 xdist
+            # 负载下 worker 先返回、注入晚到造成的 409/时序 flake。
+            assert release.wait(timeout=WINDOW_S + 20), "worker release not signalled"
+        else:
+            time.sleep(window_s)
         return LLMResponse(content="SYNC-FULL-ANSWER-PLACEHOLDER", tool_calls=[], provider="fake")
     return _item
 
@@ -57,8 +66,9 @@ def _run_t1(build_test_engine, n: int = N) -> dict:
     samples, vias, receipts = [], [], []
     for i in range(n):
         window_started = threading.Event()
+        release = threading.Event()
         engine, fake = build_test_engine(
-            [_blocking(window_started), {"content": "final-after-interject"}]
+            [_blocking(window_started, release=release), {"content": "final-after-interject"}]
         )
         runner = BackgroundRunner(engine)
         engine.runner = runner
@@ -67,12 +77,15 @@ def _run_t1(build_test_engine, n: int = N) -> dict:
         _h, q = runner.start(sid, "请长篇回答")
         assert window_started.wait(timeout=10), f"T1 样本{i} 窗口未开始"
         time.sleep(INJECT_AT_S)
-        gen = (runner.get_handle(sid) or {}).get("run_generation")
-        r1 = client.post("/api/v1/chat/queue", json={"session_id": sid, "message": INTERJECT_TEXT})
-        assert r1.status_code == 202
-        queue_id = r1.json()["queue_id"]
-        r2 = _interject(client, sid, queue_id, gen)
-        assert r2.status_code == 202
+        try:
+            gen = (runner.get_handle(sid) or {}).get("run_generation")
+            r1 = client.post("/api/v1/chat/queue", json={"session_id": sid, "message": INTERJECT_TEXT})
+            assert r1.status_code == 202
+            queue_id = r1.json()["queue_id"]
+            r2 = _interject(client, sid, queue_id, gen)
+            assert r2.status_code == 202
+        finally:
+            release.set()
         final = _wait_run_done(q, timeout=30)
         assert final.get("type") == "done", f"T1 样本{i} run 未正常结束: {final}"
         item = _hq_item(_hq_of(client, engine), sid, queue_id) or {}
@@ -97,7 +110,8 @@ def _run_t2(build_test_engine, n: int = N) -> dict:
     samples, final_types, answer_semantics = [], [], []
     for i in range(n):
         window_started = threading.Event()
-        engine, fake = build_test_engine([_blocking(window_started)])
+        release = threading.Event()
+        engine, fake = build_test_engine([_blocking(window_started, release=release)])
         runner = BackgroundRunner(engine)
         engine.runner = runner
         TestClient(build_app(engine=engine))  # runner 门控依赖 app 装配
@@ -105,8 +119,11 @@ def _run_t2(build_test_engine, n: int = N) -> dict:
         _h, q = runner.start(sid, "请长篇回答")
         assert window_started.wait(timeout=10), f"T2 样本{i} 窗口未开始"
         time.sleep(INJECT_AT_S)
-        t0 = time.monotonic()
-        runner.cancel(sid)
+        try:
+            t0 = time.monotonic()
+            runner.cancel(sid)
+        finally:
+            release.set()
         final = _wait_run_done(q, timeout=30)
         stop_effect = (time.monotonic() - t0) * 1000.0
         assert final.get("type") == "done", f"T2 样本{i} 应终态 done: {final}"

@@ -42,10 +42,19 @@ def _pct(xs: list[float], q: float) -> float:
     return round(s[k], 1)
 
 
-def _blocking_response(window_started: threading.Event, window_s: float):
+def _blocking_response(
+    window_started: threading.Event,
+    window_s: float,
+    release: threading.Event | None = None,
+):
     def _item(_calls) -> LLMResponse:
         window_started.set()
-        time.sleep(window_s)
+        if release is not None:
+            # 事件闸门：主线程完成插话/Stop 注入后再放行 provider，避免 xdist
+            # 负载下窗口先结束、注入晚到造成的 409/时序 flake。
+            assert release.wait(timeout=window_s + 20), "provider release not signalled"
+        else:
+            time.sleep(window_s)
         return LLMResponse(content="SYNC-FULL-ANSWER-PLACEHOLDER", tool_calls=[], provider="fake")
     return _item
 
@@ -60,9 +69,10 @@ def test_m0_sync_channel_baseline(build_test_engine):
     b1_samples, b1_vias = [], []
     for i in range(N):
         window_started = threading.Event()
+        release = threading.Event()
         engine, fake = build_test_engine(
             [
-                _blocking_response(window_started, WINDOW_S),
+                _blocking_response(window_started, WINDOW_S, release=release),
                 {"content": "final-after-interject"},
             ]
         )
@@ -77,15 +87,21 @@ def test_m0_sync_channel_baseline(build_test_engine):
             _h, q = runner.start(sid, "请长篇回答")
             assert window_started.wait(timeout=10), f"B1样本{i} 同步窗口未开始"
             time.sleep(INJECT_AT_S)
-            gen = (runner.get_handle(sid) or {}).get("run_generation")
-            r1 = client.post(
-                "/api/v1/chat/queue",
-                json={"session_id": sid, "message": INTERJECT_TEXT},
-            )
-            assert r1.status_code == 202, r1.status_code
-            queue_id = r1.json()["queue_id"]
-            r2 = _interject(client, sid, queue_id, gen)
-            assert r2.status_code == 202, r2.status_code
+            try:
+                gen = (runner.get_handle(sid) or {}).get("run_generation")
+                r1 = client.post(
+                    "/api/v1/chat/queue",
+                    json={"session_id": sid, "message": INTERJECT_TEXT},
+                )
+                assert r1.status_code == 202, r1.status_code
+                queue_id = r1.json()["queue_id"]
+                r2 = _interject(client, sid, queue_id, gen)
+                assert r2.status_code == 202, r2.status_code
+                # 门关保守路径只在窗口结束后的 final_gate 收割：用确定性残余窗口
+                # 代替原先的"从窗口开始 sleep 1.2s"（移除注入晚到的竞态，语义不变）。
+                time.sleep(WINDOW_S - INJECT_AT_S)
+            finally:
+                release.set()
             final = _wait_run_done(q, timeout=30)
             assert final.get("type") == "done", f"B1样本{i} run 未正常结束: {final}"
             item = _hq_item(_hq_of(client, engine), sid, queue_id) or {}
@@ -100,7 +116,10 @@ def test_m0_sync_channel_baseline(build_test_engine):
     b2_samples, b2_finals = [], []
     for i in range(N):
         window_started = threading.Event()
-        engine, fake = build_test_engine([_blocking_response(window_started, WINDOW_S)])
+        release = threading.Event()
+        engine, fake = build_test_engine(
+            [_blocking_response(window_started, WINDOW_S, release=release)]
+        )
         _tr2 = engine.settings.tool_runtime
         _orig_gate2 = _tr2.sync_chat_interject_checkpoint
         object.__setattr__(_tr2, "sync_chat_interject_checkpoint", False)
@@ -112,8 +131,14 @@ def test_m0_sync_channel_baseline(build_test_engine):
             _h, q = runner.start(sid, "请长篇回答")
             assert window_started.wait(timeout=10), f"B2样本{i} 同步窗口未开始"
             time.sleep(INJECT_AT_S)
-            t0 = time.monotonic()
-            runner.cancel(sid)
+            try:
+                t0 = time.monotonic()
+                runner.cancel(sid)
+                # 门关保守路径在 provider 返回后才观察 Stop：保留确定性残余窗口
+                # （原先的从窗口开始 sleep 1.2s 改为残余窗口显式 sleep，消注入竞态）。
+                time.sleep(WINDOW_S - INJECT_AT_S)
+            finally:
+                release.set()
             final = _wait_run_done(q, timeout=30)
             stop_effect_ms = (time.monotonic() - t0) * 1000.0
             b2_samples.append(round(stop_effect_ms, 1))
