@@ -44,14 +44,29 @@
       "rollback_route": "Revert the hook commit on this trial branch; main unaffected until unified release."
     },
     {
+      "component_id": "pre-push-contract-tests",
+      "paths": [
+        "tests/test_privacy_gate.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "First-push scan semantics contract tests (behavioral specs for the hook)",
+      "disposition": "6 tests updated to the approved merge-base-delta contract without weakening any fail-closed assertion: symbolic/detached/diverged now assert delta allow path (renamed *_uses_merge_base_delta); without-remote-main/url-mismatch/missing-object keep full-scan fallback assertions, only the stderr wording updated.",
+      "evidence": [
+        "R9 run evidence (1355 lines) classified all 7 failures: 5 message-text assertions, 1 diverged-main behavioral contract (option b target scenario), 1 exec-bit probe (worktree mode 711 restored to 755)"
+      ],
+      "verification_level": "Full R9 rerun after test update; independent Reviewer on the same tree.",
+      "model_evidence_veto_recovery_exit": "Any gate gap => hold uncounted.",
+      "rollback_route": "Revert the test-update commit on this trial branch."
+    },
+    {
       "component_id": "a5-manifest",
       "paths": [
         "docs/governance/submissions/20261223-b3-shared-api-plain-parallel-r2.json"
       ],
       "control_machinery": false,
       "owning_subsystem": "A.5 exact-path declaration",
-      "disposition": "Record exact changed paths for this trial lane (8 paths total, including the pre-push hook semantics fix).",
-      "evidence": ["A.5 exact changed-path coverage: 8 paths."],
+      "disposition": "Record exact changed paths for this trial lane (9 paths total, including the pre-push hook semantics fix and its contract tests).",
+      "evidence": ["A.5 exact changed-path coverage: 9 paths."],
       "verification_level": "Mechanical A.5.",
       "model_evidence_veto_recovery_exit": "A.5 presence is not a semantic security approval.",
       "rollback_route": "Delete manifest."
