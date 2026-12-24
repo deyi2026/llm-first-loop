@@ -54,9 +54,10 @@ def test_result_round_trip_tolerates_missing_fields() -> None:
 
 
 def test_wall_seconds_is_a_dataclass_field_construction_regression() -> None:
-    """P0 误判回归锁（reviewer subagent_2f5fd6ae95a4 把 SubAgentResult 构造中的
-    wall_seconds= 误读为 _execute_subagent 调用参数；实测 _execute_subagent 签名
-    无该参数、全部调用点在调用后以 result.wall_seconds 赋值，构造路径合法）。"""
+    """P0 误判回归锁（reviewer subagent_2f5fd6ae95a4/cdc7370694e0 均把
+    SubAgentResult 构造中的 wall_seconds= 误读为 _execute_subagent 调用参数；
+    原文实证：L1585-1594 调用参数列表不含 wall_seconds，L1604 位于 except 分支
+    的 SubAgentResult 构造内，签名与全部调用点均无该 kwarg，构造路径合法）。"""
     built = SubAgentResult(
         final_answer="probe",
         outcome="failed",
@@ -67,4 +68,7 @@ def test_wall_seconds_is_a_dataclass_field_construction_regression() -> None:
     )
     assert built.wall_seconds == 1.5
     assert built.cache_hit_tokens == 0
-    assert "wall_seconds" in SubAgentResult.model_fields
+    import dataclasses
+
+    field_names = {f.name for f in dataclasses.fields(SubAgentResult)}
+    assert {"wall_seconds", "cache_hit_tokens"} <= field_names
