@@ -6,7 +6,13 @@
 
 from __future__ import annotations
 
-from wordfreq import top_words
+try:
+    # 包导入（pytest 收集）时相对导入本包上游
+    from . import wordfreq as wordfreq_module
+
+    top_words = wordfreq_module.top_words
+except ImportError:  # 直接以顶层模块运行时同目录导入
+    from wordfreq import top_words
 
 _HEADER = "TOP-WORDS"
 

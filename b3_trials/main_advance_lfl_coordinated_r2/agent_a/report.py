@@ -4,7 +4,11 @@
 将结果格式化为确定性多行文本报告。
 """
 
-import wordfreq
+try:
+    # 包导入（pytest 收集）时相对导入本包上游
+    from . import wordfreq
+except ImportError:  # 直接以顶层模块运行时同目录导入
+    import wordfreq
 
 
 def build_report(text: str, n: int = 5) -> str:
