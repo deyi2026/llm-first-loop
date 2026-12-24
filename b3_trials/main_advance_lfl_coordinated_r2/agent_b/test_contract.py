@@ -5,16 +5,23 @@
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path
+# 包导入优先（qualified：sys.modules 键唯一，避免多 Agent 同名顶层模块在单
+# pytest 进程内互相污染）；直接执行本文件（非包上下文）时回退同目录导入。
+try:
+    from b3_trials.main_advance_lfl_coordinated_r2.agent_b import (
+        report as report_module,
+        wordfreq,
+    )
 
-# 包链（__init__.py）下 pytest 按包导入本模块；裸 import 需要本目录在 sys.path
-# （Reviewer P1：使 import report/wordfreq 在包导入与直接运行两种模式下都可靠）。
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+    build_report = report_module.build_report
+except ImportError:
+    import sys
+    from pathlib import Path
 
-import report as report_module
-from report import build_report
-from wordfreq import top_words
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import report as report_module
+    from report import build_report
+    from wordfreq import top_words
 
 
 def test_cross_module_contract_exact():

@@ -5,17 +5,19 @@
 以及 n 截断与分隔符边界（补充用例）。
 """
 
-import sys
-from pathlib import Path
+# 包导入优先（qualified：sys.modules 键唯一，避免多 Agent 同名顶层模块在单
+# pytest 进程内互相污染）；直接执行本文件（非包上下文）时回退同目录导入。
+try:
+    from b3_trials.main_advance_lfl_coordinated_r2.agent_a import report, wordfreq
+except ImportError:
+    import sys
+    from pathlib import Path
 
-# 包链（__init__.py）下 pytest 按包导入本模块；裸 import 需要本目录在 sys.path
-# （Reviewer P1：使 import report/wordfreq 在包导入与直接运行两种模式下都可靠）。
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import report
+    import wordfreq
 
 import unittest
-
-import report
-import wordfreq
 
 
 class TestWordfreqReportContract(unittest.TestCase):
