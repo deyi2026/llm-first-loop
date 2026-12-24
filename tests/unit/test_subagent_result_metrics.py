@@ -6,7 +6,7 @@ round-trip so settlement receipts keep carrying both fields.
 """
 from __future__ import annotations
 
-from llm_loop.subagent.runner import SubAgentRunner, SubAgentResult
+from llm_loop.subagent.runner import SubAgentResult, SubAgentRunner
 
 
 def test_result_payload_carries_cache_and_wall_fields() -> None:
@@ -58,6 +58,8 @@ def test_wall_seconds_is_a_dataclass_field_construction_regression() -> None:
     SubAgentResult 构造中的 wall_seconds= 误读为 _execute_subagent 调用参数；
     原文实证：L1585-1594 调用参数列表不含 wall_seconds，L1604 位于 except 分支
     的 SubAgentResult 构造内，签名与全部调用点均无该 kwarg，构造路径合法）。"""
+    import dataclasses
+
     built = SubAgentResult(
         final_answer="probe",
         outcome="failed",
@@ -68,7 +70,5 @@ def test_wall_seconds_is_a_dataclass_field_construction_regression() -> None:
     )
     assert built.wall_seconds == 1.5
     assert built.cache_hit_tokens == 0
-    import dataclasses
-
     field_names = {f.name for f in dataclasses.fields(SubAgentResult)}
     assert {"wall_seconds", "cache_hit_tokens"} <= field_names
