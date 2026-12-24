@@ -227,23 +227,46 @@ while read -r local_ref local_sha remote_ref remote_sha; do
       && git cat-file -e "${REMOTE_MAIN_SHA}^{commit}" 2>/dev/null \
       && git merge-base --is-ancestor "$REMOTE_MAIN_SHA" "$local_sha" 2>/dev/null; then
       RANGE_ARGS=(--range "$REMOTE_MAIN_SHA" "$local_sha")
-      if ! changed_receipts="$(git diff --name-only --diff-filter=AMRC "$REMOTE_MAIN_SHA" "$local_sha" -- "$RECEIPT_DIR" "$NEW_RECEIPT_DIR")"; then
+      if ! changed_receipts="$(git diff --name-only --diff-filter=AMRCT "$REMOTE_MAIN_SHA" "$local_sha" -- "$RECEIPT_DIR" "$NEW_RECEIPT_DIR")"; then
         echo "[pre-push] 拒绝：无法枚举新分支增量回执（fail-closed）。" >&2
         exit 1
       fi
       echo "[pre-push] 新分支首推：远端 main 祖先已核验，逐提交增量扫描。" >&2
     else
-      if ! changed_receipts="$(git ls-tree -r --name-only "$RECEIPT_TREE_SHA" -- "$RECEIPT_DIR" "$NEW_RECEIPT_DIR")"; then
-        echo "[pre-push] 拒绝：无法枚举首推回执（fail-closed）。" >&2
-        exit 1
+      # 选项 b（2026-12-23 用户裁决，RULE-AI-35 双向实测：放行 delta exit0 /
+      # 占位回执 delta exit1）：基线落后/分叉远端 main 时改用 merge-base delta——
+      # 只扫描被推分支相对真实共同祖先的独有提交，跳过远端 main 历史中已有文件
+      # （其安全责任在当年合入门禁，重复全历史扫描只产生存量误报并阻断合法
+      # trial 分支）。merge-base 不可求（远端 main 不可信/无共同祖先）才回退
+      # 完整历史扫描，绝不静默放行。
+      MB_DELTA_DONE=0
+      if [[ "$REMOTE_MAIN_SHA" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] \
+        && git cat-file -e "${REMOTE_MAIN_SHA}^{commit}" 2>/dev/null; then
+        MB_SHA="$(git merge-base "$REMOTE_MAIN_SHA" "$local_sha" 2>/dev/null || true)"
+        if [[ "$MB_SHA" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+          RANGE_ARGS=(--range "$MB_SHA" "$local_sha")
+          if ! changed_receipts="$(git diff --name-only --diff-filter=AMRCT "$MB_SHA" "$local_sha" -- "$RECEIPT_DIR" "$NEW_RECEIPT_DIR")"; then
+            echo "[pre-push] 拒绝：无法枚举 merge-base 增量回执（fail-closed）。" >&2
+            exit 1
+          fi
+          MB_DELTA_DONE=1
+          echo "[pre-push] 新分支首推：基线落后/分叉远端 main，按 merge-base delta 扫描（跳过 main 已有历史）。" >&2
+        fi
       fi
-      echo "[pre-push] 新分支首推：无可信远端 main 祖先，保留完整历史扫描。" >&2
+      if [[ "$MB_DELTA_DONE" != 1 ]]; then
+        if ! changed_receipts="$(git ls-tree -r --name-only "$RECEIPT_TREE_SHA" -- "$RECEIPT_DIR" "$NEW_RECEIPT_DIR")"; then
+          echo "[pre-push] 拒绝：无法枚举首推回执（fail-closed）。" >&2
+          exit 1
+        fi
+        echo "[pre-push] 新分支首推：无法确定可信 delta 基线，保留完整历史扫描。" >&2
+      fi
     fi
   else
     RANGE_ARGS=(--range "$remote_sha" "$local_sha")
-    # 残余③（2026-11-09 收口）：AM 对 rename+modify 的回执为空漏检；AMRC 取新路径
-    # （--name-only 对 R/C 只列新名，旧名已不在 tip、无需扫）。
-    if ! changed_receipts="$(git diff --name-only --diff-filter=AMRC "$remote_sha" "$local_sha" -- "$RECEIPT_DIR" "$NEW_RECEIPT_DIR")"; then
+    # 残余③（2026-11-09 收口）：AM 对 rename+modify 的回执为空漏检；AMRCT 取新路径
+    # （--name-only 对 R/C 只列新名，旧名已不在 tip、无需扫；T=typechange 也入集，
+    # 2026-12-24 选项 b 审查 P2 闭合——类型变更的回执路径不得跳过 delta 扫描）。
+    if ! changed_receipts="$(git diff --name-only --diff-filter=AMRCT "$remote_sha" "$local_sha" -- "$RECEIPT_DIR" "$NEW_RECEIPT_DIR")"; then
       echo "[pre-push] 拒绝：无法计算回执变更集（fail-closed）。" >&2
       exit 1
     fi
