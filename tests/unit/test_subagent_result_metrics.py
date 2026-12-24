@@ -51,3 +51,20 @@ def test_result_round_trip_tolerates_missing_fields() -> None:
     restored = SubAgentRunner._result_from_payload({"final_answer": "legacy"})
     assert restored.cache_hit_tokens == 0
     assert restored.wall_seconds is None
+
+
+def test_wall_seconds_is_a_dataclass_field_construction_regression() -> None:
+    """P0 误判回归锁（reviewer subagent_2f5fd6ae95a4 把 SubAgentResult 构造中的
+    wall_seconds= 误读为 _execute_subagent 调用参数；实测 _execute_subagent 签名
+    无该参数、全部调用点在调用后以 result.wall_seconds 赋值，构造路径合法）。"""
+    built = SubAgentResult(
+        final_answer="probe",
+        outcome="failed",
+        depth=0,
+        model_role="main",
+        model_attempts=[],
+        wall_seconds=1.5,
+    )
+    assert built.wall_seconds == 1.5
+    assert built.cache_hit_tokens == 0
+    assert "wall_seconds" in SubAgentResult.model_fields
