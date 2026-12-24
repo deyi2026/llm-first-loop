@@ -227,7 +227,7 @@ while read -r local_ref local_sha remote_ref remote_sha; do
       && git cat-file -e "${REMOTE_MAIN_SHA}^{commit}" 2>/dev/null \
       && git merge-base --is-ancestor "$REMOTE_MAIN_SHA" "$local_sha" 2>/dev/null; then
       RANGE_ARGS=(--range "$REMOTE_MAIN_SHA" "$local_sha")
-      if ! changed_receipts="$(git diff --name-only --diff-filter=AMRC "$REMOTE_MAIN_SHA" "$local_sha" -- "$RECEIPT_DIR" "$NEW_RECEIPT_DIR")"; then
+      if ! changed_receipts="$(git diff --name-only --diff-filter=AMRCT "$REMOTE_MAIN_SHA" "$local_sha" -- "$RECEIPT_DIR" "$NEW_RECEIPT_DIR")"; then
         echo "[pre-push] 拒绝：无法枚举新分支增量回执（fail-closed）。" >&2
         exit 1
       fi
@@ -245,7 +245,7 @@ while read -r local_ref local_sha remote_ref remote_sha; do
         MB_SHA="$(git merge-base "$REMOTE_MAIN_SHA" "$local_sha" 2>/dev/null || true)"
         if [[ "$MB_SHA" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
           RANGE_ARGS=(--range "$MB_SHA" "$local_sha")
-          if ! changed_receipts="$(git diff --name-only --diff-filter=AMRC "$MB_SHA" "$local_sha" -- "$RECEIPT_DIR" "$NEW_RECEIPT_DIR")"; then
+          if ! changed_receipts="$(git diff --name-only --diff-filter=AMRCT "$MB_SHA" "$local_sha" -- "$RECEIPT_DIR" "$NEW_RECEIPT_DIR")"; then
             echo "[pre-push] 拒绝：无法枚举 merge-base 增量回执（fail-closed）。" >&2
             exit 1
           fi
@@ -265,7 +265,7 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     RANGE_ARGS=(--range "$remote_sha" "$local_sha")
     # 残余③（2026-11-09 收口）：AM 对 rename+modify 的回执为空漏检；AMRC 取新路径
     # （--name-only 对 R/C 只列新名，旧名已不在 tip、无需扫）。
-    if ! changed_receipts="$(git diff --name-only --diff-filter=AMRC "$remote_sha" "$local_sha" -- "$RECEIPT_DIR" "$NEW_RECEIPT_DIR")"; then
+    if ! changed_receipts="$(git diff --name-only --diff-filter=AMRCT "$remote_sha" "$local_sha" -- "$RECEIPT_DIR" "$NEW_RECEIPT_DIR")"; then
       echo "[pre-push] 拒绝：无法计算回执变更集（fail-closed）。" >&2
       exit 1
     fi
