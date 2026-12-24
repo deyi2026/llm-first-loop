@@ -2798,6 +2798,12 @@ class SubAgentRunner:
                 current_model_label.set(child_model_label) if child_model_label else None
             )
             wall_started = time.monotonic()
+            # EVO-20261224-214169cf（P1 修正）：followup 复用 child session，
+            # messages 含历史轮次——cache 命中必须按 delta 口径（本次执行窗口内
+            # 的增量）统计，否则跨 generation 重复计数会污染 benchmark 聚合。
+            cache_baseline = sum(
+                getattr(m, "tokens_cache_hit", 0) for m in owned.messages
+            )
             try:
                 outcome = self._execute_subagent(
                     owned,
@@ -2812,9 +2818,11 @@ class SubAgentRunner:
                     current_model_label.reset(old_ctx_model)
                 current_session_id.reset(old_ctx_sid)
                 _CURRENT_SUBAGENT_DEPTH.reset(_depth_tok)
-            # EVO-20261224-214169cf: followup 续话同口径填充（cache 透传+真实墙钟）。
-            outcome.cache_hit_tokens = sum(
-                getattr(m, "tokens_cache_hit", 0) for m in owned.messages
+            # EVO-20261224-214169cf: followup 续话同口径填充（cache delta+真实墙钟）。
+            outcome.cache_hit_tokens = max(
+                0,
+                sum(getattr(m, "tokens_cache_hit", 0) for m in owned.messages)
+                - cache_baseline,
             )
             outcome.wall_seconds = round(time.monotonic() - wall_started, 3)
 
