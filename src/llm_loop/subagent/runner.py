@@ -264,6 +264,12 @@ class SubAgentResult:
     depth: int = 0
     tokens_in: int = 0
     tokens_out: int = 0
+    # EVO-20261224-214169cf ①: Provider 前缀缓存命中透传（B3 计量缺口——
+    # 消费方 benchmark 的 cache_hit_tokens 字段此前恒不可测）；0=未提供。
+    cache_hit_tokens: int = 0
+    # EVO-20261224-214169cf ②: child 生命周期真实墙钟秒（monotonic 差，
+    # 结算时由调用路径填充）；None=未计量。
+    wall_seconds: float | None = None
     # 写侧闸口径（DESIGN-20261030 §16.7）：仅受限 child 有值；同步 run() 与
     # 异步 start() 两条路径都必须带上（第三轮审查 P2-1：只在一侧出现＝消费方
     # 按另一侧口径理解，会静默失效）。
@@ -726,6 +732,8 @@ class SubAgentRunner:
             "depth": result.depth,
             "tokens_in": result.tokens_in,
             "tokens_out": result.tokens_out,
+            "cache_hit_tokens": result.cache_hit_tokens,
+            "wall_seconds": result.wall_seconds,
             **({"model_role": result.model_role, "model_attempts": result.model_attempts}
                if result.model_role else {}),
         }
@@ -747,6 +755,11 @@ class SubAgentRunner:
                     return 0
             return 0
 
+        raw_wall = payload.get("wall_seconds")
+        wall_seconds = (
+            float(raw_wall) if isinstance(raw_wall, (int, float)) else None
+        )
+
         return SubAgentResult(
             final_answer=str(payload.get("final_answer") or ""),
             outcome=str(payload.get("outcome") or "failed"),
@@ -763,6 +776,8 @@ class SubAgentRunner:
             depth=_int_value("depth"),
             tokens_in=_int_value("tokens_in"),
             tokens_out=_int_value("tokens_out"),
+            cache_hit_tokens=_int_value("cache_hit_tokens"),
+            wall_seconds=wall_seconds,
             model_role=str(payload.get("model_role") or ""),
             model_attempts=[dict(item) for item in raw_attempts if isinstance(item, dict)]
             if isinstance(raw_attempts, list) else [],
@@ -1565,6 +1580,7 @@ class SubAgentRunner:
                     self._ack_child_startup(startup_state, startup_event, True, "durable_start_ready")
                     if role_attempts is None:
                         role_attempts = []
+                    wall_started = time.monotonic()
                     try:
                         result = self._execute_subagent(
                             owned_sess,
@@ -1586,6 +1602,10 @@ class SubAgentRunner:
                             model_role=model_role,
                             model_attempts=role_attempts,
                         )
+                        # wall_seconds 以属性赋值（与正常路径 L1620 同模式）：
+                        # 避免构造 kwargs 与外层调用参数在 diff 上产生归属歧义
+                        # （EVO-20261224-214169cf 审查三轮 P0 均为该歧义误读）。
+                        failed.wall_seconds = round(time.monotonic() - wall_started, 3)
                         self._persist_terminal_result(
                             child_id=sid,
                             parent_id=parent_sid,
@@ -1595,6 +1615,12 @@ class SubAgentRunner:
                         raise
                     result.model_role = model_role
                     result.model_attempts = role_attempts
+                    # EVO-20261224-214169cf: cache 透传（child 会话 M58 逐消息累计）+
+                    # 真实墙钟（生命周期 monotonic 差）——B3 benchmark 消费字段。
+                    result.cache_hit_tokens = sum(
+                        getattr(m, "tokens_cache_hit", 0) for m in owned_sess.messages
+                    )
+                    result.wall_seconds = round(time.monotonic() - wall_started, 3)
                     self._persist_terminal_result(
                         child_id=sid,
                         parent_id=parent_sid,
@@ -2774,6 +2800,13 @@ class SubAgentRunner:
             old_ctx_model = (
                 current_model_label.set(child_model_label) if child_model_label else None
             )
+            wall_started = time.monotonic()
+            # EVO-20261224-214169cf（P1 修正）：followup 复用 child session，
+            # messages 含历史轮次——cache 命中必须按 delta 口径（本次执行窗口内
+            # 的增量）统计，否则跨 generation 重复计数会污染 benchmark 聚合。
+            cache_baseline = sum(
+                getattr(m, "tokens_cache_hit", 0) for m in owned.messages
+            )
             try:
                 outcome = self._execute_subagent(
                     owned,
@@ -2788,6 +2821,13 @@ class SubAgentRunner:
                     current_model_label.reset(old_ctx_model)
                 current_session_id.reset(old_ctx_sid)
                 _CURRENT_SUBAGENT_DEPTH.reset(_depth_tok)
+            # EVO-20261224-214169cf: followup 续话同口径填充（cache delta+真实墙钟）。
+            outcome.cache_hit_tokens = max(
+                0,
+                sum(getattr(m, "tokens_cache_hit", 0) for m in owned.messages)
+                - cache_baseline,
+            )
+            outcome.wall_seconds = round(time.monotonic() - wall_started, 3)
 
         self._persist_terminal_result(
             child_id=sid, parent_id=requester, generation=generation, result=outcome

@@ -1,0 +1,38 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "evo-214169cf-usage-cache-metrics-20261224",
+  "summary": "EVO-20261224-214169cf (user-approved executing 2026-12-24 14:30): SubAgentResult gains cache_hit_tokens (loop accumulation over client M58 prompt_cache_hit_tokens) and wall_seconds passthrough; 16 result build sites + serialization/deserialization + followup delta scope + failed-path attribute assignment; regression tests pin construction, round-trip, and dataclass fields.",
+  "declarations": [],
+  "components": [
+    {
+      "component_id": "evo-metrics-passthrough",
+      "paths": [
+        "src/llm_loop/subagent/runner.py",
+        "tests/unit/test_subagent_result_metrics.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "SubAgent metrics passthrough (observability only; no authority, no gate semantics change)",
+      "disposition": "0 = not provided or not hit (client M58 semantics preserved); followup uses delta scope; sync run() passthrough tracked as follow-up engineering.",
+      "evidence": [
+        "Four review-admission rounds: REVISE x3 (P0 misreads rebutted with live construction probe + signature inspection + line-level source evidence; P1 model_fields->dataclasses.fields; P1 followup delta scope) then PASS (candidate d0012d6d/e601dfc8)",
+        "Full R9 exit0 on e601dfc86ab6 tree (job-52f6f4612a844eb196bb, 20210+ passed, ruff/pyright new=0)"
+      ],
+      "verification_level": "Independent Reviewer PASS + full R9 exit0 + remote CI on this branch.",
+      "model_evidence_veto_recovery_exit": "Metrics-only change: no gate relaxation, no fabricated usage, any regression => hold uncounted.",
+      "rollback_route": "Revert this commit; no migration, no production effect beyond metric availability."
+    },
+    {
+      "component_id": "a5-manifest",
+      "paths": [
+        "docs/governance/submissions/20261224-evo-214169cf-usage-cache-metrics.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "A.5 exact-path declaration",
+      "disposition": "Record exact changed paths for this lane (3 paths total).",
+      "evidence": ["A.5 exact changed-path coverage: 3 paths."],
+      "verification_level": "Mechanical A.5.",
+      "model_evidence_veto_recovery_exit": "A.5 presence is not a semantic security approval.",
+      "rollback_route": "Delete manifest."
+    }
+  ]
+}
