@@ -1,0 +1,80 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "pre-push-merge-base-delta-20261224",
+  "summary": "pre-push hook first-push scan semantics fix (user-approved option b, 2026-12-23): base-stale/diverged first-push now scans merge-base(remote_main, head)..head (branch-exclusive delta) instead of full-history rescan, unblocking lawful trial branches whose legacy-baseline hits are already covered by their original merge gates; contract tests updated to the approved semantics with zero fail-closed assertions weakened.",
+  "declarations": [
+    {
+      "declaration_id": "pre-push-hook-merge-base-delta",
+      "g1": {
+        "necessity": "新分支首推在分支基线落后/分叉远端 main 时回退完整历史扫描，会把远端 main 历史中的存量基线命中当作新违规重复拒绝，阻断合法 trial 分支的 CI 门禁证据链（2026-12-23 实测阻塞 B3 第 3/4 格 push 数小时）；需要按 merge-base delta 只扫描被推分支独有增量，已在远端 main 历史中的文件维持当年合入门禁责任。"
+      },
+      "g2": {
+        "authority_owner": ".githooks/pre-push 新分支首推扫描分支（merge-base delta RANGE_ARGS 与回执枚举）",
+        "relationship": "reuse",
+        "non_duplication": "复用既有 git_security_scan（--range 增量扫描）与回执占位硬闸；仅把「祖先校验失败即全历史扫描」改为「merge-base 不可求才全历史扫描」，不新增权限通道或豁免清单。"
+      },
+      "g3": {
+        "model_evidence": [
+          "RULE-AI-35 双向实测（真实 refspec stdin 直调 hook）：放行=pp-r2 delta exit0 走 --range 740f562a1..712cc0b19；应拦=delta 内含「待回填」占位回执 exit1 且给出精确拒绝行（硬闸在 delta 路径完好）",
+          "tests/test_privacy_gate.py 六个契约测试更新为新语义（symbolic/detached/diverged 断言 delta 放行；without_remote_main/url_mismatch/missing_object 保留全扫描回退断言），full R9 20210 passed 实证（evidence://v1/be5f46d7a8e5 1174 行）"
+        ],
+        "recovery_or_reason": "远端 main 不可信（ls-remote 失败/格式非法/本地对象缺失）或 merge-base 不存在时维持完整历史扫描 fail-closed；回执枚举失败按拒绝处理。"
+      },
+      "g4": {
+        "rollback": "git revert 本分支 hook 修复与契约测试 commit；main 在统一发布合并前不受影响。",
+        "verification": [
+          "应拦输入：delta 内含待回填占位回执 → exit1（真实探针 commit 实测）",
+          "放行输入：干净分支独有 delta → exit0（pp-r2/lfl-r1 真实 push 实测）",
+          "基线落后/分叉走 merge-base delta；无远端 main/无 merge-base 仍回退全扫描（六契约测试覆盖）"
+        ]
+      }
+    }
+  ],
+  "components": [
+    {
+      "component_id": "pre-push-hook-merge-base-delta",
+      "declaration_id": "pre-push-hook-merge-base-delta",
+      "paths": [
+        ".githooks/pre-push"
+      ],
+      "control_machinery": true,
+      "owning_subsystem": "pre-push gate (RULE-AI-28 mechanical layer) - new-branch first-push scan semantics",
+      "disposition": "Base-stale/diverged first-push scans merge-base(remote_main, head)..head (branch-exclusive delta); full-history fallback retained only when no trusted remote main or no merge-base exists (fail-closed). User-approved option b, 2026-12-23.",
+      "evidence": [
+        "RULE-AI-35 both-way live tests on real refspec stdin (allow exit0 / block exit1 with exact rejection line)",
+        "Real pushes unblocked: pp-r2 (12 files, --range 9edf6bf9..fb07d34d) and lfl-r1 (7 files, --range 64e19596..e7d4d7c1) both landed with delta scans"
+      ],
+      "verification_level": "Both-way live hook tests + six contract tests + full R9 exit0 (20210 passed) + PR required CI/A.5/privacy on this branch.",
+      "model_evidence_veto_recovery_exit": "Any gate gap => hold uncounted; hook change reaches main only via this reviewed PR merge.",
+      "rollback_route": "git revert the hook commit; main unaffected until merge."
+    },
+    {
+      "component_id": "pre-push-contract-tests",
+      "paths": [
+        "tests/test_privacy_gate.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "First-push scan semantics contract tests (behavioral specs for the hook)",
+      "disposition": "6 tests updated to the approved merge-base-delta contract without weakening any fail-closed assertion: symbolic/detached/diverged assert delta allow path (renamed *_uses_merge_base_delta); without-remote-main/url-mismatch/missing-object keep full-scan fallback assertions, only the stderr wording updated.",
+      "evidence": [
+        "Full R9 (20210 passed) green on this tree including all six updated contract tests"
+      ],
+      "verification_level": "Full R9 rerun after test update; independent Reviewer on the same tree.",
+      "model_evidence_veto_recovery_exit": "Any gate gap => hold uncounted.",
+      "rollback_route": "Revert the test-update commit on this branch."
+    },
+    {
+      "component_id": "a5-manifest",
+      "paths": [
+        "docs/governance/submissions/20261224-pre-push-merge-base-delta.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "A.5 exact-path declaration",
+      "disposition": "Record exact changed paths for this branch (3 paths total, including the pre-push hook semantics fix and its contract tests).",
+      "evidence": ["A.5 exact changed-path coverage: 3 paths."],
+      "verification_level": "Mechanical A.5.",
+      "model_evidence_veto_recovery_exit": "A.5 presence is not a semantic security approval.",
+      "rollback_route": "Delete manifest."
+    }
+  ]
+}
