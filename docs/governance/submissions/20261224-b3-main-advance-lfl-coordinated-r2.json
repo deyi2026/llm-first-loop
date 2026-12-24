@@ -27,7 +27,7 @@
         "Agent B subagent_4f372648011d: completed last (candidate), rounds=4, tokens_in=148528 tokens_out=11233; event-stream terminal ordering verified (A confirmed 09:37:44, B confirmed 09:38:05 +08:00)",
         "Both deliveries py_compile OK; per-file sha256 frozen in child final receipts; Agent B self-test 9/9 pass pre-handoff; full R9 and remote CI executed by parent session under review-admission gates"
       ],
-      "verification_level": "Independent Reviewer PASS + original full R9 exit0 + remote CI pending at submission freeze; counted only when all gates real and complete.",
+      "verification_level": "Gate status at freeze: R9 exit0 recorded on the pre-bootstrap tree; R9 rerun + remote CI pending after the import-bootstrap fix; independent Reviewer verdicts are recorded only in review_admission receipts as they actually occur (not pre-declared). Counted only when every gate is real and complete.",
       "model_evidence_veto_recovery_exit": "No fabricated usage, no mechanical-git substitution for Agent work, no baseline/design edits; any missing gate => hold as uncounted.",
       "rollback_route": "Revert this isolated trial commit; no migration, no production effect."
     },

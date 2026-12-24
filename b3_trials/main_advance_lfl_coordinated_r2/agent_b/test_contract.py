@@ -5,6 +5,13 @@
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
+# 包链（__init__.py）下 pytest 按包导入本模块；裸 import 需要本目录在 sys.path
+# （Reviewer P1：使 import report/wordfreq 在包导入与直接运行两种模式下都可靠）。
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 import report as report_module
 from report import build_report
 from wordfreq import top_words
