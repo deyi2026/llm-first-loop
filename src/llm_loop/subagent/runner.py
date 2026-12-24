@@ -1601,8 +1601,11 @@ class SubAgentRunner:
                             depth=depth,
                             model_role=model_role,
                             model_attempts=role_attempts,
-                            wall_seconds=round(time.monotonic() - wall_started, 3),
                         )
+                        # wall_seconds 以属性赋值（与正常路径 L1620 同模式）：
+                        # 避免构造 kwargs 与外层调用参数在 diff 上产生归属歧义
+                        # （EVO-20261224-214169cf 审查三轮 P0 均为该歧义误读）。
+                        failed.wall_seconds = round(time.monotonic() - wall_started, 3)
                         self._persist_terminal_result(
                             child_id=sid,
                             parent_id=parent_sid,
