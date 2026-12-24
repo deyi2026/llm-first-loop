@@ -57,7 +57,8 @@
       "owning_subsystem": "First-push scan semantics contract tests (behavioral specs for the hook)",
       "disposition": "6 tests updated to the approved merge-base-delta contract without weakening any fail-closed assertion: symbolic/detached/diverged assert delta allow path (renamed *_uses_merge_base_delta); without-remote-main/url-mismatch/missing-object keep full-scan fallback assertions, only the stderr wording updated.",
       "evidence": [
-        "Full R9 (20210 passed) green on this tree including all six updated contract tests"
+        "Full R9 (20210 passed) green on this tree including all six updated contract tests",
+        "The six-test update itself landed in base commit ca42395ac02e (already pushed to remote with pp-r2 trial CI green); this push delta contains only the AMRCT typechange closure and manifest/comment precision fixes"
       ],
       "verification_level": "Full R9 rerun after test update; independent Reviewer on the same tree.",
       "model_evidence_veto_recovery_exit": "Any gate gap => hold uncounted.",
