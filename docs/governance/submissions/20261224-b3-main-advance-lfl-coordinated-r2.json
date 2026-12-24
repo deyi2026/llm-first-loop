@@ -1,0 +1,48 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261224-b3-main-advance-lfl-coordinated-r2",
+  "summary": "B3 formal trial cell 18/18 (main_advance, lfl_coordinated, repeat2): two independent glm-5.3-flash Agents concurrently implemented the identical frozen contract under active LFL coordination (lane CAS claims + coordination context + merge-queue confluence); per balancing order the LAST-terminal Agent B is the counted candidate (r1 counted first-terminal), Agent A archived as concurrency-load evidence.",
+  "declarations": [],
+  "components": [
+    {
+      "component_id": "b3-ma-lfl-r2-dual-agent",
+      "paths": [
+        "b3_trials/__init__.py",
+        "b3_trials/main_advance_lfl_coordinated_r2/__init__.py",
+        "b3_trials/main_advance_lfl_coordinated_r2/agent_a/__init__.py",
+        "b3_trials/main_advance_lfl_coordinated_r2/agent_a/wordfreq.py",
+        "b3_trials/main_advance_lfl_coordinated_r2/agent_a/report.py",
+        "b3_trials/main_advance_lfl_coordinated_r2/agent_a/test_contract.py",
+        "b3_trials/main_advance_lfl_coordinated_r2/agent_b/__init__.py",
+        "b3_trials/main_advance_lfl_coordinated_r2/agent_b/wordfreq.py",
+        "b3_trials/main_advance_lfl_coordinated_r2/agent_b/report.py",
+        "b3_trials/main_advance_lfl_coordinated_r2/agent_b/test_contract.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "B3 evidence-only dual-Agent LFL-coordinated trial artifacts (isolated new paths; no production code touched)",
+      "disposition": "Same-endpoint true concurrency under LFL coordination; candidate = LAST-terminal Agent B; Agent A archived uncounted. Package-chain __init__.py included for importability.",
+      "evidence": [
+        "t0=1798075878.09 (UTC 2026-12-24T01:31:18Z) single snapshot before both spawns; hardware Mac17,7 arm64 18-core macOS 26.5.1; base 64e195966 (same main base as cell 17 for family comparability)",
+        "Agent A subagent_02e670231cf5: completed first, rounds=7, tokens_in=295169 tokens_out=16455",
+        "Agent B subagent_4f372648011d: completed last (candidate), rounds=4, tokens_in=148528 tokens_out=11233; event-stream terminal ordering verified (A confirmed 09:37:44, B confirmed 09:38:05 +08:00)",
+        "Both deliveries py_compile OK; per-file sha256 frozen in child final receipts; Agent B self-test 9/9 pass pre-handoff; full R9 and remote CI executed by parent session under review-admission gates"
+      ],
+      "verification_level": "Independent Reviewer PASS + original full R9 exit0 + remote CI pending at submission freeze; counted only when all gates real and complete.",
+      "model_evidence_veto_recovery_exit": "No fabricated usage, no mechanical-git substitution for Agent work, no baseline/design edits; any missing gate => hold as uncounted.",
+      "rollback_route": "Revert this isolated trial commit; no migration, no production effect."
+    },
+    {
+      "component_id": "a5-manifest",
+      "paths": [
+        "docs/governance/submissions/20261224-b3-main-advance-lfl-coordinated-r2.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "A.5 exact-path declaration",
+      "disposition": "Record exact changed paths for this trial lane (11 paths total including package inits).",
+      "evidence": ["A.5 exact changed-path coverage: 11 paths."],
+      "verification_level": "Mechanical A.5.",
+      "model_evidence_veto_recovery_exit": "A.5 presence is not a semantic security approval.",
+      "rollback_route": "Delete manifest."
+    }
+  ]
+}
