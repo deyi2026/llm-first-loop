@@ -310,9 +310,11 @@ def test_new_branch_first_push_symbolic_head_intermediate_leak_blocks(
     assert "本地绝对路径匹配" in result.stdout
 
 
-def test_new_branch_first_push_symbolic_head_mismatched_sha_fails_closed(
+def test_new_branch_first_push_symbolic_head_mismatched_sha_uses_merge_base_delta(
     repo, tmp_path,
 ):
+    # 2026-12-23 选项 b：基线落后/分叉时改用 merge-base delta（只扫分支独有增量，
+    # 由 ref 行 local_sha 精确界定，安全等价于祖先场景）；无 merge-base 才回退全扫描。
     _historical_private_path_then_sanitize(repo)
     _install_pre_push_harness(repo)
     remote = _bare_origin(tmp_path, repo)
@@ -322,12 +324,14 @@ def test_new_branch_first_push_symbolic_head_mismatched_sha_fails_closed(
         repo, remote, head=old_head, local_ref="HEAD",
     )
 
-    assert result.returncode == 1
-    assert "无可信远端 main 祖先" in result.stderr
-    assert "--commit" in result.stdout
+    assert result.returncode == 0
+    assert "merge-base delta" in result.stderr
+    assert "--range" in result.stdout
 
 
-def test_new_branch_first_push_detached_head_fails_closed(repo, tmp_path):
+def test_new_branch_first_push_detached_head_uses_merge_base_delta(repo, tmp_path):
+    # 2026-12-23 选项 b：detached HEAD 同样走 merge-base delta（扫描范围仍由
+    # git 填充的 local_sha 界定）；fail-closed 仅保留在无法确定 delta 基线的场景。
     _historical_private_path_then_sanitize(repo)
     _install_pre_push_harness(repo)
     remote = _bare_origin(tmp_path, repo)
@@ -335,9 +339,9 @@ def test_new_branch_first_push_detached_head_fails_closed(repo, tmp_path):
     _git(repo, "checkout", "--detach", "HEAD")
     result = _run_new_branch_pre_push(repo, remote, local_ref="HEAD")
 
-    assert result.returncode == 1
-    assert "无可信远端 main 祖先" in result.stderr
-    assert "--commit" in result.stdout
+    assert result.returncode == 0
+    assert "merge-base delta" in result.stderr
+    assert "--range" in result.stdout
 
 
 def test_new_branch_first_push_actual_git_head_push(repo, tmp_path):
@@ -378,12 +382,14 @@ def test_new_branch_first_push_without_remote_main_keeps_full_scan(repo, tmp_pat
     result = _run_new_branch_pre_push(repo, remote)
 
     assert result.returncode == 1
-    assert "无可信远端 main 祖先" in result.stderr
+    assert "无法确定可信 delta 基线，保留完整历史扫描" in result.stderr
     assert "--commit" in result.stdout
     assert "本地绝对路径匹配" in result.stdout
 
 
-def test_new_branch_first_push_diverged_main_keeps_full_scan(repo, tmp_path):
+def test_new_branch_first_push_diverged_main_uses_merge_base_delta(repo, tmp_path):
+    # 2026-12-23 选项 b：分叉 main 有共同祖先时走 merge-base delta（只扫 feature
+    # 分支独有增量）；main 历史中的文件由当年合入门禁负责，不再全历史重扫。
     _historical_private_path_then_sanitize(repo)
     _install_pre_push_harness(repo)
     base = rev(repo)
@@ -396,10 +402,9 @@ def test_new_branch_first_push_diverged_main_keeps_full_scan(repo, tmp_path):
     _git(repo, "checkout", "-q", "feature")
     result = _run_new_branch_pre_push(repo, remote, feature_head)
 
-    assert result.returncode == 1
-    assert "无可信远端 main 祖先" in result.stderr
-    assert "--commit" in result.stdout
-    assert "本地绝对路径匹配" in result.stdout
+    assert result.returncode == 0
+    assert "merge-base delta" in result.stderr
+    assert "--range" in result.stdout
 
 
 def test_new_branch_first_push_remote_url_mismatch_keeps_full_scan(repo, tmp_path):
@@ -410,7 +415,7 @@ def test_new_branch_first_push_remote_url_mismatch_keeps_full_scan(repo, tmp_pat
     result = _run_new_branch_pre_push(repo, remote, remote_name="untrusted")
 
     assert result.returncode == 1
-    assert "无可信远端 main 祖先" in result.stderr
+    assert "无法确定可信 delta 基线，保留完整历史扫描" in result.stderr
     assert "--commit" in result.stdout
 
 
@@ -434,7 +439,7 @@ def test_new_branch_first_push_missing_local_main_object_keeps_full_scan(repo, t
     result = _run_new_branch_pre_push(repo, remote)
 
     assert result.returncode == 1
-    assert "无可信远端 main 祖先" in result.stderr
+    assert "无法确定可信 delta 基线，保留完整历史扫描" in result.stderr
     assert "--commit" in result.stdout
 
 
