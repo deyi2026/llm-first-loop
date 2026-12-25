@@ -410,9 +410,14 @@ class StubExecutor:
             raise DeniedError("STOP_PENDING_HOLD")
         if self._writer_owner is not None and writer_owner != self._writer_owner:
             raise DeniedError("RESOURCE_BUSY")
+        # 语义去重键由执行端按 (skill, params) 的规范化指纹重算，不信任调用方
+        # 自报的 semantic_fingerprint（M0-B 独立审查 P1：同轮改 intent_key +
+        # 自报指纹即可绕过 DUPLICATE_SEMANTIC_INFLIGHT，动作预算默认无上限）。
+        # 调用方传入值仅作审计回显；params_fp 不含 scene_epoch，跨 crash_restart 有效。
+        params_fp = self._canonical_fp(skill, params)
         # 2) UNKNOWN 写权冻结：新 key 与同语义重发均拒（未结案不解除）
         if self.unknown_holds:
-            prior_id = self.semantic_index.get(semantic_fingerprint)
+            prior_id = self.semantic_index.get(params_fp)
             if (
                 prior_id is not None
                 and self.ledger[prior_id].intent_key != intent_key
@@ -442,7 +447,6 @@ class StubExecutor:
         # 4) 幂等：同键同参同语义 → 原样返回原 action_id（重放为查询性质，先于观察
         #    新鲜度检查——crash 后观察缓存已清也不阻断账本重放；绝不重复执行）
         prev_action_id = self.intent_index.get(intent_key)
-        params_fp = self._canonical_fp(skill, params)
         if prev_action_id is not None:
             if (
                 self.intent_fp.get(intent_key) == params_fp
@@ -452,9 +456,11 @@ class StubExecutor:
                 return Receipt(prev_action_id, entry.status, intent_key, entry.evidence_ref)
             raise DeniedError("INTENT_CONFLICT")
         # New intent keys cannot bypass a still-pending physical action by
-        # changing the scene epoch, retry key or wording. The fingerprint is
-        # intentionally scene-independent and survives crash_restart.
-        prior_id = self.semantic_index.get(semantic_fingerprint)
+        # changing the scene epoch, retry key or wording. The dedup key
+        # params_fp is derived from (skill, params) (never from the caller's
+        # claimed semantic_fingerprint), is scene-independent and survives
+        # crash_restart.
+        prior_id = self.semantic_index.get(params_fp)
         if prior_id is not None and self.ledger[prior_id].status in {
             "RUNNING", "UNKNOWN", "INTERRUPTED"
         }:
@@ -497,7 +503,7 @@ class StubExecutor:
         self.intent_index[intent_key] = action_id
         self.intent_fp[intent_key] = params_fp
         self.intent_semantic[intent_key] = semantic_fingerprint
-        self.semantic_index[semantic_fingerprint] = action_id
+        self.semantic_index[params_fp] = action_id
         self.executed_count += 1
         # 世界效果（经 Oracle 持有的隐藏状态，按 action_id 留逐动作验收依据）
         if skill == "pick":

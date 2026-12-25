@@ -1,0 +1,70 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261225-embodied-semantic-fp-gate",
+  "summary": "修复 M0-B main 现债 P1（help 请求 f25b2bbe0976 / 6a75ec673943 实物核验）：tests/embodied/stubs.py 的语义去重索引 semantic_index 仍以调用方自报的 semantic_fingerprint 为键，同轮改 intent_key + 自报不同指纹即可绕过 DUPLICATE_SEMANTIC_INFLIGHT 同意图在途防线（默认动作预算无上限）。改为执行端按 (skill, params) 复用既有 _canonical_fp 重算去重键（params_fp）；调用方 semantic_fingerprint 仅作审计回显（同键同参异语义仍 INTENT_CONFLICT）。补 P1 负测：forge intent_key + 自报不同 semantic_fingerprint 仍被判 DUPLICATE_SEMANTIC_INFLIGHT；并修正原 scene_reset 用例中『different-target』实际与首动作同 skill/params 的假语义构造（改为 place/tray-B 以真不同语义触发 WRITE_FROZEN_UNKNOWN）。",
+  "components": [
+    {
+      "component_id": "embodied-semantic-dedup-gate",
+      "paths": [
+        "tests/embodied/stubs.py",
+        "tests/embodied/test_m0b_safety_contracts.py"
+      ],
+      "control_machinery": true,
+      "declaration_id": "embodied-semantic-dedup-gate",
+      "owning_subsystem": "tests/embodied M0-B 合同夹具（StubExecutor 语义去重/写权冻结与负测）",
+      "disposition": "stubs.py：execute_skill 在 UNKNOWN 写权冻结检查前先计算 params_fp = _canonical_fp(skill, params)，semantic_index 的查询（unknown_holds 分支与 DUPLICATE 分支）与写入均改用 params_fp，不再使用调用方自报 semantic_fingerprint 作去重键；intent_fp/intent_semantic/intent_index 幂等语义（含同键同参异语义 INTENT_CONFLICT）保持不变；注释同步改写说明去重键由执行端派生、调用方值仅审计回显。test_m0b_safety_contracts.py：新增 test_semantic_duplicate_cannot_bypass_by_forging_semantic_fingerprint 负测（first RUNNING 后同 skill/params 换 intent_key + 不同自报指纹 → DUPLICATE_SEMANTIC_INFLIGHT，executed_count 仍 1）；scene_reset 用例中不同语义分支改为 skill=place/params=tray-B（真正不同语义）以继续断言 WRITE_FROZEN_UNKNOWN。",
+      "evidence": [
+        "M0-B 独立审查（help f25b2bbe0976 / 6a75ec673943）：stubs.py semantic_index 使用调用方自报 fingerprint，注释所称 wording 不可绕过不被代码支撑；最小修复=复用 _canonical_fp(skill, params) 作去重键 + 改写注释 + 1 条指纹变异负测",
+        "本地 tests/embodied 回归：pytest tests/embodied -q → 36 passed, 1 failed（test_m0_os_isolation_denies_oracle_network_and_device 为本地 macOS 外层沙箱环境既有失败，main 同跑同失败，CI Linux 上 skip；与本次改动无关）",
+        "新增负测 test_semantic_duplicate_cannot_bypass_by_forging_semantic_fingerprint passed；既有 test_semantic_duplicate_cannot_change_intent_key_while_running / test_scene_reset_cannot_release_unknown_or_bypass_semantic_fingerprint / test_idempotency_and_crash_recovery 均 passed"
+      ],
+      "verification_level": "本地 pytest tests/embodied（36 passed + 1 既有环境失败；CI 上不触发）；ruff check tests/embodied 两文件通过",
+      "model_evidence_veto_recovery_exit": "去重键只取执行端规范化的 (skill, params) 指纹；若攻击者换参数以不同语义执行，属于另一语义动作（仍受 grant/观察/预算/白名单约束）。同键同参异语义仍 INTENT_CONFLICT（既有用例锁定）。",
+      "rollback_route": "git revert 本提交（仅测试夹具 + 负测 + 清单）。"
+    },
+    {
+      "component_id": "embodied-semantic-fp-submission",
+      "paths": [
+        "docs/governance/submissions/20261225-embodied-semantic-fp-gate.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "架构审查（A.5 提交清单）",
+      "disposition": "本 A.5 覆盖清单自身；声明本次 M0-B P1 修复的精确路径覆盖。",
+      "evidence": [
+        "python scripts/check_architecture_submission.py --base origin/main --head HEAD 通过"
+      ],
+      "verification_level": "本地 A.5 机械覆盖检查",
+      "model_evidence_veto_recovery_exit": "清单仅用于 A.5 路径覆盖；覆盖不一致即校验拒绝。",
+      "rollback_route": "git revert 本提交（仅删除清单文件）。"
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "embodied-semantic-dedup-gate",
+      "g1": {
+        "necessity": "M0-B main 现债 P1：StubExecutor.execute_skill 的 semantic_index 键是调用方自报 semantic_fingerprint；不可信调用方同轮改 intent_key + 自报不同指纹即绕过 DUPLICATE_SEMANTIC_INFLIGHT 同意图重复派发防线（动作预算默认 None），注释声称 wording 不可绕过但代码不支撑；需改为执行端按 (skill, params) 派生去重键并补变异负测。"
+      },
+      "g2": {
+        "authority_owner": "tests/embodied/stubs.py StubExecutor.execute_skill 的语义去重/写权冻结逻辑（_canonical_fp 已有，复用）+ M0-B 负测合同。",
+        "relationship": "replace",
+        "non_duplication": "不新建索引/通道：沿用既有 semantic_index 结构，仅把键来源由调用方自报改为 _canonical_fp(skill, params)（与 intent_fp 同一规范化函数）；intent_index/intent_semantic 幂等语义不变。"
+      },
+      "g3": {
+        "model_evidence": [
+          "test_semantic_duplicate_cannot_bypass_by_forging_semantic_fingerprint（新增）：同轮换 intent_key+自报不同指纹 → DUPLICATE_SEMANTIC_INFLIGHT，executed_count==1，oracle.verify()False",
+          "test_semantic_duplicate_cannot_change_intent_key_while_running 仍通过（同语义换 key 仍拒）",
+          "test_scene_reset_cannot_release_unknown_or_bypass_semantic_fingerprint 仍通过（真不同语义 place/tray-B → WRITE_FROZEN_UNKNOWN；同语义换 key+epoch → DUPLICATE）",
+          "test_idempotency_and_crash_recovery 仍通过（同键同参同语义重放返回原 action_id；同键同参异语义 INTENT_CONFLICT）"
+        ],
+        "recovery_or_reason": "去重键不可被调用方字段影响；如仍需同语义但不同参数（如换 tray）被视为不同语义动作，符合 _canonical_fp 全参数参与设计（既有 fingerprint 语义）。"
+      },
+      "g4": {
+        "rollback": "git revert 本提交（恢复 semantic_index 使用调用方 fingerprint 的旧行为 + 删负测 + 清单）。",
+        "verification": [
+          "应拦输入实测：新增负测改前会执行第 2 个动作（穿越防线），改后 DUPLICATE_SEMANTIC_INFLIGHT；pytest tests/embodied 36 passed（另 1 既有本地环境失败，main 同失败，CI skip）",
+          "放行输入实测：同键同参同语义重放、正常 pick/place 流程用例均通过；ruff check 两文件通过"
+        ]
+      }
+    }
+  ]
+}
