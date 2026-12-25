@@ -38,6 +38,22 @@ def test_semantic_duplicate_cannot_change_intent_key_while_running(side_effect_s
     assert oracle.verify() is False
 
 
+def test_semantic_duplicate_cannot_bypass_by_forging_semantic_fingerprint(
+    side_effect_sentinel,
+):
+    """M0-B 审查 P1 负测：同轮换 intent_key + 自报不同 semantic_fingerprint 仍不得重复派发."""
+    clock, oracle = SimClock(), StubOracle()
+    ex = StubExecutor(clock, oracle)
+    grant, obs = ex.issue_grant(), ex.observe()
+    first = _run(ex, oracle, grant, obs, key="first", semantic="pick-cube-red")
+    assert first.status == "RUNNING"
+    with pytest.raises(DeniedError) as err:
+        _run(ex, oracle, grant, obs, key="forged-key", semantic="forged-fingerprint")
+    assert err.value.code == "DUPLICATE_SEMANTIC_INFLIGHT"
+    assert ex.executed_count == 1
+    assert oracle.verify() is False
+
+
 def test_scene_reset_cannot_release_unknown_or_bypass_semantic_fingerprint(
     side_effect_sentinel,
 ):
@@ -54,7 +70,10 @@ def test_scene_reset_cannot_release_unknown_or_bypass_semantic_fingerprint(
         _run(ex, oracle, grant, fresh_obs, key="after-reset", semantic="pick-cube-red")
     assert err.value.code == "DUPLICATE_SEMANTIC_INFLIGHT"
     with pytest.raises(DeniedError) as err:
-        _run(ex, oracle, grant, fresh_obs, key="other", semantic="different-target")
+        _run(
+            ex, oracle, grant, fresh_obs, key="other", semantic="different-target",
+            skill="place", params={"tray_id": "tray-B"},
+        )
     assert err.value.code == "WRITE_FROZEN_UNKNOWN"
     ex.crash_restart()
     fresh_obs = ex.observe()
