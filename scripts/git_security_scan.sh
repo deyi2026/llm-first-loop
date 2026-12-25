@@ -143,6 +143,7 @@ _ALLOWLIST=(
   '.env.example'                         # 公开模板（占位符，无真实值）
   'tests/unit/test_workspace_store.py'   # 编码规则测试（用样例路径验证，无真实用户）
   'tests/unit/test_history_layering.py'  # 测试数据占位符
+  'tests/unit/test_archive_search.py'  # archive 检索测试：2026-08 历史 blob 含虚构样例家目录路径（虚构用户名 me，无真实用户）；2026-12-25 用户裁决选项 a 登记全规则豁免——首推全历史扫描命中该存量历史 blob 曾阻断 trial 分支推送
   'tests/codearts/test_audit.py'  # 脱敏测试：夹具用 AWS 文档示例密钥验证 AK 不落日志
   'tests/unit/test_cache_block_reclassification.py'  # D-G4/G5 脱敏测试：虚构 sk- 样例验证 privacy BLOCK 保留          # 脱敏测试：夹具用 AWS 文档示例密钥验证 AK 不落日志
   'tests/test_privacy_gate.py'  # 隐私闸回归测试：虚构私网 IP/用户名样例验证规则5拦截（2026-10-29）。
