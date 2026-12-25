@@ -637,6 +637,31 @@ def test_gate_own_test_file_is_broadly_exempt():
         assert "/Users/someoneelse/" in fh.read()
 
 
+def test_archive_search_allowlist_entry_is_load_bearing(repo):
+    """选项 a（2026-12-25 用户裁决）：历史样例路径 tests/unit/test_archive_search.py
+    登记 _ALLOWLIST；双向实测：登记路径放行，同内容未登记路径仍被规则3拦。"""
+    with open(SCAN, encoding="utf-8") as fh:
+        script = fh.read()
+    m = re.search(r"_ALLOWLIST=\((.*?)\n\)", script, re.S)
+    assert m, "未找到 _ALLOWLIST 定义"
+    entries = re.findall(r"'([^']+)'", m.group(1))
+    assert "tests/unit/test_archive_search.py" in entries
+
+    sample = "读取 /Users/leakuser/data/notes.txt 成功\n"
+    d = repo / "tests" / "unit"
+    d.mkdir(parents=True)
+    allowed = d / "test_archive_search.py"
+    allowed.write_text(sample, encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", str(allowed)], check=True)
+    assert run_scan(repo, "--staged").returncode == 0
+
+    other = repo / "docs" / "leak.md"
+    other.parent.mkdir()
+    other.write_text(sample, encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", str(other)], check=True)
+    assert run_scan(repo, "--staged").returncode == 1
+
+
 def test_range_fails_closed_on_unreadable_history_blob(repo):
     """P2-1 回归：历史 blob 读取失败必须 fail-closed，不得静默跳过。
 

@@ -1,0 +1,73 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261225-pre-push-archive-allowlist",
+  "summary": "2026-12-25 用户裁决 P0 选项 a：在 scripts/git_security_scan.sh 的 _ALLOWLIST 登记 tests/unit/test_archive_search.py（历史存量样例路径，虚构用户名 me，无真实用户）。该文件 2026-08 历史 blob 含虚构样例家目录路径，新分支首推完整历史扫描命中它导致全部未推 trial 分支 push 被拦（help 请求 134bf89bcc3d）。仅登记官方既有 _ALLOWLIST 豁免并补双向回归测试；不新建豁免机制、不改规则。",
+  "components": [
+    {
+      "component_id": "pre-push-archive-allowlist",
+      "paths": [
+        "scripts/git_security_scan.sh",
+        "tests/test_privacy_gate.py"
+      ],
+      "control_machinery": true,
+      "declaration_id": "pre-push-archive-allowlist",
+      "owning_subsystem": "pre-push / CI 安全扫描门禁（scripts/git_security_scan.sh _ALLOWLIST）",
+      "disposition": "scripts/git_security_scan.sh：_ALLOWLIST 追加精确条目 'tests/unit/test_archive_search.py'（沿用既有精确/后缀锚定匹配；不宽到目录或子串），注释写明虚构样例与 2026-12-25 用户裁决选项 a。tests/test_privacy_gate.py：新增 test_archive_search_allowlist_entry_is_load_bearing——断言该路径在 _ALLOWLIST，并做双向实测：登记路径含虚构样例路径时 --staged 放行；同一内容放到未登记路径 docs/leak.md 时 --staged 仍被规则3拦截。",
+      "evidence": [
+        "复现（修复前 main）：bash scripts/git_security_scan.sh --range 5c2ef734f^ 5c2ef734f → exit 1：本地绝对路径匹配 [/Users/[A-Za-z0-9_]+/] 文件 tests/unit/test_archive_search.py",
+        "修复后同命令：✅ [git_security_scan] 通过（11 个文件无敏感/错误内容）exit 0",
+        "回归：pytest tests/test_privacy_gate.py -q → 52 passed（12.37s），含新增双向用例与既有 test_gate_own_test_file_is_broadly_exempt",
+        "应拦输入实测：新增用例中未登记路径 docs/leak.md 同内容 --staged → returncode 1；登记路径 → returncode 0",
+        "help 请求 134bf89bcc3d（from_session 896a6dce）：首推全历史扫描命中存量历史 blob，全部未推 trial 分支被拦；用户 2026-12-25 裁决选项 a"
+      ],
+      "verification_level": "本地 bash 复现/放行对照（--range 5c2ef734f^..5c2ef734f）+ pytest tests/test_privacy_gate.py 52 passed + 新增双向应拦/放行用例 + ruff check",
+      "model_evidence_veto_recovery_exit": "豁免只匹配该精确路径（_is_allowed 精确/后缀锚定，不含子串旁路）；未登记路径仍按规则3/5拦截（新增用例锁定）。若发现目录/子串过期或误放行，测试即红并需重新裁决。",
+      "rollback_route": "git revert 本提交（删 allowlist 一行 + 测试 + A.5 清单）。"
+    },
+    {
+      "component_id": "pre-push-archive-allowlist-submission",
+      "paths": [
+        "docs/governance/submissions/20261225-pre-push-archive-allowlist.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "架构审查（A.5 提交清单）",
+      "disposition": "本 A.5 覆盖清单自身；声明本次 allowlist 登记的精确路径覆盖。",
+      "evidence": [
+        "python scripts/check_architecture_submission.py --base origin/main --head HEAD 通过"
+      ],
+      "verification_level": "本地 A.5 机械覆盖检查",
+      "model_evidence_veto_recovery_exit": "清单仅用于 A.5 路径覆盖；覆盖不一致即校验拒绝。",
+      "rollback_route": "git revert 本提交（仅删除清单文件）。"
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "pre-push-archive-allowlist",
+      "g1": {
+        "necessity": "新分支首推完整历史扫描（scripts/git_security_scan.sh --commit/--range）会扫描历史提交中 tests/unit/test_archive_search.py 的旧 blob（含虚构样例家目录路径），该文件 2026-08 引入且深植 main 历史；被推分支零触碰亦被拦，全部未推 trial 分支 push 阻断（help 134bf89bcc3d）。用户裁决选项 a：走 hook 脚本自身提示的官方 _ALLOWLIST 豁免机制登记该存量样例条目。"
+      },
+      "g2": {
+        "authority_owner": "scripts/git_security_scan.sh 的 _ALLOWLIST（既有安全扫描豁免清单）；用户 2026-12-25 裁决（选项 a）。",
+        "relationship": "reuse",
+        "non_duplication": "复用既有 _ALLOWLIST 全规则豁免机制与精确/后缀锚定匹配，不新建豁免通道、不改扫描规则/阈值；同 tests/test_privacy_gate.py / tests/unit/test_workspace_store.py 等既有先例。"
+      },
+      "g3": {
+        "model_evidence": [
+          "修复前复现：--range 5c2ef734f^ 5c2ef734f 命中 tests/unit/test_archive_search.py 本地绝对路径匹配（exit 1）",
+          "修复后同命令通过（exit 0，11 files）",
+          "test_archive_search_allowlist_entry_is_load_bearing：登记路径 --staged rc=0；未登记路径同内容 rc=1（双向）",
+          "tests/test_privacy_gate.py 全文件 52 passed"
+        ],
+        "recovery_or_reason": "豁免为精确路径匹配，不影响其他路径的规则3/5拦截；若未来误放行未登记路径，新增用例/既有 allowlist_no_substring_bypass 测试会失败。"
+      },
+      "g4": {
+        "rollback": "git revert 本提交（仅删 _ALLOWLIST 一行 + 回归测试 + 清单）。",
+        "verification": [
+          "应拦输入实测：未登记路径 docs/leak.md 含同一虚构样例路径 → git_security_scan --staged returncode 1（测试断言）",
+          "放行输入实测：登记路径 tests/unit/test_archive_search.py 同内容 → --staged returncode 0；历史 range 扫描 5c2ef734f^..5c2ef734f exit 0",
+          "pytest tests/test_privacy_gate.py -q → 52 passed；ruff check 通过"
+        ]
+      }
+    }
+  ]
+}
