@@ -334,6 +334,9 @@ def _side_effect_snapshot(session_id: str) -> list[dict[str, Any]]:
     registry = SideEffectRegistry.instance()
     if getattr(registry, "_path", None) is None:
         raise RuntimeError("SideEffectRegistry 未绑定 data_dir")
+    # 终态 job 的 revocable 副作用按既有惰性结算口径先归账，避免跨进程重启后
+    # 已结束的 process_bg 永远显示为未决（只对账登记，不触碰外部目标）。
+    registry.settle_terminal_jobs(session_id)
     return registry.snapshot(session_id)
 
 

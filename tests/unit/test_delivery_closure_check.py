@@ -245,3 +245,36 @@ def test_closure_check_rejects_goal_of_other_session(monkeypatch, tmp_path):
     assert by_id["goal"]["state"] == "fail"
     assert "其他会话" in by_id["goal"]["detail"]
 
+
+def test_closure_side_effect_snapshot_settles_terminal_job_only_with_session_scope(
+    monkeypatch, tmp_path
+):
+    """跨进程重启后：durable 终态 job 才能结算；orphaned 存活未知不得当终态."""
+    from llm_loop.core.loop.side_effects import SideEffectRegistry
+    from llm_loop.introspection.tools_closure import _side_effect_snapshot
+    from llm_loop.tools.builtin.job_registry import JobRegistry
+
+    reg = SideEffectRegistry(data_dir=str(tmp_path / "data"))
+    done_id = reg.register("s1", "execute_command", "job:job-0123456789abcdef0123 cmd",
+                           "process_bg", revocable=True)
+    orphan_id = reg.register("s1", "execute_command", "job:job-fedcba9876543210fedc cmd",
+                             "process_bg", revocable=True)
+    assert done_id and orphan_id
+    seen: list[tuple[str, str]] = []
+
+    class _FakeJR:
+        def snapshot(self, job_id, *, session_id="", for_display=False):
+            seen.append((job_id, session_id))
+            return {"state": "completed" if job_id.endswith("0123") else "orphaned"}
+
+    monkeypatch.setattr(SideEffectRegistry, "instance", classmethod(lambda cls: reg))
+    monkeypatch.setattr(JobRegistry, "instance", classmethod(lambda cls: _FakeJR()))
+
+    items = {it["id"]: it for it in _side_effect_snapshot("s1")}
+    assert items[done_id]["settled_at"] is not None
+    assert items[orphan_id]["settled_at"] is None
+    assert seen == [
+        ("job-0123456789abcdef0123", "s1"),
+        ("job-fedcba9876543210fedc", "s1"),
+    ]
+

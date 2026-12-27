@@ -41,8 +41,9 @@ logger = logging.getLogger(__name__)
 
 _FILENAME = "side_effects.json"
 _VERSION = 1
-# 事实源对齐（终审 P0-2 同源）：job_registry 本地终态 + external_execution durable
-_JOB_TERMINAL_STATES = {"completed", "failed", "killed", "orphaned", "abandoned"}
+# 事实源对齐（终审 P0-2 同源）：job_registry 本地终态 + external_execution durable。
+# orphaned 不是终态证据（重启后无本地句柄且无终态记录，存活未知），不得据此结算副作用。
+_JOB_TERMINAL_STATES = {"completed", "failed", "killed", "abandoned"}
 
 
 def _now() -> float:
@@ -263,9 +264,14 @@ class SideEffectRegistry:
                 self._persist_best_effort("settle_session_stopped")
         return n
 
+    def settle_terminal_jobs(self, session_id: str) -> int:
+        """公开入口：按 job 终态事实惰性结算 revocable 副作用（幂等）."""
+        return self._lazy_settle_jobs(session_id)
+
     def _lazy_settle_jobs(self, session_id: str) -> int:
         """查询时惰性结算：job 类 revocable 项若已终态则置 settled（终审 P1-3：
-        自然完成的 job 不该永远挂在 active 清单里）。只读 JobRegistry snapshot."""
+        自然完成的 job 不该永远挂在 active 清单里）。只读 JobRegistry snapshot；
+        必须带 session_id 才能读到进程重启后的 durable 终态事实。"""
         n = 0
         try:
             from llm_loop.tools.builtin.job_registry import JobRegistry
@@ -283,7 +289,7 @@ class SideEffectRegistry:
                     and str(it.get("target", "")).startswith("job:")
                 ):
                     job_id = str(it["target"]).split(":", 1)[1].split(" ", 1)[0]
-                    snap = jr.snapshot(job_id) or {}
+                    snap = jr.snapshot(job_id, session_id=session_id) or {}
                     if str(snap.get("state", "")).lower() in _JOB_TERMINAL_STATES:
                         it["settled_at"] = _now()
                         it["settle_reason"] = "job_terminal"
