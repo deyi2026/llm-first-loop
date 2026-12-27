@@ -297,9 +297,21 @@ def projection(engine: Any, queue: Any, sid: str) -> dict[str, Any] | None:
         "mandate_id", "goal_id", "revision", "runs_used", "max_runs", "expires_at",
         "no_progress_streak", "no_progress_limit",
     )}
+    envelopes: list[dict[str, Any]] = []
+    try:
+        from llm_loop.core.delivery_authorization import DeliveryAuthorizationStore
+
+        estore = DeliveryAuthorizationStore(str(audit))
+        for rec in estore.list_for_session(sid)[-5:]:
+            item = estore.summary(rec)
+            item["reason"] = str(rec.get("reason") or "")
+            envelopes.append(item)
+    except Exception:  # noqa: BLE001 - 展示附加信息不可得即不展示
+        envelopes = []
     return {**public, "state": state, "reason": reason if decision.state in
             ("waiting", "paused", "active", "inactive") else "", "recheck_at": recheck,
             "controllable": decision.state in {"active", "paused", "waiting"},
             "goal_generation": str(row.get("goal_generation") or ""),
             "notice_code": str(cont.get("notice_code") or ""),
-            "notice": str(cont.get("notice") or "")}
+            "notice": str(cont.get("notice") or ""),
+            "delivery_authorizations": envelopes}

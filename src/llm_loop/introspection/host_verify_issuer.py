@@ -4258,8 +4258,31 @@ class HostVerifyAuthority:
         return str(row["receipt_id"])
 
     def issue(self, rec: dict, *, approver: str) -> str:
-        """Called ONLY inside the signed pending request's human Web decision lock."""
-        if not approver.startswith("web:session:") or len(approver) < 20:
+        """Called ONLY inside the signed pending request's decision lock.
+
+        approver: 人工 Web 批准 ``web:session:...``，或 RULE-AI-39 有效交付授权包
+        ``delivery_authorization:<envelope_id>``（必须当前有效且含 merge_to_main）。
+        """
+        if approver.startswith("delivery_authorization:"):
+            if str(rec.get("request_kind") or "") != "verify_receipt":
+                raise HostVerifyError("delivery_authorization_required")
+            env_id = approver.split(":", 1)[1]
+            from llm_loop.core.delivery_authorization import resolve_session_envelope
+
+            env = resolve_session_envelope(
+                self.audit_dir,
+                str(rec.get("session_id") or ""),
+                capability="local_integration",
+            )
+            li = (env.get("capabilities") or {}).get("local_integration") if env else None
+            if (
+                not env
+                or str(env.get("envelope_id") or "") != env_id
+                or not isinstance(li, dict)
+                or not li.get("merge_to_main")
+            ):
+                raise HostVerifyError("delivery_authorization_required")
+        elif not approver.startswith("web:session:") or len(approver) < 20:
             raise HostVerifyError("human_browser_approval_required")
         if rec.get("request_kind") == WITNESS_KIND:
             return self._issue_witnessed(rec, approver=approver)
@@ -4532,6 +4555,69 @@ class VerifyReceiptRequestTool:
             hint = _VERIFY_HINTS.get(str(exc))
             return _result(
                 self.name, f"[拒绝] {exc}" + (f"\n{hint}" if hint else ""), False,
+            )
+        # RULE-AI-39：有效 envelope.local_integration.merge_to_main 时替代“人工点击
+        # verify_ref”，仍经过既有独立审查 attest、Host 精确绑定与 lane/git 复核。
+        session_id = str(rec.get("session_id") or "")
+        env = None
+        try:
+            from llm_loop.core.delivery_authorization import resolve_session_envelope
+
+            env = resolve_session_envelope(
+                self.authority.audit_dir, session_id, capability="local_integration"
+            )
+        except Exception:  # noqa: BLE001 - 授权不可读按无授权
+            env = None
+        li = (env.get("capabilities") or {}).get("local_integration") if env else None
+        if env and isinstance(li, dict) and li.get("merge_to_main"):
+            env_id = str(env.get("envelope_id") or "")
+            approver = f"delivery_authorization:{env_id}"
+            try:
+                decided, reason = self.authority.escalation_store.decide(
+                    str(rec["id"]),
+                    "approved",
+                    decided_by=approver,
+                    channel="delivery_authorization",
+                    expected_sha256=str(rec.get("command_sha256") or ""),
+                    issue_verify=lambda row: self.authority.issue(row, approver=approver),
+                )
+            except (HostVerifyError, OSError, ValueError, RuntimeError) as exc:
+                return _result(
+                    self.name,
+                    f"[拒绝] 授权包自动签发失败（未降级为人工放行）: {exc}",
+                    False,
+                )
+            if decided and decided.get("verify_receipt_id"):
+                try:
+                    from llm_loop.core.delivery_authorization import DeliveryAuthorizationStore
+
+                    hr = rec.get("host_request") or {}
+                    DeliveryAuthorizationStore(str(self.authority.audit_dir)).record_use(
+                        env_id,
+                        "local_integration",
+                        "merge_verify_ref",
+                        detail=(
+                            f"lane={hr.get('host_lane_id', '')} base={hr.get('host_base_sha', '')} "
+                            f"head={hr.get('host_head_sha', '')} request={rec['id']}"
+                        ),
+                        session_id=session_id,
+                    )
+                except Exception:  # noqa: BLE001 - 审计 best-effort
+                    pass
+                hr = rec.get("host_request") or {}
+                return _result(
+                    self.name,
+                    f"[已签发·授权包自动放行] verify_ref={decided.get('verify_receipt_id')} "
+                    f"request_id={rec['id']} envelope={env_id} lane={hr.get('host_lane_id', '')} "
+                    f"base={hr.get('host_base_sha', '')} head={hr.get('host_head_sha', '')}\n"
+                    f"授权依据: delivery_authorization:{env_id}（独立审查 PASS + Host 精确绑定已校验）。"
+                    "下一步: lane_queue_submit 带 verify_ref 排队；本工具不执行 git merge。",
+                    True,
+                )
+            return _result(
+                self.name,
+                f"[拒绝] 授权包自动签发未完成: {reason or 'unknown'}",
+                False,
             )
         managed = self.authority.escalation_store.register_managed_wait(str(rec["id"]))
         expires = str((rec.get("host_request") or {}).get("host_approval_expires_at") or "")

@@ -76,6 +76,47 @@ def _validate_request(path: str, operation: str, command: str, justification: st
     return None
 
 
+def _delivery_host_envelope(
+    audit_dir: str, session_id: str, canonical_path: str, operation: str
+) -> dict | None:
+    """返回覆盖该路径/操作的 active envelope；任一绑定不满足即 None。"""
+    if not audit_dir or not session_id:
+        return None
+    try:
+        from llm_loop.core.autonomy_mandate import AutonomyMandateStore, effective_status
+        from llm_loop.core.delivery_authorization import DeliveryAuthorizationStore
+        from llm_loop.introspection.goal import GoalStore
+
+        ident = GoalStore(audit_dir).active_identity(session_id)
+        if not ident:
+            return None
+        gid, gen = ident
+        mandate = AutonomyMandateStore(audit_dir).latest(session_id, gid, gen)
+        if not mandate or effective_status(mandate) != "active":
+            return None
+        env = DeliveryAuthorizationStore(audit_dir).resolve_active(
+            session_id=session_id,
+            goal_id=gid,
+            goal_generation=gen,
+            mandate_id=str(mandate.get("mandate_id") or ""),
+            capability="terminal",
+        )
+        if not env:
+            return None
+        terminal = (env.get("capabilities") or {}).get("terminal") or {}
+        for row in terminal.get("host_files") or []:
+            if not isinstance(row, dict):
+                continue
+            mode = str(row.get("mode") or "")
+            if os.path.realpath(str(row.get("path") or "")) != canonical_path:
+                continue
+            if mode == operation or (mode == "write" and operation == "read"):
+                return env
+    except Exception:  # noqa: BLE001 - 授权不可读按未授权
+        return None
+    return None
+
+
 class HostAccessRequestTool:
     name = "host_access_request"
     description = (
@@ -173,6 +214,54 @@ class HostAccessRequestTool:
             "host_ttl_s": ttl_s,
             "host_command_text": command,
         }
+        audit_dir = os.path.dirname(str(getattr(self._store, "_path", "")))
+        env = _delivery_host_envelope(audit_dir, session, canonical, operation)
+        if env:
+            env_id = str(env.get("envelope_id") or "")
+            try:
+                from llm_loop.core.delivery_authorization import DeliveryAuthorizationStore
+                from llm_loop.tools.escalation import (
+                    HostCapabilityGrantStore,
+                    host_grant_store_home,
+                )
+
+                grant = HostCapabilityGrantStore(host_grant_store_home()).issue(
+                    tool_name="execute_command",
+                    canonical_path=canonical,
+                    operation=operation,
+                    requester_session_id=session,
+                    ttl_s=max(1, min(ttl_s, _MAX_TTL_S)),
+                    approver_identity=f"delivery_authorization:{env_id}",
+                    request_binding={
+                        "command_sha256": extra["host_command_sha256"],
+                        "cwd": cwd,
+                        "file_sha256": file_sha,
+                        "request_id": env_id,
+                        "delivery_envelope_id": env_id,
+                    },
+                )
+                grant_id = str(grant.get("grant_id") or "")
+                DeliveryAuthorizationStore(audit_dir).record_use(
+                    env_id,
+                    "terminal",
+                    "host_access_request",
+                    detail=f"{operation}:{canonical}",
+                    session_id=session,
+                )
+            except Exception as exc:  # noqa: BLE001 - fail-closed：签发失败不降级为人工或直接放行
+                return _fail(f"[授权包自动签发失败] envelope={env_id} 未能签发 single-use grant: {exc}")
+            return ToolResult(
+                status=ToolResultStatus.SUCCESS,
+                content=(
+                    f"[已批准·授权包自动放行] envelope_id={env_id}\n"
+                    f"grant_id={grant_id}\n"
+                    f"授权请求: {operation} {canonical}\n"
+                    f"用法: execute_command(host_grant_id='{grant_id}', "
+                    f"command=<与申请逐字一致的命令>) —— 单次有效（仍绑定文件 sha256/命令/cwd/会话）。"
+                ),
+                tool_call_id="",
+                tool_name=self.name,
+            )
         rec = self._store.create(
             tool_name="execute_command",
             command=display,

@@ -906,6 +906,7 @@ def _register_desktop_perceive(register_basic: Any, settings: Settings) -> None:
             # M3（R1）：尊重宿主 EXEC_MODE 分级（默认空 = 不启用，零回归）
             exec_mode=str(settings.exec_mode or ""),
             exec_allowlist=split_bundle_config(settings.exec_allowlist),
+            audit_dir=str(settings.audit_dir),
         ),
     )
 

@@ -21,9 +21,11 @@ from typing import Any, Protocol
 from llm_loop.browser.action import (
     _TYPE_MAX_TEXT_LENGTH,
     _TYPE_PREVIEW_LENGTH,
+    delivery_browser_capabilities,
     press_key_policy_error,
     upload_paths_facts,
     upload_paths_policy_error,
+    url_origin,
 )
 from llm_loop.browser.errors import (
     MultiPageAmbiguityError,
@@ -1982,6 +1984,28 @@ class BrowserSemanticOperationTool:
         _lift_m1_compact_echoes(compact, last, status)
         return compact
 
+    def _current_page_origin(self, session_id: str) -> str:
+        """读最近一次持久化 snapshot 的主帧 origin（只读、不捕捉）；不可得返回空。"""
+        try:
+            version = self._perception.latest_world_version(session_id)
+            if not version:
+                return ""
+            bundle = self._perception.store.load_snapshot_bundle(session_id, version)
+            frames = (bundle.get("private_capture") or {}).get("frames") or []
+            for frame in frames:
+                if isinstance(frame, dict) and not frame.get("frame_token"):
+                    origin = url_origin(frame.get("url"))
+                    if origin:
+                        return origin
+            for frame in frames:
+                if isinstance(frame, dict):
+                    origin = url_origin(frame.get("url"))
+                    if origin:
+                        return origin
+        except Exception:  # noqa: BLE001 - 不可读按未知由调用方 fail-closed
+            return ""
+        return ""
+
     def execute_request(self, session_id: str, request: dict[str, Any]) -> dict[str, Any]:
         if not session_id:
             raise BrowserSemanticOperationContractError("session_id_missing")
@@ -2028,6 +2052,23 @@ class BrowserSemanticOperationTool:
             clauses = self._validate_clauses(request["clauses"])
         else:
             raise BrowserSemanticOperationContractError("operation_fields_mismatch")
+        # RULE-AI-39：有效 envelope.browser.origins 时限制导航目标与当前页动作 origin
+        _upload_roots, _allowed_origins, _env_id = delivery_browser_capabilities(session_id)
+        if _allowed_origins:
+            _current_origin = self._current_page_origin(session_id)
+            for clause in clauses:
+                if str(clause.get("kind") or "") != "mutate":
+                    continue
+                _verb = str(clause.get("verb") or "")
+                if _verb == "navigate":
+                    _target_url = str((clause.get("args") or {}).get("url") or "")
+                    if url_origin(_target_url) not in _allowed_origins:
+                        raise BrowserSemanticOperationContractError("delivery_origin_not_allowed")
+                else:
+                    if not _current_origin:
+                        raise BrowserSemanticOperationContractError("delivery_origin_unknown")
+                    if _current_origin not in _allowed_origins:
+                        raise BrowserSemanticOperationContractError("delivery_origin_not_allowed")
         # Phase3 M3（G3）：浏览器 mutation 是不可自动撤销的外部副作用
         # （external_unknown 面）。登记失败不阻断操作（观测面 fail-open）。
         # D6：target 只含动词+目标标识（url/name 截断），不含页面正文。
@@ -2090,6 +2131,20 @@ class BrowserSemanticOperationTool:
                     receipt["execution_status"] = "halted"
                     receipt["halt_reason"] = f"action_receipt_status:{action_receipt.get('status')}"
                     return finalize()
+                if _env_id:
+                    try:
+                        from llm_loop.config import load_settings
+                        from llm_loop.core.delivery_authorization import DeliveryAuthorizationStore
+
+                        DeliveryAuthorizationStore(str(load_settings().audit_dir)).record_use(
+                            _env_id,
+                            "browser",
+                            f"browser_operate:{verb}",
+                            detail=f"origins={','.join(_allowed_origins) or '-'}",
+                            session_id=session_id,
+                        )
+                    except Exception:  # noqa: BLE001 - 审计 best-effort 不影响已执行动作
+                        pass
                 boundary_events = action_receipt.get("boundary_events")
                 # The actuator has already mechanically classified these as Browser
                 # boundary events.  A model-declared navigate is an explicit structural

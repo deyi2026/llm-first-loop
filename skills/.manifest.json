@@ -37,6 +37,16 @@
       "tree_sha256": "4fb775336e3ae14f5f2024a9a8c1c81b6b6e18677a4aefa31b19a24d5430bc49",
       "upstream": "ShaishavMaisuria/research-paper-lifecycle-skills@f9a0ed8"
     },
+    "auto-delivery": {
+      "approved_at": "2026-12-27T22:44:16+08:00",
+      "approved_by": "LFL auto-delivery implementation 2026-12-27",
+      "files": {
+        "SKILL.md": "b38ba238f429cc8b5476a252493c430389c7e3b56846c32104d9e138a4390d9a"
+      },
+      "sha256": "b38ba238f429cc8b5476a252493c430389c7e3b56846c32104d9e138a4390d9a",
+      "source": "local",
+      "tree_sha256": "300d30b82cb337e4fa8271c31fd390a395962100fdb751257957fcaea61aa0ae"
+    },
     "cache-cost": {
       "approved_at": "2026-11-01T11:37:25+08:00",
       "approved_by": "baseline",

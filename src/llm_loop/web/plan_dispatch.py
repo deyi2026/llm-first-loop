@@ -63,6 +63,57 @@ def enabled(engine: Any) -> bool:
     return callable(getattr(engine,"workspace_snapshot",None)) and bool(getattr(engine,"workspace_root",None))
 
 
+def _audit_dir(engine: Any) -> Path:
+    audit = getattr(getattr(engine, "corrections", None), "audit_dir", None)
+    return Path(audit) if audit else Path(engine.settings.data_dir) / "audit"
+
+
+def plan_auto_confirm_authorization(engine: Any, session_id: str) -> dict | None:
+    """RULE-AI-39：返回允许自动确认计划的 active envelope；不满足返回 None。"""
+    try:
+        from llm_loop.core.delivery_authorization import resolve_session_envelope
+
+        env = resolve_session_envelope(
+            _audit_dir(engine), str(session_id or ""), capability="super_agent"
+        )
+        super_agent = (env.get("capabilities") or {}).get("super_agent") if env else None
+        if env and isinstance(super_agent, dict) and super_agent.get("auto_confirm_plan"):
+            return env
+    except Exception:  # noqa: BLE001 - 授权不可读按未授权
+        return None
+    return None
+
+
+def confirm_plan_auto(
+    engine: Any,
+    operation_id: str,
+    objective: str,
+    tasks: list[dict],
+    expected_scope: str,
+    *,
+    session_id: str,
+) -> dict:
+    """有效 mandate + envelope.super_agent.auto_confirm_plan 时复用同一确认校验。"""
+    env = plan_auto_confirm_authorization(engine, session_id)
+    if env is None:
+        raise ValueError("delivery_authorization_required")
+    parent = confirm_plan(engine, operation_id, objective, tasks, expected_scope)
+    try:
+        from llm_loop.core.delivery_authorization import DeliveryAuthorizationStore
+
+        env_id = str(env.get("envelope_id") or "")
+        DeliveryAuthorizationStore(_audit_dir(engine)).record_use(
+            env_id,
+            "super_agent",
+            "plan_confirm",
+            detail=f"operation_id={operation_id}",
+            session_id=str(session_id or ""),
+        )
+    except Exception:  # noqa: BLE001 - 审计 best-effort
+        pass
+    return parent
+
+
 def _allowed(engine: Any) -> set[str]:
     return {m.session_id for m in engine.session.list_sessions(include_archived=False, display_only=True) if eligible_session(m)}
 

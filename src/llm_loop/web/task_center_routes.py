@@ -13,6 +13,7 @@ from llm_loop.introspection.task_center_projection import (
 )
 from llm_loop.web.plan_dispatch import (
     confirm_plan,
+    confirm_plan_auto,
     eligible_session,
     enabled,
     scope_binding,
@@ -181,6 +182,43 @@ def planner_confirm(body: PlanConfirmRequest, request: Request):
             raise HTTPException(503,"plan_confirmation_unconfirmed_retry_same_operation") from exc
     # Durable receipt first. The existing background tick performs all child
     # creation and dispatch, without holding up the user's request.
+    result = {"state":"confirmed", "goal_id":parent["id"], "goal_status":parent["status"]}
+    if parent["status"] != "active":
+        return result
+    if task_admission_barrier(str(engine.settings.data_dir),"web_queue_dispatch") is not None:
+        return {**result,"dispatch":{"state":"hold","reason":"admission_barrier"}}
+    fallback = getattr(request.app.state,"queue_server_fallback",None)
+    poke = getattr(fallback,"poke_plan",None)
+    try:
+        wake = bool(poke()) if callable(poke) else False
+    except Exception:
+        wake = False
+    return {**result,"dispatch":{"state":"pending","wake_requested":wake}}
+
+
+class PlanConfirmAutoRequest(PlanConfirmRequest):
+    session_id: str = Field(min_length=1, max_length=128)
+
+
+@router.post("/planner/confirm-auto")
+def planner_confirm_auto(body: PlanConfirmAutoRequest, request: Request):
+    """RULE-AI-39：有效 mandate+envelope.super_agent.auto_confirm_plan 下自动确认计划；
+    仍复用 confirm_plan 的 workspace_snapshot/scope_token/validate_plan 校验。"""
+    from llm_loop.web.queue_recovery import task_admission_barrier
+    engine = request.app.state.engine
+    if not callable(getattr(engine,"workspace_snapshot",None)):
+        raise HTTPException(503,"workspace_snapshot_unavailable")
+    with engine.workspace_snapshot():
+        try:
+            parent = confirm_plan_auto(
+                engine, body.operation_id, body.objective,
+                [t.model_dump() for t in body.tasks], body.scope_token,
+                session_id=body.session_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(409,str(exc)) from exc
+        except (OSError,RuntimeError) as exc:
+            raise HTTPException(503,"plan_confirmation_unconfirmed_retry_same_operation") from exc
     result = {"state":"confirmed", "goal_id":parent["id"], "goal_status":parent["status"]}
     if parent["status"] != "active":
         return result

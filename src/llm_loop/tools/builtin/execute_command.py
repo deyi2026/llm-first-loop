@@ -1205,6 +1205,64 @@ class ExecuteCommandTool:
             None,
         )
 
+    def _delivery_terminal_authorization(self) -> tuple[list[str], str]:
+        """解析本会话有效 envelope 的 terminal.extra_write_roots（失败即空，不绕过）。"""
+        audit = str(self._safety_audit_dir) if self._safety_audit_dir is not None else ""
+        if not audit:
+            try:
+                from llm_loop.config import load_settings
+
+                audit = str(load_settings().audit_dir)
+            except Exception:  # noqa: BLE001
+                return [], ""
+        session = str(current_session_id.get() or "")
+        if not audit or not session:
+            return [], ""
+        try:
+            from llm_loop.core.autonomy_mandate import AutonomyMandateStore, effective_status
+            from llm_loop.core.delivery_authorization import DeliveryAuthorizationStore
+            from llm_loop.introspection.goal import GoalStore
+
+            ident = GoalStore(audit).active_identity(session)
+            if not ident:
+                return [], ""
+            gid, gen = ident
+            mandate = AutonomyMandateStore(audit).latest(session, gid, gen)
+            if not mandate or effective_status(mandate) != "active":
+                return [], ""
+            store = DeliveryAuthorizationStore(audit)
+            env = store.resolve_active(
+                session_id=session,
+                goal_id=gid,
+                goal_generation=gen,
+                mandate_id=str(mandate.get("mandate_id") or ""),
+                capability="terminal",
+            )
+            if not env:
+                return [], ""
+            terminal = (env.get("capabilities") or {}).get("terminal") or {}
+            roots: list[str] = []
+            for raw_root in terminal.get("extra_write_roots") or []:
+                root = str(raw_root or "")
+                if not root:
+                    continue
+                real = os.path.realpath(root)
+                # 每次消费前复核规范真实目录：拒 symlink 逃逸/根目录/非目录
+                if real != root or real == os.sep or not os.path.isdir(real):
+                    return [], ""
+                roots.append(real)
+            env_id = str(env.get("envelope_id") or "")
+            store.record_use(
+                env_id,
+                "terminal",
+                "execute_command",
+                detail=f"extra_write_roots={len(roots)}",
+                session_id=session,
+            )
+            return roots, env_id
+        except Exception:  # noqa: BLE001 - 授权不可读即按无授权
+            return [], ""
+
     def _apply_sandbox_policy(
         self,
         spec: _CommandSpec,
@@ -1228,16 +1286,39 @@ class ExecuteCommandTool:
                 plan = task.preflight(spec.launch_command, str(workdir or "."), self._sandbox_mode)
                 sandbox_cmd, sandbox_note = list(plan.argv), plan.note
             else:
+                delivery_roots, delivery_env_id = self._delivery_terminal_authorization()
+                if delivery_env_id and delivery_roots:
+                    from llm_loop.tools.sandbox import resolve_auto_backend, sandbox_mode
+
+                    mode = sandbox_mode(self._sandbox_mode)
+                    backend = resolve_auto_backend()[0] if mode == "auto" else mode
+                    if backend != "sandbox-exec":
+                        return ToolResult(
+                            ToolResultStatus.ERROR,
+                            wt_note_in(
+                                f"[交付授权拒绝] envelope={delivery_env_id} 需要额外可写根，"
+                                f"但当前沙盒后端={backend} 不支持（仅 sandbox-exec），"
+                                "fail-closed：命令未执行。"
+                            ),
+                            error_type="delivery_sandbox_backend_unsupported",
+                            tool_call_id="",
+                            tool_name=self.name,
+                        )
                 sandbox_cmd, sandbox_note = sandbox_argv(
                     spec.launch_command,
                     str(workdir or "."),
                     mode=self._sandbox_mode,
                     image=self._sandbox_image,
+                    writable_roots=delivery_roots,
                     extra_file_binds=extra_file_binds,
                     protected_roots=(
                         [str(self._safety_audit_dir)] if self._safety_audit_dir is not None else []
                     ),
                 )
+                if delivery_env_id:
+                    sandbox_note += (
+                        f"（delivery_authorization:{delivery_env_id} 追加可写根 {len(delivery_roots)} 个）"
+                    )
         except (RuntimeError, ValueError) as exc:
             if task is not None:
                 from llm_loop.tools.task_execution import TaskExecutionError
