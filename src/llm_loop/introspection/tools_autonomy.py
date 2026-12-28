@@ -98,7 +98,7 @@ AUTONOMY_STATUS_TOOL_DEF: dict = {
 AUTONOMY_AUTHORIZE_TOOL_DEF: dict = {
     "name": "autonomy_authorize",
     "description": (
-        "申请/查看一次性交付授权包（RULE-AI-39）：授权范围包含终端额外读写根与宿主文件、"
+        "申请/查看一次性交付授权包（RULE-AI-39）：授权范围包含终端额外写根与宿主文件、"
         "电脑操控写（app 白名单）、浏览器上传根/origin、本地合并 main/服务重启、任务中心计划自动确认。"
         "模型只能申请（action=request 生成待批 request，不生效）；批准只能由用户经宿主审批通道完成。"
         "需要当前会话活动 Goal + 有效 autonomy mandate + 真实用户 run；后台/委派/子代理拒绝。"
@@ -114,7 +114,7 @@ AUTONOMY_AUTHORIZE_TOOL_DEF: dict = {
                 "type": "object",
                 "description": (
                     "请求能力对象，键仅允许 terminal/desktop/browser/local_integration/super_agent。"
-                    "terminal: {extra_read_roots[], extra_write_roots[], host_files:[{path,mode}]}; "
+                    "terminal: {extra_write_roots[], host_files:[{path,mode}]}; "
                     "desktop: {write, apps[]}; browser: {upload_roots[], origins[]}; "
                     "local_integration: {merge_to_main, restart_services[]}; "
                     "super_agent: {auto_confirm_plan}"
@@ -342,7 +342,7 @@ def run_autonomy_authorize(ctx: Any, host: Any, args: dict) -> ToolResult:
         ToolResultStatus.SUCCESS,
         f"[授权申请已提交·待用户批准] request_id={rec['envelope_id']} status=requested "
         f"capabilities={caps} expires_at={rec['expires_at']}\n"
-        "当前未生效：模型不能自批；需用户在 Web/CLI 审批通道一次批准后才变为 active。"
+        "当前未生效：模型不能自批；需用户在 Web 审批通道一次批准后才变为 active。"
         "批准前先做默认权限内的可推进事项，不重复申请。",
         "",
         name,

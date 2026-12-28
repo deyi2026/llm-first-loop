@@ -29,7 +29,7 @@
 3. **一次授权 = 两份绑定记录**：
    - 复用现有 `autonomy_grant`（Autonomous Mandate，跨 Run 接续预算与自动收口）；
    - 新增宿主签发的“交付授权包”（Delivery Authorization Envelope，简称授权包/DAE），承载终端、宿主文件、电脑操控、浏览器与本地合并/重启等能力范围。
-   - 授权包只能由宿主人工审批通道批准，模型只能**申请**与**读取**，不能自签、扩权、续期或跨 Goal/会话复用；一张 Web/CLI 审批卡一次批准，绑定 `session+goal+generation+mandate`，带期限、可撤销、逐动作审计。
+   - 授权包只能由宿主人工审批通道批准，模型只能**申请**与**读取**，不能自签、扩权、续期或跨 Goal/会话复用；一张 Web 审批卡一次批准，绑定 `session+goal+generation+mandate`，带期限、可撤销、逐动作审计。
 4. **硬边界不动**：E6 灾难命令硬阻断、宿主 `EXEC_MODE`、敏感 app/隐私、`publish/payment` 的 `review_required`、密码/验证码/账号安全、独立审查（RULE-AI-28）、分支合并闸（RULE-AI-34）、push 均不因授权包而消失；授权包只在明确范围内替代“逐动作人工确认”，不替代安全分类器与独立审查。
 5. **决策协议**：常规选择 LFL 直接取最优并执行；重要选择把“问题/选项/所选/理由/可逆性/证据”作为可选 `decision` 对象记录到 Goal checkpoint；只有授权外、不可逆外部影响、缺关键私有信息、安全/审查硬边界才暂停，并按“最优建议 + 理由 + 最小人工动作”汇报。
 6. **收口闭环**：新增只读 `delivery_closure_check` 工具，聚合 Goal/Task 证据门、工作树与临时文件、后台 job/subagent、副作用登记、服务状态、授权包状态；有 `fail` 先修复再重验，`unknown` 不得当 `pass`；通过后才定稿并交付。最终回复必须给出副作用评估与残余风险。
@@ -63,7 +63,7 @@
 - **不是**绕过 RULE-AI-28/34/35 的通用提权器：独立审查、完整 R9、合并闸与 push 闸都不减弱。
 - **不自动**处理密码/验证码/身份认证、支付、账号安全设置、敏感 app（密码管理器/Keychain/登录窗口等）、E6 灾难性命令、`publish/payment` 类 `review_required` 目标。
 - **不代替**用户确认 push，不自动向远端推送；不自动创建/发布外部内容，除非属于已明确授权并有对应宿主闸的范围。
-- **不新建**调度器、Goal/Task 第二账本、第二审批引擎或第二套副作用登记；复用现有 `GoalStore`、`TaskStore`、Autonomy Mandate 账本、`escalation_requests` 审批通道、`SideEffectRegistry` 与 `service_control`。
+- **不新建**调度器、Goal/Task 第二账本、第二审批引擎或第二套副作用登记；复用现有 `GoalStore`、`TaskStore`、Autonomy Mandate 账本、`SideEffectRegistry` 与 `service_control`；授权包使用独立签名账本 `delivery_authorizations.json` 与 `/api/v1/chat/delivery-authorization` 审批路由。
 - **不改变**用户其他会话/其他 Goal 的授权、状态与数据；不跨 workspace 复用授权。
 
 ---
@@ -107,7 +107,7 @@
 | # | 拷问 | 裁决与理由 |
 |---|---|---|
 | Q1 | “一次授权”是否等于永久全权或对以后所有任务生效？ | **否**。授权包只绑定本次 `session+goal+generation+mandate`，有到期时间、可撤销、不可跨 Goal/会话/workspace 复用；新 Goal 或新代次必须重新申请。默认排除 push、外部发布、支付、凭证、敏感 app、E6 硬阻断。 |
-| Q2 | 模型能不能自己发一次授权？ | **不能**。`autonomy_grant` 仍只登记“续跑”；能力授权包只能由宿主审批通道（Web 已登录会话点击或 CLI 交互确认）批准。模型只能调用申请工具生成待批卡；后台/委派/子代理不能申请或批准。 |
+| Q2 | 模型能不能自己发一次授权？ | **不能**。`autonomy_grant` 仍只登记“续跑”；能力授权包只能由宿主审批通道（当前为 Web 已登录会话点击）批准。模型只能调用申请工具生成待批卡；后台/委派/子代理不能申请或批准。 |
 | Q3 | 为什么不直接把 capability 字段塞进 `autonomy_grant`？ | 两者生命周期和风险不同：mandate 是“允许自动接续”的调度授权，授权包是“允许某类高危动作免逐次确认”的能力授权；混在一起会让续跑预算的刷新/重建意外扩大权限。两份记录通过 `mandate_id+goal_id+generation` 绑定，并在 `autonomy_status` 统一展示。 |
 | Q4 | 只改 skill 提示词是否足够？ | **不够，也不允许**。权限门必须在程序里判定；授权包、门禁适配、closure check 都要有应拦负测（RULE-AI-35）。skill 只负责选择正确路径与记录决策。 |
 | Q5 | 什么算“需要人工决策”？会不会变成另一个等用户的口子？ | 分三类：常规（自动选最优，不记录或轻量记录）、重要（自动选最优并写 `decision` checkpoint）、边界（授权外/不可逆外部影响/缺关键私有信息/审查或安全边界）。只有第三类暂停，并必须带“最优建议+理由+最小人工动作”；前两类不得产生等待。 |
@@ -168,7 +168,7 @@ Skill auto-delivery（模型行为编排）
 | 记录 | 用途 | 签发者 | 失效条件 |
 |---|---|---|---|
 | Autonomous Mandate（现有 `autonomy_grant`） | 允许 Run 结束后自动接续、预算与熔断、Goal 收口时自动写 complete | 当前真人 ingress 的会话 Run 可登记（模型调用，宿主按 ingress 记账） | 预算耗尽、无进展熔断、到期、Goal 完成/撤销、非活动 |
-| Delivery Authorization Envelope（本次新增，简称授权包/DAE） | 允许指定能力在 Goal 内免逐动作人工确认 | **只能**宿主人工审批：Web 已登录会话点击或 CLI 交互确认；模型只申请 | 授权包到期、Web 撤销、mandate 失效、Goal generation 变更、目标/会话不匹配、消费用尽（可选） |
+| Delivery Authorization Envelope（本次新增，简称授权包/DAE） | 允许指定能力在 Goal 内免逐动作人工确认 | **只能**宿主人工审批：当前为 Web 已登录会话点击；CLI 交互审批尚未实现；模型只申请 | 授权包到期、Web 撤销、mandate 失效、Goal generation 变更、目标/会话不匹配、消费用尽（可选） |
 
 绑定键：`envelope.goal_id == mandate.goal_id == current_goal.id`；`envelope.goal_generation == current_goal.generation`；`envelope.session_id == current_session_id`；`envelope.mandate_id == active_mandate.mandate_id`。任一不匹配即视为无效（fail-closed）。
 
@@ -184,7 +184,6 @@ Skill auto-delivery（模型行为编排）
   "goal_generation": "...",
   "capabilities": {
     "terminal": {
-      "extra_read_roots": ["/abs/path/allowed"],
       "extra_write_roots": ["/abs/path/allowed"],
       "host_files": [{"path": "/abs/path/file", "mode": "read"}]
     },
@@ -228,7 +227,7 @@ Skill auto-delivery（模型行为编排）
 #### 5.2.4 审批、消费、撤销（程序契约）
 
 1. **申请**：新增提案工具 `autonomy_authorize(action="request", goal_id?, capabilities, reason, expires_in_days?)`。只允许当前会话有活动 mandate 的顶层 Run 调用；子代理/委派/后台拒绝。工具只写入待批请求并返回 `request_id` 与“待用户批准”，**不产生任何生效权限**。
-2. **审批**：复用现有 `escalation_requests.json` 审批通道，新增 `request_kind="delivery_authorization"`；记录待批能力清单的 canonical JSON 哈希。Web 端在已登录会话弹出一次审批卡（CLI 走交互审批）；批准后 Host 才写入授权包账本（宿主可写、模型只读），并记录 `approval` 证据；拒绝则记 denied，不生成 envelope。
+2. **审批**：使用独立签名账本 `delivery_authorizations.json` 与 `/api/v1/chat/delivery-authorization` 审批路由；记录待批能力清单的 canonical JSON 哈希（`capabilities_sha256`），批准时客户端携带该哈希由存储层复核。Web 端在已登录会话展示完整能力/边界/期限/排除项后批准一次（CLI 交互审批尚未实现）；批准后 Host 才写入授权包账本（宿主可写、模型只读），并记录 `approval` 证据；拒绝则记 denied，不生成 envelope。
 3. **消费**：门禁只通过宿主 resolver 读取当前活动 envelope；每次消费在既有审计日志追加 `envelope_id`、能力键、动作摘要、结果；回执摘要显示 `authorization=envelope:<id>`（不泄露正文/密钥）。
 4. **撤销/失效**：Web “自主运行”栏新增授权包展示与撤销（与 mandate 撤销在同一处；撤销 mandate 自动连带失效 envelope）。**每次真实投递前重新校验**（尤其是 desktop apply、host_access grant 消费、merge verify 签发），不能只在 dry_run 时校验。过期/撤销/代次或会话不符即拒，回执给最小修复指引；模型不得自动重签或重发同一申请。
 5. **可见性**：`autonomy_status` 返回 mandate + envelope 摘要（状态、能力摘要、到期、待批 request_id、已用次数）；无授权时如实为空。模型不得把“工具缺失/账本不可读”当作默认放行。
@@ -274,7 +273,7 @@ Skill auto-delivery（模型行为编排）
 
 | 渠道 | 现状门 | 授权包生效后的行为 | 必须新增的负测（RULE-AI-35） |
 |---|---|---|---|
-| 终端/沙盒 | 仅工作区与缓存可写 | envelope 的 `extra_read_roots/extra_write_roots` 注入本次命令沙盒；路径 `realpath` 校验 | 范围外路径仍拒；`..`/symlink 逃逸拒；`EXEC_MODE` 仍拒 |
+| 终端/沙盒 | 仅工作区与缓存可写 | envelope 的 `extra_write_roots` 注入本次命令沙盒；路径 `realpath` 校验 | 范围外路径仍拒；`..`/symlink 逃逸拒；`EXEC_MODE` 仍拒 |
 | 终端/宿主文件 | `host_access_request` 需 Web 人工 | envelope 内 `host_files` 自动走同构单次 grant（命令/路径/版本绑定） | 根外仍走人工；篡改版本/路径拒；重放拒 |
 | 终端/E6 提权 | `escalation_request` + Web 人工 | **不变** | 授权包存在时 E6 仍被硬阻断（关键应拦测试） |
 | 电脑操控写 | 全局开关默认关 + `EXEC_MODE` + `user_present` + dry_run token + 不可逆单步 + review_required | envelope `desktop.write` 且 app 在允许列表 → 会话内可真实投递；仍要求 dry_run token、审计、apply 前重核 envelope | 无 envelope 仍 `writes_disabled`；非白名单 app 拒；敏感 app 拒；publish/payment 仍 `review_required`；人在场仍 `user_present`；撤销后 apply 拒 |
@@ -431,7 +430,7 @@ Skill auto-delivery（模型行为编排）
 | `src/llm_loop/introspection/tools_closure.py`（新）、`registry.py` | `delivery_closure_check` 只读聚合（§5.7.1），复用 GoalStore/TaskStore/证据验证器/SideEffectRegistry/服务状态/git | P0-P1 |
 | `src/llm_loop/core/delivery_authorization.py`（新） | 授权包 schema、宿主账本读写、请求哈希、状态机、有效性 resolver、撤销 | P1 |
 | `src/llm_loop/introspection/tools_autonomy.py` | 新增 `autonomy_authorize(action=request|status)`（或等价入口）；`autonomy_status` 输出 envelope 摘要；工具描述说明只申请不签发 | P1 |
-| 审批通道/Web 审批卡（复用 `escalation_requests.json`，具体 UI 组件实现时定位） | 新 `request_kind=delivery_authorization`：一次卡片展示能力/边界/期限/排除项；批准后宿主写授权包；自主运行栏展示与撤销 | P1 |
+| 审批通道/Web 审批卡（`delivery_authorizations.json` + `/api/v1/chat/delivery-authorization`） | 一次卡片展示完整归一化能力/边界/期限/排除项与 capabilities_sha256；批准后宿主写授权包；自主运行栏展示与撤销 | P1 |
 | `src/llm_loop/tools/builtin/execute_command.py`、`tools/sandbox.py` | 按会话 envelope 注入额外读写根；`EXEC_MODE` 优先；路径 realpath 校验 | P1 |
 | `src/llm_loop/tools/builtin/host_access.py`、`tools/escalation.py` | envelope 范围内自动签发同构单次 host grant；E6 `escalation_request` 不自动批准 | P1 |
 | `src/llm_loop/tools/builtin/desktop_operate.py` | `writes_enabled` 判定增加会话 envelope（app 白名单）；apply 前重核；审计记录 envelope；错误指引更新 | P1 |
@@ -460,7 +459,7 @@ Skill auto-delivery（模型行为编排）
 | 编号 | 场景 | 期望结果（真实入口/回执） |
 |---|---|---|
 | A01 | 仓库加载 skill | `skill_list` 出现 `auto-delivery`；`skill_load` 返回完整内容；manifest 校验通过；篡改文件后完整性门拒绝（负测） |
-| A02 | 申请授权包 | 模型调用申请工具后返回 `pending`，无活动授权；Web/CLI 批准一次后 `autonomy_status` 显示 active envelope；拒绝则不生成 |
+| A02 | 申请授权包 | 模型调用申请工具后返回 `pending`，无活动授权；Web 批准一次后 `autonomy_status` 显示 active envelope；拒绝则不生成 |
 | A03 | 自签/越权 | 无人工批准时 envelope 不存在；子代理/后台/委派申请被拒；带 `git_push`/凭证等排除项的能力请求被校验拒绝 |
 | A04 | 绑定与失效 | 跨 session/goal/generation/mandate 使用被拒；过期/撤销/预算耗尽后门禁拒绝；不自动重签；撤销 mandate 连带失效 |
 | A05 | 终端/宿主文件 | envelope 内 `extra_roots` 的写入/`host_access_request` 自动放行并带 envelope 审计；根外仍人工；`..`/symlink 逃逸拒；E6 命令即使有 envelope 仍硬阻断（关键负测）；`EXEC_MODE` 仍拒 |
@@ -496,7 +495,7 @@ Skill auto-delivery（模型行为编排）
 3. **`merge_to_main` 自动签发 verify_ref**：推荐仅在“独立 Reviewer PASS + Host 精确 SHA/树/lane 复核 + envelope `merge_to_main`”同时满足时启用；否则保持人工点击。理由：满足“并 main 自主”而不削弱 RULE-AI-34。
 4. **浏览器任务内表单提交**：推荐授权包内 origin 允许的常规页面填写/提交可执行；支付、账号安全、验证码/登录、对外发布仍排除。理由：能完成真实交付，但不触碰不可逆/敏感边界。
 
-### 11.3 未核验项（实现前必须再读当前代码/实测）
+### 11.3 未核验项（当前已实现状态说明）
 
 - 桌面门禁当前是否能在工具调用上下文直接获取 session/goal（决定 envelope 注入点；若不能，需要宿主上下文传递）。
 - 现有审批面板能否无痛增加 `request_kind=delivery_authorization`（不复用错误假设）。

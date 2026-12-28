@@ -2463,6 +2463,7 @@ class DeliveryAuthorizationControlRequest(BaseModel):
     request_id: str = Field(min_length=1, max_length=128)
     action: str = Field(pattern="^(approve|deny|revoke)$")
     reason: str = Field(default="", max_length=500)
+    capabilities_sha256: str = Field(default="", max_length=128)
 
 
 @router.get("/api/v1/chat/autonomy")
@@ -2561,7 +2562,8 @@ def control_delivery_authorization(
             if ident != (row.get("goal_id"), row.get("goal_generation")):
                 raise ValueError("stale goal binding")
             out = store.approve(
-                payload.request_id, channel="web", approved_by="web_session"
+                payload.request_id, channel="web", approved_by="web_session",
+                canonical_sha256=payload.capabilities_sha256,
             )
         elif payload.action == "deny":
             out = store.deny(

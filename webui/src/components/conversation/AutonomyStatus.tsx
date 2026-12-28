@@ -17,7 +17,7 @@ const reasons: Record<string, string> = {
 };
 interface Envelope {
   envelope_id: string; status: string; expires_at?: string; reason?: string;
-  capabilities?: Record<string, unknown>;
+  capabilities?: Record<string, unknown>; excludes?: string[]; capabilities_sha256?: string;
 }
 interface Row {
   state: string; reason: string; goal_id: string; goal_generation?: string; mandate_id: string; revision: number;
@@ -73,15 +73,27 @@ export function AutonomyStatus({ sessionId, running }: { sessionId: string; runn
     setBusy(false);
   }
 
-  async function envelopeControl(requestId: string, action: "approve" | "deny" | "revoke") {
+  async function envelopeControl(e: Envelope, action: "approve" | "deny" | "revoke") {
     if (busy) return;
-    if (action === "approve" && !window.confirm("批准后该授权包在有效期内可免逐动作确认；确定批准一次吗？")) return;
+    if (action === "approve") {
+      const scope = JSON.stringify(e.capabilities ?? {});
+      if (!window.confirm(
+        "请确认授权范围（仅本次请求，批准后有效期内免逐动作确认）：\n" + scope
+        + "\n到期：" + (e.expires_at || "未知")
+        + "\n排除项：" + ((e.excludes ?? []).join(", ") || "无")
+        + "\n范围哈希：" + (e.capabilities_sha256 || "未提供")
+        + "\n确定批准一次吗？"
+      )) return;
+    }
     if (action === "revoke" && !window.confirm("撤销后需要重新申请授权包。确定撤销吗？")) return;
     setBusy(true);
     setError("");
     const response = await api<{ ok: boolean }>("/api/v1/chat/delivery-authorization", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ session_id: sessionId, request_id: requestId, action }),
+      body: JSON.stringify({
+        session_id: sessionId, request_id: e.envelope_id, action,
+        ...(action === "approve" && e.capabilities_sha256 ? { capabilities_sha256: e.capabilities_sha256 } : {}),
+      }),
     });
     if (response.status !== 200 || !response.data?.ok) {
       setError(response.status === 409 ? "授权状态已变化，正在重新核对" : "授权操作未确认，请核对最新状态");
@@ -107,14 +119,25 @@ export function AutonomyStatus({ sessionId, running }: { sessionId: string; runn
       {row.delivery_authorizations && row.delivery_authorizations.some(e => e.status === "requested" || e.status === "active") && (
         <div style={{ width: "100%" }}>
           {row.delivery_authorizations.filter(e => e.status === "requested" || e.status === "active").slice(-3).map(e => (
-            <span key={e.envelope_id} style={{ marginRight: 8 }}>
+            <span key={e.envelope_id} style={{ display: "inline-block", marginRight: 8 }}>
               授权包 {e.status === "requested" ? "待批准" : "已生效"} {Object.keys(e.capabilities ?? {}).join(",")}
+              <details>
+                <summary>查看授权范围（能力/排除项/期限/哈希）</summary>
+                <pre style={{ whiteSpace: "pre-wrap", margin: "4px 0", maxWidth: 560 }}>
+                  {JSON.stringify({
+                    capabilities: e.capabilities ?? {},
+                    excludes: e.excludes ?? [],
+                    expires_at: e.expires_at ?? "",
+                    capabilities_sha256: e.capabilities_sha256 ?? "",
+                  }, null, 2)}
+                </pre>
+              </details>
               {e.status === "requested" && <>
-                <button disabled={busy} onClick={() => void envelopeControl(e.envelope_id, "approve")}>批准一次授权</button>
-                <button disabled={busy} onClick={() => void envelopeControl(e.envelope_id, "deny")}>拒绝</button>
+                <button disabled={busy} onClick={() => void envelopeControl(e, "approve")}>批准一次授权</button>
+                <button disabled={busy} onClick={() => void envelopeControl(e, "deny")}>拒绝</button>
               </>}
               {e.status === "active" && (
-                <button disabled={busy} onClick={() => void envelopeControl(e.envelope_id, "revoke")}>撤销授权包</button>
+                <button disabled={busy} onClick={() => void envelopeControl(e, "revoke")}>撤销授权包</button>
               )}
             </span>
           ))}

@@ -1312,7 +1312,38 @@ class DesktopOperateTool:
         refused = self._gate_point_occlusion(flow)
         if refused is not None:
             return refused
+        self._record_delivery_use(flow)
         return self._deliver_and_receipt(flow)
+
+    def _record_delivery_use(self, flow: _ActFlow) -> None:
+        """全部闸通过、真实投递前才记 envelope 使用（拒绝/干跑不记）."""
+        auth = str(flow.audit.get("authorization") or "")
+        if not auth.startswith("envelope:"):
+            return
+        env_id = auth.split(":", 1)[1]
+        audit = self._audit_dir
+        if not audit:
+            try:
+                from llm_loop.config import load_settings
+
+                audit = str(load_settings().audit_dir)
+            except Exception:  # noqa: BLE001
+                return
+        session = str(self._session_id_getter() or "")
+        if not audit or not session or not env_id:
+            return
+        try:
+            from llm_loop.core.delivery_authorization import DeliveryAuthorizationStore
+
+            DeliveryAuthorizationStore(audit).record_use(
+                env_id,
+                "desktop",
+                f"desktop_operate:{flow.do}",
+                detail=f"app={flow.window.bundle_id or ''}",
+                session_id=session,
+            )
+        except Exception:  # noqa: BLE001 - 审计不阻断投递（观测面）
+            return
 
     # ── EVO-20261128：投递处置派生 + point-click 遮挡门 ────────────────────
 
@@ -1569,14 +1600,6 @@ class DesktopOperateTool:
             apps = [str(a) for a in (desktop.get("apps") or [])]
             if bundle not in apps:
                 return None
-            env_id = str(env.get("envelope_id") or "")
-            store.record_use(
-                env_id,
-                "desktop",
-                f"desktop_operate:{flow.do}",
-                detail=f"app={bundle}",
-                session_id=session,
-            )
             return env
         except Exception:  # noqa: BLE001 - 授权不可读按未授权
             return None

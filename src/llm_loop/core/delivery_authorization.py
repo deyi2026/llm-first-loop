@@ -462,6 +462,8 @@ class DeliveryAuthorizationStore:
             rec = self._find(records, envelope_id)
             if self.effective_state(rec, now=ts) != "requested":
                 raise DeliveryAuthorizationError("仅 requested 且未过期的授权申请可批准")
+            if not self._binding_is_active(rec, now=ts):
+                raise DeliveryAuthorizationError("绑定的 mandate/Goal 已失效，不能批准授权包")
             if canonical_sha256 and canonical_sha256 != rec.get("capabilities_sha256"):
                 raise DeliveryAuthorizationError("能力清单哈希不匹配（请求可能被篡改）")
             binding = (
@@ -555,6 +557,29 @@ class DeliveryAuthorizationStore:
 
     # ── 读路径 ─────────────────────────────────────────────────────
 
+    def _binding_is_active(self, record: dict[str, Any], *, now: float | None = None) -> bool:
+        """Requested/active envelope 是否仍绑定活动 mandate 与当前 Goal 身份."""
+        try:
+            from llm_loop.core.autonomy_mandate import AutonomyMandateStore, effective_status
+            from llm_loop.introspection.goal import GoalStore
+
+            sid = str(record.get("session_id") or "")
+            gid = str(record.get("goal_id") or "")
+            gen = str(record.get("goal_generation") or "")
+            mid = str(record.get("mandate_id") or "")
+            if not sid or not gid or not gen or not mid:
+                return False
+            mandate = AutonomyMandateStore(str(self._dir)).latest(sid, gid, gen)
+            if (
+                not mandate
+                or str(mandate.get("mandate_id") or "") != mid
+                or effective_status(mandate, now=now) != "active"
+            ):
+                return False
+            return GoalStore(str(self._dir)).active_identity(sid) == (gid, gen)
+        except Exception:  # noqa: BLE001 - 不可读即失效（fail closed）
+            return False
+
     def list_for_session(self, session_id: str) -> list[dict[str, Any]]:
         sid = str(session_id or "")
         if not sid or not self._path.exists():
@@ -565,7 +590,10 @@ class DeliveryAuthorizationStore:
             if rec.get("session_id") != sid:
                 continue
             item = dict(rec)
-            item["effective_state"] = self.effective_state(rec, now=now)
+            state = self.effective_state(rec, now=now)
+            if state in ("requested", "active") and not self._binding_is_active(rec, now=now):
+                state = "invalidated"
+            item["effective_state"] = state
             out.append(item)
         out.sort(key=lambda r: (str(r.get("created_at") or ""), str(r.get("envelope_id") or "")))
         return out
@@ -579,6 +607,7 @@ class DeliveryAuthorizationStore:
             "goal_id": record.get("goal_id", ""),
             "goal_generation": record.get("goal_generation", ""),
             "capabilities": record.get("capabilities", {}),
+            "capabilities_sha256": record.get("capabilities_sha256", ""),
             "excludes": record.get("excludes", list(HARD_EXCLUDES)),
             "expires_at": record.get("expires_at", ""),
             "approval": record.get("approval", {}),

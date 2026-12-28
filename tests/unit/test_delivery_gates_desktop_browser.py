@@ -281,3 +281,43 @@ def test_desktop_hard_boundaries_unchanged_with_active_envelope(tmp_path):
     refused_up = tool._gate_hid_user_present(up)
     assert refused_up is not None and "user_present" in refused_up.content
 
+
+
+def test_browser_origin_gate_fails_closed_without_live_page_binding(monkeypatch, tmp_path):
+    from llm_loop.tools.builtin.browser_semantic_operation import (
+        BrowserSemanticOperationContractError,
+        BrowserSemanticOperationTool,
+    )
+
+    audit, _store, _rec = _envelope(
+        tmp_path, {"browser": {"origins": ["https://allowed.example"]}},
+    )
+    monkeypatch.setattr(
+        "llm_loop.config.load_settings",
+        lambda: SimpleNamespace(audit_dir=str(audit)),
+    )
+    bundle = {"private_capture": {"frames": [{"url": "https://allowed.example/stale"}]}}
+    perception = SimpleNamespace(
+        latest_world_version=lambda sid: "v1",
+        store=SimpleNamespace(load_snapshot_bundle=lambda sid, ver: bundle),
+    )
+    tool = BrowserSemanticOperationTool(
+        perception=perception,
+        capture_backend=None,
+        semantic_execute=SimpleNamespace(execute_request=lambda sid, payload: {"status": "ok"}),
+        receipt_store=None,
+        session_id_getter=lambda: "s1",
+    )
+    monkeypatch.setattr(tool, "_ground_object",
+                        lambda sid, target: ("obj-ref", 1, {"kind": "button", "name": "go"}, {}, {}))
+    monkeypatch.setattr(tool, "_register_mutation_side_effects", lambda clauses, sid: 0)
+    token = current_session_id.set("s1")
+    try:
+        with pytest.raises(BrowserSemanticOperationContractError) as exc:
+            tool.execute_request("s1", {"clauses": [
+                {"kind": "mutate", "verb": "click",
+                 "target": {"kind": "button", "name": "go"}, "args": {}},
+            ]})
+        assert "delivery_origin_unknown" in str(exc.value)
+    finally:
+        current_session_id.reset(token)

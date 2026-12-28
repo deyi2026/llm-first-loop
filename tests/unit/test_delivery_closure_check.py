@@ -270,11 +270,22 @@ def test_closure_side_effect_snapshot_settles_terminal_job_only_with_session_sco
     monkeypatch.setattr(SideEffectRegistry, "instance", classmethod(lambda cls: reg))
     monkeypatch.setattr(JobRegistry, "instance", classmethod(lambda cls: _FakeJR()))
 
+    side_effects_file = tmp_path / "data" / "side_effects.json"
+    before = side_effects_file.read_bytes()
     items = {it["id"]: it for it in _side_effect_snapshot("s1")}
     assert items[done_id]["settled_at"] is not None
     assert items[orphan_id]["settled_at"] is None
+    assert side_effects_file.read_bytes() == before
     assert seen == [
         ("job-0123456789abcdef0123", "s1"),
         ("job-fedcba9876543210fedc", "s1"),
     ]
+
+
+def test_closure_subagents_unknown_when_runner_has_no_query_api():
+    from llm_loop.introspection.tools_closure import _check_subagents
+
+    ctx = SimpleNamespace(subagent_runner=object())
+    check = _check_subagents(ctx, "s1")
+    assert check["state"] == "unknown"
 

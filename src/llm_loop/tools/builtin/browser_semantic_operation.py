@@ -1987,23 +1987,25 @@ class BrowserSemanticOperationTool:
     def _fresh_current_page_origin(self, session_id: str) -> str:
         """Bound page's live origin from the page list (reflects navigate/redirect).
 
-        Falls back to the last persisted snapshot when no live page binding is
-        available. Unknown origin is returned as "" and callers fail closed.
+        Never falls back to a persisted perception snapshot: after a navigate or
+        redirect that snapshot can still describe the previous allowed page.
+        Unknown/live-unavailable origin is returned as "" and callers fail closed.
         """
         controller = getattr(self, "_page_controller", None)
-        if controller is not None:
-            try:
-                binding = controller.current_binding() if hasattr(controller, "current_binding") else None
-                if isinstance(binding, dict) and binding.get("target_id"):
-                    target = str(binding.get("target_id") or "")
-                    for page in controller.list_pages() if hasattr(controller, "list_pages") else []:
-                        if str(getattr(page, "page_id", "") or "") == target:
-                            origin = url_origin(getattr(page, "url", ""))
-                            if origin:
-                                return origin
-            except Exception:  # noqa: BLE001 - unreadable live page = unknown origin (fail closed)
+        if controller is None:
+            return ""
+        try:
+            binding = controller.current_binding() if hasattr(controller, "current_binding") else None
+            if not isinstance(binding, dict) or not binding.get("target_id"):
                 return ""
-        return self._current_page_origin(session_id)
+            target = str(binding.get("target_id") or "")
+            pages = controller.list_pages() if hasattr(controller, "list_pages") else []
+            for page in pages:
+                if str(getattr(page, "page_id", "") or "") == target:
+                    return url_origin(getattr(page, "url", ""))
+            return ""
+        except Exception:  # noqa: BLE001 - unreadable live page = unknown origin (fail closed)
+            return ""
 
     def _current_page_origin(self, session_id: str) -> str:
         """读最近一次持久化 snapshot 的主帧 origin（只读、不捕捉）；不可得返回空。"""

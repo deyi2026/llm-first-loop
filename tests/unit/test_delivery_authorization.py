@@ -224,3 +224,14 @@ def test_authorize_tool_rejects_without_mandate(tmp_path):
     finally:
         _reset(tokens)
 
+
+
+def test_approve_and_projection_reject_when_mandate_revoked(tmp_path):
+    audit, goal, generation, mandate = _env(tmp_path)
+    store = DeliveryAuthorizationStore(str(audit))
+    rec = _request(store, goal, generation, mandate)
+    AutonomyMandateStore(str(audit)).revoke(mandate["mandate_id"], reason="test_revoke")
+    with pytest.raises(DeliveryAuthorizationError, match="mandate"):
+        store.approve(rec["envelope_id"], channel="web", approved_by="tester")
+    listed = {row["envelope_id"]: row for row in store.list_for_session("s1")}
+    assert listed[rec["envelope_id"]]["effective_state"] == "invalidated"

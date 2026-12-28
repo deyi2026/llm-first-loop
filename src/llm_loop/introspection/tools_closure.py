@@ -313,14 +313,19 @@ def _check_subagents(ctx: Any, session_id: str) -> dict[str, str]:
         return _check("subagents", "unknown", "subagent_runner 未装配（不代表没有子代理在跑）")
     try:
         active: set[str] = set()
+        queried = False
         if hasattr(runner, "active_children"):
+            queried = True
             active.update(str(x) for x in (runner.active_children(session_id) or []))
         if hasattr(runner, "pending_obligations"):
+            queried = True
             for item in runner.pending_obligations(session_id) or []:
                 if isinstance(item, dict):
                     active.add(str(item.get("id") or "?"))
                 else:
                     active.add(str(item))
+        if not queried:
+            return _check("subagents", "unknown", "subagent_runner 缺少活动查询接口（无法确认无子代理在跑）")
     except Exception as exc:  # noqa: BLE001
         return _check("subagents", "unknown", f"子代理采集失败: {type(exc).__name__}: {exc}")
     if active:
@@ -334,10 +339,9 @@ def _side_effect_snapshot(session_id: str) -> list[dict[str, Any]]:
     registry = SideEffectRegistry.instance()
     if getattr(registry, "_path", None) is None:
         raise RuntimeError("SideEffectRegistry 未绑定 data_dir")
-    # 终态 job 的 revocable 副作用按既有惰性结算口径先归账，避免跨进程重启后
-    # 已结束的 process_bg 永远显示为未决（只对账登记，不触碰外部目标）。
-    registry.settle_terminal_jobs(session_id)
-    return registry.snapshot(session_id)
+    # 终态 job 的 revocable 副作用按只读投影显示为已结算，避免跨进程重启后
+    # 已结束的 process_bg 永远显示为未决；本工具只读，不写 side_effects.json。
+    return registry.snapshot_with_terminal_job_state(session_id)
 
 
 def _check_side_effects(session_id: str) -> dict[str, str]:

@@ -332,6 +332,33 @@ class SideEffectRegistry:
         with self._lock:
             return [dict(it) for it in self._items if it.get("session_id") == session_id]
 
+    def snapshot_with_terminal_job_state(self, session_id: str) -> list[dict[str, Any]]:
+        """只读投影：把已终态 job 的 revocable 副作用显示为已结算，不改盘."""
+        with self._lock:
+            items = [dict(it) for it in self._items if it.get("session_id") == session_id]
+        try:
+            from llm_loop.tools.builtin.job_registry import JobRegistry
+
+            jr = JobRegistry.instance()
+        except Exception:  # noqa: BLE001 — 无 job 服务时保持原样
+            return items
+        for it in items:
+            if (
+                it.get("revocable")
+                and not it.get("settled_at")
+                and str(it.get("kind", "")) in ("process_bg", "dsh_bg")
+                and str(it.get("target", "")).startswith("job:")
+            ):
+                job_id = str(it["target"]).split(":", 1)[1].split(" ", 1)[0]
+                try:
+                    snap = jr.snapshot(job_id, session_id=session_id) or {}
+                except Exception:  # noqa: BLE001
+                    continue
+                if str(snap.get("state", "")).lower() in _JOB_TERMINAL_STATES:
+                    it["settled_at"] = _now()
+                    it["settle_reason"] = "job_terminal"
+        return items
+
     # ── 停止记录 ─────────────────────────────────────────────────────
 
     def record_stop_requested(
