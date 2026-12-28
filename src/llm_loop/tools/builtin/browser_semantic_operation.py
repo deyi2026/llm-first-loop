@@ -1984,6 +1984,27 @@ class BrowserSemanticOperationTool:
         _lift_m1_compact_echoes(compact, last, status)
         return compact
 
+    def _fresh_current_page_origin(self, session_id: str) -> str:
+        """Bound page's live origin from the page list (reflects navigate/redirect).
+
+        Falls back to the last persisted snapshot when no live page binding is
+        available. Unknown origin is returned as "" and callers fail closed.
+        """
+        controller = getattr(self, "_page_controller", None)
+        if controller is not None:
+            try:
+                binding = controller.current_binding() if hasattr(controller, "current_binding") else None
+                if isinstance(binding, dict) and binding.get("target_id"):
+                    target = str(binding.get("target_id") or "")
+                    for page in controller.list_pages() if hasattr(controller, "list_pages") else []:
+                        if str(getattr(page, "page_id", "") or "") == target:
+                            origin = url_origin(getattr(page, "url", ""))
+                            if origin:
+                                return origin
+            except Exception:  # noqa: BLE001 - unreadable live page = unknown origin (fail closed)
+                return ""
+        return self._current_page_origin(session_id)
+
     def _current_page_origin(self, session_id: str) -> str:
         """读最近一次持久化 snapshot 的主帧 origin（只读、不捕捉）；不可得返回空。"""
         try:
@@ -2052,23 +2073,10 @@ class BrowserSemanticOperationTool:
             clauses = self._validate_clauses(request["clauses"])
         else:
             raise BrowserSemanticOperationContractError("operation_fields_mismatch")
-        # RULE-AI-39：有效 envelope.browser.origins 时限制导航目标与当前页动作 origin
+        # RULE-AI-39：有效 envelope.browser.origins 时限制导航目标与当前页动作 origin。
+        # 每个 mutate 子句执行前都重新读取当前页 origin（不缓存请求前值），
+        # navigate 后到别的 origin（含重定向落地）时后续子句会被拒绝。
         _upload_roots, _allowed_origins, _env_id = delivery_browser_capabilities(session_id)
-        if _allowed_origins:
-            _current_origin = self._current_page_origin(session_id)
-            for clause in clauses:
-                if str(clause.get("kind") or "") != "mutate":
-                    continue
-                _verb = str(clause.get("verb") or "")
-                if _verb == "navigate":
-                    _target_url = str((clause.get("args") or {}).get("url") or "")
-                    if url_origin(_target_url) not in _allowed_origins:
-                        raise BrowserSemanticOperationContractError("delivery_origin_not_allowed")
-                else:
-                    if not _current_origin:
-                        raise BrowserSemanticOperationContractError("delivery_origin_unknown")
-                    if _current_origin not in _allowed_origins:
-                        raise BrowserSemanticOperationContractError("delivery_origin_not_allowed")
         # Phase3 M3（G3）：浏览器 mutation 是不可自动撤销的外部副作用
         # （external_unknown 面）。登记失败不阻断操作（观测面 fail-open）。
         # D6：target 只含动词+目标标识（url/name 截断），不含页面正文。
@@ -2097,6 +2105,17 @@ class BrowserSemanticOperationTool:
                 args = clause.get("args")
                 if not isinstance(args, dict):
                     raise BrowserSemanticOperationContractError("mutation_args_must_be_object")
+                if _allowed_origins:
+                    if verb == "navigate":
+                        _target_url = str(args.get("url") or "")
+                        if url_origin(_target_url) not in _allowed_origins:
+                            raise BrowserSemanticOperationContractError("delivery_origin_not_allowed")
+                    else:
+                        _live_origin = self._fresh_current_page_origin(session_id)
+                        if not _live_origin:
+                            raise BrowserSemanticOperationContractError("delivery_origin_unknown")
+                        if _live_origin not in _allowed_origins:
+                            raise BrowserSemanticOperationContractError("delivery_origin_not_allowed")
                 if verb in _PAGE_SCOPED_VERBS:
                     target_ref, _ = self._ground_page(session_id, clause.get("target"))
                     exact_count = 1

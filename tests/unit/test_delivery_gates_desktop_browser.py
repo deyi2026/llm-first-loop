@@ -163,6 +163,61 @@ def test_browser_origin_gate_rejects_disallowed_navigate(monkeypatch, tmp_path):
         current_session_id.reset(token)
 
 
+def test_browser_origin_is_rechecked_before_each_mutate_clause(monkeypatch, tmp_path):
+    from llm_loop.tools.builtin.browser_semantic_operation import (
+        BrowserSemanticOperationContractError,
+        BrowserSemanticOperationTool,
+    )
+
+    audit, _store, _rec = _envelope(
+        tmp_path, {"browser": {"origins": ["https://allowed.example"]}},
+    )
+    monkeypatch.setattr(
+        "llm_loop.config.load_settings",
+        lambda: SimpleNamespace(audit_dir=str(audit)),
+    )
+    calls: list[dict] = []
+
+    class _Exec:
+        def execute_request(self, sid, payload):
+            calls.append(payload)
+            return {"status": "ok", "action_receipt": {}}
+
+    perception = SimpleNamespace(
+        latest_world_version=lambda sid: None,
+        store=SimpleNamespace(load_snapshot_bundle=lambda sid, ver: {}),
+    )
+    tool = BrowserSemanticOperationTool(
+        perception=perception,
+        capture_backend=None,
+        semantic_execute=_Exec(),
+        receipt_store=None,
+        session_id_getter=lambda: "s1",
+    )
+    monkeypatch.setattr(tool, "_fresh_current_page_origin", lambda sid: "https://evil.example")
+    monkeypatch.setattr(tool, "_ground_page", lambda sid, target: ("page-ref", {}))
+    monkeypatch.setattr(
+        tool, "_ground_object",
+        lambda sid, target: ("obj-ref", 1, {"kind": "button", "name": "go"}, {}, {}),
+    )
+    monkeypatch.setattr(tool, "_register_mutation_side_effects", lambda clauses, sid: 0)
+    token = current_session_id.set("s1")
+    try:
+        with pytest.raises(BrowserSemanticOperationContractError) as exc:
+            tool.execute_request("s1", {"clauses": [
+                {"kind": "mutate", "verb": "navigate",
+                 "target": {"kind": "page"}, "args": {"url": "https://allowed.example/next"}},
+                {"kind": "mutate", "verb": "click",
+                 "target": {"kind": "button", "name": "go"}, "args": {}},
+            ]})
+        assert "delivery_origin_not_allowed" in str(exc.value)
+        # The navigate executed; the follow-up click was blocked against the
+        # post-navigate live origin instead of the pre-request origin.
+        assert len(calls) == 1
+    finally:
+        current_session_id.reset(token)
+
+
 def test_browser_current_page_origin_from_snapshot_bundle():
     from llm_loop.tools.builtin.browser_semantic_operation import BrowserSemanticOperationTool
 
