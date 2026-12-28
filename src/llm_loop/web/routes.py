@@ -2458,6 +2458,14 @@ class AutonomyControlRequest(BaseModel):
     action: str = Field(pattern="^(pause|resume|revoke)$")
 
 
+class DeliveryAuthorizationControlRequest(BaseModel):
+    session_id: str = Field(min_length=1, max_length=128)
+    request_id: str = Field(min_length=1, max_length=128)
+    action: str = Field(pattern="^(approve|deny|revoke)$")
+    reason: str = Field(default="", max_length=500)
+    capabilities_sha256: str = Field(default="", max_length=128)
+
+
 @router.get("/api/v1/chat/autonomy")
 def chat_autonomy(request: Request, session_id: str = Query(...)) -> Response:
     from llm_loop.web.autonomy_runtime import projection
@@ -2490,12 +2498,96 @@ def control_autonomy(request: Request, payload: AutonomyControlRequest) -> Respo
                 or GoalStore(audit).active_identity(sid) != (row["goal_id"], row["goal_generation"])):
             raise ValueError("stale mandate")
         store.control(payload.mandate_id, sid, payload.revision, payload.action)
+        if payload.action == "revoke":
+            from llm_loop.core.delivery_authorization import DeliveryAuthorizationStore
+
+            DeliveryAuthorizationStore(audit).revoke_for_mandate(
+                payload.mandate_id, reason="mandate_revoked"
+            )
     except (KeyError, ValueError):
         return UTF8JSONResponse(status_code=409, content={"error": "autonomy_changed"})
     except Exception:  # noqa: BLE001 — re-read authoritative state before any retry
         logger.warning("autonomy control unavailable", exc_info=True)
         return UTF8JSONResponse(status_code=503, content={"error": "autonomy_unavailable"})
     return UTF8JSONResponse(content={"ok": True})
+
+
+@router.get("/api/v1/chat/delivery-authorization")
+def get_delivery_authorization(
+    request: Request, session_id: str = Query(...)
+) -> Response:
+    """只读查看本会话交付授权包（active/requested/expired/...）。"""
+    from llm_loop.core.delivery_authorization import DeliveryAuthorizationStore
+
+    engine = _engine_from(request)
+    if not _web_session_reusable(engine, session_id):
+        return _session_ingress_mismatch_response(session_id)
+    try:
+        store = DeliveryAuthorizationStore(engine.corrections.audit_dir)
+        records = store.list_for_session(session_id)
+        items = []
+        for rec in records:
+            row = store.summary(rec)
+            row["reason"] = rec.get("reason", "")
+            items.append(row)
+        return UTF8JSONResponse(content={"envelopes": items}, headers={"Cache-Control": "no-store"})
+    except Exception:  # noqa: BLE001 — 不可读不得伪装为空
+        logger.warning("delivery authorization projection unavailable", exc_info=True)
+        return UTF8JSONResponse(status_code=503, content={"error": "delivery_authorization_unavailable"})
+
+
+@router.post("/api/v1/chat/delivery-authorization")
+def control_delivery_authorization(
+    request: Request, payload: DeliveryAuthorizationControlRequest
+) -> Response:
+    """宿主人工审批通道（Web）：approve/deny/revoke 一次授权包申请。"""
+    from llm_loop.core.delivery_authorization import DeliveryAuthorizationStore
+    from llm_loop.introspection.goal import GoalStore
+
+    engine = _engine_from(request)
+    sid = payload.session_id
+    if not _web_session_reusable(engine, sid):
+        return _session_ingress_mismatch_response(sid)
+    try:
+        audit = engine.corrections.audit_dir
+        store = DeliveryAuthorizationStore(audit)
+        row = next(
+            (r for r in store.list_for_session(sid) if r.get("envelope_id") == payload.request_id),
+            None,
+        )
+        if row is None:
+            raise KeyError("unknown delivery authorization request")
+        if payload.action == "approve":
+            ident = GoalStore(audit).active_identity(sid)
+            if ident != (row.get("goal_id"), row.get("goal_generation")):
+                raise ValueError("stale goal binding")
+            out = store.approve(
+                payload.request_id, channel="web", approved_by="web_session",
+                canonical_sha256=payload.capabilities_sha256,
+            )
+        elif payload.action == "deny":
+            out = store.deny(
+                payload.request_id,
+                reason=payload.reason,
+                channel="web",
+                approved_by="web_session",
+            )
+        else:
+            out = store.revoke(
+                payload.request_id, reason=payload.reason or "user_revoked", actor="web"
+            )
+        return UTF8JSONResponse(
+            content={
+                "ok": True,
+                "envelope_id": out.get("envelope_id", ""),
+                "status": DeliveryAuthorizationStore.effective_state(out),
+            }
+        )
+    except (KeyError, ValueError):
+        return UTF8JSONResponse(status_code=409, content={"error": "delivery_authorization_changed"})
+    except Exception:  # noqa: BLE001 — 不可读不得伪装成功
+        logger.warning("delivery authorization control unavailable", exc_info=True)
+        return UTF8JSONResponse(status_code=503, content={"error": "delivery_authorization_unavailable"})
 
 
 @router.get("/api/v1/chat/queue")

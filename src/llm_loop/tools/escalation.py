@@ -1214,7 +1214,38 @@ class EscalationStore:
                 if decision == "approved" and r.get("request_kind") in (
                     "verify_receipt", "obligation_settle",
                 ):
-                    if channel != "web_session" or not decided_by.startswith("web:session:"):
+                    if channel == "web_session" and decided_by.startswith("web:session:"):
+                        pass
+                    elif channel == "delivery_authorization" and decided_by.startswith(
+                        "delivery_authorization:"
+                    ):
+                        if str(r.get("request_kind") or "") != "verify_receipt":
+                            reason = "human_auth_required"
+                            return records
+                        env = None
+                        try:
+                            from llm_loop.core.delivery_authorization import (
+                                resolve_session_envelope,
+                            )
+
+                            env = resolve_session_envelope(
+                                str(self._path.parent),
+                                str(r.get("session_id") or ""),
+                                capability="local_integration",
+                            )
+                        except Exception:  # noqa: BLE001 - 不可读即拒绝
+                            env = None
+                        li = (env.get("capabilities") or {}).get("local_integration") if env else None
+                        env_id = decided_by.split(":", 1)[1]
+                        if (
+                            not env
+                            or str(env.get("envelope_id") or "") != env_id
+                            or not isinstance(li, dict)
+                            or not li.get("merge_to_main")
+                        ):
+                            reason = "delivery_authorization_required"
+                            return records
+                    else:
                         reason = "human_auth_required"
                         return records
                     if issue_verify is None:

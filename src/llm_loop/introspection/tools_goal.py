@@ -63,7 +63,9 @@ CHECKPOINT_GOAL_TOOL_DEF: dict = {
         "（重要发现/决策/实质编辑/验证结果/阻塞状态变化）后；交接/模型切换/回合结束前；"
         "距上次 checkpoint 已 5 个实质工具调用。四要素: what（本里程碑变化）/ evidence"
         "（权威证据）/ path（影响路径或外部状态）/ next（确切下一步）。checkpoint 复用"
-        "audit 单一数据源，不双写。何时不用: 无实质变化时。"
+        "audit 单一数据源，不双写。可选 decision 记录 RULE-AI-39 决策（kind=routine/material/"
+        "boundary；含 question/options/chosen/reason/reversible/basis_refs/needs_human）。"
+        "何时不用: 无实质变化时。"
     ),
     "parameters": {
         "type": "object",
@@ -93,6 +95,41 @@ CHECKPOINT_GOAL_TOOL_DEF: dict = {
                 "type": "array",
                 "items": {"type": "string"},
                 "description": "关联证据引用（非授权证明，不能单独取得跨会话写权限）",
+            },
+            "decision": {
+                "type": "object",
+                "description": (
+                    "可选 RULE-AI-39 决策记录。routine=授权内常规；material=授权内重要，"
+                    "记录选项/所选/理由/可逆性/证据；boundary=需人工边界，needs_human=true，"
+                    "并给出最优建议与最小人工动作。"
+                ),
+                "properties": {
+                    "kind": {"type": "string", "enum": ["routine", "material", "boundary"]},
+                    "question": {"type": "string"},
+                    "options": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "label": {"type": "string"},
+                                "tradeoff": {"type": "string"},
+                            },
+                            "required": ["label"],
+                            "additionalProperties": False,
+                        },
+                    },
+                    "chosen": {"type": "string"},
+                    "reason": {"type": "string"},
+                    "reversible": {"type": "boolean"},
+                    "basis_refs": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "evidence:// 引用（可选，最多 8 条）",
+                    },
+                    "needs_human": {"type": "boolean"},
+                },
+                "required": ["kind", "question", "chosen", "reason"],
+                "additionalProperties": False,
             },
             "requirements_scope": {
                 "type": "object",
@@ -533,6 +570,7 @@ def run_checkpoint_goal(ctx: Any, host: Any, args: dict) -> ToolResult:
             expected_version=_expected,
             requirements_scope=scope,
             evidence_refs=_refs,
+            decision=args.get("decision"),
         )
     except GoalVersionConflictError as exc:
         return ToolResult(ToolResultStatus.FAILURE, _version_conflict_text(exc), "", "checkpoint_goal")

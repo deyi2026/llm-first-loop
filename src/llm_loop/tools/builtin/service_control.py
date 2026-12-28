@@ -537,6 +537,40 @@ class ServiceControlTool:
             "本行不授予文稿发表资格或扩大原授权"
         )
 
+    def _record_delivery_restart_use(self, action: str, kwargs: dict[str, object]) -> None:
+        """RULE-AI-39：envelope.local_integration.restart_services 的逐动作审计消费。"""
+        try:
+            from llm_loop.core.delivery_authorization import (
+                DeliveryAuthorizationStore,
+                resolve_session_envelope,
+            )
+
+            sid = str(current_session_id.get() or "")
+            audit = Path(self.store.data_dir) / "audit"
+            env = resolve_session_envelope(audit, sid, capability="local_integration")
+            li = (env.get("capabilities") or {}).get("local_integration") if env else None
+            services = [str(s) for s in (li.get("restart_services") or [])] if isinstance(li, dict) else []
+            if not env or not services:
+                return
+            target = str(kwargs.get("target") or kwargs.get("restart_target") or "").strip().lower()
+            if target == "all":
+                chosen = services
+            elif target in services:
+                chosen = [target]
+            else:
+                return
+            auth_store = DeliveryAuthorizationStore(audit)
+            for svc in chosen:
+                auth_store.record_use(
+                    str(env.get("envelope_id") or ""),
+                    "local_integration",
+                    f"service_control:{action}",
+                    detail=f"service={svc}",
+                    session_id=sid,
+                )
+        except Exception:  # noqa: BLE001 - 审计 best-effort
+            pass
+
     def execute(self, **kwargs) -> ToolResult:
         action = str(kwargs.get("action", "") or "").strip().lower()
         contract_error = _service_control_contract_error(action, kwargs)
@@ -544,6 +578,8 @@ class ServiceControlTool:
             return self._failure(contract_error)
         if action == "status":
             return self._status(kwargs)
+        if action in {"publish", "update", "restart"}:
+            self._record_delivery_restart_use(action, kwargs)
         task = current_task_execution.get()
         if task is not None:
             if (

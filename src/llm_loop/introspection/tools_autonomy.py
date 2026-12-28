@@ -89,16 +89,52 @@ AUTONOMY_REVOKE_TOOL_DEF: dict = {
 AUTONOMY_STATUS_TOOL_DEF: dict = {
     "name": "autonomy_status",
     "description": (
-        "读取本会话自主授权事实（是否活动、已用/上限、到期、无进展计数）。只返回已记录事实，"
-        "不替模型决定下一步；无授权时如实返回空。"
+        "读取本会话自主授权事实（是否活动、已用/上限、到期、无进展计数）与交付授权包摘要"
+        "（active/requested/expired 等；只读）。不替模型决定下一步；无授权时如实返回空。"
     ),
     "parameters": {"type": "object", "properties": {}, "required": []},
+}
+
+AUTONOMY_AUTHORIZE_TOOL_DEF: dict = {
+    "name": "autonomy_authorize",
+    "description": (
+        "申请/查看一次性交付授权包（RULE-AI-39）：授权范围包含终端额外写根与宿主文件、"
+        "电脑操控写（app 白名单）、浏览器上传根/origin、本地合并 main/服务重启、任务中心计划自动确认。"
+        "模型只能申请（action=request 生成待批 request，不生效）；批准只能由用户经宿主审批通道完成。"
+        "需要当前会话活动 Goal + 有效 autonomy mandate + 真实用户 run；后台/委派/子代理拒绝。"
+        "git_push 永不入包；EXEC_MODE/E6/敏感 app/review_required/独立审查不受影响。"
+        "action=status 只读返回本会话授权包与待批申请。"
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["request", "status"]},
+            "goal_id": {"type": "string", "description": "绑定 Goal id（可选；缺省当前会话活动 Goal）"},
+            "capabilities": {
+                "type": "object",
+                "description": (
+                    "请求能力对象，键仅允许 terminal/desktop/browser/local_integration/super_agent。"
+                    "terminal: {extra_write_roots[], host_files:[{path,mode}]}; "
+                    "desktop: {write, apps[]}; browser: {upload_roots[], origins[]}; "
+                    "local_integration: {merge_to_main, restart_services[]}; "
+                    "super_agent: {auto_confirm_plan}"
+                ),
+            },
+            "reason": {"type": "string", "description": "用户授权意图摘要（审计留痕）"},
+            "expires_in_days": {
+                "type": "number",
+                "description": "授权包有效期（缺省 30，最大 90，且不超过 mandate 到期）",
+            },
+        },
+        "required": ["action"],
+    },
 }
 
 AUTONOMY_TOOL_DEFS = [
     AUTONOMY_GRANT_TOOL_DEF,
     AUTONOMY_REVOKE_TOOL_DEF,
     AUTONOMY_STATUS_TOOL_DEF,
+    AUTONOMY_AUTHORIZE_TOOL_DEF,
 ]
 
 
@@ -209,6 +245,110 @@ def run_autonomy_revoke(ctx: Any, host: Any, args: dict) -> ToolResult:
     )
 
 
+def _envelope_lines(host: Any, session_id: str) -> list[str]:
+    try:
+        from llm_loop.core.delivery_authorization import DeliveryAuthorizationStore
+
+        store = DeliveryAuthorizationStore(str(host.audit_dir))
+        records = store.list_for_session(session_id)
+    except Exception as exc:  # noqa: BLE001 - 不可读不得伪装为空
+        return [f"授权包: 不可读（{type(exc).__name__}: {exc}）"]
+    if not records:
+        return ["授权包: 无"]
+    lines: list[str] = []
+    for rec in records[-5:]:
+        caps = ",".join(sorted((rec.get("capabilities") or {}).keys())) or "-"
+        lines.append(
+            f"授权包 {rec.get('envelope_id')} status={rec.get('effective_state')} "
+            f"capabilities={caps} expires_at={rec.get('expires_at')}"
+        )
+    return lines
+
+
+def run_autonomy_authorize(ctx: Any, host: Any, args: dict) -> ToolResult:
+    name = "autonomy_authorize"
+    audit = getattr(host, "audit_dir", None)
+    if not audit:
+        return ToolResult(ToolResultStatus.FAILURE, "[授权包不可用] audit_dir 未装配", "", name)
+    action = str(args.get("action") or "").strip().lower()
+    session_id = str(current_session_id.get() or "")
+    if action == "status":
+        if not session_id:
+            return ToolResult(ToolResultStatus.FAILURE, "[autonomy_authorize] 无当前会话", "", name)
+        lines = _envelope_lines(host, session_id)
+        return ToolResult(ToolResultStatus.SUCCESS, "\n".join(lines), "", name)
+    if action != "request":
+        return ToolResult(ToolResultStatus.FAILURE, "[参数错误] action 仅支持 request/status", "", name)
+    ingress = current_ingress_token.get()
+    ingress_session = str(current_ingress_session_id.get() or "")
+    if (
+        not session_id
+        or ingress is None
+        or ingress_session != session_id
+        or bool(getattr(ingress, "delegated", True))
+    ):
+        return ToolResult(
+            ToolResultStatus.UNAUTHORIZED,
+            "[autonomy_authorize] 授权包申请只能由当前真实用户输入绑定的同会话 run 发起；"
+            "后台/委派/子代理一律拒绝。",
+            "",
+            name,
+        )
+    try:
+        from llm_loop.introspection.goal import GoalStore
+
+        goal = GoalStore(str(audit)).get(prefer_session_id=session_id, strict_session=True)
+    except Exception as exc:  # noqa: BLE001
+        return ToolResult(ToolResultStatus.ERROR, f"[autonomy_authorize] Goal 账本不可读: {type(exc).__name__}", "", name)
+    if not isinstance(goal, dict) or str(goal.get("status") or "") != "active":
+        return ToolResult(ToolResultStatus.FAILURE, "[autonomy_authorize] 当前会话没有活动 Goal", "", name)
+    gid = str(goal.get("id") or "")
+    requested_goal = str(args.get("goal_id") or "").strip()
+    if requested_goal and requested_goal != gid:
+        return ToolResult(ToolResultStatus.FAILURE, f"[autonomy_authorize] goal_id={requested_goal} 不是当前活动 Goal（{gid}）", "", name)
+    generation = GoalStore.generation_of(goal)
+    try:
+        mandate = AutonomyMandateStore(str(audit)).latest(session_id, gid, generation)
+    except (AutonomyLedgerError, OSError) as exc:
+        return ToolResult(ToolResultStatus.ERROR, f"[autonomy_authorize] 授权账本不可读: {type(exc).__name__}", "", name)
+    if not mandate or effective_status(mandate) != "active":
+        return ToolResult(
+            ToolResultStatus.FAILURE,
+            "[autonomy_authorize] 需要当前 Goal 的有效 autonomy mandate；先调用 autonomy_grant。",
+            "",
+            name,
+        )
+    capabilities = args.get("capabilities")
+    if not isinstance(capabilities, dict):
+        return ToolResult(ToolResultStatus.FAILURE, "[参数错误] capabilities 须为对象", "", name)
+    try:
+        from llm_loop.core.delivery_authorization import DeliveryAuthorizationStore
+
+        rec = DeliveryAuthorizationStore(str(audit)).request(
+            session_id=session_id,
+            goal_id=gid,
+            goal_generation=generation,
+            mandate_id=str(mandate.get("mandate_id") or ""),
+            capabilities=capabilities,
+            reason=str(args.get("reason") or "").strip(),
+            expires_in_days=(
+                float(args["expires_in_days"]) if args.get("expires_in_days") is not None else None
+            ),
+        )
+    except (ValueError, OSError) as exc:
+        return ToolResult(ToolResultStatus.FAILURE, f"[autonomy_authorize] 申请拒绝: {exc}", "", name)
+    caps = ",".join(sorted(rec["capabilities"].keys()))
+    return ToolResult(
+        ToolResultStatus.SUCCESS,
+        f"[授权申请已提交·待用户批准] request_id={rec['envelope_id']} status=requested "
+        f"capabilities={caps} expires_at={rec['expires_at']}\n"
+        "当前未生效：模型不能自批；需用户在 Web 审批通道一次批准后才变为 active。"
+        "批准前先做默认权限内的可推进事项，不重复申请。",
+        "",
+        name,
+    )
+
+
 def run_autonomy_status(ctx: Any, host: Any, args: dict) -> ToolResult:
     store = _store(host)
     if store is None:
@@ -223,16 +363,20 @@ def run_autonomy_status(ctx: Any, host: Any, args: dict) -> ToolResult:
             "",
             "autonomy_status",
         )
+    env_lines = _envelope_lines(host, session_id)
     if active is None:
         return ToolResult(
             ToolResultStatus.SUCCESS,
-            "[autonomy_status] 本会话没有活动自主授权。",
+            "[autonomy_status] 本会话没有活动自主授权。\n" + "\n".join(env_lines),
             "",
             "autonomy_status",
         )
     return ToolResult(
         ToolResultStatus.SUCCESS,
-        "[autonomy_status] " + _facts_line(active) + (" 自主接续已暂停" if active.get("paused") and effective_status(active) == "active" else ""),
+        "[autonomy_status] " + _facts_line(active)
+        + (" 自主接续已暂停" if active.get("paused") and effective_status(active) == "active" else "")
+        + "\n"
+        + "\n".join(env_lines),
         "",
         "autonomy_status",
     )

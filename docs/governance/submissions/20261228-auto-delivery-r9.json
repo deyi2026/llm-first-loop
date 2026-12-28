@@ -1,0 +1,171 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20261228-auto-delivery-r9",
+  "summary": "auto-delivery 自主执行到交付能力（从 origin/main 的最小受控候选）：迁入 skills/auto-delivery + RULE-AI-39（规则 20/23 联动修订）；新增 Goal checkpoint decision、delivery_authorization 交付授权包、只读 delivery_closure_check 与 Task 证据门、side_effects 跨重启 durable 结算；终端/桌面/浏览器/宿主文件门禁与 service_control 自主重启闭环适配；含推送审阅 P0/P1 修复（浏览器 origin 实时绑定与门禁负测）。",
+  "components": [
+    {
+      "component_id": "auto-delivery-control",
+      "paths": [
+        ".codeartsdoer/specs/rule_presence/rule-presence-ledger.md",
+        "docs/ai_rules.md",
+        "skills/.manifest.json",
+        "skills/auto-delivery/SKILL.md",
+        "src/llm_loop/core/delivery_authorization.py",
+        "src/llm_loop/core/loop/side_effects.py",
+        "src/llm_loop/factory.py",
+        "src/llm_loop/introspection/corrections.py",
+        "src/llm_loop/introspection/goal.py",
+        "src/llm_loop/introspection/registry_autonomy.py",
+        "src/llm_loop/introspection/registry_closure.py",
+        "src/llm_loop/introspection/tools_autonomy.py",
+        "src/llm_loop/introspection/tools_closure.py",
+        "src/llm_loop/introspection/tools_goal.py",
+        "src/llm_loop/tools/builtin/service_control.py",
+        "src/llm_loop/web/autonomy_runtime.py",
+        "src/llm_loop/web/plan_dispatch.py",
+        "src/llm_loop/web/routes.py",
+        "src/llm_loop/web/task_center_routes.py"
+      ],
+      "control_machinery": true,
+      "declaration_id": "auto-delivery-control",
+      "owning_subsystem": "LFL 自主执行到交付控制面（skill/规则/授权包/Goal decision/closure check/side_effects/service_control/web 自主状态路由）",
+      "disposition": "skills/auto-delivery 与 RULE-AI-39 入库（台账同步 records=43）；checkpoint decision 记录；delivery_authorization（git_push/E6/EXEC_MODE 永不入包）；delivery_closure_check 只读闭环检查；side_effects durable 终态结算；service_control 与 web autonomy/task-center/plan_dispatch 适配。",
+      "evidence": [
+        "docs/design/DESIGN-20261227-lfl-flow-auto-delivery-v1.md",
+        "tests/unit/test_delivery_authorization.py",
+        "tests/unit/test_delivery_closure_check.py",
+        "tests/unit/test_goal_decision.py",
+        "tests/unit/test_autonomy_mandate.py",
+        "tests/unit/test_rule_presence_contract.py",
+        "docs/ai_rules.md RULE-AI-39"
+      ],
+      "verification_level": "本地定向单测 142 passed（含 9 个相关测试文件）；完整套件由 PR required CI 复核",
+      "model_evidence_veto_recovery_exit": "closure check 只读不自动修复；未完成 Task/未决副作用/活跃子代理/脏工作树 fail；授权缺失/过期/耗尽/归属不符不重签不重置预算；override 仅 consistency 门禁可举证，物理/身份门禁不可穿透；unknown 按未通过。",
+      "rollback_route": "git revert 本批提交；服务回滚到上一代 service_control generation/上一 release code root。"
+    },
+    {
+      "component_id": "tool-gates",
+      "paths": [
+        "src/llm_loop/browser/action.py",
+        "src/llm_loop/introspection/host_verify_issuer.py",
+        "src/llm_loop/tools/builtin/browser_semantic_operation.py",
+        "src/llm_loop/tools/builtin/desktop_operate.py",
+        "src/llm_loop/tools/builtin/execute_command.py",
+        "src/llm_loop/tools/builtin/host_access.py",
+        "src/llm_loop/tools/escalation.py",
+        "src/llm_loop/tools/registry.py"
+      ],
+      "control_machinery": true,
+      "declaration_id": "tool-gates",
+      "owning_subsystem": "工具执行与审查闸控制面（浏览器/桌面/终端/宿主文件访问、审查准入与回执、工具注册表与 escalation）",
+      "disposition": "浏览器 origin 绑定改为读取当前页面实时 origin（navigate/redirect 后不再使用陈旧快照）；桌面/终端/宿主文件访问权限分类与回执适配交付授权包；host verify issuer/review gate/escalation/registry 与门禁负测。",
+      "evidence": [
+        "tests/unit/test_delivery_gates_desktop_browser.py",
+        "tests/unit/test_delivery_gates_terminal.py",
+        "tests/unit/test_delivery_gates_merge_plan.py",
+        "tests/unit/test_host_verify_issuer.py",
+        "tests/unit/test_review_host_admission.py"
+      ],
+      "verification_level": "本地相关单测通过 + PR required CI",
+      "model_evidence_veto_recovery_exit": "无法证明目标/权限/页面 origin 即 fail-closed；unknown origin 拒绝；不绕过发布/提交/支付类 review_required。",
+      "rollback_route": "git revert 对应提交。"
+    },
+    {
+      "component_id": "tests-and-webui",
+      "paths": [
+        "tests/guards/function_size_baseline.json",
+        "tests/unit/test_delivery_authorization.py",
+        "tests/unit/test_delivery_closure_check.py",
+        "tests/unit/test_delivery_gates_desktop_browser.py",
+        "tests/unit/test_delivery_gates_merge_plan.py",
+        "tests/unit/test_delivery_gates_terminal.py",
+        "tests/unit/test_goal_decision.py",
+        "webui/src/autonomy-status.test.tsx",
+        "webui/src/components/conversation/AutonomyStatus.tsx"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "Unit tests 与 WebUI 自主状态展示（tests/unit、webui）",
+      "disposition": "新增交付授权/闭环检查/门禁/Goal decision 单测与 WebUI 自主状态展示调整（仅展示层，不授予权限）。",
+      "evidence": [
+        "pytest 定向 142 passed；webui/src/autonomy-status.test.tsx"
+      ],
+      "verification_level": "本地定向测试与 PR CI",
+      "model_evidence_veto_recovery_exit": "测试红即停；UI 只展示后端事实，缺失按未知显示。",
+      "rollback_route": "git revert 对应提交。"
+    },
+    {
+      "component_id": "docs-and-submission",
+      "paths": [
+        "docs/design/DESIGN-20261227-lfl-flow-auto-delivery-v1.md",
+        "docs/governance/submissions/20261228-auto-delivery-r9.json"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "设计文档与 A.5 提交清单",
+      "disposition": "设计书与本次 A.5 覆盖清单（含清单自身）。",
+      "evidence": [
+        "python scripts/check_architecture_submission.py --base origin/main --head HEAD PASS"
+      ],
+      "verification_level": "A.5 机械覆盖检查",
+      "model_evidence_veto_recovery_exit": "清单仅用于路径覆盖，不一致即拒绝。",
+      "rollback_route": "git revert 对应文档/清单提交。"
+    }
+  ],
+  "declarations": [
+    {
+      "declaration_id": "auto-delivery-control",
+      "g1": {
+        "necessity": "用户要求把 lfl-flow/auto-delivery 迁入仓库并强化完全自主推进：没有 RULE-AI-39 与交付授权包，默认权限外能力无法一次性授权；没有 checkpoint decision/closure check/side_effects durable 结算，跨 Run 推进会出现决策无记录、假完成、重启后未决副作用悬挂。"
+      },
+      "g2": {
+        "authority_owner": "既有 Goal/Task/Autonomy Mandate、side_effects 账本、service_control 权威入口与 docs/ai_rules.md；skill/规则是行为契约，delivery_authorization 仅宿主审批的申请/查看通道（git_push/E6/EXEC_MODE 永不入包），closure check 只读。",
+        "relationship": "reuse",
+        "non_duplication": "不新增平行权限源：授权撤销/过期/归属仍走既有账本；closure check 聚合既有证据；service_control 仍是唯一受管重启入口。"
+      },
+      "g3": {
+        "model_evidence": [
+          "test_delivery_authorization：能力边界与审批状态",
+          "test_delivery_closure_check：未完成/副作用/子代理/脏树 fail，干净时 pass",
+          "test_goal_decision：decision 字段与版本",
+          "test_autonomy_mandate：不得重签/重置预算/越权",
+          "test_rule_presence_contract + test_ai_rules_sync：RULE-AI-39 与台账一致"
+        ],
+        "recovery_or_reason": "closure check 只报告不自动修；授权无法判定 fail-closed 不重签；override 仅 consistency 且需证据。"
+      },
+      "g4": {
+        "rollback": "git revert 本批提交；运行态回滚上一代 service_control desired generation/上一 release code root。",
+        "verification": [
+          "应拦输入：未完成 Task/未决副作用/活跃子代理/脏工作树被 closure_check 判 fail；delivery_authorization 不含 git_push/E6/EXEC_MODE",
+          "放行输入：干净收口样本 ok，合法 mandate 可自动接续",
+          "PR required CI"
+        ]
+      }
+    },
+    {
+      "declaration_id": "tool-gates",
+      "g1": {
+        "necessity": "授权扩展到终端/桌面/浏览器后，工具门禁与页面 origin/回执判定必须可靠，否则自主推进可绕过权限或使用陈旧 origin 误放行；审查准入与回执是 push/交付门禁基础设施。"
+      },
+      "g2": {
+        "authority_owner": "既有工具执行门禁（browser/desktop/terminal/host_access）与 Host review_admission/verify 回执链；均由 Host/工具层机械执行。",
+        "relationship": "reuse",
+        "non_duplication": "沿用既有门禁与回执通道，不新增绕过入口；发布/提交/支付类 review_required 不变。"
+      },
+      "g3": {
+        "model_evidence": [
+          "test_delivery_gates_desktop_browser 覆盖实时 origin 绑定与拒绝",
+          "test_delivery_gates_terminal/merge_plan 覆盖门禁分类",
+          "test_review_host_admission/test_host_verify_issuer 覆盖资格与回执"
+        ],
+        "recovery_or_reason": "目标/权限/origin 无法证明即 fail-closed；物理不可能/身份冲突门禁不可 override。"
+      },
+      "g4": {
+        "rollback": "git revert 对应提交。",
+        "verification": [
+          "应拦输入：无授权/未知 origin/网页区误路由被拒绝（单测）",
+          "放行输入：已授权且目标明确动作回执正确",
+          "PR required CI security-scan/privacy-gate/CI"
+        ]
+      }
+    }
+  ]
+}

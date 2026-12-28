@@ -34,6 +34,79 @@ _FALLBACK_LOCK = threading.Lock()
 
 GOAL_STATUSES = ("active", "complete", "blocked", "archived")
 CHECKPOINT_FIELDS = ("what", "evidence", "path", "next")
+_DECISION_KINDS = ("routine", "material", "boundary")
+_DECISION_FIELDS = {
+    "kind",
+    "question",
+    "options",
+    "chosen",
+    "reason",
+    "reversible",
+    "basis_refs",
+    "needs_human",
+}
+
+
+def normalize_decision(value: Any) -> dict:
+    """校验并归一化 checkpoint 的决策记录（RULE-AI-39）。"""
+    if not isinstance(value, dict):
+        raise ValueError("decision 须为对象")
+    extra = sorted(set(value) - _DECISION_FIELDS)
+    if extra:
+        raise ValueError(f"decision 含未知字段: {extra}")
+    kind = str(value.get("kind") or "").strip()
+    if kind not in _DECISION_KINDS:
+        raise ValueError(f"decision.kind 须为 {_DECISION_KINDS} 之一")
+    question = str(value.get("question") or "").strip()
+    chosen = str(value.get("chosen") or "").strip()
+    reason = str(value.get("reason") or "").strip()
+    if not question or not chosen or not reason:
+        raise ValueError("decision 必填非空 question/chosen/reason")
+    options_raw = value.get("options", [])
+    if not isinstance(options_raw, list) or len(options_raw) > 16:
+        raise ValueError("decision.options 须为数组且不超过 16 项")
+    options: list[dict] = []
+    for item in options_raw:
+        if not isinstance(item, dict):
+            raise ValueError("decision.options 每项须为对象")
+        opt_extra = sorted(set(item) - {"label", "tradeoff"})
+        if opt_extra:
+            raise ValueError(f"decision.options 含未知字段: {opt_extra}")
+        label = str(item.get("label") or "").strip()
+        if not label:
+            raise ValueError("decision.options 每项须有非空 label")
+        opt: dict[str, str] = {"label": label[:300]}
+        tradeoff = str(item.get("tradeoff") or "").strip()
+        if tradeoff:
+            opt["tradeoff"] = tradeoff[:500]
+        options.append(opt)
+    reversible = value.get("reversible", True)
+    if not isinstance(reversible, bool):
+        raise ValueError("decision.reversible 须为布尔值")
+    needs_human = value.get("needs_human", kind == "boundary")
+    if not isinstance(needs_human, bool):
+        raise ValueError("decision.needs_human 须为布尔值")
+    if kind == "boundary" and not needs_human:
+        raise ValueError("boundary 决策必须 needs_human=true")
+    if kind != "boundary" and needs_human:
+        raise ValueError("只有 boundary 决策可设 needs_human=true")
+    refs_raw = value.get("basis_refs", [])
+    if not isinstance(refs_raw, list) or any(not isinstance(r, str) for r in refs_raw):
+        raise ValueError("decision.basis_refs 须为 evidence:// 字符串数组")
+    refs = [r.strip() for r in refs_raw if r.strip()]
+    bad = [r for r in refs if not re.match(r"^evidence://\S+$", r)]
+    if bad:
+        raise ValueError(f"decision.basis_refs 格式非法（须 evidence:// 开头）: {bad[:2]}")
+    return {
+        "kind": kind,
+        "question": question[:1000],
+        "options": options,
+        "chosen": chosen[:1000],
+        "reason": reason[:4000],
+        "reversible": reversible,
+        "basis_refs": refs[:8],
+        "needs_human": needs_human,
+    }
 
 
 class GoalStoreCorruptionError(RuntimeError):
@@ -328,12 +401,14 @@ class GoalStore:
         expected_version: int | None = None,
         requirements_scope: dict[str, str] | None = None,
         evidence_refs: list[str] | None = None,
+        decision: dict | None = None,
     ) -> dict | None:
         """里程碑 checkpoint（四要素: What/Evidence/Path/Next）.
 
         仅 active 目标可 checkpoint；complete/blocked 返回 None（如实不写入）。
         返回更新后的 goal dict（含新 checkpoint），无此 goal 返回 None。
         ``evidence_refs`` 可选：保存可回读的证据引用（供接手读取，不是授权）。
+        ``decision`` 可选：RULE-AI-39 决策记录（routine/material/boundary）。
         """
         if not what:
             raise ValueError("checkpoint 必填 'what'（本里程碑变化）")
@@ -344,6 +419,9 @@ class GoalStore:
             if bad:
                 raise ValueError(f"evidence_refs 格式非法（须 evidence:// 开头）: {bad[:2]}")
             refs = refs[:8]
+        decision_norm: dict | None = None
+        if decision is not None:
+            decision_norm = normalize_decision(decision)
         if requirements_scope is not None:
             if expected_version is None:
                 raise ValueError("requirements_scope binding requires expected_version CAS")
@@ -403,6 +481,8 @@ class GoalStore:
                     }
                     if refs:
                         cp["evidence_refs"] = list(refs)
+                    if decision_norm is not None:
+                        cp["decision"] = dict(decision_norm)
                     entry.setdefault("checkpoints", []).append(cp)
                     entry["updated_at"] = system_local_now().isoformat()
                     entry["version"] = self.version_of(entry) + 1

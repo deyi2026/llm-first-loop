@@ -24,4 +24,8 @@ def execute(name: str, args: dict, host: RegistryHost) -> ToolResult | None:
         from llm_loop.introspection.tools_autonomy import run_autonomy_status
 
         return run_autonomy_status(host.ctx, host, args)
+    if name == "autonomy_authorize":
+        from llm_loop.introspection.tools_autonomy import run_autonomy_authorize
+
+        return run_autonomy_authorize(host.ctx, host, args)
     return None

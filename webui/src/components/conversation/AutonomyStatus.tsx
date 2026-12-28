@@ -15,11 +15,15 @@ const reasons: Record<string, string> = {
   user_pause: "恢复后重新检查原交接", goal_changed: "原目标已结束或代次已变化",
   recheck: "交接待复查", held: "请查看队列中的交接限制",
 };
+interface Envelope {
+  envelope_id: string; status: string; expires_at?: string; reason?: string;
+  capabilities?: Record<string, unknown>; excludes?: string[]; capabilities_sha256?: string;
+}
 interface Row {
   state: string; reason: string; goal_id: string; goal_generation?: string; mandate_id: string; revision: number;
   runs_used: number; max_runs: number; recheck_at: number; controllable: boolean;
   no_progress_streak: number; no_progress_limit: number; expires_at: number;
-  notice_code?: string; notice?: string;
+  notice_code?: string; notice?: string; delivery_authorizations?: Envelope[];
 }
 
 export function AutonomyStatus({ sessionId, running }: { sessionId: string; running: boolean }) {
@@ -68,6 +72,35 @@ export function AutonomyStatus({ sessionId, running }: { sessionId: string; runn
     }
     setBusy(false);
   }
+
+  async function envelopeControl(e: Envelope, action: "approve" | "deny" | "revoke") {
+    if (busy) return;
+    if (action === "approve") {
+      const scope = JSON.stringify(e.capabilities ?? {});
+      if (!window.confirm(
+        "请确认授权范围（仅本次请求，批准后有效期内免逐动作确认）：\n" + scope
+        + "\n到期：" + (e.expires_at || "未知")
+        + "\n排除项：" + ((e.excludes ?? []).join(", ") || "无")
+        + "\n范围哈希：" + (e.capabilities_sha256 || "未提供")
+        + "\n确定批准一次吗？"
+      )) return;
+    }
+    if (action === "revoke" && !window.confirm("撤销后需要重新申请授权包。确定撤销吗？")) return;
+    setBusy(true);
+    setError("");
+    const response = await api<{ ok: boolean }>("/api/v1/chat/delivery-authorization", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        session_id: sessionId, request_id: e.envelope_id, action,
+        ...(action === "approve" && e.capabilities_sha256 ? { capabilities_sha256: e.capabilities_sha256 } : {}),
+      }),
+    });
+    if (response.status !== 200 || !response.data?.ok) {
+      setError(response.status === 409 ? "授权状态已变化，正在重新核对" : "授权操作未确认，请核对最新状态");
+    }
+    setBusy(false);
+    setRefresh(n => n + 1);
+  }
   if (unavailable) return <div role="status">自主运行状态暂不可用 <button onClick={() => setRefresh(n => n + 1)}>重试</button></div>;
   if (!row) return null;
   const paused = row.state === "paused";
@@ -83,6 +116,33 @@ export function AutonomyStatus({ sessionId, running }: { sessionId: string; runn
         <br />到期 {new Date(row.expires_at * 1000).toLocaleString()}
         <br />仅控制后续自主接续。当前执行和独立审批、CI 通知不受影响。
       </details>
+      {row.delivery_authorizations && row.delivery_authorizations.some(e => e.status === "requested" || e.status === "active") && (
+        <div style={{ width: "100%" }}>
+          {row.delivery_authorizations.filter(e => e.status === "requested" || e.status === "active").slice(-3).map(e => (
+            <span key={e.envelope_id} style={{ display: "inline-block", marginRight: 8 }}>
+              授权包 {e.status === "requested" ? "待批准" : "已生效"} {Object.keys(e.capabilities ?? {}).join(",")}
+              <details>
+                <summary>查看授权范围（能力/排除项/期限/哈希）</summary>
+                <pre style={{ whiteSpace: "pre-wrap", margin: "4px 0", maxWidth: 560 }}>
+                  {JSON.stringify({
+                    capabilities: e.capabilities ?? {},
+                    excludes: e.excludes ?? [],
+                    expires_at: e.expires_at ?? "",
+                    capabilities_sha256: e.capabilities_sha256 ?? "",
+                  }, null, 2)}
+                </pre>
+              </details>
+              {e.status === "requested" && <>
+                <button disabled={busy} onClick={() => void envelopeControl(e, "approve")}>批准一次授权</button>
+                <button disabled={busy} onClick={() => void envelopeControl(e, "deny")}>拒绝</button>
+              </>}
+              {e.status === "active" && (
+                <button disabled={busy} onClick={() => void envelopeControl(e, "revoke")}>撤销授权包</button>
+              )}
+            </span>
+          ))}
+        </div>
+      )}
       {row.controllable && <>
         <button disabled={busy} onClick={() => void control(paused ? "resume" : "pause")}>{paused ? "恢复接续" : "暂停接续"}</button>
         <button disabled={busy} onClick={() => void control("revoke")}>撤销授权</button>

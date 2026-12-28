@@ -21,9 +21,11 @@ from typing import Any, Protocol
 from llm_loop.browser.action import (
     _TYPE_MAX_TEXT_LENGTH,
     _TYPE_PREVIEW_LENGTH,
+    delivery_browser_capabilities,
     press_key_policy_error,
     upload_paths_facts,
     upload_paths_policy_error,
+    url_origin,
 )
 from llm_loop.browser.errors import (
     MultiPageAmbiguityError,
@@ -1982,6 +1984,51 @@ class BrowserSemanticOperationTool:
         _lift_m1_compact_echoes(compact, last, status)
         return compact
 
+    def _fresh_current_page_origin(self, session_id: str) -> str:
+        """Bound page's live origin from the page list (reflects navigate/redirect).
+
+        Never falls back to a persisted perception snapshot: after a navigate or
+        redirect that snapshot can still describe the previous allowed page.
+        Unknown/live-unavailable origin is returned as "" and callers fail closed.
+        """
+        controller = getattr(self, "_page_controller", None)
+        if controller is None:
+            return ""
+        try:
+            binding = controller.current_binding() if hasattr(controller, "current_binding") else None
+            if not isinstance(binding, dict) or not binding.get("target_id"):
+                return ""
+            target = str(binding.get("target_id") or "")
+            pages = controller.list_pages() if hasattr(controller, "list_pages") else []
+            for page in pages:
+                if str(getattr(page, "page_id", "") or "") == target:
+                    return url_origin(getattr(page, "url", ""))
+            return ""
+        except Exception:  # noqa: BLE001 - unreadable live page = unknown origin (fail closed)
+            return ""
+
+    def _current_page_origin(self, session_id: str) -> str:
+        """读最近一次持久化 snapshot 的主帧 origin（只读、不捕捉）；不可得返回空。"""
+        try:
+            version = self._perception.latest_world_version(session_id)
+            if not version:
+                return ""
+            bundle = self._perception.store.load_snapshot_bundle(session_id, version)
+            frames = (bundle.get("private_capture") or {}).get("frames") or []
+            for frame in frames:
+                if isinstance(frame, dict) and not frame.get("frame_token"):
+                    origin = url_origin(frame.get("url"))
+                    if origin:
+                        return origin
+            for frame in frames:
+                if isinstance(frame, dict):
+                    origin = url_origin(frame.get("url"))
+                    if origin:
+                        return origin
+        except Exception:  # noqa: BLE001 - 不可读按未知由调用方 fail-closed
+            return ""
+        return ""
+
     def execute_request(self, session_id: str, request: dict[str, Any]) -> dict[str, Any]:
         if not session_id:
             raise BrowserSemanticOperationContractError("session_id_missing")
@@ -2028,6 +2075,10 @@ class BrowserSemanticOperationTool:
             clauses = self._validate_clauses(request["clauses"])
         else:
             raise BrowserSemanticOperationContractError("operation_fields_mismatch")
+        # RULE-AI-39：有效 envelope.browser.origins 时限制导航目标与当前页动作 origin。
+        # 每个 mutate 子句执行前都重新读取当前页 origin（不缓存请求前值），
+        # navigate 后到别的 origin（含重定向落地）时后续子句会被拒绝。
+        _upload_roots, _allowed_origins, _env_id = delivery_browser_capabilities(session_id)
         # Phase3 M3（G3）：浏览器 mutation 是不可自动撤销的外部副作用
         # （external_unknown 面）。登记失败不阻断操作（观测面 fail-open）。
         # D6：target 只含动词+目标标识（url/name 截断），不含页面正文。
@@ -2056,6 +2107,17 @@ class BrowserSemanticOperationTool:
                 args = clause.get("args")
                 if not isinstance(args, dict):
                     raise BrowserSemanticOperationContractError("mutation_args_must_be_object")
+                if _allowed_origins:
+                    if verb == "navigate":
+                        _target_url = str(args.get("url") or "")
+                        if url_origin(_target_url) not in _allowed_origins:
+                            raise BrowserSemanticOperationContractError("delivery_origin_not_allowed")
+                    else:
+                        _live_origin = self._fresh_current_page_origin(session_id)
+                        if not _live_origin:
+                            raise BrowserSemanticOperationContractError("delivery_origin_unknown")
+                        if _live_origin not in _allowed_origins:
+                            raise BrowserSemanticOperationContractError("delivery_origin_not_allowed")
                 if verb in _PAGE_SCOPED_VERBS:
                     target_ref, _ = self._ground_page(session_id, clause.get("target"))
                     exact_count = 1
@@ -2090,6 +2152,20 @@ class BrowserSemanticOperationTool:
                     receipt["execution_status"] = "halted"
                     receipt["halt_reason"] = f"action_receipt_status:{action_receipt.get('status')}"
                     return finalize()
+                if _env_id:
+                    try:
+                        from llm_loop.config import load_settings
+                        from llm_loop.core.delivery_authorization import DeliveryAuthorizationStore
+
+                        DeliveryAuthorizationStore(str(load_settings().audit_dir)).record_use(
+                            _env_id,
+                            "browser",
+                            f"browser_operate:{verb}",
+                            detail=f"origins={','.join(_allowed_origins) or '-'}",
+                            session_id=session_id,
+                        )
+                    except Exception:  # noqa: BLE001 - 审计 best-effort 不影响已执行动作
+                        pass
                 boundary_events = action_receipt.get("boundary_events")
                 # The actuator has already mechanically classified these as Browser
                 # boundary events.  A model-declared navigate is an explicit structural

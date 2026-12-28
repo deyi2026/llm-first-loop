@@ -67,6 +67,54 @@ def _default_upload_root() -> str:
     return os.path.realpath(str(current_workspace_root.get() or os.getcwd()))
 
 
+def url_origin(url: Any) -> str:
+    """URL → scheme://host[:port] origin；非 http(s) 或无 host 返回空串."""
+    parsed = urlparse(str(url or "").strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return ""
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def delivery_browser_capabilities(session_id: str = "") -> tuple[list[str], list[str], str]:
+    """返回当前会话有效 envelope 的 (upload_roots, origins, envelope_id)。
+
+    任一绑定不满足/不可读 → 空（fail-closed，不扩大默认权限）。
+    """
+    try:
+        from llm_loop.config import load_settings
+        from llm_loop.core.autonomy_mandate import AutonomyMandateStore, effective_status
+        from llm_loop.core.delivery_authorization import DeliveryAuthorizationStore
+        from llm_loop.core.run_context import current_session_id
+        from llm_loop.introspection.goal import GoalStore
+
+        sid = str(session_id or current_session_id.get() or "")
+        if not sid:
+            return [], [], ""
+        audit = str(load_settings().audit_dir)
+        ident = GoalStore(audit).active_identity(sid)
+        if not ident:
+            return [], [], ""
+        gid, gen = ident
+        mandate = AutonomyMandateStore(audit).latest(sid, gid, gen)
+        if not mandate or effective_status(mandate) != "active":
+            return [], [], ""
+        env = DeliveryAuthorizationStore(audit).resolve_active(
+            session_id=sid,
+            goal_id=gid,
+            goal_generation=gen,
+            mandate_id=str(mandate.get("mandate_id") or ""),
+            capability="browser",
+        )
+        if not env:
+            return [], [], ""
+        browser = (env.get("capabilities") or {}).get("browser") or {}
+        roots = [str(r) for r in (browser.get("upload_roots") or []) if str(r or "")]
+        origins = [str(o) for o in (browser.get("origins") or []) if str(o or "")]
+        return roots, origins, str(env.get("envelope_id") or "")
+    except Exception:  # noqa: BLE001 - 授权不可读按未授权
+        return [], [], ""
+
+
 def upload_allow_roots() -> list[str]:
     """Allowed upload roots: env override, else the current workspace root.
 
@@ -81,17 +129,25 @@ def upload_allow_roots() -> list[str]:
     ``config._raw_env`` (same pattern as tools/mcp_auth.py: 环境访问点收口，
     不直读 os.environ); literal keys at the call site stay auditable.
     Semantics are unchanged: unset/empty -> "" -> default workspace root.
+
+    RULE-AI-39: 有效会话 envelope.browser.upload_roots 追加到允许根（仍按
+    realpath 边界匹配，根 "/" 被拒绝）。
     """
     raw = _raw_env("LFL_BROWSER_UPLOAD_ALLOW_ROOTS").strip()
     if not raw:
-        return [_default_upload_root()]
-    resolved = [os.path.realpath(item.strip()) for item in raw.split(",") if item.strip()]
-    bounded = [item for item in resolved if item != os.sep]
-    if resolved and not bounded:
-        # every configured entry was a filesystem root: fall back to the
-        # default workspace root instead of allowing the whole host.
-        return [_default_upload_root()]
-    return bounded
+        roots = [_default_upload_root()]
+    else:
+        resolved = [os.path.realpath(item.strip()) for item in raw.split(",") if item.strip()]
+        bounded = [item for item in resolved if item != os.sep]
+        # every configured entry was a filesystem root: fall back to the default
+        # workspace root instead of allowing the whole host.
+        roots = [_default_upload_root()] if resolved and not bounded else bounded
+    extra_roots, _origins, _env_id = delivery_browser_capabilities()
+    for root in extra_roots:
+        real = os.path.realpath(root)
+        if real != os.sep and real not in roots:
+            roots.append(real)
+    return roots
 
 
 def upload_max_file_bytes() -> int:

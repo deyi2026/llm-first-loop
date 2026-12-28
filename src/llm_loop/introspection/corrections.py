@@ -17,6 +17,7 @@ from llm_loop.core.message import ToolResult, ToolResultStatus
 # T2: 工具注册拆分聚合（registry 模块，顺序即 tool_defs/execute 遍历序）
 from llm_loop.introspection import (
     registry_autonomy,
+    registry_closure,
     registry_correction,
     registry_eval,
     registry_evolution,
@@ -43,6 +44,7 @@ _REGISTRIES = (
     registry_experience,
     registry_evolution,
     registry_goal,
+    registry_closure,
     registry_help,
     registry_lane,
     registry_merge_queue,

@@ -340,10 +340,12 @@ class DesktopOperateTool:
         force_credential: str = "",
         exec_mode: str = "",
         exec_allowlist: tuple[str, ...] = (),
+        audit_dir: str = "",
     ) -> None:
         self._backend = backend
         self._session_id_getter = session_id_getter or (lambda: "")
         self._audit = audit_sink
+        self._audit_dir = str(audit_dir or "")
         self._privacy = PrivacyPolicy(privacy_extra)
         self._act_allowlist = ActAllowlist(act_allowlist_extra)
         # S10：perceive 可见范围（desktop.see_allowlist）对 act 生效——perceive 隐藏
@@ -1310,7 +1312,38 @@ class DesktopOperateTool:
         refused = self._gate_point_occlusion(flow)
         if refused is not None:
             return refused
+        self._record_delivery_use(flow)
         return self._deliver_and_receipt(flow)
+
+    def _record_delivery_use(self, flow: _ActFlow) -> None:
+        """全部闸通过、真实投递前才记 envelope 使用（拒绝/干跑不记）."""
+        auth = str(flow.audit.get("authorization") or "")
+        if not auth.startswith("envelope:"):
+            return
+        env_id = auth.split(":", 1)[1]
+        audit = self._audit_dir
+        if not audit:
+            try:
+                from llm_loop.config import load_settings
+
+                audit = str(load_settings().audit_dir)
+            except Exception:  # noqa: BLE001
+                return
+        session = str(self._session_id_getter() or "")
+        if not audit or not session or not env_id:
+            return
+        try:
+            from llm_loop.core.delivery_authorization import DeliveryAuthorizationStore
+
+            DeliveryAuthorizationStore(audit).record_use(
+                env_id,
+                "desktop",
+                f"desktop_operate:{flow.do}",
+                detail=f"app={flow.window.bundle_id or ''}",
+                session_id=session,
+            )
+        except Exception:  # noqa: BLE001 - 审计不阻断投递（观测面）
+            return
 
     # ── EVO-20261128：投递处置派生 + point-click 遮挡门 ────────────────────
 
@@ -1525,11 +1558,66 @@ class DesktopOperateTool:
         # 写开关关闭/令牌不符/世界漂移等拒绝路径不得烧掉用户预置的一次性凭据。
         self._force_fail_count = 0
         return None
+    def _delivery_desktop_envelope(self, flow: _ActFlow) -> dict[str, Any] | None:
+        """有效 delivery_authorization.desktop.write + app 白名单命中时返回 envelope。"""
+        audit = self._audit_dir
+        if not audit:
+            try:
+                from llm_loop.config import load_settings
+
+                audit = str(load_settings().audit_dir)
+            except Exception:  # noqa: BLE001
+                return None
+        session = str(self._session_id_getter() or "")
+        bundle = str(flow.window.bundle_id or "")
+        if not audit or not session or not bundle:
+            return None
+        try:
+            from llm_loop.core.autonomy_mandate import AutonomyMandateStore, effective_status
+            from llm_loop.core.delivery_authorization import DeliveryAuthorizationStore
+            from llm_loop.introspection.goal import GoalStore
+
+            ident = GoalStore(audit).active_identity(session)
+            if not ident:
+                return None
+            gid, gen = ident
+            mandate = AutonomyMandateStore(audit).latest(session, gid, gen)
+            if not mandate or effective_status(mandate) != "active":
+                return None
+            store = DeliveryAuthorizationStore(audit)
+            env = store.resolve_active(
+                session_id=session,
+                goal_id=gid,
+                goal_generation=gen,
+                mandate_id=str(mandate.get("mandate_id") or ""),
+                capability="desktop",
+            )
+            if not env:
+                return None
+            desktop = (env.get("capabilities") or {}).get("desktop") or {}
+            if not desktop.get("write"):
+                return None
+            apps = [str(a) for a in (desktop.get("apps") or [])]
+            if bundle not in apps:
+                return None
+            return env
+        except Exception:  # noqa: BLE001 - 授权不可读按未授权
+            return None
+
     def _gate_writes_switch(self, flow: _ActFlow) -> ToolResult | None:
-        """写能力总开关（T8：默认关；先于令牌校验，避免烧毁令牌）。"""
+        """写能力总开关（T8：默认关；先于令牌校验，避免烧毁令牌）.
+
+        RULE-AI-39：有效 envelope.desktop.write + 批准 app 白名单可在会话内替代
+        全局写开关；EXEC_MODE/隐私/dry_run 令牌/不可逆单步/review_required/
+        user_present 全部不变。
+        """
         do, audit, base, started, idle_ms = (
             flow.do, flow.audit, flow.base, flow.started, flow.idle_ms,
         )
+        env = self._delivery_desktop_envelope(flow)
+        if env is not None:
+            audit["authorization"] = f"envelope:{env.get('envelope_id', '')}"
+            return None
         if not self._writes_enabled:
             audit["error_code"] = DesktopErrorCode.WRITES_DISABLED.value
             self._audit_event(audit)

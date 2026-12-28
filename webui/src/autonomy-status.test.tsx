@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { AutonomyStatus } from "./components/conversation/AutonomyStatus";
 import { api, fetchRead } from "./core/api";
 
@@ -64,4 +64,31 @@ it("shows continuation notice and CI wait text from projection", async () => {
   });
   render(<AutonomyStatus sessionId="s1" running={false} />);
   expect(await screen.findByText("已提交检查，正在等待 CI 回执。")).toBeTruthy();
+});
+
+it("shows pending delivery authorization and posts approve once", async () => {
+  vi.mocked(fetchRead).mockResolvedValue({
+    status: 200,
+    data: {
+      autonomy: {
+        ...row,
+        state: "active",
+        reason: "",
+        delivery_authorizations: [
+          { envelope_id: "AUTH-1", status: "requested", capabilities: { terminal: {} } },
+        ],
+      },
+    },
+  });
+  vi.mocked(api).mockResolvedValue({ status: 200, data: { ok: true } });
+  vi.spyOn(window, "confirm").mockReturnValueOnce(true);
+  render(<AutonomyStatus sessionId="s1" running={false} />);
+  expect(await screen.findByText(/授权包 待批准/)).toBeTruthy();
+  fireEvent.click(screen.getByText("批准一次授权"));
+  await waitFor(() => expect(api).toHaveBeenCalledTimes(1));
+  expect(JSON.parse(String(vi.mocked(api).mock.calls[0][1]?.body))).toEqual({
+    session_id: "s1",
+    request_id: "AUTH-1",
+    action: "approve",
+  });
 });
