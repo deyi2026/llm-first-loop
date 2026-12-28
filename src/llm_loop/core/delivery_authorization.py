@@ -370,7 +370,8 @@ class DeliveryAuthorizationStore:
             exp = record.get("expires_at_ts")
             if not isinstance(exp, (int, float)):
                 exp = _parse_iso(str(record.get("expires_at") or "")) or 0.0
-            if float(exp) <= float(now if now is not None else time.time()):
+            current = float(now) if now is not None else time.time()
+            if float(exp) <= current:
                 return "expired"
         return raw
 

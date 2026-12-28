@@ -73,6 +73,7 @@
     {
       "component_id": "tests-and-webui",
       "paths": [
+        "tests/guards/function_size_baseline.json",
         "tests/unit/test_delivery_authorization.py",
         "tests/unit/test_delivery_closure_check.py",
         "tests/unit/test_delivery_gates_desktop_browser.py",

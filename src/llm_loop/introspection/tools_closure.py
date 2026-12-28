@@ -75,7 +75,9 @@ def _check(
 
 
 def _run_git(repo_root: str, args: list[str], *, timeout: int = 15) -> subprocess.CompletedProcess:
-    env = dict(os.environ)
+    from llm_loop.tools.task_execution import _task_git_env
+
+    env = _task_git_env()
     env["GIT_OPTIONAL_LOCKS"] = "0"
     return subprocess.run(
         ["git", "-C", repo_root, *args],
