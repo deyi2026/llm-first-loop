@@ -1,0 +1,37 @@
+{
+  "schema": "lfl.architecture_submission.v0.1",
+  "submission_id": "20270101-concurrency-skill-v13",
+  "summary": "新增并发吞吐手册 v1.3：skills/concurrency-throughput-playbook（SKILL/references/离线 ramp planner/纯内存 cell control/W7c offline preflight）、26 条纯单测与 skill manifest 条目；不启动仿真/真实模型/网络/子进程，W7c 真实 pilot 仍待预注册+既有额度+隔离门禁。",
+  "components": [
+    {
+      "component_id": "concurrency-skill-v13",
+      "paths": [
+        "docs/governance/submissions/20270101-concurrency-skill-v13.json",
+        "skills/.manifest.json",
+        "skills/concurrency-throughput-playbook/SKILL.md",
+        "skills/concurrency-throughput-playbook/references/cell_manifest.example.json",
+        "skills/concurrency-throughput-playbook/references/cell_manifest.schema.json",
+        "skills/concurrency-throughput-playbook/references/failure-taxonomy.md",
+        "skills/concurrency-throughput-playbook/references/receipt-schema.md",
+        "skills/concurrency-throughput-playbook/references/recipes.md",
+        "skills/concurrency-throughput-playbook/scripts/cell_control.py",
+        "skills/concurrency-throughput-playbook/scripts/ramp_planner.py",
+        "skills/concurrency-throughput-playbook/scripts/w7c_offline_preflight.py",
+        "tests/unit/test_concurrency_cell_control.py"
+      ],
+      "control_machinery": false,
+      "owning_subsystem": "LFL skills / 并发吞吐手册",
+      "disposition": "新增可复用方法技能与纯离线自检/单测；不改变运行时、预算、权限或发布边界。",
+      "evidence": [
+        "python3 skills/concurrency-throughput-playbook/scripts/ramp_planner.py --self-test: PASS",
+        "python3 skills/concurrency-throughput-playbook/scripts/w7c_offline_preflight.py --self-test: PASS",
+        "pytest tests/unit/test_concurrency_cell_control.py: 26 passed",
+        "独立审查 subagent_3deed023f07c: PASS"
+      ],
+      "verification_level": "本地自检 + 26 条纯单测 + 独立审查 PASS",
+      "model_evidence_veto_recovery_exit": "技能为纯离线方法件；若后续真实 pilot 发现闸门/预算/隔离缺陷，回退本提交并保留负结果。",
+      "rollback_route": "git revert 本 PR 中承载 skill/测试/manifest 的提交与本清单提交；仅回退本提交不会删除 skill 文件。"
+    }
+  ],
+  "declarations": []
+}
