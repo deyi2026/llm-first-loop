@@ -87,6 +87,24 @@
       "source": "local",
       "tree_sha256": "c2a985e66e0454e6633bacc3cd50fe5f3777feca95860c4c057f9b7005de4045"
     },
+    "concurrency-throughput-playbook": {
+      "approved_at": "2027-01-01T21:47:05+08:00",
+      "approved_by": "ai:lfl-first-loop",
+      "files": {
+        "SKILL.md": "2ff698637e50c081930eab6e2d7f34d8fcd9c1140ac07ef828c12c41af897d41",
+        "references/cell_manifest.example.json": "58e6ec75e834a174be5addd275239a3ca31336566560589f546dd841ac723862",
+        "references/cell_manifest.schema.json": "ca2777188eadb7ed58c43fec8b742448d711738ae3c2fb5412096afb71ee7970",
+        "references/failure-taxonomy.md": "5ecb415f6e20b38c573e385c9e23b4bc37acadf5696d9ad1a3b8969fee28f19a",
+        "references/receipt-schema.md": "d2b3a80e8e38470e71ea080d3fa451999ea8deecd04b4ee994ad296e8b82a75f",
+        "references/recipes.md": "bed8ba0f05ebcdb7e2d1b17be0a0032d19b251a0154b3a4bd8b91b76dfdf7bb8",
+        "scripts/cell_control.py": "4a8f12d48e3091fcd634ecbfe6880f0fa6e7b4e20d174bd08f30396092183d0c",
+        "scripts/ramp_planner.py": "22c3001a36d81e8c978f71fd23efd9489c37cee643abdaac90537972d712f7aa",
+        "scripts/w7c_offline_preflight.py": "d239bbaea996fd0c9e208ab63ce73b13c238d945435a5b56fd2bb9bf43b87a59"
+      },
+      "sha256": "2ff698637e50c081930eab6e2d7f34d8fcd9c1140ac07ef828c12c41af897d41",
+      "source": "local",
+      "tree_sha256": "2ae98f0bccf5e3fa8b38896c63d597c14bfbe8829168aeeccb307c92862f7eff"
+    },
     "fit-page-limit": {
       "approved_at": "2026-11-01T11:37:25+08:00",
       "approved_by": "baseline",

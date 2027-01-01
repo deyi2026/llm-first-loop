@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "lfl.concurrency.cell_manifest.v1",
+  "title": "Concurrency cell manifest",
+  "type": "object",
+  "required": ["cell_id", "arm", "condition", "frozen", "budget", "isolation", "output_root", "order_class"],
+  "additionalProperties": false,
+  "properties": {
+    "cell_id": {"type": "string", "minLength": 1, "maxLength": 200},
+    "arm": {"type": "string", "minLength": 1, "maxLength": 200},
+    "condition": {"type": "object"},
+    "frozen": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code_sha", "prereg_sha", "data_sha"],
+      "properties": {
+        "code_sha": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "prereg_sha": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "data_sha": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      }
+    },
+    "seed_block": {"type": ["array", "null"], "minItems": 2, "maxItems": 2, "items": {"type": "integer", "minimum": 0}, "description": "exactly two non-negative integers [low, high] with low <= high; the low<=high comparison is additionally enforced by the runtime validator"},
+    "budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tokens", "orders", "actions", "wall_clock_s"],
+      "properties": {
+        "tokens": {"type": ["integer", "null"], "minimum": 1},
+        "orders": {"type": ["integer", "null"], "minimum": 1},
+        "actions": {"type": ["integer", "null"], "minimum": 1},
+        "wall_clock_s": {"type": ["number", "null"], "minimum": 1}
+      }
+    },
+    "isolation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["worktree", "session", "cache", "ledger"],
+      "properties": {
+        "worktree": {"type": "string", "minLength": 1, "maxLength": 1024, "pattern": "^[^\\u0000-\\u001f]*$", "not": {"pattern": "(^|/)\\.\\.(\\/|$)"}},
+        "session": {"type": "string", "minLength": 1, "maxLength": 1024, "pattern": "^[^\\u0000-\\u001f]*$", "not": {"pattern": "(^|/)\\.\\.(\\/|$)"}},
+        "cache": {"type": "string", "minLength": 1, "maxLength": 1024, "pattern": "^[^\\u0000-\\u001f]*$", "not": {"pattern": "(^|/)\\.\\.(\\/|$)"}},
+        "ledger": {"type": "string", "minLength": 1, "maxLength": 1024, "pattern": "^[^\\u0000-\\u001f]*$", "not": {"pattern": "(^|/)\\.\\.(\\/|$)"}}
+      }
+    },
+    "output_root": {"type": "string", "minLength": 1, "maxLength": 1024, "pattern": "^[^\\u0000-\\u001f]*$", "not": {"pattern": "(^|/)\\.\\.(\\/|$)"}},
+    "order_class": {"enum": ["baseline", "paired", "exploratory", "control"]},
+    "concurrency": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "workers": {"type": "integer", "minimum": 1},
+        "per_worker": {"type": "number", "minimum": 0.001},
+        "global_interval_ms": {"type": ["number", "null"], "minimum": 0}
+      }
+    },
+    "status": {"enum": ["planned", "running", "completed", "failed", "cancelled", "held"]}
+  }
+}
