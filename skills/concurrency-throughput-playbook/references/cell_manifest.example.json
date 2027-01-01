@@ -1,0 +1,22 @@
+{
+  "cell_id": "P1-friction-synthetic",
+  "arm": "P1",
+  "condition": {"friction_grasp_ctrl": 0.05},
+  "frozen": {
+    "code_sha": "0000000000000000000000000000000000000000000000000000000000000000",
+    "prereg_sha": "0000000000000000000000000000000000000000000000000000000000000000",
+    "data_sha": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "seed_block": [1000000, 1000012],
+  "budget": {"tokens": 100000, "orders": 12, "actions": 120, "wall_clock_s": 900},
+  "isolation": {
+    "worktree": ".worktrees/cell-example",
+    "session": "cell-example",
+    "cache": "cell-example",
+    "ledger": "cell-example"
+  },
+  "output_root": "tmp/concurrency-example/P1",
+  "order_class": "paired",
+  "concurrency": {"workers": 1, "per_worker": 1, "global_interval_ms": null},
+  "status": "planned"
+}
